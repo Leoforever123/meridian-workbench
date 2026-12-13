@@ -73,8 +73,10 @@ export function parseTimedVttOrSrt(raw: string): TranscriptSegment[] {
     buffer = [];
   };
 
+  // Strict cue line: timestamps must not have trailing junk (e.g. `00:01.000xyz` is rejected);
+  // only optional whitespace-separated WebVTT cue settings (`align:start`, `line:90%`, etc.) are allowed.
   const cueArrowRx =
-    /^((?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?)\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?)/;
+    /^((?:\d{1,3}:)?\d{2}:\d{2}(?:[.,]\d{1,6})?)\s*-->\s*((?:\d{1,3}:)?\d{2}:\d{2}(?:[.,]\d{1,6})?)(?:\s+[a-zA-Z-]+:[^\s]+)*\s*$/;
 
   for (const rawLine of lines) {
     const line = rawLine.trim();

@@ -194,7 +194,59 @@ export function canonicalizeStoredFeedHandleUrl(rawUrl: string): string {
   }
 }
 
-function applyMigrationV2(db: DatabaseSync): void {
+function mergeCopilotThreadsOnDuplicateItem(
+  db: DatabaseSync,
+  survivingItemId: string,
+  obsoleteItemId: string
+): void {
+  const oldThread = db
+    .prepare(
+      "SELECT id, messages_json FROM copilot_threads WHERE context_kind = 'item' AND context_id = ?"
+    )
+    .get(obsoleteItemId) as { id: string; messages_json: string } | undefined;
+  if (!oldThread) return;
+
+  const newThread = db
+    .prepare(
+      "SELECT id, messages_json FROM copilot_threads WHERE context_kind = 'item' AND context_id = ?"
+    )
+    .get(survivingItemId) as { id: string; messages_json: string } | undefined;
+
+  if (!newThread) {
+    db.prepare('UPDATE copilot_threads SET context_id = ? WHERE id = ?').run(
+      survivingItemId,
+      oldThread.id
+    );
+    return;
+  }
+
+  let mergedMessages: Array<{ id?: string; createdAt?: string }> = [];
+  try {
+    const a = JSON.parse(oldThread.messages_json) as Array<{ id?: string; createdAt?: string }>;
+    const b = JSON.parse(newThread.messages_json) as Array<{ id?: string; createdAt?: string }>;
+    const seenIds = new Set<string>();
+    for (const m of [...a, ...b]) {
+      const mid = typeof m.id === 'string' ? m.id : JSON.stringify(m);
+      if (!seenIds.has(mid)) {
+        seenIds.add(mid);
+        mergedMessages.push(m);
+      }
+    }
+    mergedMessages.sort((x, y) => String(x.createdAt ?? '').localeCompare(String(y.createdAt ?? '')));
+  } catch {
+    mergedMessages = [];
+  }
+
+  if (mergedMessages.length > 0) {
+    db.prepare('UPDATE copilot_threads SET messages_json = ? WHERE id = ?').run(
+      JSON.stringify(mergedMessages.slice(-40)),
+      newThread.id
+    );
+  }
+  db.prepare('DELETE FROM copilot_threads WHERE id = ?').run(oldThread.id);
+}
+
+function reconcileLegacySourcesAndItems(db: DatabaseSync): void {
   // 1. Upgrade legacy seeded arXiv subscription in-place to include cs.AI
   const legacyArxiv = db
     .prepare(
@@ -225,19 +277,32 @@ function applyMigrationV2(db: DatabaseSync): void {
     db.prepare('DELETE FROM sources WHERE id = ?').run(legacyArxiv.id);
   }
 
-  // 2. Canonicalize rss: source handles without lowercasing case-sensitive URL paths
+  // 2. Canonicalize rss: source handles without lowercasing case-sensitive URL paths, recording previous handle aliases
+  const previousHandlesBySourceId = new Map<string, Set<string>>();
   const rssSources = db
-    .prepare("SELECT id, platform, canonical_handle, feed_url FROM sources WHERE canonical_handle LIKE 'rss:%'")
+    .prepare(
+      "SELECT id, platform, canonical_handle, feed_url, site_url FROM sources WHERE canonical_handle LIKE 'rss:%'"
+    )
     .all() as Array<{
     id: string;
     platform: string;
     canonical_handle: string;
     feed_url: string | null;
+    site_url: string;
   }>;
 
   for (const src of rssSources) {
+    const aliases = new Set<string>([
+      src.canonical_handle,
+      src.canonical_handle.toLowerCase(),
+      src.site_url.toLowerCase(),
+      src.id.toLowerCase(),
+    ]);
     const rawTarget = src.feed_url || src.canonical_handle.slice(4);
     const nextHandle = `rss:${canonicalizeStoredFeedHandleUrl(rawTarget)}`;
+    aliases.add(nextHandle.toLowerCase());
+    previousHandlesBySourceId.set(src.id, aliases);
+
     if (nextHandle !== src.canonical_handle) {
       const collision = db
         .prepare('SELECT id FROM sources WHERE platform = ? AND canonical_handle = ?')
@@ -251,35 +316,76 @@ function applyMigrationV2(db: DatabaseSync): void {
     }
   }
 
-  // 3. Reconcile legacy Round-1 unscoped pod:/rss:/atom: item IDs to feed-scoped IDs, merging read/starred/digest state
-  const unscopedItems = db
+  // 3. Reconcile ALL pod:/rss:/atom: items (including GUIDs containing `::`, Round-1 `${source.id}:${title}` no-GUID items,
+  //    and Round-2 `06f682b` lowercase-scoped items!) onto `${prefix}:${currentSourceHandle}::${normalizedRawGuid}`
+  const candidateItems = db
     .prepare(
-      `SELECT i.id, i.platform, i.canonical_external_id, i.is_read, i.is_starred,
-              i.ai_digest_md, i.ai_provenance, s.canonical_handle AS source_handle
+      `SELECT i.id, i.source_id, i.platform, i.title, i.canonical_external_id, i.is_read, i.is_starred,
+              i.ai_digest_md, i.ai_provenance, s.canonical_handle AS source_handle, s.site_url AS source_site_url
        FROM items i
        JOIN sources s ON s.id = i.source_id
-       WHERE (i.canonical_external_id LIKE 'pod:%'
-           OR i.canonical_external_id LIKE 'rss:%'
-           OR i.canonical_external_id LIKE 'atom:%')
-         AND instr(i.canonical_external_id, '::') = 0`
+       WHERE i.canonical_external_id LIKE 'pod:%'
+          OR i.canonical_external_id LIKE 'rss:%'
+          OR i.canonical_external_id LIKE 'atom:%'`
     )
     .all() as Array<{
     id: string;
+    source_id: string;
     platform: string;
+    title: string;
     canonical_external_id: string;
     is_read: number;
     is_starred: number;
     ai_digest_md: string | null;
     ai_provenance: string;
     source_handle: string;
+    source_site_url: string;
   }>;
 
-  for (const row of unscopedItems) {
+  for (const row of candidateItems) {
     const colonIdx = row.canonical_external_id.indexOf(':');
     if (colonIdx <= 0) continue;
     const prefix = row.canonical_external_id.slice(0, colonIdx);
-    const rawGuid = row.canonical_external_id.slice(colonIdx + 1);
+    const body = row.canonical_external_id.slice(colonIdx + 1);
+    const targetScopePrefix = `${row.source_handle}::`;
+
+    let rawGuid: string;
+    if (body.startsWith(targetScopePrefix)) {
+      rawGuid = body.slice(targetScopePrefix.length);
+    } else {
+      const knownScopes = new Set<string>([
+        row.source_handle.toLowerCase(),
+        row.source_site_url.toLowerCase(),
+        row.source_id.toLowerCase(),
+        ...(previousHandlesBySourceId.get(row.source_id) ?? []),
+      ]);
+      let matchedLegacyScope: string | null = null;
+      for (const scope of knownScopes) {
+        if (scope && body.startsWith(`${scope}::`)) {
+          matchedLegacyScope = scope;
+          break;
+        }
+      }
+      if (matchedLegacyScope !== null) {
+        rawGuid = body.slice(matchedLegacyScope.length + 2);
+      } else {
+        // Unscoped Round-1 record (even if `body` itself contains `::`, like `urn::ep::42`!)
+        rawGuid = body;
+      }
+    }
+
+    // Round-1 no-GUID/no-enclosure podcast fallback used `${source.id}:${title}`; normalize to `${title}`!
+    if (prefix === 'pod' && rawGuid.startsWith(`${row.source_id}:`)) {
+      const afterSourceId = rawGuid.slice(row.source_id.length + 1);
+      if (afterSourceId.length > 0) {
+        rawGuid = afterSourceId;
+      }
+    }
+
     const nextExtId = `${prefix}:${row.source_handle}::${rawGuid}`;
+    if (nextExtId === row.canonical_external_id) {
+      continue;
+    }
 
     const duplicate = db
       .prepare(
@@ -306,11 +412,7 @@ function applyMigrationV2(db: DatabaseSync): void {
          SET is_read = ?, is_starred = ?, ai_digest_md = ?, ai_provenance = ?
          WHERE id = ?`
       ).run(mergedRead, mergedStar, mergedDigest, mergedProv, duplicate.id);
-      db.prepare(
-        `UPDATE OR IGNORE copilot_threads
-         SET context_id = ?
-         WHERE context_kind = 'item' AND context_id = ?`
-      ).run(duplicate.id, row.id);
+      mergeCopilotThreadsOnDuplicateItem(db, duplicate.id, row.id);
       db.prepare('DELETE FROM items WHERE id = ?').run(row.id);
     } else if (!duplicate) {
       db.prepare('UPDATE items SET canonical_external_id = ? WHERE id = ?').run(
@@ -341,18 +443,20 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     db.prepare('INSERT INTO schema_migrations(version) VALUES (1)').run();
   }
 
-  const v2Applied = db
-    .prepare('SELECT version FROM schema_migrations WHERE version = 2')
-    .get() as { version: number } | undefined;
-  if (!v2Applied) {
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      applyMigrationV2(db);
-      db.prepare('INSERT INTO schema_migrations(version) VALUES (2)').run();
-      db.exec('COMMIT;');
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
+  for (const migVersion of [2, 3]) {
+    const applied = db
+      .prepare('SELECT version FROM schema_migrations WHERE version = ?')
+      .get(migVersion) as { version: number } | undefined;
+    if (!applied) {
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        reconcileLegacySourcesAndItems(db);
+        db.prepare('INSERT INTO schema_migrations(version) VALUES (?)').run(migVersion);
+        db.exec('COMMIT;');
+      } catch (err) {
+        db.exec('ROLLBACK;');
+        throw err;
+      }
     }
   }
 }

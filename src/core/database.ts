@@ -46,11 +46,24 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
 const COPILOT_RETENTION_DAYS = 30;
 const AUTO_PRUNE_INTERVAL_MS = 10 * 60_000;
 
+const TRACKING_QUERY_PARAMS = new Set([
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_term',
+  'utm_content',
+  'fbclid',
+  'gclid',
+  'mc_cid',
+  'mc_eid',
+]);
+
 export function extractItemCanonicalFingerprints(input: {
   canonicalExternalId: string;
   url: string;
   title: string;
-  contentMd?: string;
+  pdfUrl?: string | null;
+  explicitDoi?: string | null;
 }): string[] {
   const keys = new Set<string>();
   const rawExt = input.canonicalExternalId.replace(/^disc:/, '').trim();
@@ -58,23 +71,35 @@ export function extractItemCanonicalFingerprints(input: {
     keys.add(`ext:${rawExt.toLowerCase()}`);
   }
 
-  const combinedText = `${rawExt} ${input.url} ${input.contentMd ?? ''}`;
-  const doiMatches = combinedText.match(/10\.\d{4,9}\/[-._;()/:a-zA-Z0-9]+/g) ?? [];
+  // Extract DOI and arXiv IDs ONLY from authoritative identity fields (never free-form body citations!)
+  const identityText = [rawExt, input.url, input.pdfUrl ?? '', input.explicitDoi ?? ''].join(' ');
+  const doiMatches = identityText.match(/10\.\d{4,9}\/[-._;()/:a-zA-Z0-9]+/g) ?? [];
   for (const rawDoi of doiMatches) {
     const cleanDoi = rawDoi.replace(/[.,;)\]]+$/, '').toLowerCase();
     if (cleanDoi) keys.add(`doi:${cleanDoi}`);
   }
 
-  const arxivMatches = combinedText.match(/\b(\d{4}\.\d{4,5})(?:v\d+)?\b/g) ?? [];
+  const arxivMatches = identityText.match(
+    /(?:arxiv[:/]|export\.arxiv\.org\/(?:abs|pdf)\/)(\d{4}\.\d{4,5})(?:v\d+)?/gi
+  ) ?? [];
   for (const m of arxivMatches) {
-    const base = m.replace(/v\d+$/i, '');
-    keys.add(`arxiv:${base}`);
+    const idMatch = m.match(/(\d{4}\.\d{4,5})/);
+    if (idMatch?.[1]) {
+      keys.add(`arxiv:${idMatch[1]}`);
+    }
   }
 
   try {
     const u = new URL(input.url);
     const normPath = u.pathname.replace(/\/+$/, '');
-    keys.add(`url:${u.hostname.toLowerCase()}${normPath}`);
+    const keptParams = [...u.searchParams.entries()]
+      .filter(([k]) => !TRACKING_QUERY_PARAMS.has(k.toLowerCase()))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const canonicalQuery =
+      keptParams.length > 0
+        ? `?${keptParams.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')}`
+        : '';
+    keys.add(`url:${u.hostname.toLowerCase()}${normPath}${canonicalQuery}`);
   } catch {
     // ignore malformed URL
   }
@@ -83,7 +108,7 @@ export function extractItemCanonicalFingerprints(input: {
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, '')
     .trim();
-  if (normTitle.length >= 16) {
+  if (normTitle.length >= 3) {
     keys.add(`title:${normTitle}`);
   }
 
@@ -214,10 +239,25 @@ export class MeridianDatabase {
   }
 
   upsertSource(input: UpsertSourceInput): { record: SourceRecord; created: boolean } {
-    const id = deterministicId('src', input.platform.toLowerCase(), input.canonicalHandle);
     const existing = this.db
       .prepare('SELECT id, subscribed FROM sources WHERE platform = ? AND canonical_handle = ?')
       .get(input.platform, input.canonicalHandle) as { id: string; subscribed: number } | undefined;
+
+    let targetId = existing?.id ?? deterministicId('src', input.platform.toLowerCase(), input.canonicalHandle);
+    if (!existing) {
+      const idCollision = this.db
+        .prepare('SELECT 1 FROM sources WHERE id = ?')
+        .get(targetId);
+      if (idCollision) {
+        // Collision-safe ID allocation when a legacy migrated source retained an old lowercase hash ID
+        targetId = deterministicId(
+          'src',
+          input.platform,
+          input.canonicalHandle,
+          crypto.randomUUID()
+        );
+      }
+    }
 
     const subscribedInt =
       input.subscribed === undefined
@@ -246,7 +286,7 @@ export class MeridianDatabase {
           meta_json = excluded.meta_json`
       )
       .run(
-        existing?.id ?? id,
+        targetId,
         input.kind,
         input.platform,
         input.canonicalHandle,
@@ -286,12 +326,26 @@ export class MeridianDatabase {
   }
 
   upsertItem(input: UpsertItemInput): FeedItem {
-    const id = deterministicId('itm', input.platform.toLowerCase(), input.canonicalExternalId);
     const existing = this.db
       .prepare('SELECT id FROM items WHERE platform = ? AND canonical_external_id = ?')
       .get(input.platform, input.canonicalExternalId) as { id: string } | undefined;
 
-    const targetId = existing?.id ?? id;
+    let targetId =
+      existing?.id ??
+      deterministicId('itm', input.platform.toLowerCase(), input.canonicalExternalId);
+    if (!existing) {
+      const idCollision = this.db
+        .prepare('SELECT 1 FROM items WHERE id = ?')
+        .get(targetId);
+      if (idCollision) {
+        targetId = deterministicId(
+          'itm',
+          input.platform,
+          input.canonicalExternalId,
+          crypto.randomUUID()
+        );
+      }
+    }
     const summary = input.summaryText ?? '';
     const contentMd = input.contentMd ?? '';
     const hasNonBlankPdfPages = Boolean(
@@ -541,7 +595,7 @@ export class MeridianDatabase {
   buildSubscribedFingerprintSet(): Set<string> {
     const rows = this.db
       .prepare(
-        `SELECT i.canonical_external_id, i.url, i.title, i.content_md
+        `SELECT i.canonical_external_id, i.url, i.pdf_url, i.title, i.metrics_json
          FROM items i
          LEFT JOIN sources s ON s.id = i.source_id
          WHERE i.partition != 'discovery'
@@ -550,17 +604,21 @@ export class MeridianDatabase {
       .all() as Array<{
       canonical_external_id: string;
       url: string;
+      pdf_url: string | null;
       title: string;
-      content_md: string;
+      metrics_json: string;
     }>;
 
     const set = new Set<string>();
     for (const r of rows) {
+      const metrics = safeJsonParse<Record<string, unknown>>(r.metrics_json, {});
+      const explicitDoi = typeof metrics.doi === 'string' ? metrics.doi : null;
       for (const fp of extractItemCanonicalFingerprints({
         canonicalExternalId: r.canonical_external_id,
         url: r.url,
+        pdfUrl: r.pdf_url,
         title: r.title,
-        contentMd: r.content_md,
+        explicitDoi,
       })) {
         set.add(fp);
       }
@@ -570,6 +628,22 @@ export class MeridianDatabase {
 
   clearUnstarredDiscoveryItems(): void {
     this.db.prepare("DELETE FROM items WHERE partition = 'discovery' AND is_starred = 0").run();
+  }
+
+  pruneUnstarredDiscoveryItemsExcept(keepCanonicalExternalIds: string[]): void {
+    if (keepCanonicalExternalIds.length === 0) {
+      this.clearUnstarredDiscoveryItems();
+      return;
+    }
+    const placeholders = keepCanonicalExternalIds.map(() => '?').join(', ');
+    this.db
+      .prepare(
+        `DELETE FROM items
+         WHERE partition = 'discovery'
+           AND is_starred = 0
+           AND canonical_external_id NOT IN (${placeholders})`
+      )
+      .run(...keepCanonicalExternalIds);
   }
 
   markItemRead(itemId: string, isRead = true): FeedItem | null {

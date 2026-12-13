@@ -61,19 +61,24 @@ const CORDIS_DUMP_YAML_SCHEMA = yaml.YAML11_SCHEMA.withTags(
 );
 
 export function resolveDshBinary(): string {
+  if (process.env.MERIDIAN_DSH_BIN) {
+    return process.env.MERIDIAN_DSH_BIN;
+  }
   const candidates = [
-    process.env.MERIDIAN_DSH_BIN,
-    '/home/leo/.local/npm/bin/dsh',
     path.join(os.homedir(), '.local/npm/bin/dsh'),
-    'dsh',
-  ].filter((x): x is string => Boolean(x));
-
+    '/home/leo/.local/npm/bin/dsh',
+  ];
   for (const cand of candidates) {
-    if (cand === 'dsh' || fs.existsSync(cand)) {
-      return cand;
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        fs.accessSync(cand, fs.constants.X_OK);
+        return cand;
+      }
+    } catch {
+      // continue
     }
   }
-  return 'dsh';
+  return resolveExecutableOnDisk('dsh') ?? 'dsh';
 }
 
 /**
@@ -380,49 +385,85 @@ export function clearPreflightVerificationCache(): void {
   verifiedPreflightKeys.clear();
 }
 
-function resolveExecutableOnDisk(bin: string): string | null {
-  if (bin.includes(path.sep) || bin.includes('/')) {
+export function resolveExecutableOnDisk(bin: string): string | null {
+  const isExecutableFile = (p: string): boolean => {
     try {
-      if (fs.existsSync(bin) && fs.statSync(bin).isFile()) {
-        return fs.realpathSync(bin);
-      }
+      if (!fs.existsSync(p) || !fs.statSync(p).isFile()) return false;
+      fs.accessSync(p, fs.constants.X_OK);
+      return true;
     } catch {
-      return null;
+      return false;
     }
-    return null;
+  };
+
+  if (bin.includes(path.sep) || bin.includes('/')) {
+    return isExecutableFile(bin) ? fs.realpathSync(bin) : null;
   }
   const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
   for (const dir of pathDirs) {
     const candidate = path.join(dir, bin);
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return fs.realpathSync(candidate);
-      }
-    } catch {
-      // continue scanning PATH
+    if (isExecutableFile(candidate)) {
+      return fs.realpathSync(candidate);
     }
   }
   return null;
 }
 
-function hashOptionalFiles(hasher: crypto.Hash, candidatePaths: string[]): void {
-  for (const p of candidatePaths) {
-    try {
-      if (fs.existsSync(p)) {
-        const st = fs.statSync(p);
-        if (st.isFile()) {
-          hasher.update(`file:${p}:${st.mtimeMs}:${st.size}:`);
-          hasher.update(fs.readFileSync(p));
-        } else if (st.isDirectory()) {
-          const entries = fs.readdirSync(p).sort();
-          hasher.update(`dir:${p}:${st.mtimeMs}:${entries.join(',')};`);
-        }
-      } else {
-        hasher.update(`missing:${p};`);
-      }
-    } catch {
-      hasher.update(`unreadable:${p};`);
+function hashDirectoryOrFileRecursively(
+  hasher: crypto.Hash,
+  targetPath: string,
+  depth = 0
+): void {
+  if (depth > 3) return;
+  try {
+    if (!fs.existsSync(targetPath)) {
+      hasher.update(`missing:${targetPath};`);
+      return;
     }
+    const st = fs.statSync(targetPath);
+    if (st.isFile()) {
+      hasher.update(`file:${targetPath}:${st.mtimeMs}:${st.size}:`);
+      const content = fs.readFileSync(targetPath);
+      hasher.update(content);
+      // If this is a profile/bundle package.json, also fingerprint its resolved bundle patch manifests
+      if (path.basename(targetPath) === 'package.json') {
+        try {
+          const pkg = JSON.parse(content.toString('utf8')) as {
+            dependencies?: Record<string, string>;
+            dsh?: { bundles?: string[] };
+          };
+          const depNames = [
+            ...Object.keys(pkg.dependencies ?? {}),
+            ...(Array.isArray(pkg.dsh?.bundles) ? pkg.dsh!.bundles : []),
+          ];
+          const baseDir = path.dirname(targetPath);
+          for (const dep of depNames) {
+            const nmDir = path.join(baseDir, 'node_modules', dep);
+            hashDirectoryOrFileRecursively(hasher, path.join(nmDir, 'package.json'), depth + 1);
+            hashDirectoryOrFileRecursively(
+              hasher,
+              path.join(nmDir, 'cordis.patch.yml'),
+              depth + 1
+            );
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+    } else if (st.isDirectory()) {
+      const entries = fs
+        .readdirSync(targetPath)
+        .filter((e) => e !== 'node_modules' && !e.startsWith('.'))
+        .sort();
+      hasher.update(`dir:${targetPath}:${st.mtimeMs}:${entries.join(',')};`);
+      for (const entry of entries) {
+        if (/\.(?:yml|yaml|json|mjs|js)$/i.test(entry) || depth < 2) {
+          hashDirectoryOrFileRecursively(hasher, path.join(targetPath, entry), depth + 1);
+        }
+      }
+    }
+  } catch {
+    hasher.update(`unreadable:${targetPath};`);
   }
 }
 
@@ -446,21 +487,26 @@ export function computePreflightIdentityKey(
   hasher.update(fs.readFileSync(guardPath));
   hasher.update(`|patch:${patchYaml}|`);
 
-  hashOptionalFiles(hasher, [
+  for (const p of [
+    path.resolve(binDir, '../package.json'),
     path.resolve(binDir, '../cordis.patch.yml'),
+    path.resolve(binDir, '../../dsh-base/package.json'),
     path.resolve(binDir, '../../dsh-base/cordis.patch.yml'),
+    path.resolve(binDir, '../../dsh-headless/package.json'),
     path.resolve(binDir, '../../dsh-headless/cordis.patch.yml'),
+    path.resolve(binDir, '../node_modules/@deepseek-ai/dsh-base/package.json'),
     path.resolve(binDir, '../node_modules/@deepseek-ai/dsh-base/cordis.patch.yml'),
+    path.resolve(binDir, '../node_modules/@deepseek-ai/dsh-headless/package.json'),
     path.resolve(binDir, '../node_modules/@deepseek-ai/dsh-headless/cordis.patch.yml'),
-    dshHome,
+    path.join(dshHome, 'package.json'),
     path.join(dshHome, 'cordis.yml'),
     path.join(dshHome, 'cordis.patch.yml'),
-    path.join(dshHome, 'profiles'),
     path.join(dshHome, 'profiles/headless'),
-    path.join(dshHome, 'profiles/headless/cordis.patch.yml'),
-    path.join(dshHome, 'profiles/headless/cordis.yml'),
+    path.join(dshHome, 'profiles/base'),
     ...extraConfigPaths,
-  ]);
+  ]) {
+    hashDirectoryOrFileRecursively(hasher, p, 0);
+  }
 
   return hasher.digest('hex');
 }
@@ -473,9 +519,9 @@ function createIsolatedTempWorkspace(
   writeFile: (filename: string, content: string) => string;
   cleanup: () => void;
 } {
-  const candidateRoots = [process.env.MERIDIAN_TMP_DIR, os.tmpdir(), '/dev/shm'].filter(
-    (x): x is string => Boolean(x)
-  );
+  const candidateRoots = process.env.MERIDIAN_TMP_DIR
+    ? [process.env.MERIDIAN_TMP_DIR]
+    : [os.tmpdir(), '/dev/shm'];
   let lastErr: unknown;
   for (const root of candidateRoots) {
     try {
@@ -518,6 +564,7 @@ export async function verifyDshZeroToolPreflight(
     reasoningEffort?: 'low' | 'high';
     spawnImpl?: SpawnProcessFn;
     bypassCache?: boolean;
+    enableCache?: boolean;
     signal?: AbortSignal;
     beforeStepCheck?: () => boolean;
     extraConfigPaths?: string[];
@@ -549,7 +596,9 @@ export async function verifyDshZeroToolPreflight(
       yamlText,
       options.extraConfigPaths
     );
+    // By default (`enableCache !== true`), preflight ALWAYS validates live `--dump-config` with zero stale-cache window!
     if (
+      options.enableCache === true &&
       cacheKey &&
       !options.bypassCache &&
       !options.spawnImpl &&
@@ -636,7 +685,7 @@ export async function verifyDshZeroToolPreflight(
     }
 
     const detail = `dsh v${version} · 零工具沙箱已校验 (23 rows disabled + guard verified)`;
-    if (cacheKey && !options.spawnImpl) {
+    if (options.enableCache === true && cacheKey && !options.spawnImpl) {
       verifiedPreflightKeys.set(cacheKey, { version, detail, cachedAtMs: Date.now() });
     }
     return { ok: true, version, detail, cacheKey: cacheKey ?? undefined };

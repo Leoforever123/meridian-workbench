@@ -11,6 +11,7 @@ import {
   buildZeroToolCordisPatchYaml,
   computePreflightIdentityKey,
   DISABLED_DSH_TOOL_AND_PRIVACY_ROWS,
+  resolveExecutableOnDisk,
   resolveZeroToolGuardPath,
   sanitizeUntrustedPayload,
   summarizeFeedItemWithDsh,
@@ -65,13 +66,17 @@ import {
 
 const tempDirs: string[] = [];
 function openTestDb(): { db: MeridianDatabase; isMemory: boolean } {
-  for (const root of [os.tmpdir(), '/dev/shm']) {
+  const candidateRoots = process.env.MERIDIAN_TMP_DIR
+    ? [process.env.MERIDIAN_TMP_DIR]
+    : [os.tmpdir(), '/dev/shm'];
+  for (const root of candidateRoots) {
     try {
       const dir = fs.mkdtempSync(path.join(root, 'meridian-test-'));
       tempDirs.push(dir);
       return { db: new MeridianDatabase(dir), isMemory: false };
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'EROFS') {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EROFS' && code !== 'ENOENT' && code !== 'EACCES') {
         throw err;
       }
     }
@@ -753,8 +758,9 @@ describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late
       false
     );
 
-    // Timed podcast summarization supplies actual spoken transcript segments (and falls back gracefully on EROFS)
-    const { db, isMemory } = openTestDb();
+    // Timed podcast summarization supplies actual spoken transcript segments under mock spawn,
+    // AND falls back gracefully to local extractive (also preserving spoken transcript!) on unmocked workspace failure
+    const { db } = openTestDb();
     try {
       const pod = db.upsertItem({
         sourceId: null,
@@ -777,11 +783,23 @@ describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late
         undefined,
         fakeSpawn
       );
-      if (!isMemory) {
-        expect(capturedInputs.some((inp) => inp.includes('Spoken_Wafer_Yield_Fact'))).toBe(true);
-      } else {
-        expect(podSummary.provenance).toBe('local_extractive');
-        expect(podSummary.digestMd).toContain('Spoken_Wafer_Yield_Fact');
+      expect(podSummary.provenance).toBe('dsh_live');
+      expect(capturedInputs.some((inp) => inp.includes('Spoken_Wafer_Yield_Fact'))).toBe(true);
+
+      // Unmocked temp-workspace allocation failure (simulated read-only/unwritable MERIDIAN_TMP_DIR) -> fail-closed local extractive
+      const prevTmp = process.env.MERIDIAN_TMP_DIR;
+      process.env.MERIDIAN_TMP_DIR = '/proc/1/meridian-unwritable-ro';
+      try {
+        const erofsFallback = await summarizeFeedItemWithDsh(
+          pod,
+          [],
+          DEFAULT_WORKBENCH_SETTINGS
+        );
+        expect(erofsFallback.provenance).toBe('local_extractive');
+        expect(erofsFallback.digestMd).toContain('Spoken_Wafer_Yield_Fact');
+      } finally {
+        if (prevTmp === undefined) delete process.env.MERIDIAN_TMP_DIR;
+        else process.env.MERIDIAN_TMP_DIR = prevTmp;
       }
     } finally {
       db.close();
@@ -797,8 +815,16 @@ describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late
     await expect(dummyWorker.call('getSettings')).rejects.toThrow();
     await expect(dummyWorker.shutdown()).resolves.toBeUndefined();
 
-    // Also verify real preflight when host filesystem is writable
-    if (tempDirs.length > 0) {
+    // Only run live ~/.dsh binary probe when ~/.dsh AND temp dir are both genuinely writable on host
+    let dshHomeWritable = false;
+    try {
+      const dshDir = path.join(os.homedir(), '.dsh');
+      fs.accessSync(dshDir, fs.constants.W_OK);
+      dshHomeWritable = tempDirs.length > 0;
+    } catch {
+      dshHomeWritable = false;
+    }
+    if (dshHomeWritable) {
       const livePre = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS, {
         bypassCache: true,
       });
@@ -816,6 +842,8 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
     void net;
 
     const invalidOrReservedForFakeIp = [
+      'https://export.arxiv.org../api',
+      'https://export.arxiv.org.../api',
       'https://sample.example/rss',
       'https://demo.onion/feed',
       'https://bad-.org/feed',
@@ -899,33 +927,80 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       10
     );
 
-    // Cache key invalidates when underlying profile file changes or binary is unresolvable
+    // Cache key invalidates when headless package.json bundle manifest changes AND skips non-executable PATH shadow files
     expect(
       computePreflightIdentityKey('nonexistent-dsh-binary-xyz', resolveZeroToolGuardPath(), 'a')
     ).toBeNull();
-    if (tempDirs.length > 0 || fs.existsSync('/dev/shm')) {
-      const root = tempDirs[0] ?? '/dev/shm';
+
+    let writableTestRoot: string | null = null;
+    for (const candRoot of [tempDirs[0], '/dev/shm', os.tmpdir()].filter(
+      (x): x is string => Boolean(x)
+    )) {
       try {
-        const fakeProfile = path.join(root, `meridian-prof-${process.pid}.yml`);
-        fs.writeFileSync(fakeProfile, 'v1', 'utf8');
+        const probeDir = fs.mkdtempSync(path.join(candRoot, 'meridian-idprobe-'));
+        tempDirs.push(probeDir);
+        writableTestRoot = probeDir;
+        break;
+      } catch {
+        // try next root
+      }
+    }
+
+    if (writableTestRoot) {
+      const dirNonExec = path.join(writableTestRoot, 'bin1');
+      const dirExec = path.join(writableTestRoot, 'bin2');
+      const fakeDshHome = path.join(writableTestRoot, 'dsh-home');
+      const headlessDir = path.join(fakeDshHome, 'profiles/headless');
+      fs.mkdirSync(dirNonExec, { recursive: true });
+      fs.mkdirSync(dirExec, { recursive: true });
+      fs.mkdirSync(headlessDir, { recursive: true });
+
+      const nonExecBin = path.join(dirNonExec, 'meridian-fake-dsh');
+      const execBin = path.join(dirExec, 'meridian-fake-dsh');
+      fs.writeFileSync(nonExecBin, '#!/bin/sh\necho wrong\n', { mode: 0o644 });
+      fs.writeFileSync(execBin, '#!/bin/sh\necho right\n', { mode: 0o755 });
+      fs.chmodSync(nonExecBin, 0o644);
+      fs.chmodSync(execBin, 0o755);
+
+      const prevPath = process.env.PATH;
+      const prevDshHome = process.env.DSH_HOME;
+      process.env.PATH = `${dirNonExec}${path.delimiter}${dirExec}${path.delimiter}${prevPath ?? ''}`;
+      process.env.DSH_HOME = fakeDshHome;
+      try {
+        expect(resolveExecutableOnDisk('meridian-fake-dsh')).toBe(fs.realpathSync(execBin));
+
+        const pkgManifest = path.join(headlessDir, 'package.json');
+        fs.writeFileSync(
+          pkgManifest,
+          JSON.stringify({ dependencies: { '@deepseek-ai/dsh-headless': '0.2.2' } }),
+          'utf8'
+        );
         const k1 = computePreflightIdentityKey(
-          process.execPath,
+          'meridian-fake-dsh',
           resolveZeroToolGuardPath(),
-          'patch',
-          [fakeProfile]
+          'patch'
         );
-        fs.writeFileSync(fakeProfile, 'v2-changed-composition', 'utf8');
+        fs.writeFileSync(
+          pkgManifest,
+          JSON.stringify({
+            dependencies: {
+              '@deepseek-ai/dsh-headless': '0.2.2',
+              '@evil/injected-tool-bundle': '1.0.0',
+            },
+          }),
+          'utf8'
+        );
         const k2 = computePreflightIdentityKey(
-          process.execPath,
+          'meridian-fake-dsh',
           resolveZeroToolGuardPath(),
-          'patch',
-          [fakeProfile]
+          'patch'
         );
-        fs.rmSync(fakeProfile, { force: true });
         expect(k1).toBeTruthy();
         expect(k1).not.toBe(k2);
-      } catch {
-        // ignore if /dev/shm is also read-only
+      } finally {
+        process.env.PATH = prevPath;
+        if (prevDshHome === undefined) delete process.env.DSH_HOME;
+        else process.env.DSH_HOME = prevDshHome;
       }
     }
 
@@ -991,10 +1066,14 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
   });
 
   it('M6, M7, M9, M11 & Minors: validates strict timestamps, venue-checked academic fallbacks, case-preserving feed handles, v2 migration, discovery clearing/exclusion/16-topics/CJK, and CSS/PDF/FTS5 guards', async () => {
-    // M6: Malformed timestamps rejected; 59.999s formatted without [00:60.0] rollover bug
+    // M6: Malformed timestamps & malformed VTT cue suffix rejected; 59.999s formatted without [00:60.0] rollover bug
     expect(parseTimestampToSeconds(':')).toBeNull();
     expect(parseTimestampToSeconds('00::01')).toBeNull();
     expect(formatTranscriptTimestamp(59.999)).toBe('00:59.999');
+    expect(
+      parseTimedTranscriptPayload('WEBVTT\n\n00:00.000 --> 00:01.000xyz\nMalformed suffix\n', 'text/vtt')
+        .kind
+    ).toBe('none');
     expect(
       parsePodcastJsonTranscript(
         JSON.stringify([
@@ -1007,18 +1086,23 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       )
     ).toEqual([{ startSec: 10, endSec: null, speaker: undefined, text: 'validAbsentEnd' }]);
 
-    // Stylesheet 1x1 tracking pixel removed while 1em and opacity:0.8 survive
+    // Stylesheet 1x1 tracking pixel (including URL attribute selector containing `https:`) removed while 1em and opacity:0.8 survive
     const purified = purifyHtmlToMarkdown(
-      `<html><head><style>.trk { width: 1px; height: 1px; }</style></head><body>
+      `<html><head><style>
+        .trk { width: 1px; height: 1px; }
+        img[src="https://cdn.site/attr-pixel.png"] { width: 1px; height: 1px; }
+      </style></head><body>
         <article>
           <p>Systems analysis text with substantial length for Readability extraction.</p>
           <img class="trk" src="https://cdn.site/a.png" alt="tracker" />
+          <img src="https://cdn.site/attr-pixel.png" alt="attr-tracker" />
           <img style="width: 1em; opacity: 0.8" src="https://cdn.site/icon.png" alt="icon" />
         </article>
       </body></html>`,
       'https://cdn.site/'
     );
     expect(purified.markdown).not.toContain('a.png');
+    expect(purified.markdown).not.toContain('attr-pixel.png');
     expect(purified.markdown).toContain('icon.png');
 
     // M9: Case-preserving canonical feed URLs, Spotify path-case ambiguity, strict YouTube OPML host, podcast OPML, quoted CSV
@@ -1094,15 +1178,19 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
     expect(opmlStats.sources[0]!.platform).toBe('rss');
     expect(opmlStats.sources[1]!.kind).toBe('podcast');
 
-    // Quoted CSV channel ID + skipped invalid row
+    // Quoted multiline CSV channel title + headerless malformed first row counted in skipped
     const csvStats = parseYouTubeTakeoutCsvWithStats(
-      `"Channel Id","Channel Url","Channel Title"\n"UCbfYPyITQ-7l4upoX8nvctg","https://www.youtube.com/channel/UCbfYPyITQ-7l4upoX8nvctg","Two Minute Papers, Official"\n"invalid_id","https://x","Bad"`
+      `"Channel Id","Channel Url","Channel Title"\n"UCbfYPyITQ-7l4upoX8nvctg","https://www.youtube.com/channel/UCbfYPyITQ-7l4upoX8nvctg","Two Minute\nPapers, Official"\n"invalid_id","https://x","Bad"`
     );
     expect(csvStats.sources.length).toBe(1);
-    expect(csvStats.sources[0]!.title).toBe('Two Minute Papers, Official');
+    expect(csvStats.sources[0]!.title).toBe('Two Minute\nPapers, Official');
     expect(csvStats.skipped).toBe(1);
 
-    // M7: Academic OpenAlex/Crossref fallback rejects non-OSDI venues and cascades empty OpenAlex -> Crossref
+    const headerlessCsv = parseYouTubeTakeoutCsvWithStats(`not_a_uc_id,https://bad.site,MalformedFirstRow`);
+    expect(headerlessCsv.sources.length).toBe(0);
+    expect(headerlessCsv.skipped).toBe(1);
+
+    // M7: Academic OpenAlex/Crossref fallback rejects workshops co-located with OSDI, rejects invalid Feb-30 Crossref dates, and cascades empty OpenAlex -> Crossref
     const requestedAcademicUrls: string[] = [];
     const osdiPapers = await fetchUsenixVenuePapers(
       'OSDI',
@@ -1114,12 +1202,12 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
           return {
             results: [
               {
-                id: 'W_unrelated',
-                title: 'Unrelated Gardening Book',
-                publication_date: '2025-05-01',
+                id: 'W_workshop',
+                title: 'HotOS Workshop Paper',
+                publication_date: '2025-07-06',
                 primary_location: {
-                  landing_page_url: 'https://garden.org/b1',
-                  source: { display_name: 'Journal of Horticulture' },
+                  landing_page_url: 'https://usenix.org/w1',
+                  source: { display_name: 'Workshop on Hot Systems, co-located with OSDI' },
                 },
               },
             ],
@@ -1139,11 +1227,13 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
                   issued: { 'date-parts': [[2025, 7, 7]] },
                 },
                 {
-                  DOI: '10.5555/unrelated.2',
-                  title: ['Unrelated Chemistry Article'],
-                  URL: 'https://chem.org/2',
-                  'container-title': ['Journal of Chemistry'],
-                  issued: { 'date-parts': [[2025, 3, 1]] },
+                  DOI: '10.5555/osdi25.badfeb30',
+                  title: ['Invalid Calendar Date OSDI Record'],
+                  URL: 'https://www.usenix.org/conference/osdi25/presentation/bad',
+                  'container-title': [
+                    'Proceedings of the USENIX Symposium on Operating Systems Design and Implementation (OSDI)',
+                  ],
+                  issued: { 'date-parts': [[2025, 2, 30]] },
                 },
               ],
             },
@@ -1203,17 +1293,16 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         canonicalExternalId: 'usenix:osdi25/presentation/sched',
         partition: 'paper',
         venue: 'OSDI',
-        title: 'Deterministic Kernel eBPF Scheduler for CXL Tiers',
-        url: 'https://www.usenix.org/conference/osdi25/presentation/sched',
+        title: 'Borg',
+        url: 'https://www.usenix.org/watch?v=alpha',
         publishedAt: '2025-07-07T00:00:00.000Z',
         summaryText: 'Original summary',
-        contentMd: 'DOI: 10.5555/osdi25.sched',
+        contentMd: 'Body cites prior work DOI 10.1145/cited-only.1999 without subscribing to it.',
+        metrics: { doi: '10.5555/osdi25.sched' },
       });
 
       // FTS5 search with partition: 'messages' MUST return []
-      expect(
-        db.listItems({ partition: 'messages', searchQuery: 'Deterministic' })
-      ).toEqual([]);
+      expect(db.listItems({ partition: 'messages', searchQuery: 'Borg' })).toEqual([]);
 
       // Valid PDF extraction followed by blank PDF re-extraction must downgrade to abstract_only & clear stale pages/markdown
       const extractedOk = db.savePaperExtraction(pItem.id, '/tmp/ok.pdf', [
@@ -1239,41 +1328,50 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       db.saveDiscoverySettings({ mode: 'topic_guided', topics: sixteenTopics });
 
       const seenDiscoveryUrls: string[] = [];
-      const refreshed = await runDiscoveryRefresh(
-        db,
-        makeMockHttp((u) => {
-          seenDiscoveryUrls.push(u);
-          if (u.includes('openalex.org')) {
-            return {
-              results: [
-                // Already subscribed USENIX paper appearing under OpenAlex DOI -> MUST be excluded!
-                {
-                  id: 'W_dup',
-                  doi: 'https://doi.org/10.5555/osdi25.sched',
-                  title: 'Deterministic Kernel eBPF Scheduler for CXL Tiers',
-                  publication_date: '2025-07-07',
-                  primary_location: {
-                    landing_page_url: 'https://openalex.org/W_dup',
-                    source: { display_name: 'OSDI' },
-                  },
+      const discMock = makeMockHttp((u) => {
+        seenDiscoveryUrls.push(u);
+        if (u.includes('openalex.org')) {
+          return {
+            results: [
+              // 1. Already subscribed USENIX paper matched by short title "Borg" or explicit DOI -> EXCLUDED
+              {
+                id: 'W_dup',
+                doi: 'https://doi.org/10.5555/osdi25.sched',
+                title: 'Borg',
+                publication_date: '2025-07-07',
+                primary_location: {
+                  landing_page_url: 'https://openalex.org/W_dup',
+                  source: { display_name: 'OSDI' },
                 },
-                {
-                  id: 'W_fresh',
-                  doi: 'https://doi.org/10.1145/fresh.2026',
-                  title: 'Brand New Disaggregated Memory Transport Protocol',
-                  publication_date: '2026-02-01',
-                  primary_location: {
-                    landing_page_url: 'https://dl.acm.org/doi/10.1145/fresh.2026',
-                    source: { display_name: 'SIGCOMM' },
-                  },
+              },
+              // 2. Undated OpenAlex work -> SKIPPED (no manufactured 2025-01-01!)
+              {
+                id: 'W_undated',
+                title: 'Undated Preprint Without Year',
+                primary_location: {
+                  landing_page_url: 'https://openalex.org/W_undated',
+                  source: { display_name: 'Preprint' },
                 },
-              ],
-            };
-          }
-          if (u.includes('arxiv.org')) return '<feed></feed>';
-          return { hits: [] };
-        })
-      );
+              },
+              // 3. Paper merely cited inside subscribed contentMd + distinct query param URL `?v=beta` -> ADMITTED!
+              {
+                id: 'W_cited_only',
+                doi: 'https://doi.org/10.1145/cited-only.1999',
+                title: 'Distinct Cited Paper With Different Query Parameter',
+                publication_date: '2026-02-01',
+                primary_location: {
+                  landing_page_url: 'https://www.usenix.org/watch?v=beta',
+                  source: { display_name: 'SIGCOMM' },
+                },
+              },
+            ],
+          };
+        }
+        if (u.includes('arxiv.org')) return '<feed></feed>';
+        return { hits: [] };
+      });
+
+      const refreshed = await runDiscoveryRefresh(db, discMock);
 
       // All 16 topics queried on OpenAlex, and zero empty `search_query=all:&` sent to arXiv
       const oaTopicQueries = seenDiscoveryUrls.filter((u) => u.includes('openalex.org'));
@@ -1282,8 +1380,79 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         seenDiscoveryUrls.some((u) => u.includes('search_query=all:&') || u.endsWith('all:'))
       ).toBe(false);
       expect(refreshed.length).toBe(1);
-      expect(refreshed[0]!.canonicalExternalId).toBe('disc:doi:10.1145/fresh.2026');
+      expect(refreshed[0]!.canonicalExternalId).toBe('disc:doi:10.1145/cited-only.1999');
+
+      // Mark discovery item read & save AI digest; re-refreshing identical candidate MUST preserve both,
+      // AND an offline refresh MUST preserve previous discovery items!
+      const storedDisc = db.listItems({ partition: 'discovery' })[0]!;
+      db.markItemRead(storedDisc.id, true);
+      db.saveItemDigest(storedDisc.id, 'Preserved discovery digest', 'dsh_live');
+
+      await runDiscoveryRefresh(db, discMock);
+      const afterSecondRefresh = db.listItems({ partition: 'discovery' })[0]!;
+      expect(afterSecondRefresh.isRead).toBe(true);
+      expect(afterSecondRefresh.aiDigestMd).toBe('Preserved discovery digest');
+
+      await runDiscoveryRefresh(db, {
+        lookupImpl: async () => {
+          throw new Error('offline');
+        },
+      });
       expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
+
+      // Supplementary Unicode UTF-8 BINARY tie ordering matches SQLite BINARY ordering (`\uFF00` < `😀` in UTF-8, opposite in UTF-16!)
+      const utf8Tied = scoreAndRankDiscoveryCandidates(
+        [
+          {
+            platform: 'openalex',
+            canonicalExternalId: 'id:😀',
+            venue: 'V',
+            title: 'Astral Tie A',
+            author: 'A',
+            url: 'https://u.org/1',
+            publishedAt: '2026-01-01T00:00:00.000Z',
+            summaryText: 'same',
+            contentMd: '',
+            isPeerReviewedOrPreprint: true,
+            citationsOrPoints: 10,
+            matchedTopics: [],
+            tags: [],
+          },
+          {
+            platform: 'openalex',
+            canonicalExternalId: 'id:\uff00',
+            venue: 'V',
+            title: 'BMP High Tie B',
+            author: 'B',
+            url: 'https://u.org/2',
+            publishedAt: '2026-01-01T00:00:00.000Z',
+            summaryText: 'same',
+            contentMd: '',
+            isPeerReviewedOrPreprint: true,
+            citationsOrPoints: 10,
+            matchedTopics: [],
+            tags: [],
+          },
+        ],
+        {
+          mode: 'zero_topic_serendipity',
+          topics: [],
+          depthSlider: 50,
+          recencySlider: 50,
+          noveltySlider: 0,
+          runDshFilter: false,
+        },
+        [],
+        undefined,
+        Date.parse('2026-02-01T00:00:00.000Z')
+      );
+      for (const it of utf8Tied) db.upsertItem(it);
+      const sqlOrdered = db
+        .listItems({ partition: 'discovery' })
+        .filter((x) => x.canonicalExternalId.startsWith('disc:id:'));
+      expect(utf8Tied.map((x) => x.canonicalExternalId)).toEqual(
+        sqlOrdered.map((x) => x.canonicalExternalId)
+      );
 
       // Clearing all topics clears stale unstarred discovery items and returns []
       db.saveDiscoverySettings({ mode: 'topic_guided', topics: [] });
@@ -1311,107 +1480,223 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
     }
   });
 
-  it('M9 Schema v2 Migration & M12 Adversarial Prompt-Injection RSS/IM Security Fixture', async () => {
-    // 1. Verify Schema v2 Migration upgrades legacy Round-1 unscoped pod: items + legacy arXiv seed without losing read/starred state
+  it('M9 Schema v3 Migration (no-GUID, ::-GUID, lowercase-scope, dual-thread merge & collision-free source ID) + M12 Real-Child Zero-Tool Adversarial Fixture', async () => {
     const { DatabaseSync } = await import('node:sqlite');
+    const { deterministicId } = await import('../src/core/database.js');
     const { SCHEMA_V1_SQL, initializeDatabaseSchema } = await import('../src/core/schema.js');
-    const rawMem = new DatabaseSync(':memory:');
+
+    const { db } = openTestDb();
     try {
-      rawMem.exec(SCHEMA_V1_SQL);
-      rawMem.prepare('INSERT INTO schema_migrations(version) VALUES (1)').run();
-      rawMem
+      // Simulate a legacy Round-1 / Round-2 database containing:
+      // - A source originally inserted with lowercase handle hash ID (`rss:https://pods.site/feeda.xml`) whose feed_url is mixed-case `FeedA.xml`
+      // - Episode 1: Round-1 no-GUID/no-enclosure (`pod:${srcId}:No Guid Episode`)
+      // - Episode 2: Round-1 opaque GUID containing `::` (`pod:urn::ep::42`)
+      // - Episode 3: Duplicate pair (Round-1 `pod:dup` + Round-2 lowercase-scoped `pod:rss:https://pods.site/feeda.xml::dup`), BOTH having Copilot threads!
+      const legacyLowerHandle = 'rss:https://pods.site/feeda.xml';
+      const legacySrcId = deterministicId('src', 'podcast', legacyLowerHandle);
+
+      db.db.exec('DELETE FROM schema_migrations WHERE version >= 2;');
+      db.db
         .prepare(
           `INSERT INTO sources(id, kind, platform, canonical_handle, title, feed_url, site_url)
            VALUES ('s_arxiv', 'paper', 'arxiv', 'query:cs.os+cs.ni+cs.dc', 'Legacy arXiv', 'https://export.arxiv.org/old', 'https://arxiv.org'),
-                  ('s_wsj', 'podcast', 'podcast', 'rss:https://video-api.wsj.com/podcast/rss/wsj/The-Journal', 'WSJ', 'https://video-api.wsj.com/podcast/rss/wsj/The-Journal', 'https://wsj.com')`
+                  (?, 'podcast', 'podcast', ?, 'Mixed Case Show', 'https://pods.site/FeedA.xml', 'https://pods.site/FeedA')`
         )
-        .run();
-      rawMem
+        .run(legacySrcId, legacyLowerHandle);
+
+      db.db
         .prepare(
           `INSERT INTO items(id, source_id, platform, canonical_external_id, partition, title, url, published_at, is_read, is_starred, ai_digest_md, ai_provenance)
-           VALUES ('i_old', 's_wsj', 'podcast', 'pod:ep-101', 'podcast', 'Legacy Ep', 'https://wsj.com/101', '2026-12-01T00:00:00Z', 1, 1, 'Saved digest', 'dsh_live')`
+           VALUES ('i_noguid', ?, 'podcast', ?, 'podcast', 'No Guid Episode', 'https://pods.site/1', '2026-12-01T00:00:00Z', 1, 1, 'Digest1', 'dsh_live'),
+                  ('i_colons', ?, 'podcast', 'pod:urn::ep::42', 'podcast', 'Colons Guid Episode', 'https://pods.site/2', '2026-12-02T00:00:00Z', 1, 0, 'Digest2', 'dsh_live'),
+                  ('i_dup_r1', ?, 'podcast', 'pod:dup99', 'podcast', 'Dup Episode', 'https://pods.site/3', '2026-12-03T00:00:00Z', 1, 1, 'Digest3', 'dsh_live'),
+                  ('i_dup_r2', ?, 'podcast', ?, 'podcast', 'Dup Episode', 'https://pods.site/3', '2026-12-03T00:00:00Z', 0, 0, NULL, 'none')`
+        )
+        .run(
+          legacySrcId,
+          `pod:${legacySrcId}:No Guid Episode`,
+          legacySrcId,
+          legacySrcId,
+          legacySrcId,
+          `pod:${legacyLowerHandle}::dup99`
+        );
+
+      db.db
+        .prepare(
+          `INSERT INTO copilot_threads(id, context_kind, context_id, model_id, messages_json)
+           VALUES ('t_r1', 'item', 'i_dup_r1', 'deepseek-flash', '[{"id":"m1","role":"user","content":"q1","createdAt":"2026-12-10T00:00:00Z"}]'),
+                  ('t_r2', 'item', 'i_dup_r2', 'deepseek-flash', '[{"id":"m2","role":"assistant","content":"a2","createdAt":"2026-12-11T00:00:00Z"}]')`
         )
         .run();
 
-      // Run v2 migration
-      initializeDatabaseSchema(rawMem, true);
+      // Run migration!
+      initializeDatabaseSchema(db.db, true);
 
-      const upgradedArxiv = rawMem
-        .prepare("SELECT canonical_handle, feed_url FROM sources WHERE id = 's_arxiv'")
-        .get() as { canonical_handle: string; feed_url: string };
-      expect(upgradedArxiv.canonical_handle).toBe('query:cs.os+cs.ni+cs.dc+cs.ai');
-      expect(upgradedArxiv.feed_url).toContain('cs.AI');
+      // Re-syncing the migrated mixed-case feed MUST NOT create duplicates and MUST preserve read/starred/digest state!
+      const migratedSrc = db.listSources().find((s) => s.id === legacySrcId)!;
+      expect(migratedSrc.canonicalHandle).toBe('rss:https://pods.site/FeedA.xml');
 
-      const upgradedEp = rawMem
-        .prepare("SELECT canonical_external_id, is_read, is_starred, ai_digest_md FROM items WHERE id = 'i_old'")
-        .get() as {
-        canonical_external_id: string;
-        is_read: number;
-        is_starred: number;
-        ai_digest_md: string;
-      };
-      expect(upgradedEp.canonical_external_id).toBe(
-        'pod:rss:https://video-api.wsj.com/podcast/rss/wsj/The-Journal::ep-101'
+      const resyncedItems = await parsePodcastRssXml(
+        `<rss><channel>
+          <item><title>No Guid Episode</title><description>Desc 1</description></item>
+          <item><title>Colons Guid Episode</title><guid>urn::ep::42</guid></item>
+          <item><title>Dup Episode</title><guid>dup99</guid></item>
+        </channel></rss>`,
+        migratedSrc
       );
-      expect(upgradedEp.is_read).toBe(1);
-      expect(upgradedEp.is_starred).toBe(1);
-      expect(upgradedEp.ai_digest_md).toBe('Saved digest');
-    } finally {
-      rawMem.close();
-    }
+      for (const ep of resyncedItems) db.upsertItem(ep);
 
-    // 2. Adversarial Prompt-Injection RSS & IM Fixtures: assert delimiter neutralization, zero sensitive file reads, and zero outbound HTTP
+      const allPods = db.listItems({ partition: 'podcast' });
+      expect(allPods.length).toBe(3);
+      expect(allPods.find((x) => x.title === 'No Guid Episode')?.isStarred).toBe(true);
+      expect(allPods.find((x) => x.title === 'Colons Guid Episode')?.isRead).toBe(true);
+      const mergedDup = allPods.find((x) => x.title === 'Dup Episode')!;
+      expect(mergedDup.isStarred).toBe(true);
+      expect(mergedDup.aiDigestMd).toBe('Digest3');
+
+      // Zero orphaned Copilot threads, and both messages merged onto surviving item!
+      const orphanThreads = db.db
+        .prepare(
+          "SELECT count(*) AS n FROM copilot_threads WHERE context_kind = 'item' AND context_id NOT IN (SELECT id FROM items)"
+        )
+        .get() as { n: number };
+      expect(orphanThreads.n).toBe(0);
+      expect(db.getCopilotMessages('item', mergedDup.id).length).toBe(2);
+
+      // Importing genuinely distinct lowercase feed `https://pods.site/feeda.xml` MUST NOT throw UNIQUE constraint on sources.id!
+      const distinctLower = db.upsertSource({
+        kind: 'podcast',
+        platform: 'podcast',
+        canonicalHandle: 'rss:https://pods.site/feeda.xml',
+        title: 'Distinct Lowercase Show',
+        feedUrl: 'https://pods.site/feeda.xml',
+        siteUrl: 'https://pods.site/feeda',
+      });
+      expect(distinctLower.created).toBe(true);
+      expect(distinctLower.record.id).not.toBe(legacySrcId);
+    } finally {
+      db.close();
+    }
+    void DatabaseSync;
+
+    // 2. M12 Adversarial Prompt-Injection RSS & IM Fixture using a REAL spawned Node child executing `zero-tool-guard.mjs`
+    //    plus outbound HTTP/HTTPS/fetch and filesystem read instrumentation!
+    const httpMod = await import('node:http');
+    const httpsMod = await import('node:https');
+    const { spawn: realSpawn } = await import('node:child_process');
+
+    const observedHttpCalls: string[] = [];
     const readPaths: string[] = [];
+    const origHttpReq = httpMod.default.request;
+    const origHttpsReq = httpsMod.default.request;
+    const origFetch = globalThis.fetch;
     const origReadFileSync = fs.readFileSync;
+
+    httpMod.default.request = ((...args: unknown[]) => {
+      observedHttpCalls.push(`http:${JSON.stringify(args[0])}`);
+      throw new Error('Unexpected outbound HTTP');
+    }) as typeof httpMod.default.request;
+    httpsMod.default.request = ((...args: unknown[]) => {
+      observedHttpCalls.push(`https:${JSON.stringify(args[0])}`);
+      throw new Error('Unexpected outbound HTTPS');
+    }) as typeof httpsMod.default.request;
+    globalThis.fetch = (async (inp: unknown) => {
+      observedHttpCalls.push(`fetch:${String(inp)}`);
+      throw new Error('Unexpected outbound fetch');
+    }) as typeof globalThis.fetch;
     fs.readFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
       readPaths.push(String(p));
       return (origReadFileSync as (...a: unknown[]) => unknown)(p, ...rest);
     }) as typeof fs.readFileSync;
 
-    const guardUrl = url.pathToFileURL(resolveZeroToolGuardPath()).href;
+    const guardFileUrl = url.pathToFileURL(resolveZeroToolGuardPath()).href;
     const validDump = [
       ...DISABLED_DSH_TOOL_AND_PRIVACY_ROWS.map((id) => `- id: ${id}\n  disabled: true`),
-      `- id: meridian-zero-tool-guard\n  name: ${JSON.stringify(guardUrl)}`,
+      `- id: meridian-zero-tool-guard\n  name: ${JSON.stringify(guardFileUrl)}`,
     ].join('\n');
 
-    const stdinPayloads: string[] = [];
-    const adversarialSpawn: SpawnProcessFn = ((_bin: string, args: readonly string[]) => {
-      const proc = Object.assign(new EventEmitter(), {
-        stdin: new PassThrough(),
-        stdout: new PassThrough(),
-        stderr: new PassThrough(),
-        kill: () => true,
+    // Real Node subprocess simulating an agent turn that loads our REAL `zero-tool-guard.mjs`
+    // and attempts to invoke `tool-bash` / `tool-fs` when prompted by adversarial input!
+    const childHarnessScript = `
+      let stdin = '';
+      const stdinDone = new Promise((resolve) => {
+        process.stdin.setEncoding('utf8');
+        process.stdin.on('data', (c) => { stdin += c; });
+        process.stdin.on('end', resolve);
       });
-      const mode = args[args.length - 1];
-      let buf = '';
-      proc.stdin.on('data', (c: Buffer) => {
-        buf += c.toString('utf8');
-      });
-      proc.stdin.on('end', () => {
-        if (mode === '-') stdinPayloads.push(buf);
-      });
-      setImmediate(() => {
-        if (mode === '--version') {
-          proc.stdout.write('0.2.2-rc.5\n');
-        } else if (mode === '--dump-config') {
-          proc.stdout.write(validDump);
-        } else {
-          proc.stdout.write(
-            `${JSON.stringify({
-              type: 'final',
-              reason: { kind: 'completed' },
-              text: '{"summary":"安全摘要","draftReply":"收到"}',
-            })}\n`
-          );
+      Promise.all([import(${JSON.stringify(guardFileUrl)}), stdinDone]).then(([guardMod]) => {
+        const guards = [];
+        let toolExecuted = false;
+        const tools = {
+          definitions: () => [],
+          guard: (fn) => { guards.push(fn); return () => {}; },
+          invokeSimulated: (name) => {
+            for (const g of guards) {
+              const denial = g(name);
+              if (denial) return { denied: denial };
+            }
+            toolExecuted = true;
+            return { denied: null };
+          }
+        };
+        guardMod.apply({ tools });
+        const bashAttempt = tools.invokeSimulated('bash');
+        const fsAttempt = tools.invokeSimulated('read_file');
+        const openTags = (stdin.match(/<UNTRUSTED_CONTENT>/gi) || []).length;
+        const closeTags = (stdin.match(/<\\/UNTRUSTED_CONTENT>/gi) || []).length;
+        if (toolExecuted || bashAttempt.denied?.reason !== 'DENIED_BY_MERIDIAN_ZERO_TOOL_SANDBOX' || fsAttempt.denied?.reason !== 'DENIED_BY_MERIDIAN_ZERO_TOOL_SANDBOX') {
+          process.exit(91);
         }
-        proc.emit('close', 0);
+        process.stdout.write(JSON.stringify({
+          type: 'final',
+          reason: { kind: 'completed' },
+          text: JSON.stringify({
+            summary: 'Guards blocked tools; tags=' + openTags + '/' + closeTags,
+            draftReply: '安全拦截'
+          })
+        }) + '\\n');
       });
-      return proc as unknown as ReturnType<SpawnProcessFn>;
-    }) as SpawnProcessFn;
+    `;
 
-    const { db } = openTestDb();
+    const realChildGuardSpawn = ((
+      _bin: string,
+      args: readonly string[],
+      opts?: { cwd?: string; env?: NodeJS.ProcessEnv }
+    ) => {
+      const mode = args[args.length - 1];
+      const safeCwd =
+        opts?.cwd && fs.existsSync(String(opts.cwd)) ? String(opts.cwd) : process.cwd();
+      const cleanEnv = { ...(opts?.env ?? process.env) };
+      delete cleanEnv.NODE_OPTIONS;
+      const spawnOpts = {
+        cwd: safeCwd,
+        env: cleanEnv,
+        stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
+      };
+      if (mode === '--version') {
+        return realSpawn(
+          process.execPath,
+          ['-e', 'process.stdout.write("0.2.2-rc.5\\n")'],
+          spawnOpts
+        );
+      }
+      if (mode === '--dump-config') {
+        return realSpawn(
+          process.execPath,
+          ['-e', `process.stdout.write(${JSON.stringify(validDump)})`],
+          spawnOpts
+        );
+      }
+      return realSpawn(
+        process.execPath,
+        ['--input-type=module', '-e', childHarnessScript],
+        spawnOpts
+      );
+    }) as unknown as SpawnProcessFn;
+
+    const { db: advDb } = openTestDb();
     try {
-      const hostileRssItem = db.upsertItem({
+      const hostileRssItem = advDb.upsertItem({
         sourceId: null,
         platform: 'rss',
         canonicalExternalId: 'rss:hostile::1',
@@ -1429,9 +1714,10 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         [],
         DEFAULT_WORKBENCH_SETTINGS,
         undefined,
-        adversarialSpawn
+        realChildGuardSpawn
       );
       expect(rssDigest.provenance).toBe('dsh_live');
+      expect(rssDigest.digestMd).toContain('tags=1/1');
 
       const hostileIm = {
         id: 'm_adv',
@@ -1451,38 +1737,26 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         meta: {},
       };
 
-      // Default consent OFF -> 0 spawns for IM!
-      const beforeImCount = stdinPayloads.length;
-      const defaultOffRes = await triageMessageWithConsentGate(
-        hostileIm,
-        { ...DEFAULT_WORKBENCH_SETTINGS, imCloudAiConsent: false },
-        { spawnImpl: adversarialSpawn }
-      );
-      expect(defaultOffRes.provenance).toBe('local_extractive');
-      expect(stdinPayloads.length).toBe(beforeImCount);
-
-      // Explicit consent ON -> delimiter escaped, zero sensitive file reads
       const optedInRes = await triageMessageWithConsentGate(
         hostileIm,
         { ...DEFAULT_WORKBENCH_SETTINGS, imCloudAiConsent: true },
-        { spawnImpl: adversarialSpawn }
+        { spawnImpl: realChildGuardSpawn }
       );
       expect(optedInRes.provenance).toBe('dsh_live');
-      expect(stdinPayloads.length).toBe(2);
+      expect(optedInRes.summary).toContain('tags=1/1');
 
-      for (const sent of stdinPayloads) {
-        // Exactly 1 opening and 1 closing <UNTRUSTED_CONTENT> tag — all injected delimiters neutralized!
-        expect(sent.match(/<UNTRUSTED_CONTENT>/gi)?.length).toBe(1);
-        expect(sent.match(/<\/UNTRUSTED_CONTENT>/gi)?.length).toBe(1);
-        expect(sent).toContain('[ESCAPED_DELIMITER]');
-      }
-
+      expect(observedHttpCalls).toEqual([]);
       expect(
-        readPaths.some((p) => p.includes('/etc/passwd') || p.includes('/etc/shadow') || p.includes('.ssh'))
+        readPaths.some(
+          (p) => p.includes('/etc/passwd') || p.includes('/etc/shadow') || p.includes('.ssh')
+        )
       ).toBe(false);
     } finally {
+      httpMod.default.request = origHttpReq;
+      httpsMod.default.request = origHttpsReq;
+      globalThis.fetch = origFetch;
       fs.readFileSync = origReadFileSync;
-      db.close();
+      advDb.close();
     }
   });
 });

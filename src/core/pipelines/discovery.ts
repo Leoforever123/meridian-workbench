@@ -153,8 +153,8 @@ export function scoreAndRankDiscoveryCandidates(
     const candFingerprints = extractItemCanonicalFingerprints({
       canonicalExternalId: rawExtId,
       url: cand.url,
+      pdfUrl: cand.pdfUrl,
       title: cand.title,
-      contentMd: cand.contentMd,
     });
     if (candFingerprints.some((fp) => seenFingerprints.has(fp))) {
       continue;
@@ -229,14 +229,16 @@ export function scoreAndRankDiscoveryCandidates(
   scored.sort((a, b) => {
     if (b.composite !== a.composite) return b.composite - a.composite;
     if (b.item.publishedAt !== a.item.publishedAt) {
-      return b.item.publishedAt < a.item.publishedAt ? -1 : 1;
+      return Buffer.compare(
+        Buffer.from(b.item.publishedAt, 'utf8'),
+        Buffer.from(a.item.publishedAt, 'utf8')
+      );
     }
-    // Binary codepoint order matching SQLite's default BINARY collation (`ORDER BY canonical_external_id ASC`)
-    return a.item.canonicalExternalId < b.item.canonicalExternalId
-      ? -1
-      : a.item.canonicalExternalId > b.item.canonicalExternalId
-        ? 1
-        : 0;
+    // Exact UTF-8 byte order matching SQLite's default BINARY collation across all Unicode planes!
+    return Buffer.compare(
+      Buffer.from(a.item.canonicalExternalId, 'utf8'),
+      Buffer.from(b.item.canonicalExternalId, 'utf8')
+    );
   });
 
   return scored.slice(0, 24).map((s) => s.item);
@@ -278,14 +280,39 @@ export function buildArxivTopicSearchExpr(topic: string): string | null {
   return `all:${encodeURIComponent(combined)}`;
 }
 
-export async function fetchLiveDiscoveryCandidates(
+function parseStrictOpenAlexDateIso(work: Record<string, unknown>): string | null {
+  const rawDate = typeof work.publication_date === 'string' ? work.publication_date.trim() : '';
+  const m = rawDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    if (
+      y >= 1990 &&
+      y <= 2100 &&
+      dt.getUTCFullYear() === y &&
+      dt.getUTCMonth() === mo - 1 &&
+      dt.getUTCDate() === d
+    ) {
+      return dt.toISOString();
+    }
+  }
+  const rawYear = Number(work.publication_year);
+  if (Number.isInteger(rawYear) && rawYear >= 1990 && rawYear <= 2100) {
+    return `${rawYear}-01-01T00:00:00.000Z`;
+  }
+  return null;
+}
+
+export async function fetchLiveDiscoveryCandidatesWithStats(
   settings: DiscoverySettings,
   fetchOpts: SafeFetchOptions = {}
-): Promise<RawDiscoveryCandidate[]> {
+): Promise<{ candidates: RawDiscoveryCandidate[]; succeededQueries: number }> {
   const cleanedTopics = settings.topics.map((t) => t.trim()).filter(Boolean);
   // Explicit mode contract: never implicitly flip empty topic_guided into zero_topic_serendipity!
   if (settings.mode === 'topic_guided' && cleanedTopics.length === 0) {
-    return [];
+    return { candidates: [], succeededQueries: 0 };
   }
 
   const queries =
@@ -294,6 +321,7 @@ export async function fetchLiveDiscoveryCandidates(
       : cleanedTopics.slice(0, 16);
 
   const candidates: RawDiscoveryCandidate[] = [];
+  let succeededQueries = 0;
 
   for (let offset = 0; offset < queries.length; offset += 4) {
     const batch = queries.slice(offset, offset + 4);
@@ -308,9 +336,13 @@ export async function fetchLiveDiscoveryCandidates(
             ...fetchOpts,
             timeoutMs: 9000,
           });
+          succeededQueries++;
           for (const work of oa.results ?? []) {
             const title = String(work.title ?? '').trim();
             if (!title) continue;
+            const publishedIso = parseStrictOpenAlexDateIso(work);
+            if (!publishedIso) continue;
+
             const abstract = reconstructOpenAlexAbstract(
               work.abstract_inverted_index as Record<string, number[]> | null
             );
@@ -350,9 +382,7 @@ export async function fetchLiveDiscoveryCandidates(
               author: authors || 'Research Authors',
               url,
               pdfUrl,
-              publishedAt: new Date(
-                String(work.publication_date ?? '2025-01-01')
-              ).toISOString(),
+              publishedAt: publishedIso,
               summaryText:
                 abstract || `Frontier research paper related to ${topic} (${sourceDisplay}).`,
               contentMd: abstract
@@ -384,6 +414,7 @@ export async function fetchLiveDiscoveryCandidates(
               `https://export.arxiv.org/api/query?search_query=${arxivQuery}&sortBy=submittedDate&sortOrder=descending&max_results=3`,
               { ...fetchOpts, timeoutMs: 9000 }
             );
+            succeededQueries++;
             const parsed = parseArxivAtomXml(arxivXml.text, null, 'arXiv Discovery');
             for (const p of parsed) {
               candidates.push({
@@ -420,10 +451,14 @@ export async function fetchLiveDiscoveryCandidates(
             ...fetchOpts,
             timeoutMs: 8000,
           });
+          succeededQueries++;
           for (const hit of hn.hits ?? []) {
             const title = String(hit.title ?? '').trim();
             const url = String(hit.url ?? '').trim();
-            if (!title || !url.startsWith('http')) continue;
+            const rawCreated = typeof hit.created_at === 'string' ? hit.created_at.trim() : '';
+            if (!title || !url.startsWith('http') || !rawCreated || Number.isNaN(Date.parse(rawCreated))) {
+              continue;
+            }
             const points = Number(hit.points ?? 0);
             const comments = Number(hit.num_comments ?? 0);
             const objectId = String(hit.objectID ?? url);
@@ -435,7 +470,7 @@ export async function fetchLiveDiscoveryCandidates(
               title,
               author: String(hit.author ?? 'HN Author'),
               url,
-              publishedAt: new Date(String(hit.created_at ?? Date.now())).toISOString(),
+              publishedAt: new Date(Date.parse(rawCreated)).toISOString(),
               summaryText: `High-signal engineering discussion (${points} pts · ${comments} comments on Hacker News) — ${url}`,
               contentMd: `### ${title}\n\n- **Original Article**: [${url}](${url})\n- **Community Signal**: ${points} points · [HN Discussion (${comments} comments)](https://news.ycombinator.com/item?id=${objectId})`,
               isPeerReviewedOrPreprint: false,
@@ -452,6 +487,14 @@ export async function fetchLiveDiscoveryCandidates(
     );
   }
 
+  return { candidates, succeededQueries };
+}
+
+export async function fetchLiveDiscoveryCandidates(
+  settings: DiscoverySettings,
+  fetchOpts: SafeFetchOptions = {}
+): Promise<RawDiscoveryCandidate[]> {
+  const { candidates } = await fetchLiveDiscoveryCandidatesWithStats(settings, fetchOpts);
   return candidates;
 }
 
@@ -460,16 +503,25 @@ export async function runDiscoveryRefresh(
   fetchOpts: SafeFetchOptions = {}
 ): Promise<UpsertItemInput[]> {
   const settings = db.getDiscoverySettings();
-  db.clearUnstarredDiscoveryItems();
-
   const cleanedTopics = settings.topics.map((t) => t.trim()).filter(Boolean);
+
   if (settings.mode === 'topic_guided' && cleanedTopics.length === 0) {
+    db.clearUnstarredDiscoveryItems();
     return [];
   }
 
   const recent = db.getRecentSubscribedItemsForNovelty(200);
   const subscribedFingerprints = db.buildSubscribedFingerprintSet();
-  const raw = await fetchLiveDiscoveryCandidates(settings, fetchOpts);
+  const { candidates: raw, succeededQueries } = await fetchLiveDiscoveryCandidatesWithStats(
+    settings,
+    fetchOpts
+  );
+
+  // Offline resilience: if every upstream query failed, preserve existing discovery cache untouched!
+  if (succeededQueries === 0 && raw.length === 0) {
+    return [];
+  }
+
   const ranked = scoreAndRankDiscoveryCandidates(
     raw,
     settings,
@@ -480,14 +532,17 @@ export async function runDiscoveryRefresh(
       const fps = extractItemCanonicalFingerprints({
         canonicalExternalId: extId,
         url: cand.url,
+        pdfUrl: cand.pdfUrl,
         title: cand.title,
-        contentMd: cand.contentMd,
       });
       return fps.some((fp) => subscribedFingerprints.has(fp));
     }
   );
+
+  // Upsert FIRST so identical candidates preserve their existing `is_read`, `is_starred`, and `ai_digest_md`!
   for (const item of ranked) {
     db.upsertItem(item);
   }
+  db.pruneUnstarredDiscoveryItemsExcept(ranked.map((r) => r.canonicalExternalId));
   return ranked;
 }

@@ -94,7 +94,9 @@ function removeStylesheetHiddenOrTinyImages(document: DomStyleQueryRoot): void {
       }
       for (const rawSel of selectorGroup.split(',')) {
         const sel = rawSel.trim();
-        if (!sel || sel.includes(':') || sel.length > 80) continue;
+        // Strip bracketed attribute selectors (like `img[src="https://.../p.gif"]`) before checking for pseudo-classes/elements
+        const outsideAttrs = sel.replace(/\[[^\]]*\]/g, '');
+        if (!sel || outsideAttrs.includes(':') || sel.length > 160) continue;
         try {
           for (const target of document.querySelectorAll(sel)) {
             if (target.tagName?.toLowerCase() === 'img') {

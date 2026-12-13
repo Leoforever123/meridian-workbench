@@ -57,7 +57,9 @@ if (!isMainThread) {
   const res = runProductionLedgerProbe(workerData.dataDir, workerData.filename);
   parentPort.postMessage(res);
 } else {
-  const candidateRoots = [process.env.MERIDIAN_TMP_DIR, os.tmpdir(), '/dev/shm'].filter(Boolean);
+  const candidateRoots = process.env.MERIDIAN_TMP_DIR
+    ? [process.env.MERIDIAN_TMP_DIR]
+    : [os.tmpdir(), '/dev/shm'];
   let tmpDir = null;
   let filename = 'meridian-probe.sqlite';
   let lastErr = null;

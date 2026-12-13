@@ -289,7 +289,12 @@ async function dispatch(
       const wbSettings = db.getWorkbenchSettings();
       const refreshedInputs = await runDiscoveryRefresh(db);
       if (refreshedInputs.length === 0) {
-        return { items: [], settings, unreadCounts: db.getUnreadCounts() };
+        const preservedItems = db.listItems({
+          partition: 'discovery',
+          includeFilteredDiscovery: Boolean(params.includeFilteredDiscovery),
+          limit: 30,
+        });
+        return { items: preservedItems, settings, unreadCounts: db.getUnreadCounts() };
       }
 
       const refreshedExtIds = new Set(refreshedInputs.map((r) => r.canonicalExternalId));

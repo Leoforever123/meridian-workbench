@@ -256,7 +256,11 @@ const RESERVED_SECOND_LEVEL_DOMAINS = new Set([
 ]);
 
 export function assertEligiblePublicDomainName(rawHost: string): string {
-  const trimmed = rawHost.replace(/\.+$/, '').toLowerCase();
+  if (rawHost.endsWith('..')) {
+    throw new SsrfBlockedError(`Invalid multiple trailing root dots in hostname: ${rawHost}`);
+  }
+  const withoutSingleRootDot = rawHost.endsWith('.') ? rawHost.slice(0, -1) : rawHost;
+  const trimmed = withoutSingleRootDot.toLowerCase();
   if (!trimmed || trimmed.length > 253 || trimmed.includes('..') || trimmed.startsWith('.')) {
     throw new SsrfBlockedError(`Invalid domain hostname: ${rawHost}`);
   }

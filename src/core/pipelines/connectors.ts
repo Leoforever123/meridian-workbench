@@ -383,10 +383,36 @@ function matchesUsenixVenueMembership(
   venueShort: 'OSDI' | 'NSDI'
 ): boolean {
   if (!venueText.trim()) return false;
+  // Exclude workshops, tutorials, posters, or co-located satellite events!
+  if (/\bworkshops?\b|\bco-located\b|\bposters?\b|\btutorials?\b|\bwip\b/i.test(venueText)) {
+    return false;
+  }
   if (venueShort === 'OSDI') {
     return /\bosdi\b|operating systems design and implementation/i.test(venueText);
   }
   return /\bnsdi\b|networked systems design and implementation/i.test(venueText);
+}
+
+function isValidUtcCalendarDate(year: number, month: number, day: number): boolean {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    year < 1990 ||
+    year > 2100 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return false;
+  }
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day
+  );
 }
 
 function parseCrossrefIssuedIso(item: Record<string, unknown>): {
@@ -397,12 +423,30 @@ function parseCrossrefIssuedIso(item: Record<string, unknown>): {
   for (const field of ['published-print', 'published-online', 'issued', 'published']) {
     const node = item[field] as { 'date-parts'?: unknown[][] } | undefined;
     const parts = node?.['date-parts']?.[0];
-    if (!Array.isArray(parts) || parts.length === 0) continue;
+    if (!Array.isArray(parts) || parts.length === 0 || parts[0] === null || parts[0] === undefined) {
+      continue;
+    }
     const yearNum = Number(parts[0]);
     if (!Number.isInteger(yearNum) || yearNum < 1990 || yearNum > 2100) continue;
-    const monthNum = parts.length >= 2 && Number.isInteger(Number(parts[1])) ? Number(parts[1]) : 1;
-    const dayNum = parts.length >= 3 && Number.isInteger(Number(parts[2])) ? Number(parts[2]) : 1;
-    if (monthNum < 1 || monthNum > 12 || dayNum < 1 || dayNum > 31) continue;
+
+    let monthNum = 1;
+    if (parts.length >= 2) {
+      if (parts[1] === null || parts[1] === undefined) continue;
+      monthNum = Number(parts[1]);
+      if (!Number.isInteger(monthNum) || monthNum < 1 || monthNum > 12) continue;
+    }
+
+    let dayNum = 1;
+    if (parts.length >= 3) {
+      if (parts[2] === null || parts[2] === undefined) continue;
+      dayNum = Number(parts[2]);
+      if (!Number.isInteger(dayNum)) continue;
+    }
+
+    if (!isValidUtcCalendarDate(yearNum, monthNum, dayNum)) {
+      continue;
+    }
+
     const precision = parts.length >= 3 ? 'exact' : parts.length === 2 ? 'month' : 'year';
     const iso = `${String(yearNum)}-${String(monthNum).padStart(2, '0')}-${String(dayNum).padStart(
       2,
@@ -980,15 +1024,18 @@ export function parseOpmlSubscriptions(opmlXml: string): UpsertSourceInput[] {
   return parseOpmlSubscriptionsWithStats(opmlXml).sources;
 }
 
-export function parseCsvRow(line: string): string[] {
-  const fields: string[] = [];
+export function parseCsvDocument(csvText: string): string[][] {
+  const normalized = csvText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const rows: string[][] = [];
+  let row: string[] = [];
   let cur = '';
   let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]!;
+
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i]!;
     if (inQuotes) {
       if (ch === '"') {
-        if (line[i + 1] === '"') {
+        if (normalized[i + 1] === '"') {
           cur += '"';
           i++;
         } else {
@@ -1000,38 +1047,59 @@ export function parseCsvRow(line: string): string[] {
     } else if (ch === '"') {
       inQuotes = true;
     } else if (ch === ',') {
-      fields.push(cur);
+      row.push(cur);
+      cur = '';
+    } else if (ch === '\n') {
+      row.push(cur);
+      if (row.some((c) => c.trim().length > 0)) {
+        rows.push(row);
+      }
+      row = [];
       cur = '';
     } else {
       cur += ch;
     }
   }
-  fields.push(cur);
-  return fields;
+  row.push(cur);
+  if (row.some((c) => c.trim().length > 0)) {
+    rows.push(row);
+  }
+  return rows;
+}
+
+export function parseCsvRow(line: string): string[] {
+  return parseCsvDocument(line)[0] ?? [];
+}
+
+function isYouTubeTakeoutHeaderRow(cols: string[]): boolean {
+  const c0 = (cols[0] ?? '').trim().toLowerCase();
+  const c1 = (cols[1] ?? '').trim().toLowerCase();
+  if (/^uc[a-z0-9_-]{20,28}$/i.test(c0)) {
+    return false;
+  }
+  return (
+    (c0.includes('channel') && c0.includes('id')) ||
+    c0.includes('频道') ||
+    (c1.includes('channel') && c1.includes('url')) ||
+    c1.includes('网址')
+  );
 }
 
 export function parseYouTubeTakeoutCsvWithStats(csvText: string): {
   sources: UpsertSourceInput[];
   skipped: number;
 } {
-  const lines = csvText
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const rows = parseCsvDocument(csvText);
   const sources: UpsertSourceInput[] = [];
   let skipped = 0;
 
-  if (lines.length === 0) {
+  if (rows.length === 0) {
     return { sources, skipped: 0 };
   }
 
-  const firstCols = parseCsvRow(lines[0]!);
-  const firstCell = firstCols[0]?.trim() ?? '';
-  const startIdx = /^UC[a-zA-Z0-9_-]{20,28}$/.test(firstCell) ? 0 : 1;
+  const startIdx = isYouTubeTakeoutHeaderRow(rows[0]!) ? 1 : 0;
 
-  for (const line of lines.slice(startIdx)) {
-    const cols = parseCsvRow(line);
+  for (const cols of rows.slice(startIdx)) {
     const channelId = cols[0]?.trim() ?? '';
     const channelUrl = cols[1]?.trim() ?? '';
     const channelTitle = cols.slice(2).join(',').trim();
