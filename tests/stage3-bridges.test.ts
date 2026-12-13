@@ -171,18 +171,30 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     expect(captured[1]!.body).toBe('Check out the NSDI 2026 RDMA transport draft.');
     expect(captured[1]!.expireTimeout).toBe(-1);
 
-    // Oversized malicious frame header (>16 MiB bodyLength) fails closed without OOM
-    const maliciousHeader = Buffer.alloc(16);
-    maliciousHeader[0] = 0x6c;
-    maliciousHeader[1] = 1;
-    maliciousHeader[3] = 1;
-    maliciousHeader.writeUInt32LE(64 * 1024 * 1024, 4);
-    parser.push(maliciousHeader);
+    // Oversized (>16 MiB bodyLength) frame is skipped WITHOUT losing stream alignment for subsequent valid frames!
+    const tooBigFrame = marshalDbusNotifyWireFrame({
+      serial: 201,
+      appName: 'WeChat',
+      summary: 'Oversized Icon',
+      body: 'Too large',
+      rawByteHint: { key: 'image-data', bytes: Buffer.alloc(16 * 1024 * 1024 + 512) },
+    });
+    const postOversizedValidFrame = marshalDbusNotifyWireFrame({
+      serial: 202,
+      appName: 'WeChat',
+      summary: 'Recovered Stream',
+      body: 'Alice: 紧跟超大帧之后的正常消息仍可精确解码',
+    });
+    parser.push(tooBigFrame.subarray(0, 128));
+    parser.push(Buffer.concat([tooBigFrame.subarray(128), postOversizedValidFrame]));
     expect(errors.length).toBe(1);
     expect(errors[0]!.message).toMatch(/exceeds safety limits/);
+    expect(captured.length).toBe(3);
+    expect(captured[2]!.serial).toBe(202);
+    expect(captured[2]!.body).toBe('Alice: 紧跟超大帧之后的正常消息仍可精确解码');
   });
 
-  it('D-Bus Text Monitor parser accurately extracts multiline bodies containing quotes and fake tails while ignoring signals', () => {
+  it('D-Bus Text Monitor parser accurately extracts multiline bodies across fake-tail chunk splits and 1-byte UTF-8 CJK boundaries', () => {
     const captured: ParsedDbusNotification[] = [];
     const textParser = new DbusTextNotifyParser((n) => captured.push(n));
 
@@ -194,14 +206,14 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       '   uint32 0',
       '   string ""',
       '   string "Alice (WeChat)"',
-      '   string "First line with "inner quotes"',
+      '   string "First line with "inner quotes" 中文跨字节切分校验',
       '   array [',
       '   ]',
       '   array [',
       '   ]',
       '   int32 -1',
       'method call fake header inside body',
-      'Last line!"',
+      'Last line 分布式系统!"',
       '   array [',
       '      string "default"',
       '   ]',
@@ -219,15 +231,31 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       '',
     ].join('\n');
 
-    textParser.push(sampleLog);
+    // 1. Split right after the fake `   int32 -1\n` tail inside body!
+    const fakeTailSplit = sampleLog.indexOf('   int32 -1\n') + '   int32 -1\n'.length;
+    textParser.push(sampleLog.slice(0, fakeTailSplit));
+    expect(captured.length).toBe(0);
+    textParser.push(sampleLog.slice(fakeTailSplit));
+    textParser.flush();
     expect(captured.length).toBe(1);
     expect(captured[0]!.appName).toBe('WeChat');
     expect(captured[0]!.summary).toBe('Alice (WeChat)');
-    expect(captured[0]!.body).toContain('First line with "inner quotes"');
+    expect(captured[0]!.body).toContain('First line with "inner quotes" 中文跨字节切分校验');
     expect(captured[0]!.body).toContain('method call fake header inside body');
-    expect(captured[0]!.body.endsWith('Last line!')).toBe(true);
+    expect(captured[0]!.body.endsWith('Last line 分布式系统!')).toBe(true);
     expect(captured[0]!.hints['desktop-entry']).toBe('com.tencent.WeChat');
     expect(captured[0]!.expireTimeout).toBe(3000);
+
+    // 2. Push raw UTF-8 Buffer 1 byte at a time across multi-byte CJK code points
+    const byteCaptured: ParsedDbusNotification[] = [];
+    const byteParser = new DbusTextNotifyParser((n) => byteCaptured.push(n));
+    const utf8Bytes = Buffer.from(sampleLog, 'utf8');
+    for (let i = 0; i < utf8Bytes.length; i++) {
+      byteParser.push(utf8Bytes.subarray(i, i + 1));
+    }
+    byteParser.flush();
+    expect(byteCaptured.length).toBe(1);
+    expect(byteCaptured[0]!.body).toBe(captured[0]!.body);
   });
 
   it('PassiveDbusNotifyBridge enforces bus_unavailable, monitoring_denied, per-platform notifications_redacted recovery, non-IM filtering, and clean teardown', () => {
@@ -468,11 +496,13 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     });
     expect(fetched.messages.length).toBe(1);
 
-    // SafeStorage credential vault: fail-closed without keyring, 0600 permissions when available
+    // SafeStorage credential vault: fail-closed without keyring AND fail-closed on weak `basic_text` backend!
     const vaultDir = createSandboxSafeTempDir('meridian-tg-vault-');
     let keyringOn = false;
+    let backendName = 'basic_text';
     const mockProtector: SecretProtector = {
       isEncryptionAvailable: () => keyringOn,
+      getSelectedStorageBackend: () => backendName,
       encryptString: (plain) => Buffer.from(`ENC:${Buffer.from(plain, 'utf8').toString('base64')}`),
       decryptString: (buf) => {
         const s = buf.toString('utf8');
@@ -487,27 +517,107 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
         botToken: '123456789:AAHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
         allowedChatId: '987654321',
       })
-    ).toThrow(/safeStorage 不可用/);
+    ).toThrow(/受验证的系统密钥环/);
 
+    // `isEncryptionAvailable() === true` with `basic_text` MUST STILL BE REJECTED!
     keyringOn = true;
+    backendName = 'basic_text';
+    expect(() =>
+      vault.saveCredentials({
+        mode: 'bot',
+        botToken: '123456789:AAHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
+        allowedChatId: '987654321',
+      })
+    ).toThrow(/basic_text/);
+
+    backendName = 'kwallet6';
     const status = vault.saveCredentials({
       mode: 'bot',
       botToken: '123456789:AAHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
       allowedChatId: '987654321',
     });
-    expect(status).toEqual({ configured: true, mode: 'bot', keyringAvailable: true });
+    expect(status).toEqual({
+      configured: true,
+      mode: 'bot',
+      keyringAvailable: true,
+      backend: 'kwallet6',
+    });
     const encFile = path.join(vaultDir, 'telegram-credentials.enc');
     expect(fs.statSync(encFile).mode & 0o777).toBe(0o600);
     expect(fs.readFileSync(encFile, 'utf8')).not.toContain('AAHfiqksKZ8');
     expect(vault.loadCredentials()?.mode).toBe('bot');
 
-    // Widening file permissions to 0644 MUST fail closed!
-    fs.chmodSync(encFile, 0o644);
-    expect(() => vault.loadCredentials()).toThrow(/权限过宽/);
-    expect(vault.getStatus().configured).toBe(false);
+    // Exact 0600 enforcement: 0644, 0400, and 0700 MUST all fail closed!
+    for (const badMode of [0o644, 0o400, 0o700]) {
+      fs.chmodSync(encFile, badMode);
+      expect(() => vault.loadCredentials()).toThrow(/严格 0o600/);
+      expect(vault.getStatus().configured).toBe(false);
+    }
+    fs.chmodSync(encFile, 0o600);
+    expect(vault.getStatus().configured).toBe(true);
+
+    // Authenticated Bot API poll & reply filter by allowedChatId and redact botToken from errors
+    const { pollTelegramBotUpdates, sendTelegramBotReply } = await import(
+      '../src/bridges/telegram-adapter.js'
+    );
+    const botPolled = await pollTelegramBotUpdates(vault, 0, {
+      lookupImpl: (async () => [
+        { address: '149.154.167.220', family: 4 },
+      ]) as unknown as SafeFetchOptions['lookupImpl'],
+      requestImpl: ((_opts: unknown, cb: (res: unknown) => void) =>
+        Object.assign(new EventEmitter(), {
+          destroy() {},
+          end() {
+            cb(
+              Object.assign(
+                Readable.from([
+                  Buffer.from(
+                    JSON.stringify({
+                      ok: true,
+                      result: [
+                        {
+                          update_id: 10,
+                          message: {
+                            message_id: 88,
+                            date: 1765000000,
+                            text: 'Allowed chat message',
+                            chat: { id: 987654321, title: 'Research Bot' },
+                            from: { first_name: 'Leo' },
+                          },
+                        },
+                        {
+                          update_id: 11,
+                          message: {
+                            message_id: 89,
+                            date: 1765000010,
+                            text: 'Unauthorized chat MUST be ignored',
+                            chat: { id: 111111111, title: 'Stranger' },
+                          },
+                        },
+                      ],
+                    })
+                  ),
+                ]),
+                { statusCode: 200, headers: { 'content-type': 'application/json' } }
+              )
+            );
+          },
+        })) as never,
+    });
+    expect(botPolled.nextOffset).toBe(12);
+    expect(botPolled.messages.length).toBe(1);
+    expect(botPolled.messages[0]!.body).toBe('Allowed chat message');
+
+    await expect(
+      sendTelegramBotReply(vault, 'hello', {
+        lookupImpl: (async () => {
+          throw new Error('Simulated failure for 123456789:AAHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12');
+        }) as unknown as SafeFetchOptions['lookupImpl'],
+      })
+    ).rejects.toThrow(/\[REDACTED_BOT_TOKEN\]/);
   });
 
-  it('WhatsApp sidecar strictly enforces canonical 127.0.0.1 loopback, 0600 Bearer token, constant-time auth, no-redirect polling, and disabled-by-default safety', async () => {
+  it('WhatsApp sidecar strictly enforces canonical 127.0.0.1 loopback, encoded traversal block, credential-redacted errors, exact 0600 Bearer token, fail-closed auth, and WebSocket framing', async () => {
     for (const badUrl of [
       'http://evil.example.com:8787',
       'ws://192.168.1.20:8787',
@@ -520,11 +630,24 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       'https://127.0.0.1:8787',
       'wss://127.0.0.1:8787',
       'http://127.0.0.1:80',
-      'http://user:pass@127.0.0.1:8787',
+      'http://user:SUPER_SECRET_PASS@127.0.0.1:8787',
       'http://127.0.0.1:8787?leak=1',
       'http://127.0.0.1:8787/../admin',
+      'http://127.0.0.1:8787/bridge/%2e%2e/admin',
+      'http://127.0.0.1:8787/bridge/%2E/admin',
+      'http://127.0.0.1:8787/bridge/%2f/admin',
+      'http://127.0.0.1:8787/bridge/%5c/admin',
     ]) {
-      expect(() => validateWhatsAppSidecarUrl(badUrl)).toThrow(WhatsAppSidecarSecurityError);
+      let caught: Error | null = null;
+      try {
+        validateWhatsAppSidecarUrl(badUrl);
+      } catch (err) {
+        caught = err as Error;
+      }
+      expect(caught).toBeInstanceOf(WhatsAppSidecarSecurityError);
+      // Error diagnostic MUST NEVER echo embedded credentials or query secrets!
+      expect(caught!.message).not.toContain('SUPER_SECRET_PASS');
+      expect(caught!.message).not.toContain('leak=1');
     }
 
     const validEp = validateWhatsAppSidecarUrl('ws://127.0.0.1:18787/bridge/');
@@ -534,6 +657,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       port: 18787,
       pathname: '/bridge',
       httpBaseUrl: 'http://127.0.0.1:18787/bridge',
+      wsUrl: 'ws://127.0.0.1:18787/bridge',
     });
 
     const waDir = createSandboxSafeTempDir('meridian-wa-sidecar-');
@@ -547,16 +671,18 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     expect(verifySidecarBearerAuthorization('Basic abc', tok1.token)).toBe(false);
 
     let networkCalls = 0;
+    let nextAuthFlag = true;
     const adapter = new WhatsAppSidecarAdapter(waDir, async (opts) => {
       networkCalls++;
       expect(opts.hostname).toBe('127.0.0.1');
+      expect(opts.agent).toBeDefined();
       expect((opts.headers as Record<string, string>).Authorization).toBe(
         `Bearer ${tok1.token}`
       );
       return {
         status: 200,
         bodyText: JSON.stringify({
-          authenticated: true,
+          authenticated: nextAuthFlag,
           messages: [
             {
               id: 'wa_msg_1',
@@ -574,10 +700,17 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     await expect(adapter.pollMessages()).rejects.toThrow(/默认关闭/);
     expect(networkCalls).toBe(0);
 
-    // Enabled with valid 127.0.0.1 endpoint -> attaches Bearer token & parses message
+    // HTTP 200 with `authenticated: false` MUST fail closed and reject messages!
     adapter.configure({ enabled: true, url: 'http://127.0.0.1:18787' });
+    nextAuthFlag = false;
+    await expect(adapter.pollMessages()).rejects.toThrow(/authenticated=false/);
+    expect(adapter.getStatus().authenticated).toBe(false);
+    expect(adapter.getStatus().lastError).toMatch(/authenticated=false/);
+
+    // Enabled + `authenticated: true` -> attaches Bearer token & parses message
+    nextAuthFlag = true;
     const msgs = await adapter.pollMessages();
-    expect(networkCalls).toBe(1);
+    expect(networkCalls).toBe(2);
     expect(msgs.length).toBe(1);
     expect(msgs[0]!.dedupeKey).toBe('wa:sidecar:wa_msg_1');
 
@@ -589,9 +722,257 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     redirectAdapter.configure({ enabled: true, url: 'http://127.0.0.1:18787' });
     await expect(redirectAdapter.pollMessages()).rejects.toThrow(/302/);
 
-    // Tampered 0644 token file permissions MUST fail closed
-    fs.chmodSync(tok1.tokenPath, 0o644);
-    await expect(adapter.pollMessages()).rejects.toThrow(/权限过宽/);
+    // Exact 0600 enforcement on token file: 0644, 0400, 0700 MUST fail closed AND record lastError!
+    for (const badMode of [0o644, 0o400, 0o700]) {
+      fs.chmodSync(tok1.tokenPath, badMode);
+      await expect(adapter.pollMessages()).rejects.toThrow(/严格 0o600/);
+      expect(adapter.getStatus().authenticated).toBe(false);
+      expect(adapter.getStatus().lastError).toMatch(/严格 0o600/);
+    }
+    fs.chmodSync(tok1.tokenPath, 0o600);
+  });
+
+  it('H1–H5 Adversarial Regression Suite: bounded IM classification, ENOENT immediate stop, cross-origin/nested Telegram DOM block, BridgeManager stop() drain, and WebSocket auth gate', async () => {
+    const {
+      normalizeImNotificationToMessage,
+    } = await import('../src/bridges/dbus-monitor.js');
+    const {
+      LOOPBACK_DIRECT_HTTP_AGENT,
+      encodeMaskedClientWsFrame,
+      decodeServerWsFrames,
+    } = await import('../src/bridges/whatsapp-sidecar.js');
+    const cryptoMod = await import('node:crypto');
+
+    // H1: LOOPBACK_DIRECT_HTTP_AGENT disables proxyEnv (`{}`)
+    expect((LOOPBACK_DIRECT_HTTP_AGENT as unknown as { options?: { proxyEnv?: unknown } }).options?.proxyEnv).toEqual({});
+
+    // H2: False-positive browser notifications & updater icon spoofing MUST return null!
+    expect(
+      classifyNotificationPlatform({
+        appName: 'Chromium',
+        appIcon: '',
+        hints: { 'x-kde-origin-name': 'https://notwhatsapp.com' },
+        summary: 'Fake WhatsApp',
+        body: 'Phishing alert',
+      })
+    ).toBeNull();
+    expect(
+      classifyNotificationPlatform({
+        appName: 'Chromium',
+        appIcon: '',
+        hints: { 'x-kde-origin-name': 'https://news.example.com' },
+        summary: 'WhatsApp policy update',
+        body: 'Article body',
+      })
+    ).toBeNull();
+    expect(
+      classifyNotificationPlatform({
+        appName: 'PackageUpdater',
+        appIcon: 'updater-com.tencent.wechat-icon',
+        hints: { 'desktop-entry': 'org.kde.discover' },
+        summary: 'Update available',
+        body: 'WeChat update ready',
+      })
+    ).toBeNull();
+
+    // M1: Immediate `start()` followed by `stop()` with nonexistent binary MUST NOT crash on next-tick ENOENT!
+    const missingBinBridge = new PassiveDbusNotifyBridge({
+      dbusMonitorBin: '/missing/meridian-nonexistent-dbus-monitor-xyz',
+      env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/missing/bus' },
+    });
+    missingBinBridge.start();
+    missingBinBridge.stop();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(missingBinBridge.getPlatformHealth('wechat').state).toBe('disabled');
+
+    // M4: Reused (sender, serial, replacesId) on another day or session MUST NOT collide!
+    const day1 = normalizeImNotificationToMessage(
+      {
+        serial: 5,
+        senderBusName: ':1.10',
+        appName: 'WeChat',
+        replacesId: 0,
+        appIcon: '',
+        summary: 'Alice',
+        body: 'Message on Monday',
+        actions: [],
+        hints: {},
+        expireTimeout: -1,
+        receivedAt: '2026-12-13T10:00:00.000Z',
+      },
+      'session_a'
+    )!;
+    const day2 = normalizeImNotificationToMessage(
+      {
+        serial: 5,
+        senderBusName: ':1.10',
+        appName: 'WeChat',
+        replacesId: 0,
+        appIcon: '',
+        summary: 'Alice',
+        body: 'Different message on Tuesday',
+        actions: [],
+        hints: {},
+        expireTimeout: -1,
+        receivedAt: '2026-12-14T10:00:00.000Z',
+      },
+      'session_b'
+    )!;
+    expect(day1.dedupeKey).not.toBe(day2.dedupeKey);
+
+    // M5: Nested cross-channel DOM node MUST NOT supply outer channel's body, and 302 redirects MUST be rejected!
+    const nestedHtml = `
+      <div class="tgme_widget_message" data-post="myfeed/10">
+        <div class="tgme_widget_message" data-post="otherfeed/99">
+          <div class="tgme_widget_message_text">Stolen cross-channel body!</div>
+        </div>
+      </div>
+    `;
+    expect(parseTelegramPublicChannelHtml(nestedHtml, 'myfeed')).toEqual([]);
+
+    for (const redirectTarget of [
+      'http://news.example.com/landing',
+      'https://t.me/s/otherfeed',
+    ]) {
+      await expect(
+        fetchTelegramPublicChannelMessages('myfeed', {
+          lookupImpl: (async () => [
+            { address: '149.154.167.99', family: 4 },
+          ]) as unknown as SafeFetchOptions['lookupImpl'],
+          requestImpl: ((_opts: unknown, cb: (res: unknown) => void) =>
+            Object.assign(new EventEmitter(), {
+              destroy() {},
+              end() {
+                queueMicrotask(() =>
+                  cb(
+                    Object.assign(Readable.from([Buffer.alloc(0)]), {
+                      statusCode: 302,
+                      headers: { location: redirectTarget },
+                    })
+                  )
+                );
+              },
+            })) as never,
+        })
+      ).rejects.toThrow();
+    }
+
+    // H3: Direct `syncTelegramChannelsNow()` in flight when `stop()` is called MUST finish draining
+    //     BEFORE `stop()` resolves AND MUST NEVER ingest after `stop()`!
+    const timeline: string[] = [];
+    let releaseLookup!: (v: Array<{ address: string; family: number }>) => void;
+    const lookupGate = new Promise<Array<{ address: string; family: number }>>((res) => {
+      releaseLookup = res;
+    });
+    const drainDir = createSandboxSafeTempDir('meridian-h3-drain-');
+    const drainMgr = new BridgeManager({
+      dataDir: drainDir,
+      env: {},
+      fetchOptions: {
+        lookupImpl: (() => lookupGate) as unknown as SafeFetchOptions['lookupImpl'],
+        requestImpl: ((_opts: unknown, cb: (res: unknown) => void) =>
+          Object.assign(new EventEmitter(), {
+            destroy() {},
+            end() {
+              cb(
+                Object.assign(
+                  Readable.from([
+                    Buffer.from(
+                      '<div class="tgme_widget_message" data-post="myfeed/42"><div class="tgme_widget_message_text">late</div></div>'
+                    ),
+                  ]),
+                  { statusCode: 200, headers: {} }
+                )
+              );
+            },
+          })) as never,
+      },
+      ledger: {
+        getWorkbenchSettings: async () => ({
+          theme: 'dark',
+          dshProvider: 'deepseek-account',
+          dshModel: 'deepseek-flash',
+          imCloudAiConsent: false,
+          whatsappSidecarEnabled: false,
+          whatsappSidecarUrl: 'ws://127.0.0.1:29341/events',
+          telegramPublicChannels: [],
+        }),
+        ingestMessage: async (m) => {
+          timeline.push(`ingest:${m.platform}`);
+          return { inserted: true, record: m as never };
+        },
+      },
+    });
+    await drainMgr.start();
+    const syncPromise = drainMgr.syncTelegramChannelsNow(['myfeed']);
+    const stopPromise = drainMgr.stop().then(() => {
+      timeline.push('stop:returned');
+    });
+    // Release lookup while `stop()` is waiting on `flush()`
+    setTimeout(() => releaseLookup([{ address: '149.154.167.99', family: 4 }]), 15);
+    await Promise.all([syncPromise, stopPromise]);
+    expect(timeline).toEqual(['stop:returned']); // ZERO post-stop ingest!
+
+    // Loopback RFC 6455 WebSocket upgrade + fail-closed `authenticated` gate
+    const wsDir = createSandboxSafeTempDir('meridian-ws-');
+    ensureWhatsAppSidecarBearerToken(wsDir);
+    const wsAdapter = new WhatsAppSidecarAdapter(wsDir);
+    wsAdapter.configure({ enabled: true, url: 'ws://127.0.0.1:29341/events' });
+    const mockDuplex = new PassThrough();
+    const wsMsgs: unknown[] = [];
+    wsAdapter.on('message', (m) => wsMsgs.push(m));
+    await wsAdapter.connectLoopbackWebSocket(async (reqOpts) => {
+      const key = String((reqOpts.headers as Record<string, string>)['Sec-WebSocket-Key']);
+      const accept = cryptoMod
+        .createHash('sha1')
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest('base64');
+      return {
+        statusCode: 101,
+        headers: { 'sec-websocket-accept': accept },
+        socket: mockDuplex,
+        head: Buffer.alloc(0),
+      };
+    });
+
+    const makeServerTextFrame = (obj: unknown) => {
+      const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+      const hdr =
+        payload.length < 126
+          ? Buffer.from([0x81, payload.length])
+          : (() => {
+              const b = Buffer.alloc(4);
+              b[0] = 0x81;
+              b[1] = 126;
+              b.writeUInt16BE(payload.length, 2);
+              return b;
+            })();
+      return Buffer.concat([hdr, payload]);
+    };
+
+    // Unauthenticated WS message frame MUST be ignored!
+    mockDuplex.write(
+      makeServerTextFrame({
+        authenticated: false,
+        messages: [{ id: 'unauth_1', chatName: 'C', senderName: 'S', text: 'drop me' }],
+      })
+    );
+    expect(wsMsgs.length).toBe(0);
+
+    // Authenticated WS message frame is accepted, and client reply frame is masked RFC 6455 text!
+    mockDuplex.write(
+      makeServerTextFrame({
+        authenticated: true,
+        messages: [{ id: 'auth_2', chatName: 'Systems', senderName: 'Eve', text: 'WS verified' }],
+      })
+    );
+    expect(wsMsgs.length).toBe(1);
+    const clientFrame = encodeMaskedClientWsFrame(0x1, Buffer.from('{"hello":1}', 'utf8'));
+    expect((clientFrame[1]! & 0x80) !== 0).toBe(true);
+    expect(decodeServerWsFrames(clientFrame).frames[0]!.payload.toString('utf8')).toBe(
+      '{"hello":1}'
+    );
+    wsAdapter.disconnectWebSocket();
   });
 
   it('BridgeManager + LedgerWorkerClient end-to-end: ingests D-Bus & Telegram messages locally with zero unsolicited cloud AI calls, isolates messages from items FTS, and updates unread counts', async () => {

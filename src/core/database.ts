@@ -47,6 +47,23 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   telegramPublicChannels: ['durov', 'telegram'],
 };
 
+function sanitizeStoredSidecarUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_WORKBENCH_SETTINGS.whatsappSidecarUrl;
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString().replace(/\/$/, '');
+  } catch {
+    // Strip any authority credential prefix `scheme://user:pass@host` even on unparseable inputs
+    return trimmed
+      .replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@\s]+@/, '$1')
+      .split(/[?#]/)[0]!;
+  }
+}
 const COPILOT_RETENTION_DAYS = 30;
 const AUTO_PRUNE_INTERVAL_MS = 10 * 60_000;
 
@@ -861,13 +878,20 @@ export class MeridianDatabase {
       .get() as { value_json: string } | undefined;
     const parsed = safeJsonParse<Partial<WorkbenchSettings>>(row?.value_json, {});
     const merged = { ...DEFAULT_WORKBENCH_SETTINGS, ...parsed };
+    merged.whatsappSidecarUrl = sanitizeStoredSidecarUrl(merged.whatsappSidecarUrl);
     return WorkbenchSettingsSchema.parse(merged);
   }
 
   saveWorkbenchSettings(patch: Partial<WorkbenchSettings>): WorkbenchSettings {
+    const sanitizedPatch = { ...patch };
+    if (typeof sanitizedPatch.whatsappSidecarUrl === 'string') {
+      sanitizedPatch.whatsappSidecarUrl = sanitizeStoredSidecarUrl(
+        sanitizedPatch.whatsappSidecarUrl
+      );
+    }
     const next = WorkbenchSettingsSchema.parse({
       ...this.getWorkbenchSettings(),
-      ...patch,
+      ...sanitizedPatch,
     });
     this.db
       .prepare(

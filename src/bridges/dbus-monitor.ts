@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { BridgeHealth, BridgeStatusState, MessagePlatform } from '../shared/types.js';
 
 export interface ParsedDbusNotification {
@@ -265,6 +266,7 @@ function decodeOrSkipDbusValue(
  */
 export class DbusBinaryWireParser {
   private buffer: Buffer = Buffer.alloc(0);
+  private discardRemainingBytes = 0;
 
   constructor(
     private readonly onNotification: (notif: ParsedDbusNotification) => void,
@@ -273,7 +275,16 @@ export class DbusBinaryWireParser {
 
   push(chunk: Buffer): void {
     if (chunk.length === 0) return;
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+    let incoming = chunk;
+    if (this.discardRemainingBytes > 0) {
+      if (incoming.length <= this.discardRemainingBytes) {
+        this.discardRemainingBytes -= incoming.length;
+        return;
+      }
+      incoming = incoming.subarray(this.discardRemainingBytes);
+      this.discardRemainingBytes = 0;
+    }
+    this.buffer = this.buffer.length === 0 ? incoming : Buffer.concat([this.buffer, incoming]);
 
     while (this.buffer.length >= 16) {
       const endianByte = this.buffer[0]!;
@@ -296,19 +307,31 @@ export class DbusBinaryWireParser {
       const bodyLen = readU32(this.buffer, 4, le);
       const serial = readU32(this.buffer, 8, le);
       const headerFieldsLen = readU32(this.buffer, 12, le);
+      const headerTotal = alignUp(16 + headerFieldsLen, 8);
+      const totalFrameBytes = headerTotal + bodyLen;
 
       if (headerFieldsLen > MAX_DBUS_HEADER_BYTES || bodyLen > MAX_DBUS_BODY_BYTES) {
-        this.buffer = Buffer.alloc(0);
         this.onProtocolError?.(
           new Error(
             `D-Bus frame exceeds safety limits (header=${headerFieldsLen}, body=${bodyLen})`
           )
         );
+        if (!Number.isSafeInteger(totalFrameBytes) || totalFrameBytes < 16) {
+          this.buffer = Buffer.alloc(0);
+          return;
+        }
+        if (this.buffer.length >= totalFrameBytes) {
+          this.buffer =
+            this.buffer.length === totalFrameBytes
+              ? Buffer.alloc(0)
+              : Buffer.from(this.buffer.subarray(totalFrameBytes));
+          continue;
+        }
+        this.discardRemainingBytes = totalFrameBytes - this.buffer.length;
+        this.buffer = Buffer.alloc(0);
         return;
       }
 
-      const headerTotal = alignUp(16 + headerFieldsLen, 8);
-      const totalFrameBytes = headerTotal + bodyLen;
       if (this.buffer.length < totalFrameBytes) {
         // Wait for remaining bytes of this length-prefixed frame
         return;
@@ -330,6 +353,7 @@ export class DbusBinaryWireParser {
 
   reset(): void {
     this.buffer = Buffer.alloc(0);
+    this.discardRemainingBytes = 0;
   }
 
   private decodeCompleteFrame(
@@ -630,6 +654,7 @@ const TEXT_HEADER_RE =
  * multiline `summary` / `body` strings and `desktop-entry` hints.
  */
 export class DbusTextNotifyParser {
+  private decoder = new StringDecoder('utf8');
   private lineBuf = '';
   private currentHeader: {
     timeSec: number;
@@ -641,7 +666,7 @@ export class DbusTextNotifyParser {
   constructor(private readonly onNotification: (notif: ParsedDbusNotification) => void) {}
 
   push(chunk: string | Buffer): void {
-    this.lineBuf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    this.lineBuf += typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
     let nl = this.lineBuf.indexOf('\n');
     while (nl >= 0) {
       const rawLine = this.lineBuf.slice(0, nl).replace(/\r$/, '');
@@ -649,15 +674,24 @@ export class DbusTextNotifyParser {
       this.processLine(rawLine);
       nl = this.lineBuf.indexOf('\n');
     }
-    if (this.lineBuf.length === 0 && this.hasCompleteNotifyTail(this.frameLines)) {
-      this.tryFinalizeFrame();
-    }
   }
 
   flush(): void {
+    const trailing = this.decoder.end();
+    if (trailing) this.lineBuf += trailing;
+    this.decoder = new StringDecoder('utf8');
     if (this.lineBuf.length > 0) {
-      this.processLine(this.lineBuf.replace(/\r$/, ''));
-      this.lineBuf = '';
+      let nl = this.lineBuf.indexOf('\n');
+      while (nl >= 0) {
+        const rawLine = this.lineBuf.slice(0, nl).replace(/\r$/, '');
+        this.lineBuf = this.lineBuf.slice(nl + 1);
+        this.processLine(rawLine);
+        nl = this.lineBuf.indexOf('\n');
+      }
+      if (this.lineBuf.length > 0) {
+        this.processLine(this.lineBuf.replace(/\r$/, ''));
+        this.lineBuf = '';
+      }
     }
     this.tryFinalizeFrame();
   }
@@ -886,70 +920,126 @@ export function detectRedactedNotificationBody(body: string): boolean {
   return REDACTED_BODY_PATTERNS.some((re) => re.test(normalized));
 }
 
-export function classifyNotificationPlatform(
-  notif: Pick<ParsedDbusNotification, 'appName' | 'appIcon' | 'hints' | 'summary' | 'body'>
-): MessagePlatform | null {
-  const desktopEntry = String(notif.hints['desktop-entry'] ?? '').toLowerCase();
-  const originHint = String(notif.hints['x-kde-origin-name'] ?? '').toLowerCase();
-  const candidates = [
-    notif.appName.toLowerCase().trim(),
-    notif.appIcon.toLowerCase().trim(),
-    desktopEntry.trim(),
-  ].filter(Boolean);
+const BROWSER_EXACT_APP_IDS = new Set([
+  'chromium',
+  'chromium-browser',
+  'org.chromium.chromium',
+  'google-chrome',
+  'google-chrome-stable',
+  'com.google.chrome',
+  'firefox',
+  'org.mozilla.firefox',
+  'brave',
+  'brave-browser',
+  'com.brave.browser',
+  'microsoft-edge',
+  'com.microsoft.edge',
+  'vivaldi',
+  'vivaldi-stable',
+  'zen',
+  'zen-browser',
+  'epiphany',
+  'org.gnome.epiphany',
+]);
 
-  for (const c of candidates) {
-    if (
-      c === 'wechat' ||
-      c === 'weixin' ||
-      c === '微信' ||
-      c.includes('com.tencent.wechat') ||
-      c.includes('com.tencent.weixin') ||
-      c.includes('electronic-wechat') ||
-      c.includes('deepin.com.wechat') ||
-      c.includes('wine-wechat') ||
-      c.includes('ukylin-wechat')
-    ) {
-      return 'wechat';
-    }
-    if (
-      c === 'telegram' ||
-      c === 'telegram desktop' ||
-      c === 'telegram-desktop' ||
-      c.includes('org.telegram.desktop') ||
-      c.includes('ayugram') ||
-      c.includes('kotatogram') ||
-      c.includes('64gram')
-    ) {
-      return 'telegram';
-    }
-    if (
-      c === 'whatsapp' ||
-      c.includes('whatsapp-for-linux') ||
-      c.includes('whatsapp-desktop') ||
-      c.includes('whatsapp-nativefier') ||
-      c === 'zapzap' ||
-      c.includes('com.rtosta.zapzap')
-    ) {
-      return 'whatsapp';
-    }
-  }
+const WECHAT_EXACT_APP_IDS = new Set([
+  'wechat',
+  'weixin',
+  '微信',
+  'com.tencent.wechat',
+  'com.tencent.weixin',
+  'electronic-wechat',
+  'deepin.com.wechat',
+  'wine-wechat',
+  'ukylin-wechat',
+  'cn.auri.wechat',
+]);
 
-  // Browser notification explicitly originating from WhatsApp Web (`web.whatsapp.com`)
-  const isBrowser = candidates.some((c) =>
-    /^(chromium|google-chrome|firefox|brave|microsoft-edge|vivaldi|zen)/.test(c)
-  );
-  if (
-    isBrowser &&
-    (originHint.includes('whatsapp.com') || /^whatsapp\b/i.test(notif.summary.trim()))
-  ) {
-    return 'whatsapp';
-  }
+const TELEGRAM_EXACT_APP_IDS = new Set([
+  'telegram',
+  'telegram desktop',
+  'telegram-desktop',
+  'telegramdesktop',
+  'org.telegram.desktop',
+  'ayugram',
+  'ayugram desktop',
+  'com.ayugram.desktop',
+  'kotatogram',
+  'io.github.kotatogram',
+  '64gram',
+]);
 
+const WHATSAPP_EXACT_APP_IDS = new Set([
+  'whatsapp',
+  'whatsapp desktop',
+  'whatsapp-for-linux',
+  'com.github.eneshecan.whatsappforlinux',
+  'whatsapp-desktop',
+  'whatsapp-nativefier',
+  'zapzap',
+  'com.rtosta.zapzap',
+]);
+
+function matchBoundedNativeImId(normalizedId: string): MessagePlatform | null {
+  if (!normalizedId) return null;
+  if (WECHAT_EXACT_APP_IDS.has(normalizedId)) return 'wechat';
+  if (TELEGRAM_EXACT_APP_IDS.has(normalizedId)) return 'telegram';
+  if (WHATSAPP_EXACT_APP_IDS.has(normalizedId)) return 'whatsapp';
   return null;
 }
 
+function classifyVerifiedBrowserOrigin(rawOrigin: string): MessagePlatform | null {
+  const trimmed = rawOrigin.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'web.whatsapp.com') return 'whatsapp';
+    if (host === 'web.telegram.org') return 'telegram';
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function classifyNotificationPlatform(
+  notif: Pick<ParsedDbusNotification, 'appName' | 'appIcon' | 'hints' | 'summary' | 'body'>
+): MessagePlatform | null {
+  const appId = notif.appName.trim().toLowerCase();
+  const desktopId = String(notif.hints['desktop-entry'] ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.desktop$/, '');
+  const originHint = String(notif.hints['x-kde-origin-name'] ?? '');
+
+  // Browser notifications NEVER trust `summary`, `body`, or `appIcon`; require an exact verified origin hostname!
+  if (BROWSER_EXACT_APP_IDS.has(appId) || BROWSER_EXACT_APP_IDS.has(desktopId)) {
+    return classifyVerifiedBrowserOrigin(originHint);
+  }
+
+  // Native desktop IM apps: match strictly on bounded `appName` and `desktop-entry` identifiers (never `appIcon`),
+  // and reject conflicting non-IM identifiers (e.g. an updater passing an IM icon or mismatched desktop-entry).
+  if (originHint.trim()) {
+    const browserOriginPlatform = classifyVerifiedBrowserOrigin(originHint);
+    if (!browserOriginPlatform) return null;
+  }
+
+  const appMatch = matchBoundedNativeImId(appId);
+  const desktopMatch = matchBoundedNativeImId(desktopId);
+
+  if (appId && !appMatch) return null;
+  if (desktopId && !desktopMatch) return null;
+  if (appMatch && desktopMatch && appMatch !== desktopMatch) return null;
+
+  return appMatch ?? desktopMatch ?? null;
+}
+
 export function normalizeImNotificationToMessage(
-  notif: ParsedDbusNotification
+  notif: ParsedDbusNotification,
+  busSessionNonce = 'standalone'
 ): ClassifiedImNotification | null {
   const platform = classifyNotificationPlatform(notif);
   if (!platform) return null;
@@ -970,10 +1060,11 @@ export function normalizeImNotificationToMessage(
   }
 
   const displayBody = cleanedBody || (isRedacted ? '[通知详情已隐藏]' : rawSummary);
+  const dayBucket = notif.receivedAt.slice(0, 10);
   const identitySeed =
     notif.serial > 0 && notif.senderBusName
-      ? `dbus:${platform}:${notif.senderBusName}:${notif.serial}:${notif.replacesId}`
-      : `dbus:${platform}:${threadName}:${senderName}:${displayBody}:${notif.receivedAt.slice(0, 16)}`;
+      ? `dbus:${busSessionNonce}:${dayBucket}:${platform}:${notif.senderBusName}:${notif.serial}:${notif.replacesId}:${threadName}:${senderName}:${displayBody}`
+      : `dbus:${busSessionNonce}:${platform}:${threadName}:${senderName}:${displayBody}:${notif.receivedAt.slice(0, 16)}`;
   const dedupeKey = crypto.createHash('sha256').update(identitySeed).digest('hex');
 
   return {
@@ -1029,6 +1120,8 @@ export function resolveSessionBusAddress(env: NodeJS.ProcessEnv = process.env): 
 
 export class PassiveDbusNotifyBridge extends EventEmitter {
   private child: ChildProcess | null = null;
+  private textFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private busSessionNonce = crypto.randomBytes(12).toString('hex');
   private stopped = true;
   private busState: BridgeStatusState = 'disabled';
   private busDetail = '尚未启动 D-Bus 会话通知监听';
@@ -1048,6 +1141,7 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
   start(): void {
     if (!this.stopped && this.child) return;
     this.stopped = false;
+    this.busSessionNonce = crypto.randomBytes(12).toString('hex');
 
     const env = this.options.env ?? process.env;
     const busAddress = resolveSessionBusAddress(env);
@@ -1089,7 +1183,7 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
 
     const handleParsed = (notif: ParsedDbusNotification) => {
       if (this.stopped) return;
-      const classified = normalizeImNotificationToMessage(notif);
+      const classified = normalizeImNotificationToMessage(notif, this.busSessionNonce);
       if (!classified) return;
       const stats = this.platformState.get(classified.platform)!;
       stats.capturedCount += 1;
@@ -1113,6 +1207,12 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
         binaryParser.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       } else if (textParser) {
         textParser.push(chunk);
+        if (this.textFlushTimer) clearTimeout(this.textFlushTimer);
+        this.textFlushTimer = setTimeout(() => {
+          this.textFlushTimer = null;
+          if (!this.stopped) textParser.flush();
+        }, 15);
+        this.textFlushTimer.unref();
       }
     });
 
@@ -1160,12 +1260,20 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
 
   stop(): void {
     this.stopped = true;
+    if (this.textFlushTimer) {
+      clearTimeout(this.textFlushTimer);
+      this.textFlushTimer = null;
+    }
     const proc = this.child;
     this.child = null;
     if (proc) {
       proc.stdout?.removeAllListeners();
       proc.stderr?.removeAllListeners();
       proc.removeAllListeners();
+      // Keep inert error absorbers attached so late next-tick ENOENT/EPIPE events never crash Node!
+      proc.on('error', () => undefined);
+      proc.stdout?.on('error', () => undefined);
+      proc.stderr?.on('error', () => undefined);
       try {
         proc.stdout?.destroy();
         proc.stderr?.destroy();

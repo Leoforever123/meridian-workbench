@@ -62,10 +62,11 @@ export class BridgeManager extends EventEmitter {
   readonly whatsappSidecar: WhatsAppSidecarAdapter;
 
   private started = false;
+  private lifecycleEpoch = 0;
   private telegramTimer: ReturnType<typeof setInterval> | null = null;
   private whatsappTimer: ReturnType<typeof setInterval> | null = null;
   private readonly pendingIngests = new Set<Promise<void>>();
-  private readonly pendingPolls = new Set<Promise<unknown>>();
+  private readonly pendingPolls = new Set<Promise<void>>();
 
   private telegramPublicStats = {
     configuredCount: 0,
@@ -91,9 +92,20 @@ export class BridgeManager extends EventEmitter {
     );
 
     this.dbusBridge.on('notification', (msg) => {
-      this.enqueueIngest(msg);
+      if (!this.started) return;
+      this.enqueueIngest(msg, this.lifecycleEpoch);
     });
     this.dbusBridge.on('health', () => {
+      this.emit('health', this.getHealthSnapshot());
+    });
+    this.whatsappSidecar.on('message', (msg) => {
+      if (!this.started) return;
+      this.enqueueIngest(msg, this.lifecycleEpoch, () => {
+        this.whatsappSidecarStats.capturedCount += 1;
+        this.whatsappSidecarStats.lastEventAt = msg.receivedAt;
+      });
+    });
+    this.whatsappSidecar.on('auth_changed', () => {
       this.emit('health', this.getHealthSnapshot());
     });
   }
@@ -101,14 +113,38 @@ export class BridgeManager extends EventEmitter {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    const epoch = ++this.lifecycleEpoch;
 
     this.dbusBridge.start();
 
-    const settings = await this.options.ledger.getWorkbenchSettings();
-    await this.applySettings(settings);
+    return this.runTrackedPoll(async () => {
+      let settings: WorkbenchSettings;
+      try {
+        settings = await this.options.ledger.getWorkbenchSettings();
+      } catch (err) {
+        if (this.started && this.lifecycleEpoch === epoch) {
+          this.emit('poll_error', err);
+        }
+        return;
+      }
+      if (!this.started || this.lifecycleEpoch !== epoch) {
+        return;
+      }
+      await this.applySettingsInternal(settings, epoch);
+    });
   }
 
   async applySettings(settings: WorkbenchSettings): Promise<void> {
+    const epoch = this.lifecycleEpoch;
+    return this.runTrackedPoll(() => this.applySettingsInternal(settings, epoch));
+  }
+
+  private async applySettingsInternal(
+    settings: WorkbenchSettings,
+    epoch: number
+  ): Promise<void> {
+    if (this.lifecycleEpoch !== epoch) return;
+
     const validHandles = settings.telegramPublicChannels
       .map((c) => normalizeTelegramChannelHandle(c))
       .filter((c): c is string => c !== null);
@@ -118,12 +154,12 @@ export class BridgeManager extends EventEmitter {
       clearInterval(this.telegramTimer);
       this.telegramTimer = null;
     }
-    if (this.started && validHandles.length > 0) {
-      this.trackPoll(this.syncTelegramChannelsNow(validHandles));
+    if (this.started && this.lifecycleEpoch === epoch && validHandles.length > 0) {
+      this.scheduleBackgroundPoll(() => this.syncTelegramChannelsNow(validHandles));
       const intervalMs = Math.max(15_000, this.options.telegramPollIntervalMs ?? 5 * 60_000);
       this.telegramTimer = setInterval(() => {
-        if (this.started) {
-          this.trackPoll(this.syncTelegramChannelsNow());
+        if (this.started && this.lifecycleEpoch === epoch) {
+          this.scheduleBackgroundPoll(() => this.syncTelegramChannelsNow());
         }
       }, intervalMs);
       this.telegramTimer.unref();
@@ -142,12 +178,12 @@ export class BridgeManager extends EventEmitter {
       // Security rejection recorded in `whatsappSidecar.getStatus().lastError`
     }
 
-    if (this.started && this.whatsappSidecar.isEnabled()) {
-      this.trackPoll(this.pollWhatsAppSidecarOnce().catch(() => undefined));
+    if (this.started && this.lifecycleEpoch === epoch && this.whatsappSidecar.isEnabled()) {
+      this.scheduleBackgroundPoll(() => this.pollWhatsAppSidecarOnce());
       const waInterval = Math.max(5_000, this.options.whatsappPollIntervalMs ?? 30_000);
       this.whatsappTimer = setInterval(() => {
-        if (this.started) {
-          this.trackPoll(this.pollWhatsAppSidecarOnce().catch(() => undefined));
+        if (this.started && this.lifecycleEpoch === epoch) {
+          this.scheduleBackgroundPoll(() => this.pollWhatsAppSidecarOnce());
         }
       }, waInterval);
       this.whatsappTimer.unref();
@@ -161,65 +197,119 @@ export class BridgeManager extends EventEmitter {
     ingestedMessages: number;
     errors: string[];
   }> {
-    const settings = explicitHandles
-      ? null
-      : await this.options.ledger.getWorkbenchSettings();
-    const rawList = explicitHandles ?? settings?.telegramPublicChannels ?? [];
-    const handles = [
-      ...new Set(
-        rawList
-          .map((h) => normalizeTelegramChannelHandle(h))
-          .filter((h): h is string => h !== null)
-      ),
-    ];
-    this.telegramPublicStats.configuredCount = handles.length;
-
-    let syncedChannels = 0;
-    let ingestedMessages = 0;
-    const errors: string[] = [];
-
-    for (const handle of handles) {
-      try {
-        const { messages } = await fetchTelegramPublicChannelMessages(
-          handle,
-          this.options.fetchOptions
-        );
-        syncedChannels += 1;
-        for (const msg of messages) {
-          const res = await this.ingestImmediately(msg);
-          if (res?.inserted) {
-            ingestedMessages += 1;
-            this.telegramPublicStats.capturedCount += 1;
-            this.telegramPublicStats.lastEventAt = msg.receivedAt;
-          } else if (messages.length > 0 && !this.telegramPublicStats.lastEventAt) {
-            this.telegramPublicStats.lastEventAt = msg.receivedAt;
-          }
-        }
-      } catch (err) {
-        const errMsg = `${handle}: ${err instanceof Error ? err.message : String(err)}`;
-        errors.push(errMsg);
+    const epoch = this.lifecycleEpoch;
+    return this.runTrackedPoll(async () => {
+      if (!this.started || this.lifecycleEpoch !== epoch) {
+        return { syncedChannels: 0, ingestedMessages: 0, errors: [] };
       }
-    }
 
-    this.telegramPublicStats.lastError = errors.length > 0 ? errors[0]! : null;
-    this.emit('health', this.getHealthSnapshot());
-    return { syncedChannels, ingestedMessages, errors };
+      const settings = explicitHandles
+        ? null
+        : await this.options.ledger.getWorkbenchSettings();
+      if (!this.started || this.lifecycleEpoch !== epoch) {
+        return { syncedChannels: 0, ingestedMessages: 0, errors: [] };
+      }
+
+      const rawList = explicitHandles ?? settings?.telegramPublicChannels ?? [];
+      const handles = [
+        ...new Set(
+          rawList
+            .map((h) => normalizeTelegramChannelHandle(h))
+            .filter((h): h is string => h !== null)
+        ),
+      ];
+      this.telegramPublicStats.configuredCount = handles.length;
+
+      let syncedChannels = 0;
+      let ingestedMessages = 0;
+      const errors: string[] = [];
+
+      for (const handle of handles) {
+        if (!this.started || this.lifecycleEpoch !== epoch) break;
+        try {
+          const { messages } = await fetchTelegramPublicChannelMessages(
+            handle,
+            this.options.fetchOptions
+          );
+          if (!this.started || this.lifecycleEpoch !== epoch) break;
+          syncedChannels += 1;
+          for (const msg of messages) {
+            if (!this.started || this.lifecycleEpoch !== epoch) break;
+            const res = await this.ingestImmediately(msg, epoch);
+            if (res?.inserted) {
+              ingestedMessages += 1;
+              this.telegramPublicStats.capturedCount += 1;
+              this.telegramPublicStats.lastEventAt = msg.receivedAt;
+            } else if (messages.length > 0 && !this.telegramPublicStats.lastEventAt) {
+              this.telegramPublicStats.lastEventAt = msg.receivedAt;
+            }
+          }
+        } catch (err) {
+          const errMsg = `${handle}: ${err instanceof Error ? err.message : String(err)}`;
+          errors.push(errMsg);
+        }
+      }
+
+      if (this.started && this.lifecycleEpoch === epoch) {
+        this.telegramPublicStats.lastError = errors.length > 0 ? errors[0]! : null;
+        this.emit('health', this.getHealthSnapshot());
+      }
+      return { syncedChannels, ingestedMessages, errors };
+    });
   }
 
   async pollWhatsAppSidecarOnce(): Promise<number> {
-    if (!this.whatsappSidecar.isEnabled()) return 0;
-    const messages = await this.whatsappSidecar.pollMessages();
-    let insertedCount = 0;
-    for (const msg of messages) {
-      const res = await this.ingestImmediately(msg);
-      if (res?.inserted) {
-        insertedCount += 1;
-        this.whatsappSidecarStats.capturedCount += 1;
-        this.whatsappSidecarStats.lastEventAt = msg.receivedAt;
+    const epoch = this.lifecycleEpoch;
+    return this.runTrackedPoll(async () => {
+      if (!this.started || this.lifecycleEpoch !== epoch || !this.whatsappSidecar.isEnabled()) {
+        return 0;
       }
-    }
-    this.emit('health', this.getHealthSnapshot());
-    return insertedCount;
+      const status = this.whatsappSidecar.getStatus();
+      if (status.protocol === 'ws:' && !this.options.sidecarRequestImpl) {
+        if (!status.wsConnected) {
+          try {
+            await this.whatsappSidecar.connectLoopbackWebSocket();
+          } catch (err) {
+            if (this.started && this.lifecycleEpoch === epoch) {
+              this.emit('health', this.getHealthSnapshot());
+            }
+            throw err;
+          }
+        }
+        if (this.started && this.lifecycleEpoch === epoch) {
+          this.emit('health', this.getHealthSnapshot());
+        }
+        return 0;
+      }
+
+      let messages;
+      try {
+        messages = await this.whatsappSidecar.pollMessages();
+      } catch (err) {
+        if (this.started && this.lifecycleEpoch === epoch) {
+          this.emit('health', this.getHealthSnapshot());
+        }
+        throw err;
+      }
+      if (!this.started || this.lifecycleEpoch !== epoch) {
+        return 0;
+      }
+
+      let insertedCount = 0;
+      for (const msg of messages) {
+        if (!this.started || this.lifecycleEpoch !== epoch) break;
+        const res = await this.ingestImmediately(msg, epoch);
+        if (res?.inserted) {
+          insertedCount += 1;
+          this.whatsappSidecarStats.capturedCount += 1;
+          this.whatsappSidecarStats.lastEventAt = msg.receivedAt;
+        }
+      }
+      if (this.started && this.lifecycleEpoch === epoch) {
+        this.emit('health', this.getHealthSnapshot());
+      }
+      return insertedCount;
+    });
   }
 
   async triggerDbusSelfTest(): Promise<{
@@ -249,15 +339,16 @@ export class BridgeManager extends EventEmitter {
 
     const tgDbus = this.dbusBridge.getPlatformHealth('telegram');
     let telegram: BridgeHealth = tgDbus;
-    if (this.telegramPublicStats.configuredCount > 0) {
+    if (this.StartedOrConfiguredTelegram()) {
       const combinedCount = tgDbus.capturedCount + this.telegramPublicStats.capturedCount;
       const lastEventAt =
         [tgDbus.lastEventAt, this.telegramPublicStats.lastEventAt]
           .filter((x): x is string => Boolean(x))
           .sort()
           .pop() ?? null;
-      const state =
-        tgDbus.state === 'notifications_redacted'
+      const state = !this.started
+        ? 'disabled'
+        : tgDbus.state === 'notifications_redacted'
           ? 'notifications_redacted'
           : tgDbus.state === 'active' || !this.telegramPublicStats.lastError
             ? 'active'
@@ -269,8 +360,9 @@ export class BridgeManager extends EventEmitter {
             ? 'dbus_passive+public_web'
             : 'telegram_public_web',
         state,
-        detail:
-          tgDbus.state === 'notifications_redacted'
+        detail: !this.started
+          ? 'Telegram 桥接已停止'
+          : tgDbus.state === 'notifications_redacted'
             ? tgDbus.detail
             : this.telegramPublicStats.lastError
               ? `公开频道拉取异常 (${this.telegramPublicStats.lastError})；D-Bus: ${tgDbus.state}`
@@ -300,17 +392,22 @@ export class BridgeManager extends EventEmitter {
           .filter((x): x is string => Boolean(x))
           .sort()
           .pop() ?? null;
+      const isSidecarHealthy = sidecarStatus.authenticated && !sidecarStatus.lastError;
       whatsapp = {
         platform: 'whatsapp',
         bridgeType: 'dbus_passive+whatsmeow_sidecar',
-        state: sidecarStatus.lastError
-          ? 'auth_required'
-          : waDbus.state === 'notifications_redacted'
-            ? 'notifications_redacted'
-            : 'active',
-        detail: sidecarStatus.lastError
-          ? `Sidecar 异常: ${sidecarStatus.lastError} | ${WHATSAPP_SIDECAR_RISK_NOTICE}`
-          : `127.0.0.1 Bearer sidecar 已连接 (${sidecarStatus.endpoint}) · ${WHATSAPP_SIDECAR_RISK_NOTICE}`,
+        state: !this.started
+          ? 'disabled'
+          : !isSidecarHealthy
+            ? 'auth_required'
+            : waDbus.state === 'notifications_redacted'
+              ? 'notifications_redacted'
+              : 'active',
+        detail: !isSidecarHealthy
+          ? `Sidecar 待认证/异常: ${
+              sidecarStatus.lastError ?? '等待 whatsmeow 本地鉴权确认'
+            } | ${WHATSAPP_SIDECAR_RISK_NOTICE}`
+          : `127.0.0.1 Bearer sidecar 已认证 (${sidecarStatus.endpoint}) · ${WHATSAPP_SIDECAR_RISK_NOTICE}`,
         capturedCount: combinedCount,
         lastEventAt,
       };
@@ -319,24 +416,21 @@ export class BridgeManager extends EventEmitter {
     return { wechat, telegram, whatsapp };
   }
 
-  async flush(): Promise<void> {
-    if (this.pendingPolls.size > 0) {
-      await Promise.allSettled([...this.pendingPolls]);
-    }
-    if (this.pendingIngests.size > 0) {
-      await Promise.allSettled([...this.pendingIngests]);
-    }
+  private StartedOrConfiguredTelegram(): boolean {
+    return this.telegramPublicStats.configuredCount > 0;
   }
 
-  private trackPoll(promise: Promise<unknown>): void {
-    this.pendingPolls.add(promise);
-    void promise.finally(() => {
-      this.pendingPolls.delete(promise);
-    });
+  async flush(): Promise<void> {
+    while (this.pendingPolls.size > 0 || this.pendingIngests.size > 0) {
+      const polls = [...this.pendingPolls];
+      const ingests = [...this.pendingIngests];
+      await Promise.allSettled([...polls, ...ingests]);
+    }
   }
 
   async stop(): Promise<void> {
     this.started = false;
+    this.lifecycleEpoch += 1;
     if (this.telegramTimer) {
       clearInterval(this.telegramTimer);
       this.telegramTimer = null;
@@ -348,29 +442,60 @@ export class BridgeManager extends EventEmitter {
     this.dbusBridge.stop();
     this.whatsappSidecar.configure({ enabled: false, url: '' });
     await this.flush();
+    this.emit('health', this.getHealthSnapshot());
+  }
+
+  private runTrackedPoll<T>(fn: () => Promise<T>): Promise<T> {
+    const rawPromise = fn();
+    // Derived settlement marker NEVER rejects, preventing unhandled promise rejections!
+    const marker = rawPromise.then(
+      () => undefined,
+      () => undefined
+    );
+    this.pendingPolls.add(marker);
+    void marker.then(() => {
+      this.pendingPolls.delete(marker);
+    });
+    return rawPromise;
+  }
+
+  private scheduleBackgroundPoll(fn: () => Promise<unknown>): void {
+    void fn().catch((err) => {
+      this.emit('poll_error', err);
+    });
   }
 
   private enqueueIngest(
-    msg: Parameters<MessageLedgerGateway['ingestMessage']>[0]
+    msg: Parameters<MessageLedgerGateway['ingestMessage']>[0],
+    epoch: number,
+    onInserted?: () => void
   ): void {
-    const task = this.ingestImmediately(msg).then(() => undefined);
-    this.pendingIngests.add(task);
-    void task.finally(() => {
-      this.pendingIngests.delete(task);
+    const marker = this.ingestImmediately(msg, epoch)
+      .then((res) => {
+        if (res?.inserted) onInserted?.();
+      })
+      .catch(() => undefined);
+    this.pendingIngests.add(marker);
+    void marker.then(() => {
+      this.pendingIngests.delete(marker);
     });
   }
 
   private async ingestImmediately(
-    msg: Parameters<MessageLedgerGateway['ingestMessage']>[0]
+    msg: Parameters<MessageLedgerGateway['ingestMessage']>[0],
+    epoch: number
   ): Promise<{
     record: MessageRecord;
     inserted: boolean;
     unreadCounts?: Record<PartitionId, number>;
   } | null> {
+    if (!this.started || this.lifecycleEpoch !== epoch) {
+      return null;
+    }
     try {
       // Strictly local SQLite persistence ONLY — NEVER triggers cloud `dsh` on arrival!
       const res = await this.options.ledger.ingestMessage(msg);
-      if (res.inserted) {
+      if (res.inserted && this.started && this.lifecycleEpoch === epoch) {
         this.emit('message', res);
       }
       return res;
