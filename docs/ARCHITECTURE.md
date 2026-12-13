@@ -1,151 +1,260 @@
-# Meridian Workbench (子午线个人工作台) — System Architecture Specification
+# Meridian Workbench (子午线个人工作台) — System Architecture Specification (v1.1)
 
-## 1. Vision & Core Principles
+## 1. Vision & Core Architectural Guarantees
 
-**Meridian Workbench** transforms fragmented Web2 passive consumption into a **local-first, user-sovereign ("Web2 → Web3") desktop workbench** running natively on **Arch / CachyOS Linux** (Wayland & X11).
+**Meridian Workbench** transforms fragmented Web2 passive feeds into a **local-first, user-sovereign ("Web2 → Web3") desktop research & triage workstation** built for **Arch / CachyOS Linux** (Wayland / Hyprland & X11).
 
-Three foundational guarantees govern every subsystem:
-1. **Data Sovereignty**: Subscriptions, purified Markdown archives, paper metadata, transcripts, and unified messaging events reside in a single user-owned local SQLite ledger (`meridian.sqlite` in WAL mode).
-2. **Algorithm Sovereignty**: Instead of opaque engagement-maximizing feeds, Meridian separates **Deterministic Subscriptions** (videos, podcasts, newsletters, top systems conferences like **OSDI / NSDI** and **arXiv**) from an explicit **Autonomous Discovery Engine** whose topic seeds, serendipity ratio, and DeepSeek Harness (`dsh`) filtering rules are transparent and user-controlled.
-3. **Zero-Ban Safety & Prompt-Injection Isolation**:
-   - High-bitrate VIP video playback (Bilibili 1080P60/4K, YouTube) and original academic PDFs run inside an isolated, cookie-persistent Chromium `WebContentsView` (`partition: "persist:meridian-media"`), while background RSS/API pipelines feed structured text to AI.
-   - Closed IM clients on Linux (especially WeChat 4.x) use **zero-ban OS-level D-Bus notification capture** (`org.freedesktop.Notifications`) + clipboard-assisted semi-automatic reply rather than reverse-engineered protocols or memory hooks.
-   - All `dsh` invocations processing untrusted external RSS, paper, or IM text run under a hardened Cordis patch overlay (`meridian.cordis.patch.yml`) with **`tool-bash` and `tool-fs` write capabilities disabled (`read-only` sandbox)** to eliminate indirect prompt-injection RCE risks.
+1. **Data Sovereignty & Non-Destructive Ledger**: Subscriptions, purified Markdown articles, academic paper metadata & cached PDFs, transcripts, and unified messaging events live in a local SQLite database (`meridian.sqlite` in WAL + FTS5 mode). Unsubscribing from a source is a soft state transition (`subscribed = 0`) that never cascades or deletes starred items, notes, or AI digests.
+2. **Algorithm Sovereignty**: Separates **Deterministic Subscriptions** (Bilibili, YouTube, WSJ Podcasts, Newsletters, **USENIX OSDI / NSDI** & **arXiv**) from a reproducible **Autonomous Discovery Engine** with explicit `[0, 1]` feature normalization, simplex-normalized user weights, and transparent DeepSeek Harness (`dsh`) rationale annotations.
+3. **Defense-in-Depth Trust & Privacy Boundaries**:
+   - **Fail-Closed Zero-Tool `dsh` Sandbox**: All DeepSeek Harness analyses over untrusted external content (RSS, HTML, PDFs, IM notifications) run in an isolated empty temporary directory (`mkdtemp`) with **zero model-facing tools enabled** (`0` `tool-*` plugins active, verified via `dsh --dump-config`), `DSH_TELEMETRY_DISABLED=1`, `session-log-deepseek` disabled, and `session-persistence-jsonl` disabled.
+   - **Split Browser Partitions**: Authenticated media playback uses `persist:meridian-media` under a strict domain allowlist; academic PDF viewing uses an isolated, cookie-free ephemeral partition (`meridian-pdf-ephemeral`) plus a read-only `meridian-pdf://` custom protocol scoped solely to `MERIDIAN_DATA_DIR/pdfs/`.
+   - **OS-Only Passive IM Tap & Cloud Consent**: Linux WeChat 4.x and desktop IM capture relies exclusively on standard OS session D-Bus notification monitoring (`org.freedesktop.Notifications.Notify` method calls) without touching client binaries, memory, or network protocols. Cloud `dsh` processing of IM messages is gated behind an explicit user opt-in toggle (`imCloudAiConsent = false` by default, using 100% local deterministic extraction until enabled).
 
 ---
 
-## 2. High-Level Process Architecture
+## 2. Runtime & Process Topology
+
+### 2.1 Pinned Runtime Gate
+- **Target Runtime**: **Electron `>= 40.0.0`** (verified on host CachyOS `/usr/lib/electron40/electron` `v40.10.6` bundling **Node `24.15.0` / SQLite `3.51.3`**, and `/usr/lib/electron41/electron` `v41.10.7` bundling **Node `24.18.0` / SQLite `3.53.1`**). Both runtimes natively support unflagged `node:sqlite` (`DatabaseSync`), `WAL`, and `FTS5` (unlike older Electron 35 / Node 22.14 builds that omitted `SQLITE_ENABLE_FTS5`).
+- **Startup Capability Gate**: Before creating windows, Main Process executes `verifySqliteCapabilities()` asserting `DatabaseSync`, `PRAGMA journal_mode = WAL`, and `CREATE VIRTUAL TABLE temp._fts_probe USING fts5(x)` succeed; on failure, it surfaces a fatal diagnostic dialog rather than running degraded.
+- **Off-Main-Thread Ledger Worker (`node:worker_threads`)**: All synchronous `DatabaseSync` transactions, FTS5 indexing, Readability/Turndown HTML purification, and `pdftotext` extraction run inside a dedicated `ledger-worker.ts` thread communicating over typed async RPC, keeping the Electron UI/compositor main thread completely stall-free.
 
 ```
-┌──────────────────────────────────────────────────────────────────────────────────────┐
-│                         Electron Main Process (Node 22+/ESM)                         │
-│                                                                                      │
-│  ┌─────────────────────────┐   ┌──────────────────────────┐   ┌───────────────────┐  │
-│  │   Main BrowserWindow    │   │  Media WebContentsView   │   │  Session AutoSync │  │
-│  │  (React Workbench UI)   │   │ (persist:meridian-media) │   │ Bili/YT/Spotify   │  │
-│  │  contextIsolation: true │   │  nodeIntegration: false  │   │ Cookie → RSS URL  │  │
-│  │  sandbox: true          │   │  sandbox: true           │   └─────────┬─────────┘  │
-│  └───────────┬─────────────┘   └────────────┬─────────────┘             │            │
-│              │ Typed IPC (contextBridge)    │ Bounds / Nav Guard        │            │
-│  ┌───────────▼──────────────────────────────▼───────────────────────────▼─────────┐  │
-│  │                        Meridian Core Orchestrator                              │  │
-│  │  ┌──────────────────┐  ┌────────────────────┐  ┌────────────────────────────┐  │  │
-│  │  │ Ingestion Engine │  │ Discovery Engine   │  │ Linux IM Bridge Manager    │  │  │
-│  │  │ • YouTube/Bili   │  │ • Topic-Guided     │  │ • D-Bus Notify Monitor     │  │  │
-│  │  │ • Podcast + ASR  │  │ • Zero-Topic       │  │   (WeChat / WhatsApp)      │  │  │
-│  │  │ • Readability+MD │  │   Serendipity      │  │ • Telegram (GramJS/Channel)│  │  │
-│  │  │ • OSDI/NSDI/arXiv│  │ • Transparent Rank │  │ • whatsmeow Sidecar Slot   │  │  │
-│  │  └────────┬─────────┘  └─────────┬──────────┘  └─────────────┬──────────────┘  │  │
-│  │           └──────────────────────┼───────────────────────────┘                 │  │
-│  │                                  ▼                                             │  │
-│  │                 ┌──────────────────────────────────┐                           │  │
-│  │                 │   Local SQLite Ledger (WAL)      │                           │  │
-│  │                 │ sources · items · messages ·     │                           │  │
-│  │                 │ discovery_profiles · sessions    │                           │  │
-│  │                 └────────────────┬─────────────────┘                           │  │
-│  └──────────────────────────────────┼─────────────────────────────────────────────┘  │
-│                                     ▼                                                │
-│  ┌────────────────────────────────────────────────────────────────────────────────┐  │
-│  │           DeepSeek Harness (`@deepseek-ai/dsh` + Cordis Plugin Layer)          │  │
-│  │  • `meridian.cordis.patch.yml`: unlocks `deepseek-account` / `DEEPSEEK_API_KEY`│  │
-│  │    with `read-only` sandbox, `approval: never` (Turbo), `tool-bash: disabled`  │  │
-│  │  • `dsh-plugin-meridian`: Cordis service & tools for feed/paper/IM context     │  │
-│  │  • Streaming NDJSON runner (`deepseek-flash` & `deepseek-v4-pro`) +            │  │
-│  │    deterministic local extractive NLP fallback when offline/unauthenticated    │  │
-│  └────────────────────────────────────────────────────────────────────────────────┘  │
-└──────────────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│                      Electron 40+ Main Process (Wayland / X11)                         │
+│                                                                                        │
+│  ┌──────────────────────┐  ┌───────────────────────────┐  ┌─────────────────────────┐  │
+│  │  Main BrowserWindow  │  │  Media WebContentsView    │  │  PDF WebContentsView    │  │
+│  │  (Workbench Chrome)  │  │ (persist:meridian-media)  │  │(meridian-pdf-ephemeral) │  │
+│  │  contextIsolation    │  │ Strict Media Allowlist    │  │ Cookie-Free +           │  │
+│  │  sandbox: true       │  │ No Preload / Deny Perms   │  │ meridian-pdf:// scheme  │  │
+│  └──────────┬───────────┘  └─────────────┬─────────────┘  └────────────┬────────────┘  │
+│             │ Sender-Verified IPC        │ DIP Bounds + Occlusion Lock │               │
+│  ┌──────────▼────────────────────────────▼─────────────────────────────▼────────────┐  │
+│  │                       Main Coordinator & Security Guard                          │  │
+│  │  • Origin Allowlist Guard (`safeLoadURL`, `will-navigate`, `will-redirect`)      │  │
+│  │  • Session Subscription Sync (`api.bilibili.com` / `youtube.com` / `spotify.com`)│  │
+│  │  • Linux D-Bus `Notify` Monitor (`dbus-monitor`) + `safeStorage` Secret Store    │  │
+│  │  • Hardened Zero-Tool `dsh` Runner (`DSH_TELEMETRY_DISABLED=1`, empty `mkdtemp`) │  │
+│  └───────────────────────────────────────┬──────────────────────────────────────────┘  │
+│                                          │ Async Worker RPC                            │
+│  ┌───────────────────────────────────────▼──────────────────────────────────────────┐  │
+│  │                 `ledger-worker` (`node:worker_threads`)                          │  │
+│  │  • `node:sqlite` (`DatabaseSync`, WAL, FTS5, `schema_migrations`)                │  │
+│  │  • DNS-Pinned SSRF-Safe HTTP Fetcher (RSS/Atom, OpenAlex, DBLP, arXiv, HN)       │  │
+│  │  • `linkedom` + `@mozilla/readability` + `turndown` + `pdftotext -layout`        │  │
+│  │  • Reproducible Discovery Scorer + Local Deterministic Extractive Summarizer     │  │
+│  └──────────────────────────────────────────────────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 3. Subsystem Specifications
+## 3. Security & Remote-Content Trust Boundaries
 
-### 3.1 Electron Security & Native `WebContentsView` Media Stage
-Standard browser `<iframe>` tags cannot embed Bilibili or YouTube with persistent VIP cookies due to `X-Frame-Options`, CSP `frame-ancestors`, and `SameSite` cookie restrictions.
+### 3.1 Dual `WebContentsView` Isolation & Navigation Enforcement
+1. **Main `BrowserWindow`**: `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`. Every `ipcMain.handle` handler validates `event.senderFrame === mainWindow.webContents.mainFrame` and rejects unexpected origins or malformed payloads (Zod/Schemastery schema validation).
+2. **Authenticated Media View (`partition: "persist:meridian-media"`)**:
+   - `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `preload: undefined`.
+   - **Strict Origin Allowlist (`MEDIA_ALLOWED_HOSTS`)**: `bilibili.com`, `*.bilibili.com`, `*.hdslb.com`, `*.bilivideo.com`, `youtube.com`, `*.youtube.com`, `*.googlevideo.com`, `*.ytimg.com`, `accounts.google.com`, `*.google.com` (auth flow only), `open.spotify.com`, `accounts.spotify.com`, `*.spotify.com`, `*.scdn.co`.
+   - **Uniform Enforcement**: Because programmatic `webContents.loadURL()` bypasses `will-navigate`, all programmatic navigations pass through `safeLoadMediaURL(rawUrl)` which parses `new URL(rawUrl)`, enforces `protocol === 'https:'`, and checks `MEDIA_ALLOWED_HOSTS`. In addition, `will-navigate`, `will-redirect`, `will-frame-navigate`, and `setWindowOpenHandler` validate every target URL against the exact same predicate—routing allowlisted `_blank` video links in-place while denying everything else.
+   - **Default-Deny Permissions**: `session.setPermissionCheckHandler` and `session.setPermissionRequestHandler` deny all permissions (`false`) except `fullscreen` and `mediaKeySystem` (Widevine/EME playback) on verified `MEDIA_ALLOWED_HOSTS`.
+3. **Ephemeral PDF View (`partition: "meridian-pdf-ephemeral"`, non-persistent)**:
+   - Completely isolated from media login cookies.
+   - Allows only `https:` PDF hosts (`arxiv.org`, `export.arxiv.org`, `*.usenix.org`, `dl.acm.org`, `openreview.net`) and the custom read-only `meridian-pdf://local/<sha256>.pdf` scheme mapped strictly inside `path.resolve(MERIDIAN_DATA_DIR, 'pdfs')` (verifying `realpath` prefix and `%PDF-` magic header; raw `file://` is never enabled).
+4. **External Browser Handoff (`openExternalSafe`)**:
+   - Calls `shell.openExternal` ONLY after verifying `url.protocol === 'https:'` and non-empty hostname.
+5. **DNS-Pinned SSRF Protection for Ingestion Fetchers**:
+   - Every background feed, article, Podcast RSS, and PDF download resolves DNS via `dns.lookup(hostname, { all: true })` via a custom `undici` / `https.Agent` connector and aborts before connecting if ANY resolved IP falls in loopback (`127.0.0.0/8`, `::1`), RFC1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), carrier-grade NAT (`100.64.0.0/10`), unique-local (`fc00::/7`), or non-standard ports (only `443` and `80` permitted, with max 3 validated redirects and response byte caps: `5 MB` XML/HTML, `40 MB` PDF).
 
-Meridian solves this cleanly using Electron's compositor-level **`WebContentsView`** (replacing deprecated `BrowserView`):
-- **Isolation Contract**:
-  - Main Workbench UI (`BrowserWindow`): `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, dedicated minimal `preload.cjs` exposing strictly validated IPC channels (`meridian:*`).
-  - Embedded Media/PDF Stage (`WebContentsView`): `partition: "persist:meridian-media"`, `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, **no preload script** (zero access to `window.meridian` IPC), `will-navigate` and `setWindowOpenHandler` restricted to `https://` / `http://` schemes (blocking `file://`, `javascript:`, `data:` navigations; routing `_blank` video/paper links in-place within the media view).
-- **Layout & Overlay Z-Order Contract**:
-  - Because `WebContentsView` renders above HTML DOM in the native window compositor, the React `#media-stage-slot` reports bounding-box changes via `ResizeObserver` (`meridian:media:setBounds`).
-  - Whenever any overlapping UI surface opens (Command Palette `Ctrl+K`, Settings Drawer, Add Source Dialog, or switching to Markdown/Transcript mode), the renderer sets `occluded = true`, instructing Main Process to detach/hide the `WebContentsView` (`setVisible(false)`) immediately so modals are never obscured.
+### 3.2 DIP Geometry & Ref-Counted Occlusion Contract
+- Renderer computes `#stage-embed-slot` bounds via `getBoundingClientRect()` and listens to `ResizeObserver`, `window.resize`, ancestor `scroll` (capture phase), and pane-collapse events.
+- Main Process converts CSS viewport coordinates to Electron content-area DIP integers accounting for `mainWindow.webContents.getZoomFactor()` and listens to `screen.on('display-metrics-changed')` + `mainWindow.on('resize')` for mixed-DPI Wayland monitor transitions.
+- **Ref-Counted Occlusion Lock**: Renderer tracks an integer count of active overlapping layers (Command Palette, Settings Modal, Import Dialog, Context Popover). Whenever `occlusionCount > 0` or stage mode is `reader`, Main Process detaches/hides active `WebContentsView` (`setVisible(false)`) and saves/restores keyboard focus cleanly across `WebContents`.
 
-### 3.2 Post-Login One-Click Subscription Auto-Sync (`session-sync.ts`)
-When the user logs into Bilibili, YouTube, or Spotify inside the persistent `WebContentsView` (e.g., the next morning), clicking **"Sync Logged-in Subscriptions"** runs Main-Process-controlled read-only extraction on `session.fromPartition("persist:meridian-media")`:
-1. **Bilibili**: Calls `https://api.bilibili.com/x/web-interface/nav` with the partition's cookies to verify login (`isLogin: true`, `mid`), then fetches `https://api.bilibili.com/x/relation/followings?vmid=<mid>&pn=1&ps=50` and registers each followed UP 主 into `sources`.
-2. **YouTube**: Fetches `https://www.youtube.com/feed/channels` in a background partition request (or inspects active YouTube DOM via Main-owned `executeJavaScript`), extracts `channelId` (`UC[a-zA-Z0-9_-]{22}`), and registers official Atom feeds (`https://www.youtube.com/feeds/videos.xml?channel_id=<id>`).
-3. **Spotify Podcasts**: Loads/inspects `https://open.spotify.com/collection/podcasts` in the partition once authenticated, extracts saved Podcast show titles + publishers, resolves each show's open RSS `feedUrl` via the public iTunes Podcast Search API (`https://itunes.apple.com/search?media=podcast&entity=podcast&limit=3&term=...`), and imports them into the `podcast` partition.
+---
 
-### 3.3 Multi-Format Content Ingestion Pipelines
-All network requests enforce explicit timeouts (`10s` connect/read), custom User-Agent headers, `Promise.allSettled` fault isolation (one slow feed never blocks others), and idempotent SQLite upserts (`ON CONFLICT(source_id, external_id) DO UPDATE`).
+## 4. Hardened DeepSeek Harness (`@deepseek-ai/dsh`) Contract
 
-1. **Videos (`Bilibili` & `YouTube`)**:
-   - **YouTube**: Official Atom XML feeds (`/feeds/videos.xml?channel_id=...`), extracting `yt:videoId`, thumbnail, description, and watch URL (`https://www.youtube.com/watch?v=...`), plus automatic caption/transcript fetch when available for AI analysis.
-   - **Bilibili**: Multi-tier resilient adapter: attempts public Bilibili Web/API & RSSHub routes (`rsshub.app` / mirror) and falls back cleanly to curated real Bilibili systems/tech video entries if unauthenticated anti-bot (`wbi` / `-352`) triggers, while always playing the real `https://www.bilibili.com/video/BV...` page inside the VIP-cookie `WebContentsView`.
-2. **Podcasts (`WSJ: The Journal.`, `WSJ What's News`, Tech/Systems Shows)**:
-   - Standard RSS 2.0 + `itunes:*` + `podcast:transcript` XML parser (`fast-xml-parser`).
-   - Extracts `<enclosure url="..." type="audio/mpeg">`, duration, episode notes, and parses inline timestamps (`00:00`, `[12:34]`, `(01:05:20)`) into interactive seek segments (`[{ startSec, text }]`).
-   - **Transcript Fallback Pipeline**: If an episode lacks `<podcast:transcript>`, clicking **"Generate Transcript / Chapters"** runs local `whisper` / `faster-whisper` CLI if detected on PATH, or synthesizes a structured timestamped chapter & key-point study guide via DeepSeek Harness (`deepseek-flash`) from episode metadata and show notes.
-3. **Newsletters & Engineering Blogs**:
-   - Fetches RSS 2.0 / Atom 1.0 (`content:encoded` or article HTML).
-   - Sanitizes and extracts article body using `linkedom` + `@mozilla/readability`, strips tracking pixels, inline email layout tables, and unsubscribe footers, then converts to clean GitHub-Flavored Markdown via `turndown` (`turndown-plugin-gfm`).
-   - Rendered in the React reader via `react-markdown` + `remark-gfm` + `remark-math` + `rehype-katex` (strictly disallowing raw unsafe HTML).
-4. **Academic Frontier Papers (`USENIX OSDI`, `USENIX NSDI`, `arXiv`)**:
-   - **Systems Top Conferences (`OSDI` & `NSDI`)**: Queries **OpenAlex API** & **DBLP Publication API** (`venue:OSDI`, `venue:NSDI`) to pull real recent OSDI & NSDI papers with authors, publication year, reconstructed abstracts, citation counts, USENIX proceedings URLs, and direct PDF links (`usenix.org/system/files/osdi...pdf` / `nsdi...pdf`).
-   - **Preprints (`arXiv`)**: Queries official `export.arxiv.org/api/query` (`cat:cs.OS`, `cat:cs.NI`, `cat:cs.DC`, `cat:cs.AI`) for latest systems & AI preprints with direct `https://arxiv.org/pdf/<id>.pdf` viewing inside the embedded Chromium PDF stage or local download (`~/Downloads` / workspace `downloads/`).
+### 4.1 Empirically Verified Fail-Closed Analysis Patch
+Local verification on `@deepseek-ai/dsh@0.2.2-rc.5` confirmed:
+1. `dsh-headless` disables `credentials`, `authorization`, and `deepseek-account` by default, while `dsh-base` leaves `tool-fs`, `tool-fs-search`, `tool-web`, `tool-skill`, `tool-subagent*`, `session-log-deepseek`, `session-persistence-jsonl`, and `session-telemetry-otel` active.
+2. `session-telemetry-otel` is disabled at the launcher level only when `DSH_TELEMETRY_DISABLED=1` is present in the spawned environment (`dsh-base/cordis.patch.yml` L208–210).
 
-### 3.4 Autonomous Recommendation Engine ("User-Owned Discovery")
-Supports two complementary discovery modes without black-box opaque ranking:
-- **Mode A — Topic-Guided Exploration**: User specifies active curiosity topics (e.g., `eBPF`, `RDMA`, `LLM Inference Systems`, `CXL Memory`) that they have not formally subscribed to.
-- **Mode B — Zero-Topic Serendipity ("破圈前沿发现")**: When no topic filter is active (or serendipity slider > 40%), queries high-signal frontier sources outside subscribed channels (OpenAlex highly-cited recent cross-disciplinary systems/CS papers, Hacker News Algolia frontpage essays `points>150`, and arXiv cross-lists).
-- **Transparent Scoring & `dsh` Filter**:
-  Every candidate exposes its exact breakdown:
-  $$\text{Score} = w_{\text{depth}} \cdot S_{\text{depth}} + w_{\text{recency}} \cdot S_{\text{recency}} + w_{\text{serendipity}} \cdot S_{\text{novelty}}$$
-  Candidates are optionally passed in a single batch to `dsh` (`deepseek-flash`) to filter clickbait and generate a concise 1-sentence **"Why Recommended (推荐依据)"** annotation.
+Meridian spawns `dsh --profile headless --patch meridian-safe-analysis.cordis.patch.yml --json --permission-mode read-only --approval-policy never -` with:
+- **Environment**: `DSH_TELEMETRY_DISABLED=1`, stripped `ALL_PROXY`/`all_proxy` if `socks*` (avoiding `dsh` SOCKS warning), and `cwd` set to an empty per-run `fs.mkdtempSync(os.tmpdir() + '/meridian-dsh-')` cleaned up on exit.
+- **Fail-Closed Patch (`src/dsh-plugin/meridian-safe-analysis.cordis.patch.yml`)**:
+  - Enables auth only: `credentials: { disabled: false }`, `authorization: { disabled: false }`, `deepseek-account: { disabled: false }` (or `deepseek-official` when `DEEPSEEK_API_KEY` mode is chosen).
+  - Disables remote log upload & disk session persistence: `session-log-deepseek: { disabled: true }`, `session-persistence-jsonl: { disabled: true }`, `session-checkpoint-policy: { disabled: true }`.
+  - **Empty Model-Facing Tool Allowlist (`0` active tools)**: Explicitly sets `disabled: true` on `tool-bash`, `tool-pwsh`, `tool-jobs`, `tool-fs`, `tool-fs-search`, `tool-web`, `tool-skill`, `tool-subagent`, `tool-subagent-fork`, `tool-subagent-control`, `tool-agent-team`, `agent-team`, `tool-workflow`, `tool-todo`, `tool-goal`, `tool-working-directory`, `tool-plugin-manager`, and `plan-mode`.
+  - Sets `agent-default-model` explicitly (`provider: deepseek-account`, `model: deepseek-flash` or `deepseek-v4-pro`, `reasoningEffort: low` for fast digests / `high` for deep paper critiques).
+  - Sets `system-prompt.config.personaPrefix` to a zero-tool research & triage analyst contract that treats `<UNTRUSTED_CONTENT>` blocks strictly as inert data.
+- **Bounded Context & Completion Validation**:
+  - Input payloads are sanitized, XML-delimiter-escaped, and truncated to bounded budgets (`<= 24,000` chars per item/paper extract; `<= 4,000` chars for opted-in IM batch).
+  - Output parser emits **step-committed NDJSON progress phases** (`turn_start` → `thinking` → `text` → `final`) to the UI and accepts a result **ONLY** when child exit code `=== 0` AND a `final` event arrives with `reason.kind === 'completed'`. Any non-zero exit, timeout (`45s`), `ACCOUNT_SIGN_IN_REQUIRED`, or `reason.kind === 'error'` transparently triggers the local deterministic extractive analyzer and badges the output `Local Extractive` (with actionable status reason).
+- **Local Retention**: Copilot Q&A threads stored in local SQLite `copilot_threads` retain at most 30 days by default and provide a 1-click **"Purge Local AI History"** action in Settings.
 
-### 3.5 DeepSeek Harness (`@deepseek-ai/dsh` + Cordis) Integration
-Inspection of the local Arch/CachyOS environment confirmed `@deepseek-ai/dsh` (`v0.2.2-rc.5`) installed at `/home/leo/.local/npm/bin/dsh` with active `deepseek-account` credentials in `~/.dsh/.credentials.yaml`.
-- **Key Discovery Solved**: Default `dsh --profile headless` disables `credentials`, `authorization`, and `deepseek-account`. Meridian ships a custom **`src/dsh-plugin/meridian.cordis.patch.yml`** overlay that:
-  1. Sets `disabled: false` on `credentials`, `authorization`, and `deepseek-account` so the user's signed-in DeepSeek account works seamlessly in headless/JSON streaming mode (`deepseek-flash` & `deepseek-v4-pro`).
-  2. Supports switching to `deepseek-official` (`DEEPSEEK_API_KEY`) or any custom OpenAI-compatible endpoint.
-  3. **Hardens Untrusted Content Analysis**: Disables `tool-bash`, `tool-pwsh`, `tool-jobs`, and sets `sandbox-policy` to `read-only` with `approval: never` (Turbo non-blocking execution) during feed/paper/IM analysis so prompt injection inside external content cannot mutate files or run shell commands.
-- **Cordis Plugin (`src/dsh-plugin/index.mjs`)**: Exports a standard Cordis plugin (`name: "meridian-context"`, `apply(ctx, config)`) providing structured context serialization and system-prompt injection for Meridian's SQLite ledger.
-- **Resilience**: Every `dsh` call streams NDJSON events (`--json`) to the UI Copilot drawer with a configurable timeout (`45s`) and falls back transparently to a deterministic local extractive summarizer if offline or quota-limited.
+---
 
-### 3.6 Arch / CachyOS Linux Messaging Bridge (`src/bridges/`)
-Designed around a unified SQLite `messages` event bus (`< 80 MB` total overhead) rather than a heavyweight local Matrix homeserver:
+## 5. Content Ingestion, Grounding & Subscription Sync
 
-| Platform | Adapter Strategy on Arch / CachyOS | Direction | Ban Risk |
+### 5.1 Post-Login Subscription Sync (`session-sync.ts`)
+Operates strictly against verified provider origins inside `persist:meridian-media` and always returns a structured report `{ platform, imported, updated, ambiguous, skipped, warnings }`:
+1. **Bilibili**: Verifies `https://api.bilibili.com/x/web-interface/nav` (`isLogin === true`), paginates `https://api.bilibili.com/x/relation/followings?vmid=<mid>&pn=<1..10>&ps=50` (up to 500 channels with `250ms` pacing and `-352`/`412` rate-limit detection), stores canonical `(platform='bilibili', canonical_handle='uid:<mid>')`, and pairs with manual UID / URL import fallback. *(Note: Playback codec/4K VIP availability depends on active Bilibili VIP cookie state and Chromium H.264/AV1 support, verified independently from RSS sync.)*
+2. **YouTube**: Extracts subscribed `UC...` channel IDs + continuation pages from authenticated `https://www.youtube.com/feed/channels` when signed in. Because Google may restrict embedded Chromium sign-in (`DisallowEmbedded`) on certain accounts, Meridian also provides **1-click YouTube Takeout `subscriptions.csv` / OPML import and direct Channel URL/Handle resolution** so full import is always guaranteed.
+3. **Spotify Podcasts**: Extracts saved show titles + publishers from authenticated `https://open.spotify.com/collection/podcasts` (scrolling virtualized list), queries iTunes Podcast Search API, computes normalized title + publisher similarity:
+   - Score `>= 0.85`: Auto-imports open RSS `feedUrl`.
+   - Score `0.50–0.84` or multiple candidates: Queues in **`ambiguous` confirmation list** in the UI so the user picks the exact RSS feed (or marks Spotify-exclusive) in one click.
+   - Always supports direct **OPML & RSS URL import**.
+
+### 5.2 Multi-Format Grounding Rules
+1. **Podcasts (Timed vs Untimed Provenance)**:
+   - Parses RSS `<podcast:transcript>` (`text/vtt`, `application/x-subrip`, `application/srt`, `application/json`) and optional local `whisper` / `faster-whisper` JSON output into verified timed segments (`transcript_kind = 'timed'`), enabling exact click-to-seek audio synchronization.
+   - When an episode only provides RSS show notes without spoken timestamps, `dsh` or local extraction generates an episode breakdown explicitly badged **`Untimed Episode Guide (From Show Notes)`**—never fabricating synthetic spoken timestamps.
+2. **Academic Frontier Papers (`USENIX OSDI`, `USENIX NSDI`, `arXiv`)**:
+   - Pulls authoritative OSDI & NSDI venue records via **DBLP Publication API** & **OpenAlex Works API** (resolving DOI / `usenix.org/conference/osdi...` & `nsdi...` proceedings URLs and direct PDF URLs where published) plus live **arXiv Atom API** (`cs.OS`, `cs.NI`, `cs.DC`, `cs.AI`).
+   - **Full-Text PDF Extraction & Page-Grounded Digests**: When a paper PDF is fetched (cached as `MERIDIAN_DATA_DIR/pdfs/<sha256>.pdf` after `%PDF-` header validation), `ledger-worker` invokes `/usr/bin/pdftotext -layout -nopgbrk` / form-feed page splitting (`\f`) to store page-indexed text (`pages_json`: `[{ page: 1, text: "..." }, ...]`). `dsh` paper digests cite concrete page numbers (`[p. 2]`, `[p. 6]`) and badge **`PDF Full-Text Grounded`**. If full PDF is unavailable or not yet downloaded, the UI explicitly badges **`Abstract-Only Preview`** with a 1-click **"Fetch PDF & Run Full-Paper Digest"** action.
+3. **Newsletters & Blogs**:
+   - Purifies HTML via `linkedom` + `@mozilla/readability` → `turndown` GFM Markdown; strips tracking pixels, scripts, forms, and layout tables; renders with `react-markdown` + `remark-gfm` + `remark-math` + `rehype-katex` (`skipHtml: true`).
+
+---
+
+## 6. Reproducible Autonomous Discovery Engine
+
+- **Explicit Mode Selection (No Implicit Threshold Flipping)**:
+  - `mode = 'topic_guided'`: Queries OpenAlex, arXiv, and Hacker News Algolia using the user's active curiosity topics $T = \{t_1, \dots, t_k\}$ while excluding already-subscribed `canonical_handle`s and existing `canonical_external_id`s.
+  - `mode = 'zero_topic_serendipity'`: Ignores $T$ and samples high-signal frontier clusters across orthogonal CS/Systems/Engineering domains outside the user's subscribed tag distribution.
+- **Normalized `[0, 1]` Features & Simplex Weights**:
+  Given raw non-negative slider inputs $(u_d, u_r, u_s)$ (default `0.45, 0.30, 0.25`), weights normalize onto the simplex: $w_k = u_k / \max(10^{-6}, u_d + u_r + u_s)$ (if all sliders are `0`, defaults to uniform `1/3`).
+  - **Depth Score $S_{\text{depth}}(x) \in [0, 1]$**: Combines peer-reviewed venue/type prior ($0.55$ for OSDI/NSDI/journal/preprint with full abstract, $0.35$ for long-form technical essay) + $\min(0.45, 0.15 \ln(1 + \text{citations\_or\_points}))$.
+  - **Recency Score $S_{\text{recency}}(x) \in [0, 1]$**: Exponential decay $\exp(-\max(0, \Delta t_{\text{days}}) / 45)$.
+  - **Novelty / Serendipity Score $S_{\text{novelty}}(x) \in [0, 1]$**: $1 - \max_{h \in H_{\text{recent}}} \text{Jaccard}(\text{tokens}(x), \text{tokens}(h))$ computed against the token set of the 200 most recent subscribed ledger items $H_{\text{recent}}$ (`1.0` when ledger is empty).
+  - **Composite Score**: $\text{Score}(x) = w_d S_{\text{depth}}(x) + w_r S_{\text{recency}}(x) + w_s S_{\text{novelty}}(x) \in [0, 1]$.
+- **Deterministic Ordering & Auditability**:
+  - Candidates deduplicate by normalized DOI / canonical URL before scoring and sort deterministically by `(Score DESC, published_at DESC, canonical_external_id ASC)`.
+  - Pre-filter feature breakdown `{ depth, recency, novelty, composite }` is persisted in `discovery_json` alongside `dsh_verdict` (`kept` | `filtered_out` | `not_run`) and `dsh_rationale`, with a UI toggle to inspect filtered-out candidates and their rejection reasons.
+
+---
+
+## 7. Arch / CachyOS Linux Messaging Bridge
+
+| Platform | Integration Mechanism | Capabilities | Safety & Operational Caveats |
 | :--- | :--- | :--- | :--- |
-| **WeChat (Linux 4.x)** | `dbus-monitor --session` watching `org.freedesktop.Notifications` (`Notify`) + optional read-only `AT-SPI2` window title helper | Read-only live capture + `dsh` draft to clipboard + focus WeChat window (`hyprctl` / `wmctrl` / `xdg-open`) | **0% (Zero process/protocol touch)** |
-| **Telegram (纸飞机)** | Public channel live stream (`t.me/s/<channel>`) out-of-the-box + official **GramJS (MTProto)** personal account / Bot API adapter | Full bidirectional send/receive once authenticated | **~0% (Official MTProto)** |
-| **WhatsApp** | Covered automatically by D-Bus notification capture by default + pluggable `whatsmeow` WebSocket sidecar adapter slot (opt-in toggle) | Read-only default; manual single-chat reply when sidecar enabled | **0% default / Medium if sidecar enabled** |
+| **WeChat (Linux 4.x)** | OS Session D-Bus `dbus-monitor --session` watching `org.freedesktop.Notifications` `Notify` **method calls** filtered by `app_name` (`wechat`, `WeChat`, `com.tencent.WeChat`) | Passive live preview capture + local/`dsh` (opt-in) summary + clipboard reply draft | **OS-Only Passive Tap** (touches no WeChat process, DB, or protocol). Requires unredacted desktop notification previews enabled in WeChat settings and session bus monitor access. |
+| **Telegram (纸飞机)** | Public channel web-feed adapter (`t.me/s/<channel>`) out-of-the-box + optional **GramJS (MTProto)** / Bot API adapter (`safeStorage`-encrypted credentials) | Read-only public channels immediately; bidirectional messaging once authenticated | Official MTProto client protocol; session token encrypted at rest via Electron `safeStorage` (OS keyring). |
+| **WhatsApp** | Passive D-Bus `Notify` capture by default (`WhatsApp`, `whatsapp-for-linux`, browser notifications) + optional local `whatsmeow` WebSocket sidecar (`127.0.0.1`, per-install `Bearer` token) | Passive capture default; manual single-chat reply when sidecar explicitly enabled | Optional sidecar uses unofficial multi-device Web protocol (medium account-restriction risk; disabled by default with explicit warning). |
 
-Includes a **Live D-Bus Self-Test Emitter** in the UI that dispatches a real `org.freedesktop.Notifications.Notify` signal over the active Linux D-Bus session bus (`gdbus call --session ...`) so the user can verify end-to-end live interception and `dsh` triage immediately on CachyOS.
-
----
-
-## 4. SQLite Database Schema (`src/core/db.ts`)
-
-Uses Node.js built-in `node:sqlite` (`DatabaseSync`, zero native C++ addon ABI mismatch across Node v26 and Electron 35+) with `PRAGMA journal_mode = WAL` and `PRAGMA foreign_keys = ON`:
-
-- `sources`: `(id TEXT PRIMARY KEY, kind TEXT NOT NULL, platform TEXT NOT NULL, title TEXT NOT NULL, handle TEXT, feed_url TEXT, site_url TEXT NOT NULL, avatar_url TEXT, enabled INTEGER DEFAULT 1, last_synced_at TEXT, meta_json TEXT DEFAULT '{}')`
-- `items`: `(id TEXT PRIMARY KEY, source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, external_id TEXT NOT NULL, partition TEXT NOT NULL, title TEXT NOT NULL, author TEXT, url TEXT NOT NULL, media_url TEXT, pdf_url TEXT, thumbnail_url TEXT, published_at TEXT NOT NULL, duration_sec INTEGER, summary_text TEXT, content_md TEXT, transcript_json TEXT DEFAULT '[]', tags_json TEXT DEFAULT '[]', metrics_json TEXT DEFAULT '{}', discovery_json TEXT, ai_digest_md TEXT, is_read INTEGER DEFAULT 0, is_starred INTEGER DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(source_id, external_id))`
-- `messages`: `(id TEXT PRIMARY KEY, platform TEXT NOT NULL, bridge_type TEXT NOT NULL, thread_name TEXT NOT NULL, sender_name TEXT NOT NULL, body TEXT NOT NULL, received_at TEXT NOT NULL, is_unread INTEGER DEFAULT 1, priority TEXT DEFAULT 'normal', ai_summary TEXT, ai_draft_reply TEXT, dedupe_key TEXT UNIQUE, meta_json TEXT DEFAULT '{}')`
-- `discovery_settings`: `(id TEXT PRIMARY KEY, topics_json TEXT NOT NULL, depth_weight REAL DEFAULT 0.45, recency_weight REAL DEFAULT 0.30, serendipity_weight REAL DEFAULT 0.25, zero_topic_mode INTEGER DEFAULT 0, updated_at TEXT NOT NULL)`
-- `copilot_threads`: `(id TEXT PRIMARY KEY, context_type TEXT, context_id TEXT, dsh_session_id TEXT, model_id TEXT, messages_json TEXT NOT NULL, updated_at TEXT NOT NULL)`
+- **Explicit Bridge Health States**: Every adapter reports one of `active`, `bus_unavailable`, `monitoring_denied`, `notifications_redacted` (detected when body matches generic placeholder like `"你收到了一条消息"` / `"[1条]"`), or `auth_required`.
+- **Wayland / Hyprland Focus & Clipboard Handoff**: Clicking **"Copy Draft & Switch to App"** writes the draft via Electron `clipboard.writeText` (backed by Wayland/`wl-copy`), then attempts `hyprctl dispatch focuswindow "class:^(wechat|WeChat|org.telegram.desktop|whatsapp.*)$"` when `HYPRLAND_INSTANCE_SIGNATURE` is active. Because Wayland `xdg-activation-v1` or window mismatch can deny focus transfer, Meridian checks `hyprctl` exit/output and displays an honest toast (`"草稿已复制到剪贴板 — 已唤起窗口"` vs `"草稿已复制到剪贴板 — 请按 Super+Tab 切回对应窗口粘贴"`).
 
 ---
 
-## 5. Verification & Stage-Gate Strategy
+## 8. Versioned SQLite Schema (`src/core/schema.ts`)
 
-1. **Automated Unit & Live Integration Suite (`npm test`)**:
-   - SQLite schema migration, WAL idempotency, and FTS/filter queries.
-   - Live/fixture parsers for YouTube Atom, Podcast RSS + timestamp parser, HTML → Readability → Turndown Markdown sanitization, OSDI/NSDI OpenAlex/DBLP & arXiv XML parsing.
-   - Linux D-Bus `dbus-monitor` signal parser unit tests + live CachyOS `gdbus` notification round-trip test.
-   - `dsh` Cordis patch generation & live `deepseek-account` headless JSON invocation test (with deterministic fallback verification).
-2. **Electron Build & Visual Smoke Capture (`npm run verify:e2e`)**:
-   - Full TypeScript compile + Vite production bundle + Electron launch test capturing real high-DPI screenshots across every partition (`Videos`, `Podcasts`, `Newsletters`, `OSDI/NSDI Papers`, `Autonomous Discovery`, `Messaging Bridge`, and `DSH Copilot`).
-3. **Dual-Agent Stage Gate**:
-   - At the end of every stage, local **Codex (`t-factory` / `gpt-6.3-astra`, `reasoning_effort="xhigh"`)** audits all artifacts, code, security boundaries, and test results. Both agents must approve before advancing.
+Managed via `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` with `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`:
+
+```sql
+CREATE TABLE IF NOT EXISTS sources (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('video', 'podcast', 'newsletter', 'paper', 'discovery')),
+  platform TEXT NOT NULL,
+  canonical_handle TEXT NOT NULL,
+  title TEXT NOT NULL,
+  feed_url TEXT,
+  site_url TEXT NOT NULL,
+  avatar_url TEXT,
+  subscribed INTEGER NOT NULL DEFAULT 1,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_synced_at TEXT,
+  last_error TEXT,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  UNIQUE(platform, canonical_handle)
+);
+
+CREATE TABLE IF NOT EXISTS items (
+  rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT PRIMARY KEY,
+  source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+  platform TEXT NOT NULL,
+  canonical_external_id TEXT NOT NULL,
+  partition TEXT NOT NULL CHECK (partition IN ('video', 'podcast', 'newsletter', 'paper', 'discovery')),
+  venue TEXT,
+  title TEXT NOT NULL,
+  author TEXT,
+  url TEXT NOT NULL,
+  media_url TEXT,
+  pdf_url TEXT,
+  local_pdf_path TEXT,
+  thumbnail_url TEXT,
+  published_at TEXT NOT NULL,
+  duration_sec INTEGER,
+  summary_text TEXT NOT NULL DEFAULT '',
+  content_md TEXT NOT NULL DEFAULT '',
+  fulltext_status TEXT NOT NULL DEFAULT 'abstract_only'
+    CHECK (fulltext_status IN ('abstract_only', 'markdown_full', 'pdf_extracted')),
+  pages_json TEXT NOT NULL DEFAULT '[]',
+  transcript_kind TEXT NOT NULL DEFAULT 'none'
+    CHECK (transcript_kind IN ('none', 'timed', 'untimed_guide')),
+  transcript_json TEXT NOT NULL DEFAULT '[]',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  metrics_json TEXT NOT NULL DEFAULT '{}',
+  discovery_json TEXT,
+  ai_digest_md TEXT,
+  ai_provenance TEXT NOT NULL DEFAULT 'none'
+    CHECK (ai_provenance IN ('none', 'dsh_live', 'local_extractive')),
+  is_read INTEGER NOT NULL DEFAULT 0,
+  is_starred INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  UNIQUE(platform, canonical_external_id)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+  title, author, summary_text, content_md,
+  content='items', content_rowid='rowid'
+);
+-- Synchronized via AFTER INSERT / AFTER UPDATE / AFTER DELETE triggers on `items`.
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  platform TEXT NOT NULL CHECK (platform IN ('wechat', 'telegram', 'whatsapp')),
+  bridge_type TEXT NOT NULL,
+  thread_name TEXT NOT NULL,
+  sender_name TEXT NOT NULL,
+  body TEXT NOT NULL,
+  is_redacted INTEGER NOT NULL DEFAULT 0,
+  received_at TEXT NOT NULL,
+  is_unread INTEGER NOT NULL DEFAULT 1,
+  priority TEXT NOT NULL DEFAULT 'normal',
+  ai_summary TEXT,
+  ai_draft_reply TEXT,
+  ai_provenance TEXT NOT NULL DEFAULT 'none',
+  dedupe_key TEXT NOT NULL UNIQUE,
+  meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS copilot_threads (
+  id TEXT PRIMARY KEY,
+  context_kind TEXT NOT NULL,
+  context_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  messages_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  UNIQUE(context_kind, context_id)
+);
+```
+
+---
+
+## 9. Verification Gates
+
+1. **Runtime & Security Gate**: Verify `node:sqlite` (`DatabaseSync` + WAL + FTS5) inside packaged Electron 40+ main/worker runtime; verify `dsh --dump-config` confirms `0` enabled `tool-*` plugins and `session-log-deepseek` disabled; run adversarial prompt-injection RSS/IM fixtures asserting zero file reads and zero outbound tool calls; run SSRF unit tests against loopback/RFC1918/link-local addresses.
+2. **Data Integrity & Grounding Gate**: Verify duplicate-channel sync idempotency, soft-unsubscribe preservation of starred items, VTT/SRT timed vs untimed podcast provenance labeling, and `pdftotext` page-grounded OSDI/NSDI/arXiv digest extraction.
+3. **Linux Bridge & UI Craft Gate**: Verify D-Bus `Notify` method-call parser (including redacted preview & bus-denied handling), WCAG 2.1 AA contrast (`>= 4.5:1`), responsive layout at `1280px` and `1440px+`, focus-scoped CJK-IME-safe shortcuts, and multi-tab Electron visual screenshot verification.

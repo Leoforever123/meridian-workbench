@@ -1,129 +1,143 @@
-# Meridian Workbench — Frontend & Interaction Design Specification
+# Meridian Workbench — Frontend & Interaction Design Specification (v1.1)
 
 ## 1. Intent & Domain Grounding
 
-- **Who is this human?** A systems researcher and builder on Arch / CachyOS Linux (Wayland/Hyprland) sitting down in the morning with coffee. Instead of getting pulled into algorithmic short-video loops or bouncing across ten browser tabs, terminal windows, PDF viewers, and chat apps, they open **Meridian**: one calm, high-density, sovereign instrument.
+- **Who is this human?** A computer systems researcher and engineer on Arch / CachyOS Linux (Wayland / Hyprland) starting their morning. Instead of losing an hour to algorithmic short-video feeds or juggling separate tabs for Bilibili, YouTube, WSJ Podcasts, Substack newsletters, **USENIX OSDI / NSDI** proceedings PDFs, and IM apps, they open **Meridian**: one calm, sovereign desktop workstation.
 - **What must they accomplish?**
-  1. **Scan & Triage** morning updates across subscribed videos (Bilibili/YouTube), podcasts (WSJ), newsletters, **OSDI / NSDI / arXiv** papers, and incoming IM messages (Telegram / WeChat D-Bus / WhatsApp) in seconds.
-  2. **Immerse** in high-bitrate native video (with VIP cookies intact), synchronized timestamped podcast transcripts, distraction-free editorial Markdown, or original USENIX/arXiv PDFs.
-  3. **Synthesize & Steer** via one-click **DeepSeek Harness (`dsh`)** digests, side-by-side Copilot Q&A, and transparent user-owned recommendation sliders.
-- **What should this feel like?** Like a cross between a **Swiss technical monograph (USENIX proceedings / Dieter Rams Braun tuner)** and **Linear's desktop precision** — quiet obsidian graphite in dark mode, warm archival newsprint in light mode, tactile tabular numerals, whisper-quiet borders, zero decorative gradients, and instant keyboard response.
+  1. **Triage** morning updates across subscribed videos, podcasts, newsletters, top systems/AI papers, and passive Linux IM notifications in seconds.
+  2. **Immerse** in cookie-persistent native video playback, VTT/Whisper-timed or show-note-guided podcast views, purified Markdown typography, or page-grounded original PDFs.
+  3. **Synthesize & Steer** via step-streamed **DeepSeek Harness (`dsh`)** digests, context-pinned Copilot Q&A, and reproducible user-owned discovery weights.
+- **What should this feel like?** A **Swiss technical monograph (USENIX proceedings / Braun frequency instrument)** crossed with **Linear's desktop precision** — quiet obsidian carbon in dark mode, warm archival cotton paper in light mode, bundled variable editorial typography, tactile tabular numerals, and zero decorative noise.
 
 ---
 
 ## 2. Domain Exploration & Rejected Defaults
 
-- **Domain Vocabulary**: Sovereign ledger, frequency tuner, USENIX proceedings column, broadcast wire, persistent media stage, timestamp cue, zero-ban D-Bus tap.
+- **Domain Vocabulary**: Sovereign ledger, frequency tuner, USENIX proceedings monograph, broadcast wire, persistent media stage, timestamp cue, passive D-Bus tap.
 - **Color World**:
-  - *Obsidian Studio (Default Dark)*: Anodized carbon (`#0c0d10`), graphite slate (`#121419`), inset etched well (`#08090c`), titanium hairline (`rgba(255, 255, 255, 0.07)`), phosphor editorial vermilion-amber (`#e07a47` — single intentional focal accent), archival sage (`#52b788` — verified zero-ban / live DSH signal), parchment ink (`#eceef3`).
-  - *Archival Broadsheet (Daytime Reading Light)*: Unbleached cotton paper (`#f5f3ed`), warm card sheet (`#fcfbf8`), inset margin well (`#ebe8df`), ink hairline (`rgba(24, 25, 28, 0.09)`), burnt sienna editorial mark (`#c85a28`), deep press ink (`#17181c`).
-- **Signature Element**: **The Algorithm Sovereignty Tuner & Dual-Mode Stage Header** — in Discovery, a precision horizontal instrument bar with tabular readouts (`DEPTH 0.45 · RECENCY 0.30 · SERENDIPITY 0.25`) and live `dsh` rationale tags; in the Reading/Media Stage, a seamless mode switch between **Editorial Digest / Transcript** and **Native Cookie-Persistent Chromium (`persist:meridian-media`)** with a live **"Sync Subscriptions from Session"** trigger.
+  - *Obsidian Studio (Default Dark)*: Anodized carbon (`#0c0d10`), graphite card slate (`#121419`), elevated popover slate (`#181b22`), inset etched well (`#08090c`), titanium hairline (`rgba(255, 255, 255, 0.07)`), editorial vermilion-amber (`#e07a47`), verified sage (`#52b788`), crisp parchment ink (`#f0f2f7`).
+  - *Archival Broadsheet (Daytime Reading Light)*: Unbleached cotton paper (`#f5f3ed`), warm sheet (`#fcfbf8`), crisp popover white (`#ffffff`), inset margin well (`#ebe8df`), ink hairline (`rgba(23, 24, 28, 0.09)`), burnt sienna mark (`#c85a28`), deep press ink (`#15161a`).
+- **Signature Element**: **The Algorithm Sovereignty Tuner & Dual-Mode Stage Bar** — in Discovery, a precision instrument strip with live simplex-normalized tabular readouts (`DEPTH 0.45 · RECENCY 0.30 · SERENDIPITY 0.25`) and explicit mode switch (`Topic-Guided` vs `Zero-Topic Serendipity`); in the Stage header, a 1-click toggle between **Editorial Reader / Digest** and **Isolated Native Chromium (`persist:meridian-media` or `meridian-pdf-ephemeral`)** alongside honest provenance badges (`Live DSH`, `Local Extractive`, `PDF Full-Text Grounded`, `Abstract-Only Preview`).
 - **Rejected AI Defaults**:
-  1. *Rejected*: Generic indigo/purple neon SaaS gradients (`#6366f1` → `#a855f7`) → *Replaced with*: Monochromatic carbon/paper surfaces + a single warm editorial vermilion-amber accent (`#e07a47`).
-  2. *Rejected*: Bento grid of equal-sized cards competing for attention → *Replaced with*: Purpose-proportioned **4-zone workbench** (`216px` Rail · `348px` Stream · `1fr` Primary Stage · collapsible `368px` DSH Copilot) where the Primary Reading/Media Stage unequivocally dominates.
-  3. *Rejected*: Bouncy `350ms` animations on tab switches and list selection → *Replaced with*: **0ms instant response** on keyboard/list navigation (`j`/`k`, `1–6`, `Ctrl+K`), crisp `140ms cubic-bezier(0.23, 1, 0.32, 1)` tactile press (`scale(0.97)`) on action buttons, and GPU-only `transform`/`opacity` drawer transitions.
+  1. *Rejected*: Generic indigo/purple SaaS gradients → *Replaced with*: Monochromatic carbon/paper surfaces + a single semantic vermilion-amber signal accent (`#e07a47` / `#c85a28`).
+  2. *Rejected*: Equal-card Bento dashboard → *Replaced with*: Asymmetric **4-zone responsive workbench** (`204px` Rail · `324px` Stream · `minmax(480px, 1fr)` Stage · `340px` Collapsible Copilot = `1348px` total 4-pane fit on `1440px` screens).
+  3. *Rejected*: Sluggish animations on keyboard list stepping → *Replaced with*: **0ms instant keyboard navigation**, crisp `140ms cubic-bezier(0.23, 1, 0.32, 1)` tactile button press (`scale(0.97)`), and GPU-only `transform`/`opacity` overlay transitions.
 
 ---
 
-## 3. Spatial Architecture & Proportions
+## 3. Spatial Architecture, Responsive Breakpoints & Native-View Geometry
 
 ```
-┌──────────────┬────────────────────────┬──────────────────────────────────────────┬────────────────────────┐
-│  Left Rail   │     Stream Column      │           Primary Reading /              │   DSH Agent Copilot    │
-│   (216px)    │        (348px)         │            Media Stage (1fr)             │  (368px, collapsible)  │
-├──────────────┼────────────────────────┼──────────────────────────────────────────┼────────────────────────┤
-│ • Brand &    │ • Partition Header     │ [ Stage Mode Strip: Reader | Browser ]   │ • Context Pin Chip     │
-│   DSH Badge  │ • Filter Pills         │   [ Sync Session RSS ] [ 1-Click Digest ]│   (Pinned Item/Paper)  │
-│              │   (Unread / Starred /  │ ──────────────────────────────────────── │ • Quick Prompt Chips   │
-│ PARTITIONS   │    Venue: OSDI·NSDI)   │                                          │   - 核心观点提炼       │
-│ [1] All      │ ────────────────────── │  MODE A: Editorial Markdown / Paper      │   - 论文架构与局限拆解 │
-│ [2] Videos   │ ▶ Item Card (Active)   │    • Venue / Source Kicker               │   - 播客章节要点       │
-│     B站·YT   │   1px accent left bar  │    • Balanced Serif/Sans Display Title   │   - 提取待办与回复草稿 │
-│ [3] Podcasts │   Source · 12m · Badge │    • Structured DSH Executive Digest     │ ────────────────────── │
-│     WSJ·RSS  │ ────────────────────── │    • Purified GFM + KaTeX Body OR        │ • Streaming DSH Turn   │
-│ [4] Letters  │   Item Card            │      Clickable Timestamped Transcript    │   (Model: V4.1-Flash / │
-│     Substack │   ...                  │                                          │    V4-Pro switcher)    │
-│ [5] Papers   │   Item Card            │  MODE B: Native Persistent Chromium      │                        │
-│     OSDI·NSDI│   ...                  │    • Docked Electron WebContentsView     │ • Inset Prompt Input   │
-│ [6] Discover │                        │      (Bilibili VIP 4K / YouTube /        │   (Enter to send)      │
-│     自主推荐 │                        │       Spotify Web / Original Paper PDF)  │                        │
-│ [7] Messages │                        │                                          │                        │
-│     TG·微信  │                        ├──────────────────────────────────────────┤                        │
-│ ──────────── │                        │  Persistent Podcast Audio Bar (56px)     │                        │
-│ • Sync All   │                        │  ▶ 14:22 / 28:40 ───●──── [1.25x] [Jump] │                        │
-│ • Theme / ⌘K │                        └──────────────────────────────────────────┴────────────────────────┘
-└──────────────┴────────────────────────┘
+┌─────────────┬───────────────────────┬─────────────────────────────────────────┬───────────────────────┐
+│  Left Rail  │     Stream Column     │            Primary Reading /            │   DSH Agent Copilot   │
+│   (204px)   │        (324px)        │         Media Stage (min 480px)         │  (340px, collapsible) │
+├─────────────┼───────────────────────┼─────────────────────────────────────────┼───────────────────────┤
+│ • Meridian  │ • Partition Header    │ [ Reader | Native Browser/PDF ]  [Ctrl+K]│ • Context Pin Chip    │
+│   DSH Status│ • Filter Pills        │ [ Sync Session RSS ]  [ ⚡ DSH Digest ] │ • Provenance Pill     │
+│             │   (Unread / Starred / │ ─────────────────────────────────────── │ • Quick Prompt Chips  │
+│ PARTITIONS  │    OSDI · NSDI · arXiv│                                         │   - 核心观点提炼      │
+│ [1] All     │ ───────────────────── │  MODE A: Editorial Monograph / Reader   │   - 论文页级机制拆解  │
+│ [2] Videos  │ ▌ Item Card (Selected)│    • Source / Venue Kicker + Status Pill│   - 播客结构化导读    │
+│     B站·YT  │ ▌ 2px accent left bar │    • Bundled Newsreader Display Title   │   - 待办与回复草稿    │
+│ [3] Podcast │   Source · 12m · Badge│    • Grounded DSH Digest Callout        │ ───────────────────── │
+│     WSJ·RSS │ ───────────────────── │    • Purified GFM + KaTeX Prose OR      │ • Step-Streamed DSH   │
+│ [4] Letters │   Item Card           │      Timed / Untimed Podcast Guide      │   Conversation        │
+│ [5] Papers  │   ...                 │                                         │   (V4.1-Flash / V4-Pro│
+│     OSDI    │                       │  MODE B: Docked Electron WebContentsView│    model selector)    │
+│ [6] Discover│                       │    • Media: persist:meridian-media      │                       │
+│     自主推荐│                       │    • PDF:   meridian-pdf-ephemeral      │ • Inset Prompt Input  │
+│ [7] Messages│                       ├─────────────────────────────────────────┤   (Enter to send)     │
+│ ─────────── │                       │  Persistent Podcast Audio Bar (56px)    │                       │
+│ • Sync / ⚙  │                       │  ▶ 14:22 / 28:40 ───●─── [1.25x] [Seek] │                       │
+└─────────────┴───────────────────────┴─────────────────────────────────────────┴───────────────────────┘
 ```
 
-### Proportion Rationale
-- **Left Rail (`216px`)**: Same canvas hue (`--bg-canvas`) separated only by a `1px` whisper border (`--border-subtle`) so navigation never fragments the workspace into two competing worlds. Shows live tabular unread counts.
-- **Stream Column (`348px`)**: Dense scanning zone (`12px 14px` card padding). Active item wins via subtle surface elevation (`--bg-elevated-1`) and a sharp `2px` `--accent-signal` indicator—never heavy drop shadows.
-- **Primary Stage (`minmax(520px, 1fr)`)**: Generous editorial breathing room (`max-width: 72ch` centered column for prose/papers; edge-to-edge full bleed when docked in Native Chromium Video/PDF mode).
-- **DSH Copilot (`368px`, toggleable via `Ctrl+J`)**: Context-pinned sidecar. Collapsing it gives maximum width to two-column USENIX OSDI/NSDI PDFs or 16:9 video playback.
+### Responsive Collapse Breakpoints
+- **`>= 1360px` (Full 4-Pane Desktop, including `1440px` displays)**: `204px` Rail + `324px` Stream + `minmax(480px, 1fr)` Stage + `340px` docked Copilot (`1348px` minimum total).
+- **`1040px – 1359px` (Compact Laptop / Tiled Hyprland Split)**: Copilot automatically switches to a focus-trapped slide-over drawer (`Ctrl+J`), leaving `204px + 324px + 1fr` (`1008px` minimum).
+- **`< 1040px` (Half-Screen Tile)**: Left Rail collapses to a `56px` icon rail with instant tooltips (`56px + 300px + 1fr` = `836px` minimum).
+
+### Native `WebContentsView` Geometry & Occlusion Sync
+- `#stage-embed-slot` reports CSS viewport coordinates on `ResizeObserver`, `window.resize`, capture-phase `scroll`, and drawer transition completion.
+- Main Process converts CSS coordinates to content-relative DIP integers (`Math.round(rect.x * zoomFactor)`, etc.) and re-syncs on `display-metrics-changed`.
+- A ref-counted **`occlusionCount`** increments whenever any modal, Command Palette (`Ctrl+K`), slide-over Copilot drawer (`< 1360px`), or dropdown opens; whenever `occlusionCount > 0` or stage mode is `reader`, the native `WebContentsView` hides immediately (`setVisible(false)`) so HTML overlays never clip behind native surfaces.
 
 ---
 
-## 4. Typography, Scale & Spacing System
+## 4. Bundled Typography, WCAG AA Contrast & Provenance Taxonomy
 
-- **Typefaces**:
-  - **UI & Technical Metadata**: `'Plus Jakarta Sans', 'Inter', 'Noto Sans CJK SC', system-ui, sans-serif` — clean geometric clarity for dense lists and bilingual CJK/English labels.
-  - **Editorial Long-Form & Paper Headings**: `'Newsreader', 'Source Serif 4', 'Noto Serif CJK SC', Georgia, serif` — gives newsletters, WSJ podcast transcripts, and OSDI/NSDI abstracts unmistakable print-monograph authority.
-  - **Monospace / Identifiers / Weights / Timestamps**: `'CaskaydiaCove Nerd Font Mono', 'JetBrains Mono', ui-monospace, monospace` (honoring the user's own local CachyOS Nerd Font!) with `font-variant-numeric: tabular-nums`.
-- **Type Scale (`1.25` Major Third from `14px` UI base, `16px` Editorial prose base)**:
-  - `--text-xs`: `11px` / `16px` line-height / `500` weight / `+0.04em` tracking (kickers, venue badges `OSDI '25`, timestamps)
-  - `--text-sm`: `13px` / `18px` line-height / `400–500` weight (stream summaries, rail items, controls)
-  - `--text-base`: `14px` / `21px` line-height (UI body, Copilot messages)
-  - `--text-prose`: `16px` / `26.5px` (`1.65` line-height, `text-wrap: pretty`, comfortable long-form reading)
-  - `--text-lg`: `18px` / `25px` / `600` weight / `-0.01em` tracking (section headers)
-  - `--text-xl`: `22px` / `29px` / `600` weight / `-0.015em` tracking (panel titles)
-  - `--text-2xl`: `28px` / `35px` / `650` weight / `-0.02em` tracking / `text-wrap: balance` (article & paper hero title)
-- **4-Tier Text Hierarchy**:
-  - `--ink-primary` (headings, active titles, body prose)
-  - `--ink-secondary` (excerpts, inactive nav labels)
-  - `--ink-tertiary` (authors, reading time, timestamps)
-  - `--ink-muted` (disabled controls, subtle hints, shortcut keycaps)
-- **Spacing Grid**: Strict `4px` base unit (`4, 8, 12, 16, 20, 24, 32, 48px`). Concentric border radii: `--radius-sm: 6px` (buttons, inputs, badges), `--radius-md: 10px` (cards, digest callouts), `--radius-lg: 14px` (modals, command palette; `outer = inner + padding`).
+### Bundled Offline Font Stack
+To guarantee visual fidelity on minimal Arch / CachyOS installations without network font fetches:
+- **UI Sans (`--font-sans`)**: Bundled `@fontsource-variable/plus-jakarta-sans` WOFF2 + `'Noto Sans CJK SC', system-ui, sans-serif`.
+- **Editorial Serif (`--font-serif`)**: Bundled `@fontsource-variable/newsreader` WOFF2 + `'Noto Serif CJK SC', Georgia, serif`.
+- **Monospace (`--font-mono`)**: `'CaskaydiaCove Nerd Font Mono', 'JetBrainsMono Nerd Font Mono', ui-monospace, monospace` with `font-variant-numeric: tabular-nums`.
+
+### Verified WCAG 2.1 AA Contrast Contract (`>= 4.5:1` for All Readable Text)
+Every readable text tier—including tertiary metadata, timestamps, venue tags, and keyboard shortcut hints—meets WCAG 2.1 AA (`>= 4.5:1`) against both `--bg-canvas` and `--bg-surface-1`:
+- **Obsidian Dark (`#0c0d10` canvas / `#121419` surface-1)**:
+  - `--ink-primary`: `#f0f2f7` (`16.8:1` / `15.6:1`) — titles, active prose, primary controls
+  - `--ink-secondary`: `#b8becb` (`9.9:1` / `9.2:1`) — stream summaries, navigation labels
+  - `--ink-tertiary`: `#8e96a6` (`6.1:1` / `5.6:1`) — timestamps, authors, shortcut keycaps (`Ctrl+K`)
+  - `--ink-muted`: `#5b6270` (`3.1:1`) — **restricted strictly to disabled controls and decorative hairlines; never used for readable metadata**
+  - Semantic status tokens (Dark): `--semantic-verified: #52b788` (`7.9:1`), `--semantic-caution: #eab308` (`9.5:1`), `--semantic-danger: #f87171` (`7.2:1`), `--semantic-info: #60a5fa` (`7.4:1`).
+- **Archival Paper Light (`#f5f3ed` canvas / `#fcfbf8` surface-1)**:
+  - `--ink-primary`: `#15161a` (`16.1:1` / `17.1:1`)
+  - `--ink-secondary`: `#3b3f4a` (`9.4:1` / `10.0:1`)
+  - `--ink-tertiary`: `#585e6c` (`5.8:1` / `6.2:1`) — passes AA for all metadata & shortcut keycaps
+  - `--ink-muted`: `#8a909e` (`2.9:1`) — **disabled/decorative only**
+  - Semantic status tokens (Light): `--semantic-verified: #166534` (`6.5:1`), `--semantic-caution: #854d0e` (`5.9:1`), `--semantic-danger: #991b1b` (`7.1:1`), `--semantic-info: #1d4ed8` (`6.3:1`).
+
+### Explicit Provenance & Freshness Badges
+AI outputs and synced feeds never masquerade as one another; every digest, transcript, and connector header renders an explicit provenance pill:
+1. **`DSH Live · V4.1-Flash / V4-Pro`**: Produced by verified zero-tool `dsh` execution (`reason.kind === 'completed'`), accompanied by a concise AI-generated content disclaimer.
+2. **`Local Extractive`**: Produced locally without cloud LLM calls (default for IM until consent enabled, or fallback when `dsh` is unauthenticated/offline).
+3. **`PDF Full-Text Grounded` vs `Abstract-Only Preview`**: Distinguishes page-cited `pdftotext` paper analysis from metadata-only previews.
+4. **`Timed Transcript` vs `Untimed Show-Notes Guide`**: Distinguishes true VTT/SRT/Whisper audio-synced cues from untimed episode guides.
+5. **`Synced <time>` / `Cached · Offline` / `Auth Required`**: Actionable freshness and error guidance with 1-click retry or sign-in CTA.
 
 ---
 
-## 5. Partition-Specific UX Craft
+## 5. Partition-Specific UX Details
 
 1. **Videos (`Bilibili` & `YouTube`)**:
-   - Stream cards display platform pill (`BILI` / `YT`), duration badge (`tabular-nums`), channel, and AI-digest status dot.
-   - Stage header offers **`[原生画质播放 (持久化登录)]`** vs **`[AI 摘要与字幕笔记]`** + **`[同步已登录关注列表]`** button (with dropdown for Bilibili / YouTube / Spotify).
-   - Opening native playback mounts the `persist:meridian-media` `WebContentsView` directly into `#media-stage-slot` with back/forward, current URL pill, cookie-persistence indicator, and "Open Externally" fallback.
-2. **Podcasts (`WSJ` & RSS + Spotify Library Sync)**:
-   - Stage displays show artwork (`1px` `rgba(255,255,255,0.1)` inset outline), episode notes, **1-click `dsh` Bilingual Chapter Breakdown**, and **Interactive Timestamped Lines**: clicking `[04:18]` highlights the paragraph and seeks the persistent bottom HTML5 audio engine to `258s`.
-   - Persistent bottom audio bar stays alive even while browsing OSDI papers or checking Telegram/WeChat notifications!
+   - Stream card shows `2px` `--accent-signal` left selection bar, `BILI` / `YT` badge, tabular duration, channel, and digest state.
+   - Stage bar provides **`[原生画质播放 (持久化登录)]`** ⇄ **`[AI 摘要与字幕笔记]`** + **`[同步已登录订阅]`** (reporting paginated counts, ambiguous matches, and offering YouTube Takeout CSV / OPML / manual URL import alongside session sync).
+2. **Podcasts (`WSJ` & RSS + Spotify Sync)**:
+   - Displays episode notes, provenance badge (`Timed Transcript` vs `Untimed Show-Notes Guide`), clickable seek timestamps ONLY when `transcript_kind === 'timed'`, Spotify ambiguous-match confirmation banner when needed, and a persistent `56px` bottom audio player (`0.75x–2x` speed, tabular clock).
 3. **Newsletters & Blogs**:
-   - Clean broadsheet header (publication, author, date, estimated reading minutes), collapsible **`dsh` 3-Bullet TL;DR Ribbon** at top, purified Markdown typography with styled blockquotes, code blocks, and tables.
-4. **Academic Papers (`OSDI` · `NSDI` · `arXiv`)**:
-   - Dedicated venue filter pills (`All`, `OSDI`, `NSDI`, `arXiv Systems`, `arXiv AI`).
-   - Structured Paper Monograph Card: Venue badge (`USENIX OSDI`), authors & affiliations, citation count (`tabular-nums`), abstract, **`[⚡ DSH 深度拆解: 问题 / 核心机制 / 局限]`** button, and **`[📄 内嵌打开原版 PDF]`** (loads the PDF directly inside the Chromium `WebContentsView` alongside the `dsh` Copilot pane so the user can read the two-column PDF and ask `dsh` questions side-by-side!).
+   - Editorial serif title (`--text-2xl`, `text-wrap: balance`), `68ch` reading column, collapsible `dsh` TL;DR callout, purified GFM Markdown + KaTeX math.
+4. **Academic Frontier Papers (`OSDI` · `NSDI` · `arXiv`)**:
+   - Venue filter pills (`All`, `OSDI`, `NSDI`, `arXiv Systems`, `arXiv AI`).
+   - Shows venue/year badge, authors, citation count (`tabular-nums`), grounding pill (`PDF Full-Text Grounded` with `[p. N]` citations vs `Abstract-Only Preview`), **`[⚡ DSH 深度拆解]`**, **`[📥 下载并提取全文 PDF]`**, and **`[📄 内嵌阅读原版 PDF]`** (mounted in cookie-free `meridian-pdf-ephemeral` via `meridian-pdf://`).
 5. **Autonomous Discovery (`自主推荐`)**:
-   - Top **Algorithm Sovereignty Instrument**:
-     - Mode toggle: **`话题定向探索 (Topic-Guided)`** vs **`无预设破圈发现 (Zero-Topic Serendipity)`**.
-     - Interactive topic chips (`+ Add Curiosity Topic`, e.g., `eBPF`, `RDMA`, `CXL`, `Agentic Harnesses`) + 3 tactile weight sliders (`学术与技术深度 Depth`, `前沿时效 Recency`, `跨界破圈度 Serendipity`) with live `tabular-nums` weights.
-     - **`[↻ 运行自主推荐引擎]`** fetches fresh multi-source candidates, scores them transparently, runs `dsh` filtering, and displays each item's transparent score breakdown badge + 1-line `dsh` recommendation rationale.
-6. **Messaging Bridge (`通信桥接 — Arch Linux`)**:
-   - Platform filter tabs (`All`, `WeChat · D-Bus 零封号`, `Telegram · MTProto`, `WhatsApp`) + live adapter health strip (`D-Bus Session Listener: ACTIVE · 0% Ban Risk`).
-   - Includes **`[🔔 发送真实 Linux D-Bus 测试通知]`** button (triggers a live `org.freedesktop.Notifications` signal on the host bus and captures it into the inbox in real time) + **`[✨ DSH 提炼待办与生成回复草稿]`** + **`[复制草稿并唤起原窗口]`** one-click semi-automatic loop.
+   - Explicit mode segmented control: **`话题定向探索 (Topic-Guided)`** vs **`无预设破圈发现 (Zero-Topic Serendipity)`**.
+   - Topic chip editor + 3 sliders (`学术深度 Depth`, `前沿时效 Recency`, `跨界破圈 Novelty`) displaying live normalized simplex weights (`Σ = 1.00`) + toggle to inspect `dsh`-filtered candidates and rejection reasons.
+6. **Messaging Bridge (`通信桥接 — Arch / CachyOS`)**:
+   - Platform tabs (`All`, `WeChat · D-Bus 被动监听`, `Telegram · MTProto/Channel`, `WhatsApp`) + live status banner (`active` / `bus_unavailable` / `monitoring_denied` / `notifications_redacted`).
+   - Explicit **`[允许将消息发送至云端 DSH 分析]`** privacy consent switch (off by default → uses `Local Extractive` summary & template reply; on → enables `dsh` triage).
+   - Includes **`[🔔 发送 Linux D-Bus 自检通知]`** button and **`[复制草稿并尝试唤起窗口]`** with honest Wayland/Hyprland clipboard fallback toast.
 
 ---
 
-## 6. Keyboard-First Workflow & Motion Discipline
+## 6. Focus-Scoped Keyboard Ergonomics & Motion Rules
 
-- **Global Shortcuts (Zero Animation Latency)**:
-  - `Ctrl+K`: Instant Command Palette (jump to partition, search all feeds/papers/messages, trigger sync, run `dsh` digest, toggle theme).
-  - `j` / `k`: Next / previous item in current stream.
-  - `1`–`7`: Switch partitions directly.
-  - `a`: Trigger `dsh` AI Digest on active item.
-  - `b`: Toggle between Editorial Reader and Native Persistent Browser / PDF view.
-  - `Ctrl+J`: Toggle right-hand `dsh` Copilot sidebar.
-  - `Space` (when not focused in input): Play / pause active podcast episode.
-- **Motion Rules (Emil Kowalski Checklist)**:
-  - Never `transition: all`; specify exact GPU/paint-safe properties (`transform`, `opacity`, `background-color`, `border-color`).
-  - Pressable controls: `transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1)` + `:active { transform: scale(0.97) }`.
-  - Overlays/Palette entry: `opacity: 0; transform: scale(0.96)` → `opacity: 1; transform: scale(1)` over `160ms cubic-bezier(0.23, 1, 0.32, 1)`.
-  - Full `@media (prefers-reduced-motion: reduce)` and `@media (hover: hover) and (pointer: fine)` compliance.
-  - Complete UI states on every view: Skeleton shimmer loading, crafted empty state with immediate recovery CTA, inline non-blocking error banner with retry, and live `dsh` streaming status pill.
+### Keyboard Routing Contract (IME & Embedded-View Safe)
+- **Global Shortcuts** (handled in Main `before-input-event` + Renderer):
+  - `Ctrl+K`: Toggle Command Palette (focus-trapped, `aria-modal="true"`).
+  - `Ctrl+J`: Toggle DSH Copilot pane / drawer (`aria-expanded`).
+  - `Ctrl+Shift+Escape`: Escape focus from embedded `WebContentsView` back to the active Workbench stream card.
+- **Workbench-Scoped Single-Key Shortcuts** (suppressed whenever `e.isComposing || e.keyCode === 229` for CJK IME, whenever `document.activeElement` is `<input>`, `<textarea>`, `<select>`, or `[contenteditable="true"]`, when an overlay modal is open, or when focus resides inside `WebContentsView`):
+  - `j` / `k`: Step next / previous item in stream (`0ms` instant selection, scrolls into view).
+  - `1`–`7`: Switch among the 7 partitions (`All`, `Videos`, `Podcasts`, `Letters`, `Papers`, `Discover`, `Messages`).
+  - `a`: Trigger AI Digest on selected item.
+  - `b`: Toggle Stage between `Editorial Reader` and `Native Browser / PDF`.
+  - `Space` (when focus is not on a `<button>` or link): Play / pause persistent podcast player.
+  - `Escape`: Close topmost popover/drawer/modal and return focus to its trigger.
+- **Focus Visibility**: Every interactive control displays a high-contrast `2px solid var(--accent-signal)` `:focus-visible` outline with `2px` offset.
+
+### Motion Checklist
+- Zero animation on `j`/`k`, `1`–`7`, and `Ctrl+K` list filtering.
+- Explicit properties only (never `transition: all`): `transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1), opacity 140ms cubic-bezier(0.23, 1, 0.32, 1)`.
+- Tactile button press: `:active { transform: scale(0.97) }`.
+- Modal / drawer entrance: `opacity: 0; transform: scale(0.96)` → `opacity: 1; transform: scale(1)` (`160ms`).
+- Full `@media (prefers-reduced-motion: reduce)` and `@media (hover: hover) and (pointer: fine)` gating.
