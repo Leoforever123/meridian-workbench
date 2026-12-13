@@ -10,6 +10,7 @@ import type {
 import { MeridianDatabase, type UpsertSourceInput } from './database.js';
 import {
   askCopilotWithDsh,
+  type DshProgressEvent,
   executeZeroToolDshPrompt,
   getDshRuntimeStatus,
   summarizeFeedItemWithDsh,
@@ -24,8 +25,11 @@ import { runDiscoveryRefresh } from './pipelines/discovery.js';
 import { downloadAndExtractPaperPdf } from './pipelines/pdf-grounding.js';
 import { ensureSeedSourcesAndSync, syncSingleSource } from './pipelines/seeds.js';
 
-const initData = (workerData ?? {}) as { dataDir: string };
-const db = new MeridianDatabase(initData.dataDir);
+const initData = (workerData ?? {}) as { dataDir: string; dbFilename?: string };
+const db = new MeridianDatabase(initData.dataDir, initData.dbFilename ?? 'meridian.sqlite');
+
+// Tracks all in-flight cloud IM operations so revoking `imCloudAiConsent` immediately aborts them!
+const activeImCloudAborters = new Set<AbortController>();
 
 type WorkerRequest = {
   id: number;
@@ -33,7 +37,24 @@ type WorkerRequest = {
   params?: Record<string, unknown>;
 };
 
-async function dispatch(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+function emitProgress(requestId: number, progress: DshProgressEvent): void {
+  parentPort?.postMessage({ type: 'progress', id: requestId, progress });
+}
+
+async function syncSourcesBatched(sources: ReturnType<MeridianDatabase['listSources']>): Promise<void> {
+  const batchSize = 8;
+  for (let i = 0; i < sources.length; i += batchSize) {
+    await Promise.allSettled(
+      sources.slice(i, i + batchSize).map((s) => syncSingleSource(db, s))
+    );
+  }
+}
+
+async function dispatch(
+  requestId: number,
+  method: string,
+  params: Record<string, unknown> = {}
+): Promise<unknown> {
   switch (method) {
     case 'bootstrap': {
       const seedReport = await ensureSeedSourcesAndSync(db, {
@@ -76,15 +97,23 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
           : parseOpmlSubscriptions(content);
       let imported = 0;
       let updated = 0;
-      const createdRecords = [];
-      for (const src of parsed.slice(0, 120)) {
+      const upsertedRecords = [];
+      for (const src of parsed) {
         const res = db.upsertSource(src);
         if (res.created) imported++;
         else updated++;
-        createdRecords.push(res.record);
+        upsertedRecords.push(res.record);
       }
-      await Promise.allSettled(createdRecords.slice(0, 15).map((s) => syncSingleSource(db, s)));
-      return { imported, updated, totalParsed: parsed.length };
+      if (params.skipInitialSync !== true) {
+        await syncSourcesBatched(upsertedRecords);
+      }
+      return {
+        imported,
+        updated,
+        skipped: 0,
+        totalParsed: parsed.length,
+        unreadCounts: db.getUnreadCounts(),
+      };
     }
 
     case 'importSessionExtractedFollowings': {
@@ -138,10 +167,13 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
           toSync.push(res.record);
         }
       } else if (platform === 'spotify') {
-        for (const e of entries.slice(0, 40)) {
+        for (const e of entries) {
           const title = String(e.title ?? '').trim();
           const publisher = String(e.publisher ?? '').trim();
-          if (!title) continue;
+          if (!title) {
+            skipped++;
+            continue;
+          }
           try {
             const match = await resolveSpotifyShowToPodcastRss(title, publisher);
             if (match.status === 'matched') {
@@ -153,7 +185,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
               ambiguous.push(match.candidate);
             } else {
               skipped++;
-              warnings.push(`未找到公开 RSS（可能为 Spotify 独占节目）：${title}`);
+              warnings.push(`未找到高置信度公开 RSS（可能为 Spotify 独占节目）：${title}`);
             }
           } catch (err) {
             skipped++;
@@ -162,7 +194,9 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
         }
       }
 
-      await Promise.allSettled(toSync.slice(0, 12).map((s) => syncSingleSource(db, s)));
+      if (params.skipInitialSync !== true) {
+        await syncSourcesBatched(toSync);
+      }
       return {
         platform,
         authenticated: true,
@@ -204,7 +238,9 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
       if (!item) throw new Error(`Item not found: ${itemId}`);
       const pages = db.getItemPages(itemId);
       const settings = db.getWorkbenchSettings();
-      const result = await summarizeFeedItemWithDsh(item, pages, settings);
+      const result = await summarizeFeedItemWithDsh(item, pages, settings, (ev) =>
+        emitProgress(requestId, ev)
+      );
       const updated = db.saveItemDigest(itemId, result.digestMd, result.provenance);
       return { item: updated, fallbackReason: result.fallbackReason };
     }
@@ -238,7 +274,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
       let items = db.listItems({
         partition: 'discovery',
         includeFilteredDiscovery: true,
-        limit: 20,
+        limit: 30,
       });
 
       if (settings.runDshFilter && items.length > 0) {
@@ -246,10 +282,9 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
           .slice(0, 10)
           .map(
             (it, idx) =>
-              `[${idx}] id=${it.id} | title=${it.title} | venue=${it.venue ?? it.platform} | summary=${it.summaryText.slice(
-                0,
-                180
-              )}`
+              `[${idx}] id=${it.id} | title=${it.title} | venue=${
+                it.venue ?? it.platform
+              } | summary=${it.summaryText.slice(0, 180)}`
           )
           .join('\n');
         const filterRes = await executeZeroToolDshPrompt({
@@ -259,6 +294,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
           settings: wbSettings,
           reasoningEffort: 'low',
           timeoutMs: 30_000,
+          onProgress: (ev) => emitProgress(requestId, ev),
         });
         if (filterRes.ok) {
           const arrMatch = filterRes.text.match(/\[[\s\S]*\]/);
@@ -284,7 +320,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
                 }
               }
             } catch {
-              // Keep deterministic pre-filter scores intact
+              // Preserve deterministic pre-filter scores intact
             }
           }
         }
@@ -313,15 +349,25 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
       const all = db.listMessages();
       const target = all.find((m) => m.id === msgId);
       if (!target) throw new Error(`Message not found: ${msgId}`);
-      const settings = db.getWorkbenchSettings();
-      const triaged = await triageMessageWithConsentGate(target, settings);
-      const updated = db.saveMessageTriage(
-        msgId,
-        triaged.summary,
-        triaged.draftReply,
-        triaged.provenance
-      );
-      return { message: updated, unreadCounts: db.getUnreadCounts() };
+
+      const aborter = new AbortController();
+      activeImCloudAborters.add(aborter);
+      try {
+        const snapshotSettings = db.getWorkbenchSettings();
+        const triaged = await triageMessageWithConsentGate(target, snapshotSettings, {
+          signal: aborter.signal,
+          isConsentStillGranted: () => db.getWorkbenchSettings().imCloudAiConsent === true,
+        });
+        const updated = db.saveMessageTriage(
+          msgId,
+          triaged.summary,
+          triaged.draftReply,
+          triaged.provenance
+        );
+        return { message: updated, unreadCounts: db.getUnreadCounts() };
+      } finally {
+        activeImCloudAborters.delete(aborter);
+      }
     }
 
     case 'getCopilotThread':
@@ -351,6 +397,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
         pages,
         history,
         settings,
+        onProgress: (ev) => emitProgress(requestId, ev),
       });
 
       const assistantMsg: CopilotMessage = {
@@ -382,8 +429,18 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
         discovery: db.getDiscoverySettings(),
       };
 
-    case 'saveWorkbenchSettings':
-      return db.saveWorkbenchSettings(params.settings as Partial<WorkbenchSettings>);
+    case 'saveWorkbenchSettings': {
+      const patch = (params.settings ?? {}) as Partial<WorkbenchSettings>;
+      const saved = db.saveWorkbenchSettings(patch);
+      // Immediately cancel any in-flight cloud IM operations when consent is turned off!
+      if (!saved.imCloudAiConsent) {
+        for (const aborter of activeImCloudAborters) {
+          aborter.abort();
+        }
+        activeImCloudAborters.clear();
+      }
+      return saved;
+    }
 
     case 'saveDiscoverySettings':
       return db.saveDiscoverySettings(params.settings as Partial<DiscoverySettings>);
@@ -392,6 +449,10 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
       return getDshRuntimeStatus(db.getWorkbenchSettings());
 
     case 'shutdown':
+      for (const aborter of activeImCloudAborters) {
+        aborter.abort();
+      }
+      activeImCloudAborters.clear();
       db.close();
       return { closed: true };
 
@@ -402,7 +463,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
 
 parentPort?.on('message', async (req: WorkerRequest) => {
   try {
-    const result = await dispatch(req.method, req.params);
+    const result = await dispatch(req.id, req.method, req.params);
     parentPort?.postMessage({ id: req.id, ok: true, result });
   } catch (err) {
     parentPort?.postMessage({

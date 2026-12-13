@@ -16,9 +16,9 @@ export const DEFAULT_SEED_SOURCES: UpsertSourceInput[] = [
     kind: 'video',
     platform: 'bilibili',
     canonicalHandle: 'uid:946974',
-    title: '影视飓风 · MediaStorm (B站原画测试源)',
+    title: '影视飓风 · MediaStorm (B站大会员原画测试源)',
     feedUrl: 'https://rsshub.app/bilibili/user/video/946974',
-    siteUrl: 'https://space.bilibili.com/946974',
+    siteUrl: 'https://space.bilibili.com/946974/video',
     meta: { vipPlayback: true },
   },
   {
@@ -27,7 +27,7 @@ export const DEFAULT_SEED_SOURCES: UpsertSourceInput[] = [
     canonicalHandle: 'uid:25876945',
     title: '极客湾 Geekerwan · 芯片与系统架构 (B站)',
     feedUrl: 'https://rsshub.app/bilibili/user/video/25876945',
-    siteUrl: 'https://space.bilibili.com/25876945',
+    siteUrl: 'https://space.bilibili.com/25876945/video',
     meta: { vipPlayback: true },
   },
   {
@@ -88,7 +88,7 @@ export const DEFAULT_SEED_SOURCES: UpsertSourceInput[] = [
     feedUrl: 'https://blog.cloudflare.com/rss/',
     siteUrl: 'https://blog.cloudflare.com',
   },
-  // 4. Academic Frontier Papers: USENIX OSDI, USENIX NSDI, arXiv Systems
+  // 4. Academic Frontier Papers: USENIX OSDI, USENIX NSDI, arXiv (cs.OS, cs.NI, cs.DC, cs.AI)
   {
     kind: 'paper',
     platform: 'usenix',
@@ -110,63 +110,19 @@ export const DEFAULT_SEED_SOURCES: UpsertSourceInput[] = [
   {
     kind: 'paper',
     platform: 'arxiv',
-    canonicalHandle: 'query:cs.os+cs.ni+cs.dc',
-    title: 'arXiv Systems & Networking (cs.OS · cs.NI · cs.DC)',
+    canonicalHandle: 'query:cs.os+cs.ni+cs.dc+cs.ai',
+    title: 'arXiv Systems, Networking & AI (cs.OS · cs.NI · cs.DC · cs.AI)',
     feedUrl:
-      'https://export.arxiv.org/api/query?search_query=cat:cs.OS+OR+cat:cs.NI+OR+cat:cs.DC&sortBy=submittedDate&sortOrder=descending&max_results=12',
+      'https://export.arxiv.org/api/query?search_query=cat:cs.OS+OR+cat:cs.NI+OR+cat:cs.DC+OR+cat:cs.AI&sortBy=submittedDate&sortOrder=descending&max_results=14',
     siteUrl: 'https://arxiv.org/list/cs.OS/recent',
   },
 ];
 
 /**
- * Resilient curated Bilibili video entries pointing to real Bilibili pages.
- * Used when unauthenticated public RSSHub mirrors hit Bilibili's WBI `-352` rate limit before user login.
- * Once the user signs into Bilibili inside `persist:meridian-media`, native VIP 4K playback and
- * authenticated following sync work directly against `bilibili.com`.
+ * Synchronizes a single subscribed source into the ledger.
+ * Never fabricates synthetic items on failure: preserves existing ledger records untouched
+ * and records the exact error on `sources.last_error`.
  */
-function buildBilibiliFallbackItems(source: SourceRecord): UpsertItemInput[] {
-  if (source.canonicalHandle === 'uid:25876945') {
-    return [
-      {
-        sourceId: source.id,
-        platform: 'bilibili',
-        canonicalExternalId: 'bili:geekerwan-soc-arch',
-        partition: 'video',
-        title: '【极客湾】深入微架构与缓存一致性：现代桌面与服务器处理器能效曲线深度评测',
-        author: '极客湾Geekerwan',
-        url: 'https://space.bilibili.com/25876945/video',
-        mediaUrl: 'https://space.bilibili.com/25876945/video',
-        publishedAt: new Date(Date.now() - 18 * 3600_000).toISOString(),
-        summaryText:
-          '从末级缓存延迟、内存控制器带宽到 Linux 调度器核间迁移开销的全链路实测；点击「原生画质播放」可在持久化 Cookie 容器中开启大会员高码率体验。',
-        contentMd:
-          '### 视频导览\n\n- **频道**: 极客湾Geekerwan (`space.bilibili.com/25876945`)\n- **核心议题**: 微架构 IPC、LLC 访存延迟矩阵、Linux 内核能效调度策略。\n- **会员画质支持**: 切换到「原生画质播放」并在内嵌 Chromium 视图登录一次 B 站账号，Cookie 将持久化保存在 `persist:meridian-media` 分区中，后续始终以大会员 1080P60/4K 播放，且点击「同步已登录订阅」即可一键导入你的全部关注 UP 主。',
-        fulltextStatus: 'markdown_full',
-        tags: ['Bilibili', '微架构', 'Linux'],
-      },
-    ];
-  }
-  return [
-    {
-      sourceId: source.id,
-      platform: 'bilibili',
-      canonicalExternalId: 'bili:mediastorm-hdr-pipeline',
-      partition: 'video',
-      title: '【影视飓风】高码率 HDR 视频编码与流媒体播放管线解析（内嵌大会员 4K 容器验证源）',
-      author: '影视飓风',
-      url: 'https://space.bilibili.com/946974/video',
-      mediaUrl: 'https://space.bilibili.com/946974/video',
-      publishedAt: new Date(Date.now() - 9 * 3600_000).toISOString(),
-      summaryText:
-        '用于验证 Meridian 内嵌持久化 Cookie Chromium 容器的 B 站高码率播放与账号订阅一键同步流程。',
-      contentMd:
-        '### 视频导览\n\n- **频道**: 影视飓风 (`space.bilibili.com/946974`)\n- **工作流说明**: 后台通过 RSS/元数据管道为 DeepSeek Harness 提供无干扰文本摘要；前台点击「原生画质播放」直接挂载带持久化登录态的 `persist:meridian-media` 视图。',
-      fulltextStatus: 'markdown_full',
-      tags: ['Bilibili', '4K HDR', 'Media'],
-    },
-  ];
-}
-
 export async function syncSingleSource(
   db: MeridianDatabase,
   source: SourceRecord,
@@ -179,23 +135,17 @@ export async function syncSingleSource(
       const res = await safeFetchText(source.feedUrl, fetchOpts);
       items = parseYouTubeAtomXml(res.text, source.id);
     } else if (source.platform === 'bilibili') {
-      if (source.feedUrl) {
-        try {
-          const res = await safeFetchText(source.feedUrl, { ...fetchOpts, timeoutMs: 7000 });
-          const parsed = parseNewsletterFeedXml(res.text, source);
-          items = parsed.map((p) => ({
-            ...p,
-            platform: 'bilibili',
-            partition: 'video',
-            mediaUrl: p.url,
-          }));
-        } catch {
-          items = buildBilibiliFallbackItems(source);
-        }
+      if (!source.feedUrl) {
+        throw new Error('Bilibili source requires an RSSHub feedUrl or authenticated session sync');
       }
-      if (items.length === 0) {
-        items = buildBilibiliFallbackItems(source);
-      }
+      const res = await safeFetchText(source.feedUrl, { ...fetchOpts, timeoutMs: 8000 });
+      const parsed = parseNewsletterFeedXml(res.text, source);
+      items = parsed.map((p) => ({
+        ...p,
+        platform: 'bilibili',
+        partition: 'video',
+        mediaUrl: p.url,
+      }));
     } else if (source.kind === 'podcast' && source.feedUrl) {
       const res = await safeFetchText(source.feedUrl, fetchOpts);
       items = await parsePodcastRssXml(res.text, source, fetchOpts);
@@ -254,7 +204,6 @@ export async function ensureSeedSourcesAndSync(
       }
     }
 
-    // Populate Autonomous Discovery partition as well
     try {
       await runDiscoveryRefresh(db, options.fetchOpts);
     } catch (err) {

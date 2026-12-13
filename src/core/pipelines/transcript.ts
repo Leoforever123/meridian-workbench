@@ -10,12 +10,13 @@ const execFileAsync = promisify(execFile);
 
 export function parseTimestampToSeconds(ts: string): number | null {
   const clean = ts.trim().replace(',', '.');
+  if (!clean) return null;
   const parts = clean.split(':');
   if (parts.length === 2) {
     const mm = Number(parts[0]);
     const ss = Number(parts[1]);
     if (Number.isFinite(mm) && Number.isFinite(ss) && mm >= 0 && ss >= 0 && ss < 60) {
-      return Math.round((mm * 60 + ss) * 100) / 100;
+      return Math.round((mm * 60 + ss) * 1000) / 1000;
     }
   } else if (parts.length === 3) {
     const hh = Number(parts[0]);
@@ -31,7 +32,7 @@ export function parseTimestampToSeconds(ts: string): number | null {
       ss >= 0 &&
       ss < 60
     ) {
-      return Math.round((hh * 3600 + mm * 60 + ss) * 100) / 100;
+      return Math.round((hh * 3600 + mm * 60 + ss) * 1000) / 1000;
     }
   }
   return null;
@@ -46,7 +47,11 @@ export function parseTimedVttOrSrt(raw: string): TranscriptSegment[] {
 
   const flush = () => {
     const text = stripHtmlToPlainText(buffer.join(' ')).trim();
-    if (currentStart !== null && text.length > 0) {
+    if (
+      currentStart !== null &&
+      (currentEnd === null || currentEnd >= currentStart) &&
+      text.length > 0
+    ) {
       segments.push({
         startSec: currentStart,
         endSec: currentEnd,
@@ -67,14 +72,23 @@ export function parseTimedVttOrSrt(raw: string): TranscriptSegment[] {
       flush();
       continue;
     }
-    if (line === 'WEBVTT' || line.startsWith('NOTE ') || /^\d+$/.test(line)) {
+    if (line === 'WEBVTT' || line.startsWith('WEBVTT ') || line.startsWith('NOTE ')) {
+      continue;
+    }
+    // Only skip digits-only SRT sequence indices BEFORE a cue header (`currentStart === null`),
+    // never inside cue text (so numeric dialogue like "2026" is preserved)!
+    if (currentStart === null && /^\d+$/.test(line)) {
       continue;
     }
     const arrowMatch = line.match(cueArrowRx);
     if (arrowMatch) {
       flush();
-      currentStart = parseTimestampToSeconds(arrowMatch[1]!);
-      currentEnd = parseTimestampToSeconds(arrowMatch[2]!);
+      const s = parseTimestampToSeconds(arrowMatch[1]!);
+      const e = parseTimestampToSeconds(arrowMatch[2]!);
+      if (s !== null && e !== null && e >= s) {
+        currentStart = s;
+        currentEnd = e;
+      }
       continue;
     }
     if (currentStart !== null) {
@@ -83,6 +97,25 @@ export function parseTimedVttOrSrt(raw: string): TranscriptSegment[] {
   }
   flush();
   return segments;
+}
+
+function parseStrictNonNegativeNumber(val: unknown): number | null {
+  if (val === null || val === undefined || typeof val === 'boolean') {
+    return null;
+  }
+  if (typeof val === 'number') {
+    return Number.isFinite(val) && val >= 0 ? Math.round(val * 1000) / 1000 : null;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    if (trimmed.includes(':')) {
+      return parseTimestampToSeconds(trimmed);
+    }
+    const num = Number(trimmed);
+    return Number.isFinite(num) && num >= 0 ? Math.round(num * 1000) / 1000 : null;
+  }
+  return null;
 }
 
 export function parsePodcastJsonTranscript(raw: string): TranscriptSegment[] {
@@ -94,7 +127,9 @@ export function parsePodcastJsonTranscript(raw: string): TranscriptSegment[] {
   }
   const rows = Array.isArray(data)
     ? data
-    : typeof data === 'object' && data !== null && Array.isArray((data as { segments?: unknown[] }).segments)
+    : typeof data === 'object' &&
+        data !== null &&
+        Array.isArray((data as { segments?: unknown[] }).segments)
       ? (data as { segments: unknown[] }).segments
       : [];
 
@@ -105,15 +140,17 @@ export function parsePodcastJsonTranscript(raw: string): TranscriptSegment[] {
     const startRaw = obj.startTime ?? obj.start ?? obj.startSec;
     const endRaw = obj.endTime ?? obj.end ?? obj.endSec;
     const body = String(obj.body ?? obj.text ?? '').trim();
-    const startSec = typeof startRaw === 'number' ? startRaw : Number(startRaw);
-    if (Number.isFinite(startSec) && startSec >= 0 && body) {
-      out.push({
-        startSec,
-        endSec: Number.isFinite(Number(endRaw)) ? Number(endRaw) : null,
-        speaker: typeof obj.speaker === 'string' ? obj.speaker : undefined,
-        text: body,
-      });
-    }
+    const startSec = parseStrictNonNegativeNumber(startRaw);
+    const endSec = parseStrictNonNegativeNumber(endRaw);
+    if (startSec === null || !body) continue;
+    if (endSec !== null && endSec < startSec) continue;
+
+    out.push({
+      startSec,
+      endSec,
+      speaker: typeof obj.speaker === 'string' ? obj.speaker : undefined,
+      text: body,
+    });
   }
   return out;
 }
@@ -136,11 +173,6 @@ export function parseTimedTranscriptPayload(
   return { kind: 'none', segments: [] };
 }
 
-/**
- * Builds an honest untimed show-notes guide (`transcript_kind = 'untimed_guide'`, startSec = null)
- * when a podcast feed provides show notes without an authoritative VTT/SRT/JSON transcript.
- * Never fabricates spoken timestamps.
- */
 export function buildUntimedShowNotesGuide(showNotesText: string): {
   kind: TranscriptKind;
   segments: TranscriptSegment[];

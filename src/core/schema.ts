@@ -148,10 +148,18 @@ export function verifyRuntimeAndSqliteCapabilities(dbPath = ':memory:'): {
     const journalRow = probe.prepare('PRAGMA journal_mode = WAL').get() as {
       journal_mode: string;
     };
+    const walMode = String(journalRow?.journal_mode ?? '').toLowerCase();
+    if (dbPath !== ':memory:' && walMode !== 'wal') {
+      throw new Error(
+        `SQLite file-backed ledger failed to enter WAL mode (received "${walMode}") for ${dbPath}`
+      );
+    }
     probe.exec('CREATE VIRTUAL TABLE temp._meridian_fts_probe USING fts5(token);');
     probe.exec("INSERT INTO temp._meridian_fts_probe(token) VALUES ('meridian');");
     const ftsHit = probe
-      .prepare("SELECT count(*) AS n FROM temp._meridian_fts_probe WHERE _meridian_fts_probe MATCH 'meridian'")
+      .prepare(
+        "SELECT count(*) AS n FROM temp._meridian_fts_probe WHERE _meridian_fts_probe MATCH 'meridian'"
+      )
       .get() as { n: number };
     probe.exec('DROP TABLE temp._meridian_fts_probe;');
     if (ftsHit.n !== 1) {
@@ -161,7 +169,7 @@ export function verifyRuntimeAndSqliteCapabilities(dbPath = ':memory:'): {
       nodeVersion: process.versions.node,
       electronVersion,
       sqliteVersion: sqliteRow.v,
-      walMode: journalRow.journal_mode,
+      walMode,
       fts5Enabled: true,
     };
   } finally {
@@ -169,9 +177,15 @@ export function verifyRuntimeAndSqliteCapabilities(dbPath = ':memory:'): {
   }
 }
 
-export function initializeDatabaseSchema(db: DatabaseSync): void {
+export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): void {
   db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA journal_mode = WAL;');
+  const journalRow = db.prepare('PRAGMA journal_mode = WAL').get() as {
+    journal_mode?: string;
+  };
+  const walMode = String(journalRow?.journal_mode ?? '').toLowerCase();
+  if (!isMemory && walMode !== 'wal') {
+    throw new Error(`SQLite database failed to enable WAL mode (got "${walMode}")`);
+  }
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec('PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA_V1_SQL);

@@ -1,23 +1,43 @@
 import { Worker } from 'node:worker_threads';
+import type { DshProgressEvent } from './dsh-runner.js';
 
 interface PendingCall {
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
+  onProgress?: (ev: DshProgressEvent) => void;
 }
 
 export class LedgerWorkerClient {
-  private worker: Worker;
+  readonly worker: Worker;
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
+  private terminated = false;
+  private exitReason: Error | null = null;
 
-  constructor(workerScriptUrl: URL | string, dataDir: string) {
+  constructor(
+    workerScriptUrl: URL | string,
+    dataDir: string,
+    dbFilename = 'meridian.sqlite'
+  ) {
     this.worker = new Worker(workerScriptUrl, {
-      workerData: { dataDir },
+      workerData: { dataDir, dbFilename },
     });
 
     this.worker.on(
       'message',
-      (msg: { id: number; ok: boolean; result?: unknown; error?: string }) => {
+      (msg: {
+        type?: string;
+        id?: number;
+        ok?: boolean;
+        result?: unknown;
+        error?: string;
+        progress?: DshProgressEvent;
+      }) => {
+        if (msg.type === 'progress' && typeof msg.id === 'number' && msg.progress) {
+          this.pending.get(msg.id)?.onProgress?.(msg.progress);
+          return;
+        }
+        if (typeof msg.id !== 'number') return;
         const entry = this.pending.get(msg.id);
         if (!entry) return;
         this.pending.delete(msg.id);
@@ -30,6 +50,7 @@ export class LedgerWorkerClient {
     );
 
     this.worker.on('error', (err) => {
+      this.exitReason = err;
       for (const [, p] of this.pending) {
         p.reject(err);
       }
@@ -37,33 +58,62 @@ export class LedgerWorkerClient {
     });
 
     this.worker.on('exit', (code) => {
-      if (code !== 0) {
-        const err = new Error(`Ledger worker exited unexpectedly with code ${code}`);
-        for (const [, p] of this.pending) {
-          p.reject(err);
-        }
-        this.pending.clear();
+      this.terminated = true;
+      const err =
+        this.exitReason ??
+        new Error(`Ledger worker exited (code ${code ?? 'unknown'})`);
+      this.exitReason = err;
+      for (const [, p] of this.pending) {
+        p.reject(err);
       }
+      this.pending.clear();
     });
   }
 
-  call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  call<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    onProgress?: (ev: DshProgressEvent) => void
+  ): Promise<T> {
+    if (this.terminated) {
+      return Promise.reject(
+        this.exitReason ?? new Error('Ledger worker is already terminated')
+      );
+    }
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, {
         resolve: resolve as (v: unknown) => void,
         reject,
+        onProgress,
       });
-      this.worker.postMessage({ id, method, params });
+      try {
+        this.worker.postMessage({ id, method, params });
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
   async shutdown(): Promise<void> {
+    if (this.terminated) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await this.call('shutdown');
+      await Promise.race([
+        this.call('shutdown'),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, 1500);
+        }),
+      ]);
     } catch {
       // ignore on teardown
+    } finally {
+      if (timer) clearTimeout(timer);
     }
+    this.terminated = true;
     await this.worker.terminate();
   }
 }

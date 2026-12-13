@@ -31,9 +31,20 @@ export function stripHtmlToPlainText(rawHtml: string): string {
       el.remove();
     }
   }
-  return (document.body?.textContent ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return (document.body?.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function isCssHiddenOrTinyImage(styleAttr: string): boolean {
+  if (!styleAttr) return false;
+  const s = styleAttr.toLowerCase();
+  if (/display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/.test(s)) {
+    return true;
+  }
+  const wMatch = s.match(/(?:^|;|\s)(?:max-)?width\s*:\s*(\d+(?:\.\d+)?)\s*(px|pt|rem|em)?/);
+  const hMatch = s.match(/(?:^|;|\s)(?:max-)?height\s*:\s*(\d+(?:\.\d+)?)\s*(px|pt|rem|em)?/);
+  if (wMatch && Number(wMatch[1]) <= 2) return true;
+  if (hMatch && Number(hMatch[1]) <= 2) return true;
+  return false;
 }
 
 export function purifyHtmlToMarkdown(
@@ -46,11 +57,12 @@ export function purifyHtmlToMarkdown(
 
   const wrapped = rawHtml.includes('<html')
     ? rawHtml
-    : `<!doctype html><html><head><base href="${baseUrl ?? 'https://example.org/'}" /></head><body><article>${rawHtml}</article></body></html>`;
+    : `<!doctype html><html><head><base href="${
+        baseUrl ?? 'https://example.org/'
+      }" /></head><body><article>${rawHtml}</article></body></html>`;
 
   const { document } = parseHTML(wrapped);
 
-  // Strip dangerous nodes, tracking pixels (1x1 images), and newsletter boilerplate links
   for (const selector of [
     'script',
     'style',
@@ -68,21 +80,30 @@ export function purifyHtmlToMarkdown(
   }
 
   for (const img of document.querySelectorAll('img')) {
-    const w = Number(img.getAttribute('width') ?? '');
-    const h = Number(img.getAttribute('height') ?? '');
+    const wAttr = img.getAttribute('width');
+    const hAttr = img.getAttribute('height');
+    const w = wAttr !== null && wAttr !== '' ? Number(wAttr) : NaN;
+    const h = hAttr !== null && hAttr !== '' ? Number(hAttr) : NaN;
+    const style = img.getAttribute('style') ?? '';
     const src = img.getAttribute('src') ?? '';
     if (
-      (w > 0 && w <= 2) ||
-      (h > 0 && h <= 2) ||
-      /open\.substack\.com\/pub\/.*\/open|pixel|track|beacon/i.test(src) ||
-      !src.startsWith('http')
+      (Number.isFinite(w) && w <= 2) ||
+      (Number.isFinite(h) && h <= 2) ||
+      isCssHiddenOrTinyImage(style) ||
+      /open\.substack\.com\/pub\/.*\/open|pixel|track|beacon|1x1|spacer\.gif/i.test(src) ||
+      (!src.startsWith('http') && !baseUrl)
     ) {
       img.remove();
       continue;
     }
     if (baseUrl) {
       try {
-        img.setAttribute('src', new URL(src, baseUrl).toString());
+        const resolved = new URL(src, baseUrl);
+        if (resolved.protocol !== 'https:' && resolved.protocol !== 'http:') {
+          img.remove();
+          continue;
+        }
+        img.setAttribute('src', resolved.toString());
       } catch {
         img.remove();
       }
@@ -102,7 +123,7 @@ export function purifyHtmlToMarkdown(
     }
   }
 
-  // Unwrap layout-only single-column tables common in HTML email newsletters before Readability
+  // Unwrap layout-only single-column tables common in HTML email newsletters
   for (const table of document.querySelectorAll('table')) {
     const thCount = table.querySelectorAll('th').length;
     const rows = table.querySelectorAll('tr');
@@ -121,7 +142,6 @@ export function purifyHtmlToMarkdown(
 
   let candidateHtml = document.body?.innerHTML ?? rawHtml;
   try {
-    // Clone via fresh parse so Readability mutations don't destroy fallback DOM
     const { document: readerDoc } = parseHTML(document.toString());
     const article = new Readability(readerDoc as unknown as Document, {
       charThreshold: 120,
@@ -136,7 +156,6 @@ export function purifyHtmlToMarkdown(
   const td = createTurndown();
   let md = td.turndown(candidateHtml);
 
-  // Clean excessive blank lines and trailing email unsubscribe noise lines
   const cleanedLines = md
     .split('\n')
     .filter((line) => !EMAIL_NOISE_PATTERNS.some((rx) => rx.test(line)));

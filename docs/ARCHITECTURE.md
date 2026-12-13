@@ -42,7 +42,7 @@
 │  ┌───────────────────────────────────────▼──────────────────────────────────────────┐  │
 │  │                 `ledger-worker` (`node:worker_threads`)                          │  │
 │  │  • `node:sqlite` (`DatabaseSync`, WAL, FTS5, `schema_migrations`)                │  │
-│  │  • DNS-Pinned SSRF-Safe HTTP Fetcher (RSS/Atom, OpenAlex, DBLP, arXiv, HN)       │  │
+│  │  • DNS-Pinned SSRF-Safe HTTP Fetcher (RSS/Atom, USENIX, OpenAlex, arXiv, HN)     │  │
 │  │  • `linkedom` + `@mozilla/readability` + `turndown` + `pdftotext -layout`        │  │
 │  │  • Reproducible Discovery Scorer + Local Deterministic Extractive Summarizer     │  │
 │  └──────────────────────────────────────────────────────────────────────────────────┘  │
@@ -114,7 +114,7 @@ Operates strictly against verified provider origins inside `persist:meridian-med
    - Parses RSS `<podcast:transcript>` (`text/vtt`, `application/x-subrip`, `application/srt`, `application/json`) and optional local `whisper` / `faster-whisper` JSON output into verified timed segments (`transcript_kind = 'timed'`), enabling exact click-to-seek audio synchronization.
    - When an episode only provides RSS show notes without spoken timestamps, `dsh` or local extraction generates an episode breakdown explicitly badged **`Untimed Episode Guide (From Show Notes)`**—never fabricating synthetic spoken timestamps.
 2. **Academic Frontier Papers (`USENIX OSDI`, `USENIX NSDI`, `arXiv`)**:
-   - Pulls authoritative OSDI & NSDI venue records via **DBLP Publication API** & **OpenAlex Works API** (resolving DOI / `usenix.org/conference/osdi...` & `nsdi...` proceedings URLs and direct PDF URLs where published) plus live **arXiv Atom API** (`cs.OS`, `cs.NI`, `cs.DC`, `cs.AI`).
+   - Pulls authoritative OSDI & NSDI venue records chronologically (`26` → `25` → `24`) directly from **USENIX Technical Sessions (`www.usenix.org/conference/{osdi,nsdi}...`)**, supplemented by **OpenAlex Works API** and **Crossref REST API** (avoiding DBLP endpoints currently gated by Anubis proof-of-work challenges), plus live **arXiv Atom API** (`cs.OS`, `cs.NI`, `cs.DC`, `cs.AI`).
    - **Full-Text PDF Extraction & Page-Grounded Digests**: When a paper PDF is fetched (cached as `MERIDIAN_DATA_DIR/pdfs/<sha256>.pdf` after `%PDF-` header validation), `ledger-worker` invokes `/usr/bin/pdftotext -layout <pdf> -` (**without** `-nopgbrk`, preserving `\f` U+000C form-feed page delimiters; splitting on `\f` and trimming only the trailing empty segment after the final form-feed) to store 1-based page-indexed text (`pages_json`: `[{ page: 1, text: "..." }, ...]`). `dsh` paper digests cite concrete page numbers (`[p. 2]`, `[p. 6]`), which Meridian post-validates against `1 <= page <= pages.length` (stripping or flagging any out-of-range page citation), and badge **`PDF Full-Text Grounded`**. If full PDF is unavailable or not yet downloaded, the UI explicitly badges **`Abstract-Only Preview`** with a 1-click **"Fetch PDF & Run Full-Paper Digest"** action.
 3. **Newsletters & Blogs**:
    - Purifies HTML via `linkedom` + `@mozilla/readability` → `turndown` GFM Markdown; strips tracking pixels, scripts, forms, and layout tables; renders with `react-markdown` + `remark-gfm` + `remark-math` + `rehype-katex` (`skipHtml: true`).

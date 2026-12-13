@@ -3,52 +3,49 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
-import { DatabaseSync } from 'node:sqlite';
+import { MeridianDatabase } from '../dist-electron/core/database.js';
+import { verifyRuntimeAndSqliteCapabilities } from '../dist-electron/core/schema.js';
 
-const schemaFile = path.resolve(process.cwd(), 'docs/ARCHITECTURE.md');
+function runProductionLedgerProbe(dataDir, filename) {
+  const expectedWal = filename === ':memory:' ? 'memory' : 'wal';
+  const dbPath = filename === ':memory:' ? ':memory:' : path.join(dataDir, filename);
+  const cap = verifyRuntimeAndSqliteCapabilities(dbPath);
+  assert.equal(cap.walMode, expectedWal, `Expected journal_mode ${expectedWal}, got ${cap.walMode}`);
+  assert.equal(cap.fts5Enabled, true);
 
-function runVerification(dbPath) {
-  const db = new DatabaseSync(dbPath);
+  const db = new MeridianDatabase(dataDir, filename);
   try {
-    db.exec('PRAGMA foreign_keys = ON;');
-    const wal = db.prepare('PRAGMA journal_mode = WAL;').get();
-    const md = fs.readFileSync(schemaFile, 'utf8');
-    const ddl = md.match(/```sql\n([\s\S]*?)```/)?.[1];
-    assert.ok(ddl, 'SQL DDL block found in docs/ARCHITECTURE.md');
-    db.exec(ddl);
+    const src = db.upsertSource({
+      kind: 'paper',
+      platform: 'usenix',
+      canonicalHandle: 'venue:osdi',
+      title: 'USENIX OSDI',
+      siteUrl: 'https://www.usenix.org',
+    });
 
-    db.prepare(
-      'INSERT INTO sources(id, kind, platform, canonical_handle, title, site_url) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run('s_osdi', 'paper', 'usenix', 'venue:osdi', 'USENIX OSDI', 'https://www.usenix.org');
+    const item = db.upsertItem({
+      sourceId: src.record.id,
+      platform: 'usenix',
+      canonicalExternalId: 'osdi25:ebpf',
+      partition: 'paper',
+      venue: 'OSDI',
+      title: 'OSDI Kernel Scheduling via eBPF',
+      author: 'Systems Group',
+      url: 'https://www.usenix.org/paper1',
+      publishedAt: '2026-07-10T00:00:00Z',
+      summaryText: 'Low-latency scheduling',
+    });
+    db.toggleItemStar(item.id);
 
-    db.prepare(
-      `INSERT INTO items(id, source_id, platform, canonical_external_id, partition, venue, title, author, url, published_at, summary_text, is_starred)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      'i_osdi_1',
-      's_osdi',
-      'usenix',
-      'osdi25:ebpf',
-      'paper',
-      'OSDI',
-      'OSDI Kernel Scheduling via eBPF',
-      'Systems Group',
-      'https://www.usenix.org/paper1',
-      '2026-07-10T00:00:00Z',
-      'Low-latency scheduling',
-      1
-    );
+    const hits = db.listItems({ searchQuery: 'eBPF\u0000', partition: 'paper' });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].id, item.id);
 
-    const ftsHit = db
-      .prepare(
-        "SELECT i.id FROM items_fts f JOIN items i ON i.rowid = f.rowid WHERE items_fts MATCH 'eBPF'"
-      )
-      .get();
-    assert.equal(ftsHit?.id, 'i_osdi_1');
     return {
-      electron: process.versions.electron ?? null,
-      node: process.versions.node,
-      wal: wal.journal_mode,
+      electron: cap.electronVersion,
+      node: cap.nodeVersion,
+      sqlite: cap.sqliteVersion,
+      wal: cap.walMode,
       ftsOk: true,
     };
   } finally {
@@ -57,21 +54,37 @@ function runVerification(dbPath) {
 }
 
 if (!isMainThread) {
-  const res = runVerification(workerData.dbPath);
+  const res = runProductionLedgerProbe(workerData.dataDir, workerData.filename);
   parentPort.postMessage(res);
 } else {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-electron-sqlite-'));
+  const baseTmp = process.env.MERIDIAN_TMP_DIR || os.tmpdir();
+  let tmpDir = null;
+  let filename = 'meridian-probe.sqlite';
   try {
-    const mainRes = runVerification(path.join(tmpDir, 'main.sqlite'));
+    tmpDir = fs.mkdtempSync(path.join(baseTmp, 'meridian-electron-sqlite-'));
+  } catch (err) {
+    if (err && err.code === 'EROFS' && process.env.MERIDIAN_ALLOW_MEMORY_FALLBACK === '1') {
+      tmpDir = '/tmp';
+      filename = ':memory:';
+    } else {
+      throw err;
+    }
+  }
+
+  try {
+    const mainRes = runProductionLedgerProbe(tmpDir, filename);
+    const workerFilename = filename === ':memory:' ? ':memory:' : 'meridian-worker-probe.sqlite';
     const workerRes = await new Promise((resolve, reject) => {
       const w = new Worker(new URL(import.meta.url), {
-        workerData: { dbPath: path.join(tmpDir, 'worker.sqlite') },
+        workerData: { dataDir: tmpDir, filename: workerFilename },
       });
       w.once('message', resolve);
       w.once('error', reject);
     });
     console.log('ELECTRON_SQLITE_MAIN_AND_WORKER_PASS', { mainRes, workerRes });
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (tmpDir && filename !== ':memory:') {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 }
