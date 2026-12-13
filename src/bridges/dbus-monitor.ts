@@ -677,26 +677,9 @@ export class DbusTextNotifyParser {
   }
 
   /**
-   * Non-destructive idle check for live `dbus-monitor` pipes:
-   * NEVER ends `StringDecoder` (preserving split multibyte UTF-8 sequences across arbitrary delays)
-   * and NEVER discards in-progress `currentHeader` / `frameLines` when a frame is still incomplete!
-   * Returns `true` if a candidate frame has an odd double-quote count and should be re-checked after
-   * a short grace window before emitting.
-   */
-  flushIdle(allowOddQuote = false): boolean {
-    if (!this.currentHeader || this.lineBuf.length > 0) return false;
-    const parsed = this.parseNotifyFrameLines(this.frameLines);
-    if (!parsed) return false;
-    if (!allowOddQuote) {
-      const quoteCount = (parsed.body.match(/"/g) ?? []).length;
-      if (quoteCount % 2 !== 0) return true;
-    }
-    this.emitParsedAndReset(parsed);
-    return false;
-  }
-
-  /**
    * End-of-stream flush: drains trailing UTF-8 decoder state and finalizes any buffered frame.
+   * Ambiguous text-mode frames are preserved across arbitrary inter-chunk delays until either an
+   * authoritative top-level D-Bus message boundary or end-of-stream arrives.
    */
   flush(): void {
     const trailing = this.decoder.end();
@@ -738,11 +721,14 @@ export class DbusTextNotifyParser {
       return;
     }
 
-    // Genuine top-level D-Bus message header begins -> finalize previous frame and start new message
+    // Genuine top-level D-Bus message header begins -> finalize previous complete frame and start new message
     if (TEXT_HEADER_RE.test(line)) {
-      this.tryFinalizeFrameOnBoundary();
-      this.processLine(line);
-      return;
+      const parsed = this.parseNotifyFrameLines(this.frameLines);
+      if (parsed) {
+        this.emitParsedAndReset(parsed);
+        this.processLine(line);
+        return;
+      }
     }
 
     this.frameLines.push(line);
@@ -1047,11 +1033,16 @@ function normalizeDesktopIdentifier(raw: string): string {
 
 function classifyVerifiedBrowserOrigin(rawOrigin: string): MessagePlatform | null {
   const trimmed = rawOrigin.trim();
-  // Require explicit `https://` scheme — never synthesize HTTPS for bare hostnames or `http://`!
+  // Require explicit `https://` scheme and canonical default HTTPS port (443 / empty parsed.port)!
   if (!/^https:\/\//i.test(trimmed)) return null;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.port !== '' ||
+      parsed.username ||
+      parsed.password
+    ) {
       return null;
     }
     const host = parsed.hostname.toLowerCase();
@@ -1068,21 +1059,25 @@ export function classifyNotificationPlatform(
 ): MessagePlatform | null {
   const appId = normalizeDesktopIdentifier(notif.appName);
   const desktopId = normalizeDesktopIdentifier(String(notif.hints['desktop-entry'] ?? ''));
-  const originHint = String(notif.hints['x-kde-origin-name'] ?? '').trim();
+  const hasOriginHintKey = Object.prototype.hasOwnProperty.call(
+    notif.hints,
+    'x-kde-origin-name'
+  );
+  const originHint = hasOriginHintKey ? String(notif.hints['x-kde-origin-name'] ?? '').trim() : '';
 
   const appIsBrowser = Boolean(appId && BROWSER_EXACT_APP_IDS.has(appId));
   const desktopIsBrowser = Boolean(desktopId && BROWSER_EXACT_APP_IDS.has(desktopId));
 
   // Browser path: if either identifier is a browser, the other identifier (if present) MUST ALSO be
-  // a browser (never a conflicting native IM or third-party app), and an explicit `https://` origin is required!
+  // a browser (never a conflicting native IM or third-party app), and an explicit canonical `https://` origin is required!
   if (appIsBrowser || desktopIsBrowser) {
     if (appId && !appIsBrowser) return null;
     if (desktopId && !desktopIsBrowser) return null;
     return classifyVerifiedBrowserOrigin(originHint);
   }
 
-  // Native desktop IM apps must NEVER carry a browser `x-kde-origin-name` hint!
-  if (originHint) {
+  // Native desktop IM apps must NEVER carry ANY `x-kde-origin-name` hint (not even empty or whitespace)!
+  if (hasOriginHintKey) {
     return null;
   }
 
@@ -1180,6 +1175,7 @@ export function resolveSessionBusAddress(env: NodeJS.ProcessEnv = process.env): 
 export class PassiveDbusNotifyBridge extends EventEmitter {
   private child: ChildProcess | null = null;
   private textFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeTextParser: DbusTextNotifyParser | null = null;
   private busSessionNonce = crypto.randomBytes(12).toString('hex');
   private stopped = true;
   private busState: BridgeStatusState = 'disabled';
@@ -1212,11 +1208,19 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
     }
 
     const wireMode = this.options.wireMode ?? 'binary';
-    const args = [
-      '--session',
-      wireMode === 'binary' ? '--binary' : '--monitor',
-      "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-    ];
+    const args =
+      wireMode === 'binary'
+        ? [
+            '--session',
+            '--binary',
+            "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+          ]
+        : [
+            '--session',
+            '--monitor',
+            "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+            "type='method_return'",
+          ];
     const spawnFn: SpawnDbusFn =
       this.options.spawnImpl ??
       ((cmd, a, opts) => spawn(cmd, a, opts));
@@ -1259,6 +1263,7 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
           })
         : null;
     const textParser = wireMode === 'text' ? new DbusTextNotifyParser(handleParsed) : null;
+    this.activeTextParser = textParser;
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
       if (this.stopped) return;
@@ -1266,20 +1271,13 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
         binaryParser.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       } else if (textParser) {
         textParser.push(chunk);
-        if (this.textFlushTimer) clearTimeout(this.textFlushTimer);
-        this.textFlushTimer = setTimeout(() => {
-          this.textFlushTimer = null;
-          if (this.stopped) return;
-          const heldForOddQuote = textParser.flushIdle(false);
-          if (heldForOddQuote && !this.stopped) {
-            this.textFlushTimer = setTimeout(() => {
-              this.textFlushTimer = null;
-              if (!this.stopped) textParser.flushIdle(true);
-            }, 70);
-            this.textFlushTimer.unref();
-          }
-        }, 20);
-        this.textFlushTimer.unref();
+      }
+    });
+
+    child.stdout?.on('end', () => {
+      if (!this.stopped && this.activeTextParser === textParser) {
+        this.activeTextParser = null;
+        textParser?.flush();
       }
     });
 
@@ -1307,7 +1305,10 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
     });
 
     child.on('close', (code) => {
-      if (textParser) textParser.flush();
+      if (!this.stopped && this.activeTextParser === textParser) {
+        this.activeTextParser = null;
+        textParser?.flush();
+      }
       if (this.child === child) {
         this.child = null;
       }
@@ -1326,6 +1327,11 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
   }
 
   stop(): void {
+    if (!this.stopped && this.activeTextParser) {
+      const pendingParser = this.activeTextParser;
+      this.activeTextParser = null;
+      pendingParser.flush();
+    }
     this.stopped = true;
     if (this.textFlushTimer) {
       clearTimeout(this.textFlushTimer);

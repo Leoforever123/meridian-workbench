@@ -63,6 +63,7 @@ export class BridgeManager extends EventEmitter {
 
   private started = false;
   private lifecycleEpoch = 0;
+  private settingsEpoch = 0;
   private telegramTimer: ReturnType<typeof setInterval> | null = null;
   private whatsappTimer: ReturnType<typeof setInterval> | null = null;
   private readonly pendingIngests = new Set<Promise<void>>();
@@ -99,11 +100,22 @@ export class BridgeManager extends EventEmitter {
       this.emit('health', this.getHealthSnapshot());
     });
     this.whatsappSidecar.on('message', (msg) => {
-      if (!this.started) return;
-      this.enqueueIngest(msg, this.lifecycleEpoch, () => {
-        this.whatsappSidecarStats.capturedCount += 1;
-        this.whatsappSidecarStats.lastEventAt = msg.receivedAt;
-      });
+      if (!this.started || !this.whatsappSidecar.isEnabled()) return;
+      const expectedEpoch = this.lifecycleEpoch;
+      const expectedSettingsEpoch = this.settingsEpoch;
+      const expectedSidecarGen = this.whatsappSidecar.getGeneration();
+      this.enqueueIngest(
+        msg,
+        expectedEpoch,
+        () => {
+          this.whatsappSidecarStats.capturedCount += 1;
+          this.whatsappSidecarStats.lastEventAt = msg.receivedAt;
+        },
+        () =>
+          this.settingsEpoch === expectedSettingsEpoch &&
+          this.whatsappSidecar.isEnabled() &&
+          this.whatsappSidecar.getGeneration() === expectedSidecarGen
+      );
     });
     this.whatsappSidecar.on('auth_changed', () => {
       this.emit('health', this.getHealthSnapshot());
@@ -114,6 +126,7 @@ export class BridgeManager extends EventEmitter {
     if (this.started) return;
     this.started = true;
     const epoch = ++this.lifecycleEpoch;
+    const sEpoch = ++this.settingsEpoch;
 
     this.dbusBridge.start();
 
@@ -122,28 +135,31 @@ export class BridgeManager extends EventEmitter {
       try {
         settings = await this.options.ledger.getWorkbenchSettings();
       } catch (err) {
-        if (this.started && this.lifecycleEpoch === epoch) {
+        if (this.started && this.lifecycleEpoch === epoch && this.settingsEpoch === sEpoch) {
           this.emit('poll_error', err);
         }
         return;
       }
-      if (!this.started || this.lifecycleEpoch !== epoch) {
+      // If `applySettings()` or `stop()` ran while startup settings read was pending, discard stale startup settings!
+      if (!this.started || this.lifecycleEpoch !== epoch || this.settingsEpoch !== sEpoch) {
         return;
       }
-      await this.applySettingsInternal(settings, epoch);
+      await this.applySettingsInternal(settings, epoch, sEpoch);
     });
   }
 
   async applySettings(settings: WorkbenchSettings): Promise<void> {
     const epoch = this.lifecycleEpoch;
-    return this.runTrackedPoll(() => this.applySettingsInternal(settings, epoch));
+    const sEpoch = ++this.settingsEpoch;
+    return this.runTrackedPoll(() => this.applySettingsInternal(settings, epoch, sEpoch));
   }
 
   private async applySettingsInternal(
     settings: WorkbenchSettings,
-    epoch: number
+    epoch: number,
+    sEpoch: number
   ): Promise<void> {
-    if (this.lifecycleEpoch !== epoch) return;
+    if (this.lifecycleEpoch !== epoch || this.settingsEpoch !== sEpoch) return;
 
     const validHandles = settings.telegramPublicChannels
       .map((c) => normalizeTelegramChannelHandle(c))
@@ -154,11 +170,16 @@ export class BridgeManager extends EventEmitter {
       clearInterval(this.telegramTimer);
       this.telegramTimer = null;
     }
-    if (this.started && this.lifecycleEpoch === epoch && validHandles.length > 0) {
+    if (
+      this.started &&
+      this.lifecycleEpoch === epoch &&
+      this.settingsEpoch === sEpoch &&
+      validHandles.length > 0
+    ) {
       this.scheduleBackgroundPoll(() => this.syncTelegramChannelsNow(validHandles));
       const intervalMs = Math.max(15_000, this.options.telegramPollIntervalMs ?? 5 * 60_000);
       this.telegramTimer = setInterval(() => {
-        if (this.started && this.lifecycleEpoch === epoch) {
+        if (this.started && this.lifecycleEpoch === epoch && this.settingsEpoch === sEpoch) {
           this.scheduleBackgroundPoll(() => this.syncTelegramChannelsNow());
         }
       }, intervalMs);
@@ -181,11 +202,16 @@ export class BridgeManager extends EventEmitter {
       // Security rejection recorded in `whatsappSidecar.getStatus().lastError`
     }
 
-    if (this.started && this.lifecycleEpoch === epoch && this.whatsappSidecar.isEnabled()) {
+    if (
+      this.started &&
+      this.lifecycleEpoch === epoch &&
+      this.settingsEpoch === sEpoch &&
+      this.whatsappSidecar.isEnabled()
+    ) {
       this.scheduleBackgroundPoll(() => this.pollWhatsAppSidecarOnce());
       const waInterval = Math.max(5_000, this.options.whatsappPollIntervalMs ?? 30_000);
       this.whatsappTimer = setInterval(() => {
-        if (this.started && this.lifecycleEpoch === epoch) {
+        if (this.started && this.lifecycleEpoch === epoch && this.settingsEpoch === sEpoch) {
           this.scheduleBackgroundPoll(() => this.pollWhatsAppSidecarOnce());
         }
       }, waInterval);
@@ -201,15 +227,21 @@ export class BridgeManager extends EventEmitter {
     errors: string[];
   }> {
     const epoch = this.lifecycleEpoch;
+    const sEpoch = this.settingsEpoch;
+    const isStillCurrent = () =>
+      this.started &&
+      this.lifecycleEpoch === epoch &&
+      (explicitHandles !== undefined || this.settingsEpoch === sEpoch);
+
     return this.runTrackedPoll(async () => {
-      if (!this.started || this.lifecycleEpoch !== epoch) {
+      if (!isStillCurrent()) {
         return { syncedChannels: 0, ingestedMessages: 0, errors: [] };
       }
 
       const settings = explicitHandles
         ? null
         : await this.options.ledger.getWorkbenchSettings();
-      if (!this.started || this.lifecycleEpoch !== epoch) {
+      if (!isStillCurrent()) {
         return { syncedChannels: 0, ingestedMessages: 0, errors: [] };
       }
 
@@ -228,17 +260,17 @@ export class BridgeManager extends EventEmitter {
       const errors: string[] = [];
 
       for (const handle of handles) {
-        if (!this.started || this.lifecycleEpoch !== epoch) break;
+        if (!isStillCurrent()) break;
         try {
           const { messages } = await fetchTelegramPublicChannelMessages(
             handle,
             this.options.fetchOptions
           );
-          if (!this.started || this.lifecycleEpoch !== epoch) break;
+          if (!isStillCurrent()) break;
           syncedChannels += 1;
           for (const msg of messages) {
-            if (!this.started || this.lifecycleEpoch !== epoch) break;
-            const res = await this.ingestImmediately(msg, epoch);
+            if (!isStillCurrent()) break;
+            const res = await this.ingestImmediately(msg, epoch, isStillCurrent);
             if (res?.inserted) {
               ingestedMessages += 1;
               this.telegramPublicStats.capturedCount += 1;
@@ -253,7 +285,7 @@ export class BridgeManager extends EventEmitter {
         }
       }
 
-      if (this.started && this.lifecycleEpoch === epoch) {
+      if (isStillCurrent()) {
         this.telegramPublicStats.lastError = errors.length > 0 ? errors[0]! : null;
         this.emit('health', this.getHealthSnapshot());
       }
@@ -263,23 +295,32 @@ export class BridgeManager extends EventEmitter {
 
   async pollWhatsAppSidecarOnce(): Promise<number> {
     const epoch = this.lifecycleEpoch;
+    const sEpoch = this.settingsEpoch;
+    const sidecarGen = this.whatsappSidecar.getGeneration();
+    const isSidecarCurrent = () =>
+      this.started &&
+      this.lifecycleEpoch === epoch &&
+      this.settingsEpoch === sEpoch &&
+      this.whatsappSidecar.isEnabled() &&
+      this.whatsappSidecar.getGeneration() === sidecarGen;
+
     return this.runTrackedPoll(async () => {
-      if (!this.started || this.lifecycleEpoch !== epoch || !this.whatsappSidecar.isEnabled()) {
+      if (!isSidecarCurrent()) {
         return 0;
       }
       const status = this.whatsappSidecar.getStatus();
-      if (status.protocol === 'ws:' && !this.options.sidecarRequestImpl) {
+      if (status.protocol === 'ws:') {
         if (!status.wsConnected) {
           try {
             await this.whatsappSidecar.connectLoopbackWebSocket();
           } catch (err) {
-            if (this.started && this.lifecycleEpoch === epoch) {
+            if (this.started && this.lifecycleEpoch === epoch && this.settingsEpoch === sEpoch) {
               this.emit('health', this.getHealthSnapshot());
             }
             throw err;
           }
         }
-        if (this.started && this.lifecycleEpoch === epoch) {
+        if (this.started && this.lifecycleEpoch === epoch && this.settingsEpoch === sEpoch) {
           this.emit('health', this.getHealthSnapshot());
         }
         return 0;
@@ -289,26 +330,26 @@ export class BridgeManager extends EventEmitter {
       try {
         messages = await this.whatsappSidecar.pollMessages();
       } catch (err) {
-        if (this.started && this.lifecycleEpoch === epoch) {
+        if (isSidecarCurrent() || (this.started && this.lifecycleEpoch === epoch && this.settingsEpoch === sEpoch)) {
           this.emit('health', this.getHealthSnapshot());
         }
         throw err;
       }
-      if (!this.started || this.lifecycleEpoch !== epoch) {
+      if (!isSidecarCurrent()) {
         return 0;
       }
 
       let insertedCount = 0;
       for (const msg of messages) {
-        if (!this.started || this.lifecycleEpoch !== epoch) break;
-        const res = await this.ingestImmediately(msg, epoch);
+        if (!isSidecarCurrent()) break;
+        const res = await this.ingestImmediately(msg, epoch, isSidecarCurrent);
         if (res?.inserted) {
           insertedCount += 1;
           this.whatsappSidecarStats.capturedCount += 1;
           this.whatsappSidecarStats.lastEventAt = msg.receivedAt;
         }
       }
-      if (this.started && this.lifecycleEpoch === epoch) {
+      if (isSidecarCurrent()) {
         this.emit('health', this.getHealthSnapshot());
       }
       return insertedCount;
@@ -434,6 +475,7 @@ export class BridgeManager extends EventEmitter {
   async stop(): Promise<void> {
     this.started = false;
     this.lifecycleEpoch += 1;
+    this.settingsEpoch += 1;
     if (this.telegramTimer) {
       clearInterval(this.telegramTimer);
       this.telegramTimer = null;
@@ -463,17 +505,26 @@ export class BridgeManager extends EventEmitter {
   }
 
   private scheduleBackgroundPoll(fn: () => Promise<unknown>): void {
+    const scheduledEpoch = this.lifecycleEpoch;
+    const scheduledSettingsEpoch = this.settingsEpoch;
     void fn().catch((err) => {
-      this.emit('poll_error', err);
+      if (
+        this.started &&
+        this.lifecycleEpoch === scheduledEpoch &&
+        this.settingsEpoch === scheduledSettingsEpoch
+      ) {
+        this.emit('poll_error', err);
+      }
     });
   }
 
   private enqueueIngest(
     msg: Parameters<MessageLedgerGateway['ingestMessage']>[0],
     epoch: number,
-    onInserted?: () => void
+    onInserted?: () => void,
+    extraPredicate?: () => boolean
   ): void {
-    const marker = this.ingestImmediately(msg, epoch)
+    const marker = this.ingestImmediately(msg, epoch, extraPredicate)
       .then((res) => {
         if (res?.inserted) onInserted?.();
       })
@@ -486,19 +537,29 @@ export class BridgeManager extends EventEmitter {
 
   private async ingestImmediately(
     msg: Parameters<MessageLedgerGateway['ingestMessage']>[0],
-    epoch: number
+    epoch: number,
+    extraPredicate?: () => boolean
   ): Promise<{
     record: MessageRecord;
     inserted: boolean;
     unreadCounts?: Record<PartitionId, number>;
   } | null> {
-    if (!this.started || this.lifecycleEpoch !== epoch) {
+    if (
+      !this.started ||
+      this.lifecycleEpoch !== epoch ||
+      (extraPredicate && !extraPredicate())
+    ) {
       return null;
     }
     try {
       // Strictly local SQLite persistence ONLY — NEVER triggers cloud `dsh` on arrival!
       const res = await this.options.ledger.ingestMessage(msg);
-      if (res.inserted && this.started && this.lifecycleEpoch === epoch) {
+      if (
+        res.inserted &&
+        this.started &&
+        this.lifecycleEpoch === epoch &&
+        (!extraPredicate || extraPredicate())
+      ) {
         this.emit('message', res);
       }
       return res;

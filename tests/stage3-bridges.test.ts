@@ -1171,40 +1171,64 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       return { status: 200, bodyText: '{"authenticated":false}' };
     });
     wsAdapter.configure({ enabled: true, url: 'ws://127.0.0.1:29341/events' });
-    const outboundClientChunks: Buffer[] = [];
-    const mockDuplex = new Duplex({
-      read() {},
-      write(chunk, _enc, cb) {
-        outboundClientChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        cb();
-      },
-    });
-    const serverToClient = (buf: Buffer) => {
-      mockDuplex.emit('data', buf);
+    const makeOutboundDuplex = (opts?: { failWriteErr?: Error }) => {
+      const out: Buffer[] = [];
+      const sock = new Duplex({
+        read() {},
+        write(chunk, _enc, cb) {
+          if (opts?.failWriteErr) {
+            cb(opts.failWriteErr);
+            return;
+          }
+          out.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          cb();
+        },
+      });
+      return { sock, out };
     };
 
     const wsMsgs: unknown[] = [];
     wsAdapter.on('message', (m) => wsMsgs.push(m));
+    const conn1 = makeOutboundDuplex();
     await wsAdapter.connectLoopbackWebSocket(async (reqOpts) =>
-      makeWsUpgradeResponse(reqOpts as { headers?: Record<string, unknown> }, mockDuplex)
+      makeWsUpgradeResponse(reqOpts as { headers?: Record<string, unknown> }, conn1.sock)
     );
 
-    // 1. Unauthenticated WS frame MUST drop messages AND `sendSingleChatManualReply` MUST NOT fall back to HTTP!
-    serverToClient(
+    // 1. Before `{ authenticated: true }`, manual reply MUST reject WITHOUT closing waiting socket & WITHOUT HTTP fallback,
+    //    while explicit `{ authenticated: false }` revocation MUST immediately destroy the socket!
+    await expect(wsAdapter.sendSingleChatManualReply('C', 'blocked reply')).rejects.toThrow(
+      /尚未完成设备认证/
+    );
+    expect(httpFallbackCalls).toEqual([]);
+    conn1.sock.emit(
+      'data',
       makeServerFrame({
         authenticated: false,
         messages: [{ id: 'unauth_1', chatName: 'C', senderName: 'S', text: 'drop me' }],
       })
     );
     expect(wsMsgs.length).toBe(0);
-    await expect(wsAdapter.sendSingleChatManualReply('C', 'blocked reply')).rejects.toThrow(
-      /尚未完成设备认证/
+    expect(conn1.sock.destroyed).toBe(true);
+    expect(wsAdapter.getStatus().wsConnected).toBe(false);
+    // Old revoked socket MUST NOT be able to re-authenticate without a fresh connection!
+    conn1.sock.emit(
+      'data',
+      makeServerFrame({
+        authenticated: true,
+        messages: [{ id: 'stale_reauth', chatName: 'C', senderName: 'S', text: 'must ignore' }],
+      })
     );
-    expect(httpFallbackCalls).toEqual([]);
+    expect(wsMsgs.length).toBe(0);
+    expect(wsAdapter.getStatus().authenticated).toBe(false);
 
-    // 2. Fragmented RFC 6455 text message (`FIN=0, opcode=0x1` + interleaved Ping `0x9` + `FIN=1, opcode=0x0`)
-    outboundClientChunks.length = 0;
-    serverToClient(
+    // 2. Fresh connection: fragmented RFC 6455 text message (`FIN=0, opcode=0x1` + interleaved Ping `0x9` + `FIN=1, opcode=0x0`)
+    //    + verified outbound manual reply write (`ws_transport_submitted`)!
+    const conn2 = makeOutboundDuplex();
+    await wsAdapter.connectLoopbackWebSocket(async (reqOpts) =>
+      makeWsUpgradeResponse(reqOpts as { headers?: Record<string, unknown> }, conn2.sock)
+    );
+    conn2.sock.emit(
+      'data',
       Buffer.concat([
         makeServerFrame('{"authentica', 0x01),
         makeServerFrame('ping-ok', 0x89),
@@ -1216,10 +1240,23 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     );
     expect(wsMsgs.length).toBe(1);
     expect(wsAdapter.getStatus().authenticated).toBe(true);
-    expect(outboundClientChunks.length).toBe(1);
-    const pongDecoded = decodeMaskedClientWsFrame(outboundClientChunks[0]!);
+    expect(conn2.out.length).toBe(1);
+    const pongDecoded = decodeMaskedClientWsFrame(conn2.out[0]!);
     expect(pongDecoded.opcode).toBe(0xa);
     expect(pongDecoded.payload.toString('utf8')).toBe('ping-ok');
+
+    const wsReplyRes = await wsAdapter.sendSingleChatManualReply('Systems', 'Manual WS reply');
+    expect(wsReplyRes).toEqual({
+      ok: true,
+      delivery: 'ws_transport_submitted',
+      remoteConfirmed: false,
+    });
+    expect(conn2.out.length).toBe(2);
+    expect(JSON.parse(decodeMaskedClientWsFrame(conn2.out[1]!).payload.toString('utf8'))).toEqual({
+      type: 'reply',
+      chatId: 'Systems',
+      text: 'Manual WS reply',
+    });
 
     // 3. Client outbound frame is masked, whereas `decodeServerWsFrames` REJECTS masked frames per RFC 6455 §5.1!
     const clientFrame = encodeMaskedClientWsFrame(0x1, Buffer.from('{"hello":1}', 'utf8'));
@@ -1227,24 +1264,41 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     expect(decodeMaskedClientWsFrame(clientFrame).payload.toString('utf8')).toBe('{"hello":1}');
     expect(() => decodeServerWsFrames(clientFrame)).toThrow(/严禁设置 MASK 位/);
 
-    // 4. Explicit auth revocation (`{ authenticated: false }`) after `{ authenticated: true }` drops subsequent messages!
-    serverToClient(
+    // 4. Explicit auth revocation (`{ authenticated: false }`) after `{ authenticated: true }` destroys connection
+    //    and blocks same-socket re-authentication!
+    conn2.sock.emit(
+      'data',
       makeServerFrame({
         authenticated: false,
         messages: [{ id: 'revoked_1', chatName: 'Systems', senderName: 'Eve', text: 'dropped' }],
       })
     );
-    serverToClient(
+    expect(conn2.sock.destroyed).toBe(true);
+    expect(wsAdapter.getStatus()).toMatchObject({
+      enabled: true,
+      authenticated: false,
+      wsConnected: false,
+    });
+    conn2.sock.emit(
+      'data',
       makeServerFrame({
-        messages: [{ id: 'revoked_2', chatName: 'Systems', senderName: 'Eve', text: 'also dropped' }],
+        authenticated: true,
+        messages: [{ id: 'revoked_reauth', chatName: 'Systems', senderName: 'Eve', text: 'also dropped' }],
       })
     );
     expect(wsMsgs.length).toBe(1);
     expect(wsAdapter.getStatus().authenticated).toBe(false);
 
-    // 5. Re-authenticate, then trigger 0644 token permission failure during `sendSingleChatManualReply` ->
+    // 5. Fresh connection: trigger 0644 token permission failure during `sendSingleChatManualReply` ->
     //    MUST revoke authentication AND close the WebSocket so subsequent frames cannot deliver!
-    serverToClient(makeServerFrame({ authenticated: true }));
+    const conn3 = makeOutboundDuplex();
+    await wsAdapter.connectLoopbackWebSocket(async (reqOpts) =>
+      makeWsUpgradeResponse(
+        reqOpts as { headers?: Record<string, unknown> },
+        conn3.sock,
+        makeServerFrame({ authenticated: true })
+      )
+    );
     expect(wsAdapter.getStatus().authenticated).toBe(true);
     fs.chmodSync(wsTok.tokenPath, 0o644);
     await expect(wsAdapter.sendSingleChatManualReply('Systems', 'reply')).rejects.toThrow(
@@ -1252,14 +1306,49 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     );
     expect(wsAdapter.getStatus().authenticated).toBe(false);
     expect(wsAdapter.getStatus().wsConnected).toBe(false);
-    expect(mockDuplex.destroyed).toBe(true);
-    serverToClient(
+    expect(conn3.sock.destroyed).toBe(true);
+    conn3.sock.emit(
+      'data',
       makeServerFrame({
         messages: [{ id: 'after_tok_fail', chatName: 'Systems', senderName: 'Eve', text: 'blocked' }],
       })
     );
     expect(wsMsgs.length).toBe(1);
     fs.chmodSync(wsTok.tokenPath, 0o600);
+
+    // 5b. Failed outbound WebSocket writes (callback error AND pre-destroyed socket before close event) MUST reject & revoke auth!
+    const connFailWrite = makeOutboundDuplex({ failWriteErr: new Error('EPIPE simulated write failure') });
+    await wsAdapter.connectLoopbackWebSocket(async (reqOpts) =>
+      makeWsUpgradeResponse(
+        reqOpts as { headers?: Record<string, unknown> },
+        connFailWrite.sock,
+        makeServerFrame({ authenticated: true })
+      )
+    );
+    await expect(wsAdapter.sendSingleChatManualReply('Systems', 'reply')).rejects.toThrow(/EPIPE/);
+    expect(wsAdapter.getStatus().authenticated).toBe(false);
+    expect(connFailWrite.sock.destroyed).toBe(true);
+
+    const connDestroyedNoClose = new Duplex({
+      emitClose: false,
+      read() {},
+      write(_c, _e, cb) {
+        cb();
+      },
+    });
+    await wsAdapter.connectLoopbackWebSocket(async (reqOpts) =>
+      makeWsUpgradeResponse(
+        reqOpts as { headers?: Record<string, unknown> },
+        connDestroyedNoClose,
+        makeServerFrame({ authenticated: true })
+      )
+    );
+    connDestroyedNoClose.destroy();
+    await expect(wsAdapter.sendSingleChatManualReply('Systems', 'reply')).rejects.toThrow(
+      /已关闭或不可写/
+    );
+    expect(wsAdapter.getStatus().authenticated).toBe(false);
+    expect(wsAdapter.getStatus().wsConnected).toBe(false);
 
     // 6. Malformed non-JSON WS response & bad `authenticated` type MUST fail closed WITHOUT leaking private text into `lastError`!
     for (const badPayload of [
@@ -1661,6 +1750,396 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       );
     } finally {
       liveBridge.stop();
+    }
+  });
+
+  it('Round-4 Closure Suite: HTTP/startup generation races, RFC 6455 Close codes/UTF-8, quoted fake-tail delays, title subtree isolation, control-char paths, and bounded Bot diagnostics', async () => {
+    const { decodeServerWsFrames } = await import('../src/bridges/whatsapp-sidecar.js');
+    const { sendTelegramBotReply } = await import('../src/bridges/telegram-adapter.js');
+
+    // 1. H2: Non-default HTTPS browser port (:8443) and empty/whitespace native `x-kde-origin-name` MUST be rejected!
+    expect(
+      classifyNotificationPlatform({
+        appName: 'Chromium',
+        appIcon: '',
+        hints: { 'x-kde-origin-name': 'https://web.whatsapp.com:8443' },
+        summary: 'Port Spoof',
+        body: 'Test',
+      })
+    ).toBeNull();
+    for (const emptyHint of ['', '   ']) {
+      expect(
+        classifyNotificationPlatform({
+          appName: 'WeChat',
+          appIcon: 'wechat',
+          hints: { 'x-kde-origin-name': emptyHint },
+          summary: 'Alice',
+          body: 'Hello',
+        })
+      ).toBeNull();
+    }
+
+    // 2. M2: Quoted fake-tail text notifications paused 50ms and 130ms MUST NOT prematurely emit or truncate!
+    const head = [
+      'method call time=1797199595.432297 sender=:1.727 -> destination=:1.8 serial=9 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+      '   string "WeChat"',
+      '   uint32 0',
+      '   string ""',
+      '   string "Test"',
+      '   string "',
+    ].join('\n');
+    const fakeTail = '   array [\n   ]\n   array [\n   ]\n   int32 -1\n';
+    for (const [firstLine, pauseMs] of [
+      ['first line ends in a quotation mark"', 50],
+      ['quoted "segment" before fake tail"', 130],
+    ] as const) {
+      const proc = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: () => true,
+      });
+      const bridge = new PassiveDbusNotifyBridge({
+        env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+        wireMode: 'text',
+        spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+      });
+      const seen: string[] = [];
+      bridge.on('notification', (m) => seen.push(m.body));
+      bridge.start();
+      proc.stdout.write(Buffer.from(`${head}${firstLine}\n${fakeTail}`, 'utf8'));
+      await new Promise((r) => setTimeout(r, pauseMs));
+      expect(seen.length).toBe(0); // Zero premature emission!
+      proc.stdout.write(Buffer.from(`last line"\n${fakeTail}`, 'utf8'));
+      bridge.stop();
+      expect(seen).toEqual([`${firstLine}\n${fakeTail}last line`]);
+    }
+
+    // 3. M5: Channel-title subtree isolation & widget-as-title rejection
+    const msg = (key: string, html: string) =>
+      `<div class="tgme_widget_message" data-post="${key}">${html}</div>`;
+    const txt = (s: string) => `<div class="tgme_widget_message_text">${s}</div>`;
+    const hdr = (s: string) => `<div class="tgme_header_title">${s}</div>`;
+    const foreign = msg(
+      'otherfeed/5',
+      `${hdr('foreign title')}${txt('foreign text')}<div class="tgme_widget_message_owner_name">foreign author</div>`
+    );
+    const own = msg('myfeed/99', txt('own'));
+    expect(
+      parseTelegramPublicChannelHtml(`${hdr(`Channel Title${foreign}`)}${own}`, 'myfeed').map(
+        (m) => [m.body, m.threadName, m.senderName]
+      )
+    ).toEqual([['own', 'Channel Title', 'Channel Title']]);
+    expect(
+      parseTelegramPublicChannelHtml(
+        `${hdr(`Channel Title${hdr('foreign title')}`)}${own}`,
+        'myfeed'
+      ).map((m) => [m.body, m.threadName, m.senderName])
+    ).toEqual([['own', 'Channel Title', 'Channel Title']]);
+    expect(
+      parseTelegramPublicChannelHtml(
+        `<div class="tgme_header_title tgme_widget_message" data-post="otherfeed/42">foreign title</div>${own}`,
+        'myfeed'
+      ).map((m) => [m.body, m.threadName, m.senderName])
+    ).toEqual([['own', '@myfeed', '@myfeed']]);
+
+    // 4. M6: Control characters, raw non-ASCII paths, encoded control chars, and double-encoded traversal rejected BEFORE SQLite persistence!
+    const r4Dir = createSandboxSafeTempDir('meridian-r4-');
+    const pathDb = new MeridianDatabase(r4Dir, 'paths.sqlite');
+    try {
+      const beforeJson = pathDb.db
+        .prepare("SELECT value_json FROM app_settings WHERE key = 'workbench'")
+        .get() as { value_json: string } | undefined;
+      for (const badPathUrl of [
+        'http://127.0.0.1:29341/test/\u0001',
+        'http://127.0.0.1:29341/test/\u007f',
+        'http://127.0.0.1:29341/test/中文',
+        'http://127.0.0.1:29341/test/%0d',
+        'http://127.0.0.1:29341/test/%00',
+        'http://127.0.0.1:29341/test/%252e%252e/admin',
+        'ws://127.0.0.1:29341/test/%252f/admin',
+      ]) {
+        expect(() => validateWhatsAppSidecarUrl(badPathUrl)).toThrow(WhatsAppSidecarSecurityError);
+        expect(() =>
+          pathDb.saveWorkbenchSettings({
+            whatsappSidecarEnabled: true,
+            whatsappSidecarUrl: badPathUrl,
+          })
+        ).toThrow(WhatsAppSidecarSecurityError);
+      }
+      const afterJson = pathDb.db
+        .prepare("SELECT value_json FROM app_settings WHERE key = 'workbench'")
+        .get() as { value_json: string } | undefined;
+      expect(afterJson).toEqual(beforeJson);
+    } finally {
+      pathDb.close();
+    }
+
+    // 5. WebSocket RFC 6455 §§5.5.1, 7.4, 8.1 Close payload status code & strict UTF-8 validation
+    const makeCloseFrame = (payloadBytes: Buffer) =>
+      Buffer.concat([Buffer.from([0x88, payloadBytes.length]), payloadBytes]);
+    const codeBuf = (code: number, extra: Buffer = Buffer.alloc(0)) => {
+      const b = Buffer.alloc(2);
+      b.writeUInt16BE(code, 0);
+      return Buffer.concat([b, extra]);
+    };
+    expect(decodeServerWsFrames(makeCloseFrame(Buffer.alloc(0))).frames.length).toBe(1);
+    expect(
+      decodeServerWsFrames(makeCloseFrame(codeBuf(1000, Buffer.from('normal bye', 'utf8')))).frames
+        .length
+    ).toBe(1);
+    for (const invalidClose of [
+      codeBuf(1005),
+      codeBuf(1006),
+      codeBuf(1004),
+      codeBuf(1015),
+      codeBuf(1),
+      codeBuf(999),
+      codeBuf(2999),
+      codeBuf(5000),
+      codeBuf(1000, Buffer.from([0xff, 0xfe])),
+    ]) {
+      expect(() => decodeServerWsFrames(makeCloseFrame(invalidClose))).toThrow(
+        WhatsAppSidecarSecurityError
+      );
+    }
+
+    // 6. Telegram Bot API: JSON-escaped, form-encoded, and overlapping-chatId diagnostics + strict `ok === true` & safe integers + POST override protection
+    const creds = {
+      mode: 'bot' as const,
+      botToken: `12345:${'X'.repeat(32)}`,
+      allowedChatId: '888880',
+    };
+    const mockVault = { loadCredentials: () => creds } as unknown as TelegramCredentialVault;
+    for (const secretReply of [
+      'PRIVATE "FIXTURE" 研究\nEND',
+      'PRIVATE 888880 END',
+      'PRIVATE+FIXTURE+FORM',
+    ]) {
+      const errMsg = await sendTelegramBotReply(mockVault, secretReply, {
+        lookupImpl: (async () => [
+          { address: '149.154.167.220', family: 4 },
+        ]) as unknown as SafeFetchOptions['lookupImpl'],
+        requestImpl: ((opt: { path?: string }, _cb: unknown) => {
+          let written = '';
+          const req = Object.assign(new EventEmitter(), {
+            write(b: Buffer | string) {
+              written += b.toString();
+              return true;
+            },
+            destroy() {},
+            end() {
+              const form = new URLSearchParams({ text: secretReply }).toString();
+              queueMicrotask(() =>
+                req.emit('error', new Error(`${opt.path} body=${written} form=${form}`))
+              );
+            },
+          });
+          return req;
+        }) as never,
+      }).catch((e: Error) => e.message);
+      expect(errMsg).not.toContain(creds.botToken);
+      expect(errMsg).not.toContain(creds.allowedChatId);
+      expect(errMsg).not.toContain('PRIVATE');
+      expect(errMsg).not.toContain('FIXTURE');
+      expect(errMsg).not.toContain('研究');
+    }
+
+    for (const [badId, badOk] of [
+      [7, 'false'],
+      [8, 1],
+      [9007199254740992, true],
+    ] as const) {
+      await expect(
+        sendTelegramBotReply(mockVault, 'valid text', {
+          lookupImpl: (async () => [
+            { address: '149.154.167.220', family: 4 },
+          ]) as unknown as SafeFetchOptions['lookupImpl'],
+          requestImpl: ((_o: unknown, cb: (res: unknown) => void) =>
+            Object.assign(new EventEmitter(), {
+              write: () => true,
+              destroy() {},
+              end() {
+                queueMicrotask(() =>
+                  cb(
+                    Object.assign(
+                      Readable.from([
+                        Buffer.from(JSON.stringify({ ok: badOk, result: { message_id: badId } })),
+                      ]),
+                      { statusCode: 200, headers: {} }
+                    )
+                  )
+                );
+              },
+            })) as never,
+        })
+      ).rejects.toThrow();
+    }
+
+    let capturedOptMethod = '';
+    let capturedOptHeaders: Record<string, unknown> = {};
+    await sendTelegramBotReply(mockVault, 'override check', {
+      method: 'GET',
+      headers: { 'X-Request-Id': 'req-42', 'Content-Type': 'text/plain' },
+      lookupImpl: (async () => [
+        { address: '149.154.167.220', family: 4 },
+      ]) as unknown as SafeFetchOptions['lookupImpl'],
+      requestImpl: ((o: { method?: string; headers?: Record<string, unknown> }, cb: (res: unknown) => void) =>
+        Object.assign(new EventEmitter(), {
+          write: () => true,
+          destroy() {},
+          end() {
+            capturedOptMethod = String(o.method ?? '');
+            capturedOptHeaders = o.headers ?? {};
+            queueMicrotask(() =>
+              cb(
+                Object.assign(
+                  Readable.from([
+                    Buffer.from(JSON.stringify({ ok: true, result: { message_id: 99 } })),
+                  ]),
+                  { statusCode: 200, headers: {} }
+                )
+              )
+            );
+          },
+        })) as never,
+    });
+    expect(capturedOptMethod).toBe('POST');
+    expect(capturedOptHeaders['X-Request-Id']).toBe('req-42');
+    expect(capturedOptHeaders['Content-Type']).toBe('application/json; charset=utf-8');
+
+    // 7. H3: Delayed HTTP poll, delayed HTTP reply, HTTP->WS switch, and stale startup settings races against real SQLite ledger
+    ensureWhatsAppSidecarBearerToken(r4Dir);
+    for (const raceAction of [
+      'disable',
+      'stop',
+      'change-to-ws',
+      'late-reply',
+      'stale-start',
+    ] as const) {
+      const raceDb = new MeridianDatabase(r4Dir, `race-${raceAction}.sqlite`);
+      const isWsRace = raceAction === 'stale-start';
+      const saved = raceDb.saveWorkbenchSettings({
+        telegramPublicChannels: [],
+        whatsappSidecarEnabled: true,
+        whatsappSidecarUrl: isWsRace
+          ? 'ws://127.0.0.1:29341/events'
+          : 'http://127.0.0.1:29341/test',
+      });
+      let releaseHttp!: () => void;
+      const httpGate = new Promise<void>((res) => {
+        releaseHttp = res;
+      });
+      let releaseStartSettings!: (s: typeof saved) => void;
+      const startSettingsGate = new Promise<typeof saved>((res) => {
+        releaseStartSettings = res;
+      });
+
+      const mgr = new BridgeManager({
+        dataDir: r4Dir,
+        env: {},
+        sidecarRequestImpl: isWsRace
+          ? undefined
+          : async (opts) => {
+              if (raceAction === 'late-reply' && opts.method === 'GET') {
+                return {
+                  status: 200,
+                  bodyText: JSON.stringify({ authenticated: true, messages: [] }),
+                };
+              }
+              await httpGate;
+              return {
+                status: 200,
+                bodyText: JSON.stringify(
+                  opts.method === 'POST'
+                    ? { ok: true, authenticated: true }
+                    : {
+                        authenticated: true,
+                        messages: [
+                          {
+                            id: 'late_http_1',
+                            chatName: 'Lab',
+                            senderName: 'Bob',
+                            text: 'stale poll MUST NOT save',
+                          },
+                        ],
+                      }
+                ),
+              };
+            },
+        ledger: {
+          ingestMessage: async (m) => raceDb.upsertMessage(m),
+          getWorkbenchSettings: async () =>
+            raceAction === 'stale-start' ? startSettingsGate : saved,
+        },
+      });
+
+      try {
+        const startTask = mgr.start();
+        if (raceAction !== 'stale-start') await startTask;
+        if (raceAction === 'late-reply') await mgr.flush();
+
+        const pendingReply =
+          raceAction === 'late-reply'
+            ? mgr.whatsappSidecar.sendSingleChatManualReply('Lab', 'late')
+            : null;
+
+        let stopTask: Promise<void> | null = null;
+        if (raceAction === 'stop') {
+          stopTask = mgr.stop();
+        } else if (raceAction === 'change-to-ws') {
+          const origConnectWs = mgr.whatsappSidecar.connectLoopbackWebSocket.bind(
+            mgr.whatsappSidecar
+          );
+          mgr.whatsappSidecar.connectLoopbackWebSocket = () =>
+            origConnectWs(async (o) => {
+              const key = String(
+                (o.headers as Record<string, unknown>)?.['Sec-WebSocket-Key'] ?? ''
+              );
+              const accept = (await import('node:crypto'))
+                .createHash('sha1')
+                .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+                .digest('base64');
+              return {
+                statusCode: 101,
+                headers: { 'sec-websocket-accept': accept },
+                socket: new PassThrough(),
+                head: Buffer.alloc(0),
+              };
+            });
+          await mgr.applySettings(
+            raceDb.saveWorkbenchSettings({ whatsappSidecarUrl: 'ws://127.0.0.1:29341/events' })
+          );
+        } else {
+          await mgr.applySettings(
+            raceDb.saveWorkbenchSettings({ whatsappSidecarEnabled: false })
+          );
+        }
+
+        releaseStartSettings(saved);
+        releaseHttp();
+        await startTask;
+        if (stopTask) await stopTask;
+        await mgr.flush();
+        if (pendingReply) {
+          await expect(pendingReply).rejects.toThrow();
+        }
+
+        expect(raceDb.listMessages('whatsapp').length).toBe(0);
+        if (raceAction === 'change-to-ws') {
+          expect(mgr.whatsappSidecar.getStatus().enabled).toBe(true);
+          expect(mgr.whatsappSidecar.getStatus().authenticated).toBe(false);
+          expect(mgr.getHealthSnapshot().whatsapp.state).toBe('auth_required');
+        } else {
+          expect(mgr.whatsappSidecar.getStatus()).toMatchObject({
+            enabled: false,
+            authenticated: false,
+            wsConnected: false,
+          });
+        }
+      } finally {
+        await mgr.stop();
+        raceDb.close();
+      }
     }
   });
 });
