@@ -466,7 +466,7 @@ function decodeXml10ReferenceAt(
   ampIdx: number
 ): { char: string; nextIdx: number } | null {
   const semi = s.indexOf(';', ampIdx + 1);
-  if (semi < 0 || semi - ampIdx > 64) return null;
+  if (semi < 0) return null;
   const body = s.slice(ampIdx + 1, semi);
   if (body === 'amp') return { char: '&', nextIdx: semi + 1 };
   if (body === 'lt') return { char: '<', nextIdx: semi + 1 };
@@ -474,16 +474,129 @@ function decodeXml10ReferenceAt(
   if (body === 'quot') return { char: '"', nextIdx: semi + 1 };
   if (body === 'apos') return { char: "'", nextIdx: semi + 1 };
   if (/^#\d+$/.test(body)) {
-    const cp = Number(body.slice(1));
+    const trimmedDigits = body.slice(1).replace(/^0+/, '') || '0';
+    if (trimmedDigits.length > 8) return null;
+    const cp = Number(trimmedDigits);
     if (!Number.isSafeInteger(cp) || !isValidXml10CharCodePoint(cp)) return null;
     return { char: String.fromCodePoint(cp), nextIdx: semi + 1 };
   }
   if (/^#x[0-9a-fA-F]+$/.test(body)) {
-    const cp = Number.parseInt(body.slice(2), 16);
+    const trimmedHex = body.slice(2).replace(/^0+/, '') || '0';
+    if (trimmedHex.length > 6) return null;
+    const cp = Number.parseInt(trimmedHex, 16);
     if (!Number.isSafeInteger(cp) || !isValidXml10CharCodePoint(cp)) return null;
     return { char: String.fromCodePoint(cp), nextIdx: semi + 1 };
   }
   return null;
+}
+
+const RFC3986_UNRESERVED_SUBDELIMS_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=]*$/;
+
+function isValidRfc3986SegmentChars(
+  input: string,
+  extraAllowedChars: string
+): boolean {
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === '%') {
+      if (i + 2 >= input.length || !/^[0-9A-Fa-f]{2}$/.test(input.slice(i + 1, i + 3))) {
+        return false;
+      }
+      i += 2;
+      continue;
+    }
+    if (extraAllowedChars.includes(ch)) continue;
+    if (!RFC3986_UNRESERVED_SUBDELIMS_RE.test(ch)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Validates decoded XML namespace values against RFC 3986 `URI-reference` (`URI / relative-ref`),
+ * rejecting whitespace (including character-reference-decoded `&#32;`, `&#9;`, `&#10;`), non-ASCII
+ * or control characters, malformed `%` escapes (`%GG`, trailing `%`), bad schemes, and multiple `#`.
+ */
+export function isValidRfc3986UriReference(uri: string): boolean {
+  if (!uri) return false;
+  // Printable ASCII only, no whitespace or RFC 3986 unwise delimiters
+  if (!/^[\x21-\x7E]+$/.test(uri)) return false;
+
+  const hashIdx = uri.indexOf('#');
+  let beforeFrag = uri;
+  if (hashIdx >= 0) {
+    const fragment = uri.slice(hashIdx + 1);
+    if (fragment.includes('#') || !isValidRfc3986SegmentChars(fragment, ':@/?')) {
+      return false;
+    }
+    beforeFrag = uri.slice(0, hashIdx);
+  }
+
+  const qIdx = beforeFrag.indexOf('?');
+  let hierOrRel = beforeFrag;
+  if (qIdx >= 0) {
+    const query = beforeFrag.slice(qIdx + 1);
+    if (!isValidRfc3986SegmentChars(query, ':@/?')) {
+      return false;
+    }
+    hierOrRel = beforeFrag.slice(0, qIdx);
+  }
+
+  const colonIdx = hierOrRel.indexOf(':');
+  const slashIdx = hierOrRel.indexOf('/');
+  let hierPart = hierOrRel;
+  const hasScheme = colonIdx >= 0 && (slashIdx < 0 || colonIdx < slashIdx);
+  if (hasScheme) {
+    const scheme = hierOrRel.slice(0, colonIdx);
+    if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme)) {
+      return false;
+    }
+    hierPart = hierOrRel.slice(colonIdx + 1);
+  }
+
+  if (hierPart.startsWith('//')) {
+    const rest = hierPart.slice(2);
+    const pathSlash = rest.indexOf('/');
+    const authority = pathSlash >= 0 ? rest.slice(0, pathSlash) : rest;
+    const pathAbempty = pathSlash >= 0 ? rest.slice(pathSlash) : '';
+
+    const atIdx = authority.indexOf('@');
+    let hostPort = authority;
+    if (atIdx >= 0) {
+      const userinfo = authority.slice(0, atIdx);
+      hostPort = authority.slice(atIdx + 1);
+      if (hostPort.includes('@') || !isValidRfc3986SegmentChars(userinfo, ':')) {
+        return false;
+      }
+    }
+
+    if (hostPort.startsWith('[')) {
+      const closeBracket = hostPort.indexOf(']');
+      if (closeBracket <= 1) return false;
+      const afterBracket = hostPort.slice(closeBracket + 1);
+      if (afterBracket && !/^:\d*$/.test(afterBracket)) return false;
+      const bracketHost = hostPort.slice(0, closeBracket + 1);
+      try {
+        // Verify valid IPv6 literal syntax inside `[...]`
+        void new URL(`http://${bracketHost}/`);
+      } catch {
+        return false;
+      }
+    } else {
+      const portColon = hostPort.indexOf(':');
+      const host = portColon >= 0 ? hostPort.slice(0, portColon) : hostPort;
+      const port = portColon >= 0 ? hostPort.slice(portColon + 1) : '';
+      if (port.includes(':') || !/^\d*$/.test(port)) return false;
+      if (!isValidRfc3986SegmentChars(host, '')) return false;
+    }
+
+    return isValidRfc3986SegmentChars(pathAbempty, ':@/');
+  }
+
+  // Relative-ref without scheme cannot contain `:` before the first `/` (already caught by `hasScheme`),
+  // while scheme-prefixed opaque/rootless paths and post-`/` segments allow `:@/`.
+  return isValidRfc3986SegmentChars(hierPart, ':@/');
 }
 
 interface NsContext {
@@ -529,10 +642,19 @@ function resolveNamespaceScopeFromDecodedAttrs(
       if (val === XML_NAMESPACE_URI || val === XMLNS_NAMESPACE_URI) {
         return null;
       }
+      if (val !== '' && !isValidRfc3986UriReference(val)) {
+        return null;
+      }
       defaultNs = val === '' ? null : val;
     } else if (attrName.startsWith('xmlns:')) {
       const prefix = attrName.slice(6);
-      if (!prefix || prefix === 'xmlns' || val === '' || val === XMLNS_NAMESPACE_URI) {
+      if (
+        !prefix ||
+        prefix === 'xmlns' ||
+        val === '' ||
+        val === XMLNS_NAMESPACE_URI ||
+        !isValidRfc3986UriReference(val)
+      ) {
         return null;
       }
       if (prefix === 'xml') {
@@ -895,6 +1017,21 @@ function getUnprefixedAttr(node: StrictXmlElementNode, localName: string): strin
   return null;
 }
 
+function extractAtomTextConstruct(fieldNode: StrictXmlElementNode): string {
+  const rawType = (getUnprefixedAttr(fieldNode, 'type') ?? 'text').trim().toLowerCase();
+  const xmlDecoded = readStrictElementText(fieldNode);
+  if (
+    rawType === 'html' ||
+    rawType === 'text/html' ||
+    rawType.startsWith('text/html;')
+  ) {
+    return stripHtmlToPlainText(xmlDecoded).replace(/\s+/g, ' ').trim();
+  }
+  // Omitted `type`, `type="text"`, `type="text/plain"`, `type="xhtml"`, etc.:
+  // preserve single-pass XML-decoded text directly with zero HTML re-decoding!
+  return xmlDecoded.replace(/\s+/g, ' ').trim();
+}
+
 export function parseValidatedAtomFeedDocument(
   rawXml: string
 ): { valid: true; entries: ParsedAtomEntryRecord[] } | { valid: false; entries: [] } {
@@ -910,7 +1047,8 @@ export function parseValidatedAtomFeedDocument(
 
     let id = '';
     let title = '';
-    let summary = '';
+    let summaryField = '';
+    let contentFallback = '';
     let published = '';
     let updated = '';
     const authors: string[] = [];
@@ -923,11 +1061,11 @@ export function parseValidatedAtomFeedDocument(
       if (fieldNode.local === 'id' && !id) {
         id = readStrictElementText(fieldNode).trim();
       } else if (fieldNode.local === 'title' && !title) {
-        title = readStrictElementText(fieldNode).replace(/\s+/g, ' ').trim();
-      } else if (fieldNode.local === 'summary' && !summary) {
-        summary = readStrictElementText(fieldNode).replace(/\s+/g, ' ').trim();
-      } else if (fieldNode.local === 'content' && !summary) {
-        summary = stripHtmlToPlainText(readStrictElementText(fieldNode)).trim();
+        title = extractAtomTextConstruct(fieldNode);
+      } else if (fieldNode.local === 'summary' && !summaryField) {
+        summaryField = extractAtomTextConstruct(fieldNode);
+      } else if (fieldNode.local === 'content' && !contentFallback) {
+        contentFallback = extractAtomTextConstruct(fieldNode);
       } else if (fieldNode.local === 'published' && !published) {
         published = readStrictElementText(fieldNode).trim();
       } else if (fieldNode.local === 'updated' && !updated) {
@@ -949,7 +1087,7 @@ export function parseValidatedAtomFeedDocument(
     entries.push({
       id,
       title,
-      summary,
+      summary: summaryField || contentFallback,
       published,
       updated,
       authors,
