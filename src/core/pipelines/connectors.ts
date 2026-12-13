@@ -1,4 +1,4 @@
-import { XMLParser, XMLValidator } from 'fast-xml-parser';
+import { XMLParser } from 'fast-xml-parser';
 import { parseHTML } from 'linkedom';
 import type {
   AmbiguousPodcastCandidate,
@@ -426,18 +426,11 @@ function parseStrictIntegerComponent(val: unknown): number | null {
   return null;
 }
 
-const orderedAtomValidatorParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  preserveOrder: true,
-  trimValues: false,
-  parseTagValue: false,
-});
-
 // Exact RFC 4287 §1 case-sensitive Atom 1.0 XML namespace URI
 const ATOM_NAMESPACE_URI = 'http://www.w3.org/2005/Atom';
 const XML_NAMESPACE_URI = 'http://www.w3.org/XML/1998/namespace';
 const XMLNS_NAMESPACE_URI = 'http://www.w3.org/2000/xmlns/';
+const MAX_XML_ELEMENT_DEPTH = 256;
 
 const XML_NCNAME_RE =
   /^[A-Za-z_\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u200C-\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}][A-Za-z0-9._\-\u00B7\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u037D\u037F-\u1FFF\u200C-\u200D\u203F-\u2040\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}]*$/u;
@@ -468,229 +461,29 @@ function isValidXml10CharCodePoint(cp: number): boolean {
   );
 }
 
-function consumeValidEntityRef(s: string, ampIdx: number): number {
+function decodeXml10ReferenceAt(
+  s: string,
+  ampIdx: number
+): { char: string; nextIdx: number } | null {
   const semi = s.indexOf(';', ampIdx + 1);
-  if (semi < 0 || semi - ampIdx > 64) return -1;
+  if (semi < 0 || semi - ampIdx > 64) return null;
   const body = s.slice(ampIdx + 1, semi);
-  if (
-    body === 'amp' ||
-    body === 'lt' ||
-    body === 'gt' ||
-    body === 'quot' ||
-    body === 'apos'
-  ) {
-    return semi + 1;
-  }
+  if (body === 'amp') return { char: '&', nextIdx: semi + 1 };
+  if (body === 'lt') return { char: '<', nextIdx: semi + 1 };
+  if (body === 'gt') return { char: '>', nextIdx: semi + 1 };
+  if (body === 'quot') return { char: '"', nextIdx: semi + 1 };
+  if (body === 'apos') return { char: "'", nextIdx: semi + 1 };
   if (/^#\d+$/.test(body)) {
     const cp = Number(body.slice(1));
-    return isValidXml10CharCodePoint(cp) ? semi + 1 : -1;
+    if (!Number.isSafeInteger(cp) || !isValidXml10CharCodePoint(cp)) return null;
+    return { char: String.fromCodePoint(cp), nextIdx: semi + 1 };
   }
   if (/^#x[0-9a-fA-F]+$/.test(body)) {
     const cp = Number.parseInt(body.slice(2), 16);
-    return isValidXml10CharCodePoint(cp) ? semi + 1 : -1;
+    if (!Number.isSafeInteger(cp) || !isValidXml10CharCodePoint(cp)) return null;
+    return { char: String.fromCodePoint(cp), nextIdx: semi + 1 };
   }
-  return -1;
-}
-
-/**
- * Enforces complete XML 1.0 document well-formedness across prolog, single root element,
- * nested tags/attributes/entities, and trailing epilog (`Misc*`), rejecting trailing text
- * after a self-closing or closed root element (such as `<feed .../>Service Unavailable`).
- */
-export function verifyStrictXml10SingleRoot(rawXml: string): boolean {
-  const src = rawXml.startsWith('\uFEFF') ? rawXml.slice(1) : rawXml;
-  if (!src) return false;
-  if (
-    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/.test(src) ||
-    /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/.test(src)
-  ) {
-    return false;
-  }
-
-  let i = 0;
-  const len = src.length;
-
-  // Optional XML 1.0 declaration MUST appear at offset 0 and match XMLDecl grammar
-  if (src.startsWith('<?xml') && (src.length === 5 || isXmlWhitespaceChar(src[5]) || src[5] === '?')) {
-    const declEnd = src.indexOf('?>', 5);
-    if (declEnd < 0) return false;
-    const decl = src.slice(0, declEnd + 2);
-    if (
-      !/^<\?xml[\t\r\n ]+version[\t\r\n ]*=[\t\r\n ]*(?:"1\.0"|'1\.0')(?:[\t\r\n ]+encoding[\t\r\n ]*=[\t\r\n ]*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:[\t\r\n ]+standalone[\t\r\n ]*=[\t\r\n ]*(?:"(?:yes|no)"|'(?:yes|no)'))?[\t\r\n ]*\?>$/.test(
-        decl
-      )
-    ) {
-      return false;
-    }
-    i = declEnd + 2;
-  }
-
-  const stack: string[] = [];
-  let rootCount = 0;
-
-  while (i < len) {
-    const ch = src[i]!;
-    if (ch !== '<') {
-      if (stack.length === 0) {
-        // XML 1.0 `[1] document ::= prolog element Misc*` — only S (#x20 | #x9 | #xD | #xA) allowed outside root!
-        if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n') {
-          return false;
-        }
-        i++;
-        continue;
-      }
-      if (ch === '&') {
-        const next = consumeValidEntityRef(src, i);
-        if (next < 0) return false;
-        i = next;
-        continue;
-      }
-      if (ch === ']' && src.startsWith(']]>', i)) {
-        return false;
-      }
-      i++;
-      continue;
-    }
-
-    // Tag / markup start `<`
-    if (src.startsWith('<!--', i)) {
-      const endComment = src.indexOf('-->', i + 4);
-      if (endComment < 0) return false;
-      const body = src.slice(i + 4, endComment);
-      if (body.includes('--') || body.endsWith('-')) return false;
-      i = endComment + 3;
-      continue;
-    }
-
-    if (src.startsWith('<![CDATA[', i)) {
-      if (stack.length === 0) return false;
-      const endCdata = src.indexOf(']]>', i + 9);
-      if (endCdata < 0) return false;
-      i = endCdata + 3;
-      continue;
-    }
-
-    if (src.startsWith('<!', i)) {
-      // Reject DOCTYPE / ENTITY / DTD declarations in untrusted network feeds
-      return false;
-    }
-
-    if (src.startsWith('<?', i)) {
-      const endPi = src.indexOf('?>', i + 2);
-      if (endPi < 0) return false;
-      const piBody = src.slice(i + 2, endPi);
-      const targetMatch = piBody.match(/^([^\t\r\n ]+)([\t\r\n ][\s\S]*)?$/);
-      if (
-        !targetMatch ||
-        !isValidXmlNCName(targetMatch[1]!) ||
-        targetMatch[1]!.toLowerCase() === 'xml'
-      ) {
-        return false;
-      }
-      i = endPi + 2;
-      continue;
-    }
-
-    if (src.startsWith('</', i)) {
-      i += 2;
-      const nameStart = i;
-      while (i < len && !isXmlWhitespaceChar(src[i]) && src[i] !== '/' && src[i] !== '>' && src[i] !== '=') {
-        i++;
-      }
-      const closeName = src.slice(nameStart, i);
-      if (!isValidXmlQName(closeName)) return false;
-      while (i < len && isXmlWhitespaceChar(src[i])) {
-        i++;
-      }
-      if (src[i] !== '>') return false;
-      if (stack.length === 0 || stack[stack.length - 1] !== closeName) {
-        return false;
-      }
-      stack.pop();
-      i++;
-      continue;
-    }
-
-    // Opening or self-closing element `<QName ...>`
-    if (stack.length === 0) {
-      if (rootCount >= 1) return false;
-      rootCount++;
-    }
-    i++;
-    const nameStart = i;
-    while (i < len && !isXmlWhitespaceChar(src[i]) && src[i] !== '/' && src[i] !== '>' && src[i] !== '=') {
-      i++;
-    }
-    const openName = src.slice(nameStart, i);
-    if (!isValidXmlQName(openName)) return false;
-
-    const seenAttrs = new Set<string>();
-    let selfClosing = false;
-
-    while (i < len) {
-      const wsStart = i;
-      while (i < len && isXmlWhitespaceChar(src[i])) {
-        i++;
-      }
-      const hadWs = i > wsStart;
-      if (i >= len) return false;
-
-      if (src[i] === '>') {
-        i++;
-        break;
-      }
-      if (src.startsWith('/>', i)) {
-        selfClosing = true;
-        i += 2;
-        break;
-      }
-      if (!hadWs) return false;
-
-      const attrStart = i;
-      while (i < len && !isXmlWhitespaceChar(src[i]) && src[i] !== '=' && src[i] !== '/' && src[i] !== '>') {
-        i++;
-      }
-      const attrName = src.slice(attrStart, i);
-      if (!isValidXmlQName(attrName) || seenAttrs.has(attrName)) {
-        return false;
-      }
-      seenAttrs.add(attrName);
-
-      while (i < len && (src[i] === ' ' || src[i] === '\t' || src[i] === '\r' || src[i] === '\n')) {
-        i++;
-      }
-      if (src[i] !== '=') return false;
-      i++;
-      while (i < len && (src[i] === ' ' || src[i] === '\t' || src[i] === '\r' || src[i] === '\n')) {
-        i++;
-      }
-      const quote = src[i];
-      if (quote !== '"' && quote !== "'") return false;
-      i++;
-      while (i < len && src[i] !== quote) {
-        if (src[i] === '<') return false;
-        if (src[i] === '&') {
-          const next = consumeValidEntityRef(src, i);
-          if (next < 0) return false;
-          i = next;
-        } else {
-          i++;
-        }
-      }
-      if (src[i] !== quote) return false;
-      i++;
-    }
-
-    if (!selfClosing) {
-      stack.push(openName);
-    }
-  }
-
-  if (stack.length !== 0 || rootCount !== 1) {
-    return false;
-  }
-
-  return XMLValidator.validate(src, { allowBooleanAttributes: false }) === true;
+  return null;
 }
 
 interface NsContext {
@@ -698,9 +491,19 @@ interface NsContext {
   prefixes: Map<string, string>;
 }
 
-interface OrderedXmlNode {
-  [key: string]: unknown;
-  ':@'?: Record<string, unknown>;
+interface StrictXmlAttribute {
+  qname: string;
+  ns: string | null;
+  local: string;
+  value: string;
+}
+
+interface StrictXmlElementNode {
+  qname: string;
+  ns: string | null;
+  local: string;
+  attrs: StrictXmlAttribute[];
+  children: Array<StrictXmlElementNode | string>;
 }
 
 export interface ParsedAtomEntryRecord {
@@ -713,18 +516,15 @@ export interface ParsedAtomEntryRecord {
   categories: string[];
 }
 
-function resolveElementNamespaceScope(
-  attrs: Record<string, unknown>,
+function resolveNamespaceScopeFromDecodedAttrs(
+  rawAttrs: Map<string, string>,
   parent: NsContext
 ): NsContext | null {
   let defaultNs = parent.defaultNs;
   const prefixes = new Map(parent.prefixes);
   prefixes.set('xml', XML_NAMESPACE_URI);
 
-  for (const [rawKey, rawVal] of Object.entries(attrs)) {
-    if (!rawKey.startsWith('@_')) continue;
-    const attrName = rawKey.slice(2);
-    const val = String(rawVal ?? '');
+  for (const [attrName, val] of rawAttrs.entries()) {
     if (attrName === 'xmlns') {
       if (val === XML_NAMESPACE_URI || val === XMLNS_NAMESPACE_URI) {
         return null;
@@ -746,30 +546,6 @@ function resolveElementNamespaceScope(
   return { defaultNs, prefixes };
 }
 
-function validateElementAttributes(
-  attrs: Record<string, unknown>,
-  scope: NsContext
-): boolean {
-  const seenExpandedAttrs = new Set<string>();
-  for (const rawAttrKey of Object.keys(attrs)) {
-    if (!rawAttrKey.startsWith('@_')) continue;
-    const attrName = rawAttrKey.slice(2);
-    if (attrName === 'xmlns' || attrName.startsWith('xmlns:')) continue;
-    const cIdx = attrName.indexOf(':');
-    if (cIdx >= 0) {
-      const p = attrName.slice(0, cIdx);
-      const local = attrName.slice(cIdx + 1);
-      if (!p || !local || p === 'xmlns') return false;
-      const uri = scope.prefixes.get(p);
-      if (!uri) return false;
-      const expandedKey = `${uri}\u0000${local}`;
-      if (seenExpandedAttrs.has(expandedKey)) return false;
-      seenExpandedAttrs.add(expandedKey);
-    }
-  }
-  return true;
-}
-
 function expandElementQName(
   qname: string,
   scope: NsContext
@@ -780,192 +556,408 @@ function expandElementQName(
   }
   const prefix = qname.slice(0, colonIdx);
   const local = qname.slice(colonIdx + 1);
-  if (!prefix || !local) return null;
+  if (!prefix || !local || prefix === 'xmlns') return null;
   const uri = scope.prefixes.get(prefix);
   if (uri === undefined) return null;
   return { ns: uri, local };
 }
 
-function readOrderedNodeText(children: unknown): string {
-  if (!Array.isArray(children)) return '';
-  const parts: string[] = [];
-  for (const child of children as OrderedXmlNode[]) {
-    if (!child || typeof child !== 'object') continue;
-    if (typeof child['#text'] === 'string' || typeof child['#text'] === 'number') {
-      parts.push(String(child['#text']));
-    } else if (Array.isArray(child.__cdata)) {
-      parts.push(readOrderedNodeText(child.__cdata));
+function expandAndValidateElementAttributes(
+  rawAttrs: Map<string, string>,
+  scope: NsContext
+): StrictXmlAttribute[] | null {
+  const out: StrictXmlAttribute[] = [];
+  const seenExpandedAttrs = new Set<string>();
+  for (const [attrName, value] of rawAttrs.entries()) {
+    if (attrName === 'xmlns' || attrName.startsWith('xmlns:')) continue;
+    const cIdx = attrName.indexOf(':');
+    if (cIdx < 0) {
+      out.push({ qname: attrName, ns: null, local: attrName, value });
     } else {
-      const tagKey = Object.keys(child).find((k) => k !== ':@' && !k.startsWith('#') && !k.startsWith('?'));
-      if (tagKey) {
-        parts.push(readOrderedNodeText(child[tagKey]));
+      const p = attrName.slice(0, cIdx);
+      const local = attrName.slice(cIdx + 1);
+      if (!p || !local || p === 'xmlns') return null;
+      const uri = scope.prefixes.get(p);
+      if (!uri) return null;
+      const expandedKey = `${uri}\u0000${local}`;
+      if (seenExpandedAttrs.has(expandedKey)) return null;
+      seenExpandedAttrs.add(expandedKey);
+      out.push({ qname: attrName, ns: uri, local, value });
+    }
+  }
+  return out;
+}
+
+/**
+ * Single-pass XML 1.0 + Namespaces in XML 1.0 document parser.
+ * Enforces prolog/XMLDecl placement, unique root element, epilog `Misc*` (rejecting trailing text),
+ * no DTD/ENTITY declarations, single-pass character/entity reference decoding in attributes and text,
+ * declared element/attribute namespace prefixes, reserved `xml`/`xmlns` bindings, and expanded
+ * `{namespaceURI, localName}` attribute uniqueness.
+ */
+function parseXml10SingleRootDocument(rawXml: string): StrictXmlElementNode | null {
+  const withoutBom = rawXml.startsWith('\uFEFF') ? rawXml.slice(1) : rawXml;
+  if (!withoutBom) return null;
+  if (
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/.test(withoutBom) ||
+    /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/.test(withoutBom)
+  ) {
+    return null;
+  }
+
+  // XML 1.0 §2.11 end-of-line normalization before lexical scanning
+  const src = withoutBom.replace(/\r\n?/g, '\n');
+  let i = 0;
+  const len = src.length;
+
+  // Optional XML 1.0 declaration MUST appear at offset 0 and match XMLDecl grammar
+  if (
+    src.startsWith('<?xml') &&
+    (src.length === 5 || isXmlWhitespaceChar(src[5]) || src[5] === '?')
+  ) {
+    const declEnd = src.indexOf('?>', 5);
+    if (declEnd < 0) return null;
+    const decl = src.slice(0, declEnd + 2);
+    if (
+      !/^<\?xml[\t\n ]+version[\t\n ]*=[\t\n ]*(?:"1\.0"|'1\.0')(?:[\t\n ]+encoding[\t\n ]*=[\t\n ]*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:[\t\n ]+standalone[\t\n ]*=[\t\n ]*(?:"(?:yes|no)"|'(?:yes|no)'))?[\t\n ]*\?>$/.test(
+        decl
+      )
+    ) {
+      return null;
+    }
+    i = declEnd + 2;
+  }
+
+  const rootBaseScope: NsContext = {
+    defaultNs: null,
+    prefixes: new Map([['xml', XML_NAMESPACE_URI]]),
+  };
+  const stack: Array<{ node: StrictXmlElementNode; scope: NsContext }> = [];
+  let rootElement: StrictXmlElementNode | null = null;
+
+  while (i < len) {
+    const ch = src[i]!;
+    if (ch !== '<') {
+      if (stack.length === 0) {
+        // XML 1.0 `[1] document ::= prolog element Misc*` — only S allowed outside root!
+        if (!isXmlWhitespaceChar(ch)) {
+          return null;
+        }
+        i++;
+        continue;
       }
+
+      const textParts: string[] = [];
+      while (i < len && src[i] !== '<') {
+        if (src[i] === '&') {
+          const ref = decodeXml10ReferenceAt(src, i);
+          if (!ref) return null;
+          textParts.push(ref.char);
+          i = ref.nextIdx;
+        } else if (src[i] === ']' && src.startsWith(']]>', i)) {
+          return null;
+        } else {
+          textParts.push(src[i]!);
+          i++;
+        }
+      }
+      if (textParts.length > 0) {
+        stack[stack.length - 1]!.node.children.push(textParts.join(''));
+      }
+      continue;
+    }
+
+    // Markup `<`
+    if (src.startsWith('<!--', i)) {
+      const endComment = src.indexOf('-->', i + 4);
+      if (endComment < 0) return null;
+      const body = src.slice(i + 4, endComment);
+      if (body.includes('--') || body.endsWith('-')) return null;
+      i = endComment + 3;
+      continue;
+    }
+
+    if (src.startsWith('<![CDATA[', i)) {
+      if (stack.length === 0) return null;
+      const endCdata = src.indexOf(']]>', i + 9);
+      if (endCdata < 0) return null;
+      const rawCdata = src.slice(i + 9, endCdata);
+      if (rawCdata.length > 0) {
+        stack[stack.length - 1]!.node.children.push(rawCdata);
+      }
+      i = endCdata + 3;
+      continue;
+    }
+
+    if (src.startsWith('<!', i)) {
+      // Reject DOCTYPE / ENTITY / DTD declarations in untrusted network feeds
+      return null;
+    }
+
+    if (src.startsWith('<?', i)) {
+      const endPi = src.indexOf('?>', i + 2);
+      if (endPi < 0) return null;
+      const piBody = src.slice(i + 2, endPi);
+      const targetMatch = piBody.match(/^([^\t\n ]+)([\t\n ][\s\S]*)?$/);
+      if (
+        !targetMatch ||
+        !isValidXmlNCName(targetMatch[1]!) ||
+        targetMatch[1]!.toLowerCase() === 'xml'
+      ) {
+        return null;
+      }
+      i = endPi + 2;
+      continue;
+    }
+
+    if (src.startsWith('</', i)) {
+      i += 2;
+      const nameStart = i;
+      while (
+        i < len &&
+        !isXmlWhitespaceChar(src[i]) &&
+        src[i] !== '/' &&
+        src[i] !== '>' &&
+        src[i] !== '='
+      ) {
+        i++;
+      }
+      const closeName = src.slice(nameStart, i);
+      if (!isValidXmlQName(closeName)) return null;
+      while (i < len && isXmlWhitespaceChar(src[i])) {
+        i++;
+      }
+      if (src[i] !== '>') return null;
+      if (stack.length === 0 || stack[stack.length - 1]!.node.qname !== closeName) {
+        return null;
+      }
+      stack.pop();
+      i++;
+      continue;
+    }
+
+    // Opening or self-closing element `<QName ...>`
+    if (stack.length === 0 && rootElement !== null) {
+      return null;
+    }
+    if (stack.length >= MAX_XML_ELEMENT_DEPTH) {
+      return null;
+    }
+    i++;
+    const nameStart = i;
+    while (
+      i < len &&
+      !isXmlWhitespaceChar(src[i]) &&
+      src[i] !== '/' &&
+      src[i] !== '>' &&
+      src[i] !== '='
+    ) {
+      i++;
+    }
+    const openName = src.slice(nameStart, i);
+    if (!isValidXmlQName(openName)) return null;
+
+    const rawAttrs = new Map<string, string>();
+    let selfClosing = false;
+
+    while (i < len) {
+      const wsStart = i;
+      while (i < len && isXmlWhitespaceChar(src[i])) {
+        i++;
+      }
+      const hadWs = i > wsStart;
+      if (i >= len) return null;
+
+      if (src[i] === '>') {
+        i++;
+        break;
+      }
+      if (src.startsWith('/>', i)) {
+        selfClosing = true;
+        i += 2;
+        break;
+      }
+      if (!hadWs) return null;
+
+      const attrStart = i;
+      while (
+        i < len &&
+        !isXmlWhitespaceChar(src[i]) &&
+        src[i] !== '=' &&
+        src[i] !== '/' &&
+        src[i] !== '>'
+      ) {
+        i++;
+      }
+      const attrName = src.slice(attrStart, i);
+      if (!isValidXmlQName(attrName) || rawAttrs.has(attrName)) {
+        return null;
+      }
+
+      while (i < len && isXmlWhitespaceChar(src[i])) {
+        i++;
+      }
+      if (src[i] !== '=') return null;
+      i++;
+      while (i < len && isXmlWhitespaceChar(src[i])) {
+        i++;
+      }
+      const quote = src[i];
+      if (quote !== '"' && quote !== "'") return null;
+      i++;
+      const valParts: string[] = [];
+      while (i < len && src[i] !== quote) {
+        const c = src[i]!;
+        if (c === '<') return null;
+        if (c === '&') {
+          const ref = decodeXml10ReferenceAt(src, i);
+          if (!ref) return null;
+          valParts.push(ref.char);
+          i = ref.nextIdx;
+        } else if (c === '\t' || c === '\n') {
+          // XML 1.0 §3.3.3 attribute-value whitespace normalization (literal whitespace only, not char refs!)
+          valParts.push(' ');
+          i++;
+        } else {
+          valParts.push(c);
+          i++;
+        }
+      }
+      if (src[i] !== quote) return null;
+      i++;
+      rawAttrs.set(attrName, valParts.join(''));
+    }
+
+    const parentScope = stack.length > 0 ? stack[stack.length - 1]!.scope : rootBaseScope;
+    const elemScope = resolveNamespaceScopeFromDecodedAttrs(rawAttrs, parentScope);
+    if (!elemScope) return null;
+
+    const expandedElem = expandElementQName(openName, elemScope);
+    if (!expandedElem) return null;
+
+    const expandedAttrs = expandAndValidateElementAttributes(rawAttrs, elemScope);
+    if (!expandedAttrs) return null;
+
+    const elemNode: StrictXmlElementNode = {
+      qname: openName,
+      ns: expandedElem.ns,
+      local: expandedElem.local,
+      attrs: expandedAttrs,
+      children: [],
+    };
+
+    if (stack.length === 0) {
+      rootElement = elemNode;
+    } else {
+      stack[stack.length - 1]!.node.children.push(elemNode);
+    }
+
+    if (!selfClosing) {
+      stack.push({ node: elemNode, scope: elemScope });
+    }
+  }
+
+  if (stack.length !== 0 || rootElement === null) {
+    return null;
+  }
+
+  return rootElement;
+}
+
+/**
+ * Enforces complete XML 1.0 + Namespaces in XML 1.0 document well-formedness:
+ * single root element, prolog/epilog `Misc*` boundaries, single-pass character-reference
+ * resolution, declared element/attribute namespace prefixes, reserved `xml`/`xmlns` rules,
+ * and expanded `{namespaceURI, localName}` attribute uniqueness.
+ */
+export function verifyStrictXml10SingleRoot(rawXml: string): boolean {
+  return parseXml10SingleRootDocument(rawXml) !== null;
+}
+
+function readStrictElementText(node: StrictXmlElementNode): string {
+  const parts: string[] = [];
+  for (const child of node.children) {
+    if (typeof child === 'string') {
+      parts.push(child);
+    } else {
+      parts.push(readStrictElementText(child));
     }
   }
   return parts.join('');
 }
 
-function validateSubtreeNamespaces(children: unknown, parentScope: NsContext): boolean {
-  if (!Array.isArray(children)) return true;
-  for (const node of children as OrderedXmlNode[]) {
-    if (!node || typeof node !== 'object') continue;
-    const tagKeys = Object.keys(node).filter((k) => k !== ':@');
-    if (tagKeys.length !== 1) continue;
-    const tag = tagKeys[0]!;
-    if (tag.startsWith('#') || tag.startsWith('?')) continue;
-    const attrs = (node[':@'] ?? {}) as Record<string, unknown>;
-    const scope = resolveElementNamespaceScope(attrs, parentScope);
-    if (!scope) return false;
-    if (!expandElementQName(tag, scope)) return false;
-    if (!validateElementAttributes(attrs, scope)) return false;
-    if (!validateSubtreeNamespaces(node[tag], scope)) return false;
+function getUnprefixedAttr(node: StrictXmlElementNode, localName: string): string | null {
+  for (const attr of node.attrs) {
+    if (attr.ns === null && attr.local === localName) {
+      return attr.value;
+    }
   }
-  return true;
+  return null;
 }
 
 export function parseValidatedAtomFeedDocument(
   rawXml: string
 ): { valid: true; entries: ParsedAtomEntryRecord[] } | { valid: false; entries: [] } {
-  if (!verifyStrictXml10SingleRoot(rawXml)) {
+  const root = parseXml10SingleRootDocument(rawXml);
+  if (!root || root.local !== 'feed' || root.ns !== ATOM_NAMESPACE_URI) {
     return { valid: false, entries: [] };
   }
 
-  try {
-    const src = rawXml.startsWith('\uFEFF') ? rawXml.slice(1) : rawXml;
-    const orderedNodes = orderedAtomValidatorParser.parse(src) as OrderedXmlNode[];
-    if (!Array.isArray(orderedNodes)) return { valid: false, entries: [] };
+  const entries: ParsedAtomEntryRecord[] = [];
+  for (const child of root.children) {
+    if (typeof child === 'string') continue;
+    if (child.ns !== ATOM_NAMESPACE_URI || child.local !== 'entry') continue;
 
-    const rootElements = orderedNodes.filter((node) => {
-      if (!node || typeof node !== 'object') return false;
-      const tagKeys = Object.keys(node).filter((k) => k !== ':@');
-      if (tagKeys.length !== 1) return false;
-      const tag = tagKeys[0]!;
-      return !tag.startsWith('?') && !tag.startsWith('#');
-    });
+    let id = '';
+    let title = '';
+    let summary = '';
+    let published = '';
+    let updated = '';
+    const authors: string[] = [];
+    const categories: string[] = [];
 
-    if (rootElements.length !== 1) {
-      return { valid: false, entries: [] };
-    }
+    for (const fieldNode of child.children) {
+      if (typeof fieldNode === 'string') continue;
+      if (fieldNode.ns !== ATOM_NAMESPACE_URI) continue;
 
-    const rootNode = rootElements[0]!;
-    const rootTag = Object.keys(rootNode).find((k) => k !== ':@') ?? '';
-    const rootAttrs = (rootNode[':@'] ?? {}) as Record<string, unknown>;
-
-    // Reject explicit empty `xmlns=""` on root `<feed>`
-    if (rootAttrs['@_xmlns'] === '') {
-      return { valid: false, entries: [] };
-    }
-
-    const rootScope = resolveElementNamespaceScope(rootAttrs, {
-      defaultNs: null,
-      prefixes: new Map(),
-    });
-    if (!rootScope || !validateElementAttributes(rootAttrs, rootScope)) {
-      return { valid: false, entries: [] };
-    }
-
-    const expandedRoot = expandElementQName(rootTag, rootScope);
-    if (!expandedRoot || expandedRoot.local !== 'feed') {
-      return { valid: false, entries: [] };
-    }
-
-    // Exact case-sensitive RFC 4287 Atom namespace required (`http://www.w3.org/2005/Atom`)
-    if (expandedRoot.ns !== ATOM_NAMESPACE_URI) {
-      return { valid: false, entries: [] };
-    }
-    const targetAtomNs = ATOM_NAMESPACE_URI;
-
-    const feedChildren = rootNode[rootTag];
-    if (!validateSubtreeNamespaces(feedChildren, rootScope)) {
-      return { valid: false, entries: [] };
-    }
-
-    const entries: ParsedAtomEntryRecord[] = [];
-    if (Array.isArray(feedChildren)) {
-      for (const child of feedChildren as OrderedXmlNode[]) {
-        if (!child || typeof child !== 'object') continue;
-        const cTag = Object.keys(child).find((k) => k !== ':@');
-        if (!cTag || cTag.startsWith('#') || cTag.startsWith('?')) continue;
-        const cAttrs = (child[':@'] ?? {}) as Record<string, unknown>;
-        const entryScope = resolveElementNamespaceScope(cAttrs, rootScope);
-        if (!entryScope) continue;
-        const expChild = expandElementQName(cTag, entryScope);
-        if (!expChild || expChild.local !== 'entry' || expChild.ns !== targetAtomNs) {
-          continue;
-        }
-
-        let id = '';
-        let title = '';
-        let summary = '';
-        let published = '';
-        let updated = '';
-        const authors: string[] = [];
-        const categories: string[] = [];
-
-        const entryChildren = child[cTag];
-        if (Array.isArray(entryChildren)) {
-          for (const fieldNode of entryChildren as OrderedXmlNode[]) {
-            if (!fieldNode || typeof fieldNode !== 'object') continue;
-            const fTag = Object.keys(fieldNode).find((k) => k !== ':@');
-            if (!fTag || fTag.startsWith('#') || fTag.startsWith('?')) continue;
-            const fAttrs = (fieldNode[':@'] ?? {}) as Record<string, unknown>;
-            const fScope = resolveElementNamespaceScope(fAttrs, entryScope);
-            if (!fScope) continue;
-            const expField = expandElementQName(fTag, fScope);
-            if (!expField || expField.ns !== targetAtomNs) continue;
-
-            if (expField.local === 'id' && !id) {
-              id = readOrderedNodeText(fieldNode[fTag]).trim();
-            } else if (expField.local === 'title' && !title) {
-              title = readOrderedNodeText(fieldNode[fTag]).replace(/\s+/g, ' ').trim();
-            } else if (expField.local === 'summary' && !summary) {
-              summary = readOrderedNodeText(fieldNode[fTag]).replace(/\s+/g, ' ').trim();
-            } else if (expField.local === 'content' && !summary) {
-              summary = stripHtmlToPlainText(readOrderedNodeText(fieldNode[fTag])).trim();
-            } else if (expField.local === 'published' && !published) {
-              published = readOrderedNodeText(fieldNode[fTag]).trim();
-            } else if (expField.local === 'updated' && !updated) {
-              updated = readOrderedNodeText(fieldNode[fTag]).trim();
-            } else if (expField.local === 'category') {
-              const term = String(fAttrs['@_term'] ?? '').trim();
-              if (term) categories.push(term);
-            } else if (expField.local === 'author') {
-              const authorKids = fieldNode[fTag];
-              if (Array.isArray(authorKids)) {
-                for (const ak of authorKids as OrderedXmlNode[]) {
-                  if (!ak || typeof ak !== 'object') continue;
-                  const akTag = Object.keys(ak).find((k) => k !== ':@');
-                  if (!akTag || akTag.startsWith('#') || akTag.startsWith('?')) continue;
-                  const akAttrs = (ak[':@'] ?? {}) as Record<string, unknown>;
-                  const akScope = resolveElementNamespaceScope(akAttrs, fScope);
-                  if (!akScope) continue;
-                  const expAk = expandElementQName(akTag, akScope);
-                  if (expAk && expAk.ns === targetAtomNs && expAk.local === 'name') {
-                    const nameVal = readOrderedNodeText(ak[akTag]).trim();
-                    if (nameVal) authors.push(nameVal);
-                  }
-                }
-              }
-            }
+      if (fieldNode.local === 'id' && !id) {
+        id = readStrictElementText(fieldNode).trim();
+      } else if (fieldNode.local === 'title' && !title) {
+        title = readStrictElementText(fieldNode).replace(/\s+/g, ' ').trim();
+      } else if (fieldNode.local === 'summary' && !summary) {
+        summary = readStrictElementText(fieldNode).replace(/\s+/g, ' ').trim();
+      } else if (fieldNode.local === 'content' && !summary) {
+        summary = stripHtmlToPlainText(readStrictElementText(fieldNode)).trim();
+      } else if (fieldNode.local === 'published' && !published) {
+        published = readStrictElementText(fieldNode).trim();
+      } else if (fieldNode.local === 'updated' && !updated) {
+        updated = readStrictElementText(fieldNode).trim();
+      } else if (fieldNode.local === 'category') {
+        const term = (getUnprefixedAttr(fieldNode, 'term') ?? '').trim();
+        if (term) categories.push(term);
+      } else if (fieldNode.local === 'author') {
+        for (const ak of fieldNode.children) {
+          if (typeof ak === 'string') continue;
+          if (ak.ns === ATOM_NAMESPACE_URI && ak.local === 'name') {
+            const nameVal = readStrictElementText(ak).trim();
+            if (nameVal) authors.push(nameVal);
           }
         }
-
-        entries.push({
-          id,
-          title,
-          summary,
-          published,
-          updated,
-          authors,
-          categories,
-        });
       }
     }
 
-    return { valid: true, entries };
-  } catch {
-    return { valid: false, entries: [] };
+    entries.push({
+      id,
+      title,
+      summary,
+      published,
+      updated,
+      authors,
+      categories,
+    });
   }
+
+  return { valid: true, entries };
 }
 
 export function isStructurallyValidAtomFeedXml(rawXml: string): boolean {

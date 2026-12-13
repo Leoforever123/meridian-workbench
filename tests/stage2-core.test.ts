@@ -37,6 +37,7 @@ import {
   parseYouTubeTakeoutCsvWithStats,
   reconstructOpenAlexAbstract,
   resolveSpotifyShowToPodcastRss,
+  verifyStrictXml10SingleRoot,
 } from '../src/core/pipelines/connectors.js';
 import { pickNewestNumericIsoTimestamp } from '../src/core/schema.js';
 import {
@@ -1707,14 +1708,42 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       });
       expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
 
+      // Direct contract check on verifyStrictXml10SingleRoot (XML 1.0 + Namespaces in XML 1.0 well-formedness)
+      expect(
+        verifyStrictXml10SingleRoot('<feed xmlns="http://www.w3.org/2005/Atom" u:attr="1"/>')
+      ).toBe(false);
+      expect(
+        verifyStrictXml10SingleRoot(
+          '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:a="urn:x" xmlns:b="urn:&#120;" a:dup="1" b:dup="2"/>'
+        )
+      ).toBe(false);
+      expect(
+        verifyStrictXml10SingleRoot(
+          '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:x="http://www.w3.org/&#88;ML/1998/namespace"/>'
+        )
+      ).toBe(false);
+      expect(
+        verifyStrictXml10SingleRoot(
+          '<a:feed xmlns:a="http://www.w3.org/2005/Atom" xmlns=""/>'
+        )
+      ).toBe(true);
+
       // Malformed/non-Atom HTTP 200 responses (HTML comment, trailing text after self-closing root,
-      // wrong-case ATOM namespace, truncated XML, sibling roots, unrelated namespace) MUST NOT wipe cache!
+      // wrong-case ATOM namespace, double-encoded char refs, duplicate expanded attrs via char refs,
+      // reserved XML/XMLNS namespace via char refs, truncated XML, sibling roots, unrelated namespace)
+      // MUST NOT wipe cache or saved digests!
       for (const badArxivBody of [
         '<html><body><!-- <feed> -->503 Rate Limited</body></html>',
         '<feed xmlns="http://www.w3.org/2005/Atom"/>Service Unavailable',
         '<feed xmlns="http://www.w3.org/2005/ATOM"/>',
+        '<feed xmlns=""/>',
+        '<feed xmlns="http://www.w3.org/2005/&amp;#65;tom"/>',
+        '<feed xmlns="http://www.w3.org/2005/&#38;#65;tom"/>',
         '<feed xmlns="http://www.w3.org/2005/Atom" undeclared:attr="1"/>',
         '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:a="urn:x" xmlns:b="urn:x" a:dup="1" b:dup="2"/>',
+        '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:a="urn:x" xmlns:b="urn:&#120;" a:dup="1" b:dup="2"/>',
+        '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:x="http://www.w3.org/&#88;ML/1998/namespace"/>',
+        '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:x="http://www.w3.org/2000/&#120;mlns/"/>',
         '<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Truncated',
         '<error>upstream error</error><feed xmlns="http://www.w3.org/2005/Atom"></feed>',
         '<feed xmlns="http://example.org/unrelated-ns"></feed>',
@@ -1732,28 +1761,60 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         );
       }
 
-      // Valid prefixed Atom feed containing an entry MUST extract that entry (not discard cache to 0!)
-      await runDiscoveryRefresh(
-        db,
-        makeMockHttp((u) => {
-          if (u.includes('arxiv.org')) {
-            return `<a:feed xmlns:a="http://www.w3.org/2005/Atom">
-              <a:entry>
-                <a:id>http://arxiv.org/abs/2604.77777v1</a:id>
-                <a:title>Prefixed Discovery Atom Paper</a:title>
-                <a:summary>Valid prefixed Atom discovery candidate abstract.</a:summary>
-                <a:published>2026-04-01T00:00:00Z</a:published>
-                <a:category term="cs.DC" />
-              </a:entry>
-            </a:feed>`;
-          }
-          throw new Error('upstream unavailable');
-        })
-      );
-      expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
-      expect(db.listItems({ partition: 'discovery' })[0]!.canonicalExternalId).toBe(
-        'disc:arxiv:2604.77777'
-      );
+      // Valid prefixed & character-reference-encoded Atom feeds (including `<a:feed xmlns:a="..." xmlns="">`,
+      // `&#65;` decimal and `&#x41;` hex namespace declarations, and char refs in `<id>`/`<title>`)
+      // MUST extract their populated entry without discarding cache to 0!
+      for (const [validFeedXml, expectedExtId, expectedTitle] of [
+        [
+          `<a:feed xmlns:a="http://www.w3.org/2005/Atom" xmlns="">
+            <a:entry>
+              <a:id>http://arxiv.org/abs/2604.7777&#x37;v1</a:id>
+              <a:title>Pre&#102;ixed Discovery Atom Paper</a:title>
+              <a:summary>Valid prefixed Atom discovery candidate abstract.</a:summary>
+              <a:published>2026-04-01T00:00:00Z</a:published>
+              <a:category term="cs.DC" />
+            </a:entry>
+          </a:feed>`,
+          'disc:arxiv:2604.77777',
+          'Prefixed Discovery Atom Paper',
+        ],
+        [
+          `<feed xmlns="http://www.w3.org/2005/Atom">
+            <a:entry xmlns:a="http://www.w3.org/2005/&#65;tom">
+              <a:id>http://arxiv.org/abs/2604.77778v1</a:id>
+              <a:title>Decimal CharRef Entry Namespace</a:title>
+              <a:summary>Decimal char ref namespace abstract.</a:summary>
+              <a:published>2026-04-01T00:00:00Z</a:published>
+            </a:entry>
+          </feed>`,
+          'disc:arxiv:2604.77778',
+          'Decimal CharRef Entry Namespace',
+        ],
+        [
+          `<feed xmlns="http://www.w3.org/2005/Atom">
+            <a:entry xmlns:a="http://www.w3.org/2005/&#x41;tom">
+              <a:id>http://arxiv.org/abs/2604.77779v1</a:id>
+              <a:title>Hex CharRef Entry Namespace</a:title>
+              <a:summary>Hex char ref namespace abstract.</a:summary>
+              <a:published>2026-04-01T00:00:00Z</a:published>
+            </a:entry>
+          </feed>`,
+          'disc:arxiv:2604.77779',
+          'Hex CharRef Entry Namespace',
+        ],
+      ] as const) {
+        await runDiscoveryRefresh(
+          db,
+          makeMockHttp((u) => {
+            if (u.includes('arxiv.org')) return validFeedXml;
+            throw new Error('upstream unavailable');
+          })
+        );
+        const rows = db.listItems({ partition: 'discovery' });
+        expect(rows.length).toBe(1);
+        expect(rows[0]!.canonicalExternalId).toBe(expectedExtId);
+        expect(rows[0]!.title).toBe(expectedTitle);
+      }
 
       // Legitimate empty Atom feed cleanly updates discovery results to 0
       await runDiscoveryRefresh(
