@@ -1,3 +1,4 @@
+import net from 'node:net';
 import { XMLParser } from 'fast-xml-parser';
 import { parseHTML } from 'linkedom';
 import type {
@@ -491,6 +492,7 @@ function decodeXml10ReferenceAt(
 }
 
 const RFC3986_UNRESERVED_SUBDELIMS_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=]*$/;
+const RFC3986_IPVFUTURE_RE = /^[vV][0-9A-Fa-f]+\.[A-Za-z0-9\-._~!$&'()*+,;=:]+$/;
 
 function isValidRfc3986SegmentChars(
   input: string,
@@ -576,11 +578,10 @@ export function isValidRfc3986UriReference(uri: string): boolean {
       if (closeBracket <= 1) return false;
       const afterBracket = hostPort.slice(closeBracket + 1);
       if (afterBracket && !/^:\d*$/.test(afterBracket)) return false;
-      const bracketHost = hostPort.slice(0, closeBracket + 1);
-      try {
-        // Verify valid IPv6 literal syntax inside `[...]`
-        void new URL(`http://${bracketHost}/`);
-      } catch {
+      const ipLiteralBody = hostPort.slice(1, closeBracket);
+      const isIpv6 = !ipLiteralBody.includes('%') && net.isIPv6(ipLiteralBody);
+      const isIpvFuture = RFC3986_IPVFUTURE_RE.test(ipLiteralBody);
+      if (!isIpv6 && !isIpvFuture) {
         return false;
       }
     } else {

@@ -1742,6 +1742,21 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
           `<feed xmlns="http://www.w3.org/2005/&#${'0'.repeat(70)}65;tom"/>`
         )
       ).toBe(true);
+      expect(
+        verifyStrictXml10SingleRoot(
+          `<feed xmlns="http://www.w3.org/2005/&#x${'0'.repeat(70)}41;tom"/>`
+        )
+      ).toBe(true);
+      expect(
+        verifyStrictXml10SingleRoot(
+          '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:f1="example://[v1.a]/ns" xmlns:f2="//[vF.a:b]/"/>'
+        )
+      ).toBe(true);
+      expect(
+        verifyStrictXml10SingleRoot(
+          '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:bad="example://[vG.a]/ns"/>'
+        )
+      ).toBe(false);
 
       // Malformed/non-Atom HTTP 200 responses (HTML comment, trailing text after self-closing root,
       // wrong-case ATOM namespace, double-encoded char refs, duplicate expanded attrs via char refs,
@@ -1837,17 +1852,40 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       }
 
       // Plain-text `<content>` (omitted `type`, `type="text"`, `type="text/plain"`) MUST preserve
-      // single-decoded XML text (`&#65;|&#65;|&#65;|<T>`) without HTML double-decoding, while
-      // `type="html"` converts escaped HTML markup once.
-      for (const contentOpenTag of ['content', 'content type="text"', 'content type="text/plain"']) {
-        await runDiscoveryRefresh(
+      // single-decoded XML text (`&#65;|&#65;|&#65;|<T>`) without HTML double-decoding (using distinct
+      // entry IDs & titles so each SQLite refresh is independently verified against stale cache!),
+      // while `type="html"` converts escaped HTML markup once, and IPvFuture + >64-zero hex/decimal refs work.
+      for (const [idx, contentOpenTag, nsAttr, extraNs] of [
+        [
+          0,
+          'content',
+          `http://www.w3.org/2005/&#${'0'.repeat(70)}65;tom`,
+          'xmlns:f="example://[v1.a]/ns"',
+        ],
+        [
+          1,
+          'content type="text"',
+          `http://www.w3.org/2005/&#x${'0'.repeat(70)}41;tom`,
+          'xmlns:f="//[vF.a:b]/"',
+        ],
+        [
+          2,
+          'content type="text/plain"',
+          'http://www.w3.org/2005/Atom',
+          'xmlns:f="http://[::1]:8080/ns"',
+        ],
+      ] as const) {
+        const arxivNum = `2604.7778${idx}`;
+        const expectedExtId = `disc:arxiv:${arxivNum}`;
+        const expectedTitle = `Exact Once Plain Content Case ${idx}`;
+        const refreshedPlain = await runDiscoveryRefresh(
           db,
           makeMockHttp((u) => {
             if (u.includes('arxiv.org')) {
-              return `<feed xmlns="http://www.w3.org/2005/&#${'0'.repeat(70)}65;tom">
+              return `<feed xmlns="${nsAttr}" ${extraNs}>
                 <entry>
-                  <id>http://arxiv.org/abs/2604.77780v1</id>
-                  <title>Exact Once Plain Content</title>
+                  <id>http://arxiv.org/abs/${arxivNum}v1</id>
+                  <title>${expectedTitle}</title>
                   <published>2026-04-01T00:00:00Z</published>
                   <${contentOpenTag}>&amp;#65;|&#38;#65;|<![CDATA[&#65;]]>|&lt;T&gt;</content>
                 </entry>
@@ -1856,17 +1894,19 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
             throw new Error('upstream unavailable');
           })
         );
+        expect(refreshedPlain.map((r) => r.canonicalExternalId)).toEqual([expectedExtId]);
         const rows = db.listItems({ partition: 'discovery' });
-        expect(rows.length).toBe(1);
-        expect(rows[0]!.summaryText).toBe('&#65;|&#65;|&#65;|<T>');
+        expect(
+          rows.map((r) => [r.canonicalExternalId, r.title, r.summaryText])
+        ).toEqual([[expectedExtId, expectedTitle, '&#65;|&#65;|&#65;|<T>']]);
       }
-      await runDiscoveryRefresh(
+      const refreshedHtml = await runDiscoveryRefresh(
         db,
         makeMockHttp((u) => {
           if (u.includes('arxiv.org')) {
             return `<feed xmlns="http://www.w3.org/2005/Atom">
               <entry>
-                <id>http://arxiv.org/abs/2604.77781v1</id>
+                <id>http://arxiv.org/abs/2604.77789v1</id>
                 <title>HTML Typed Content</title>
                 <published>2026-04-01T00:00:00Z</published>
                 <content type="html">&lt;p&gt;Alpha &amp;amp; Beta&lt;/p&gt;</content>
@@ -1876,6 +1916,7 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
           throw new Error('upstream unavailable');
         })
       );
+      expect(refreshedHtml.map((r) => r.canonicalExternalId)).toEqual(['disc:arxiv:2604.77789']);
       expect(db.listItems({ partition: 'discovery' })[0]!.summaryText).toBe('Alpha & Beta');
 
       // Legitimate empty Atom feed cleanly updates discovery results to 0
