@@ -80,14 +80,13 @@ const STRICT_LOOPBACK_RAW_RE =
  * Redacts credentials, query strings, and fragments so rejected URLs never leak secrets into errors or health status.
  */
 export function redactEndpointForDiagnostic(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return '<empty-url>';
+  if (!rawUrl || !/^[\x21-\x7e]+$/.test(rawUrl)) return '<invalid-url>';
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(rawUrl);
     const portSuffix = parsed.port ? `:${parsed.port}` : '';
     return `${parsed.protocol}//${parsed.hostname}${portSuffix}`;
   } catch {
-    const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
+    const schemeMatch = rawUrl.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
     return schemeMatch ? `${schemeMatch[1]}://<invalid-authority>` : '<invalid-url>';
   }
 }

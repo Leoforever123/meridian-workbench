@@ -457,14 +457,22 @@ export class DbusBinaryWireParser {
         throw new Error(`Invalid hint variant signature: ${vSigRes.value}`);
       }
       const vValRes = decodeOrSkipDbusValue(frame, vSigRes.nextPos, vInnerSig, le, hintsEnd);
-      if (vValRes.primitive !== undefined) {
+      const isSecuritySensitiveHint =
+        keyRes.value === 'x-kde-origin-name' || keyRes.value === 'desktop-entry';
+      if (isSecuritySensitiveHint) {
+        // Accept security-sensitive hints ONLY when their original D-Bus variant type is a direct string (`vInnerSig === 's'`)
+        // and the complete raw string is single-line without control characters!
+        if (
+          vInnerSig === 's' &&
+          typeof vValRes.primitive === 'string' &&
+          !/[\r\n\u0000-\u001f\u007f]/.test(vValRes.primitive)
+        ) {
+          hints[keyRes.value] = vValRes.primitive;
+        } else {
+          hints[keyRes.value] = '__invalid_hint_variant__';
+        }
+      } else if (vValRes.primitive !== undefined) {
         hints[keyRes.value] = vValRes.primitive;
-      } else if (
-        keyRes.value === 'x-kde-origin-name' ||
-        keyRes.value === 'desktop-entry'
-      ) {
-        // Preserve security-sensitive hint key presence with an explicit invalid-variant marker when non-primitive (e.g. `ay`)!
-        hints[keyRes.value] = '__invalid_hint_variant__';
       }
       hPos = vValRes.nextPos;
     }
@@ -510,6 +518,7 @@ export function marshalDbusNotifyWireFrame(input: {
   actions?: string[];
   stringHints?: Record<string, string>;
   rawByteHint?: { key: string; bytes: Buffer };
+  nestedStringVariantHint?: { key: string; value: string };
   expireTimeout?: number;
 }): Buffer {
   const le = (input.endian ?? 'l') === 'l';
@@ -588,6 +597,13 @@ export function marshalDbusNotifyWireFrame(input: {
     writeSig('ay');
     writeU32(input.rawByteHint.bytes.length);
     pushBuf(input.rawByteHint.bytes);
+  }
+  if (input.nestedStringVariantHint) {
+    padTo(8);
+    writeStr(input.nestedStringVariantHint.key);
+    writeSig('v');
+    writeSig('s');
+    writeStr(input.nestedStringVariantHint.value);
   }
   const hintsByteLen = len - hintsStart;
   if (le) chunks[hintsLenIdx]!.writeUInt32LE(hintsByteLen, 0);
@@ -886,15 +902,36 @@ export class DbusTextNotifyParser {
         const vm = lines[i + 2]?.match(/^         variant\s+(string|byte|int32|uint32|int64|boolean)\s+(.*)$/);
         if (km) {
           const key = this.unescapeTextMonitorString(km[1]!);
-          // Immediately record security-sensitive key presence with an invalid-variant sentinel BEFORE value decoding
-          // so multiline strings or non-primitive variants fail closed on both browser and native paths!
-          if (key === 'x-kde-origin-name' || key === 'desktop-entry') {
+          const isSecuritySensitiveKey =
+            key === 'x-kde-origin-name' || key === 'desktop-entry';
+          if (isSecuritySensitiveKey) {
             hints[key] = '__invalid_hint_variant__';
           }
           if (vm) {
             const vType = vm[1]!;
             const vRaw = vm[2]!;
-            if (vType === 'string' && vRaw.startsWith('"') && vRaw.endsWith('"')) {
+            if (isSecuritySensitiveKey) {
+              // Require direct `string` variant whose opening & closing quotes appear on the SAME single line (`vRaw.length >= 2`)
+              // AND whose `dict entry(` closes immediately on `lines[i + 3] === '      )'`!
+              if (
+                vType === 'string' &&
+                vRaw.length >= 2 &&
+                vRaw.startsWith('"') &&
+                vRaw.endsWith('"') &&
+                lines[i + 3] === '      )'
+              ) {
+                const decodedVal = this.unescapeTextMonitorString(vRaw.slice(1, -1));
+                if (!/[\r\n\u0000-\u001f\u007f]/.test(decodedVal)) {
+                  hints[key] = decodedVal;
+                }
+              }
+            } else if (
+              vType === 'string' &&
+              vRaw.length >= 2 &&
+              vRaw.startsWith('"') &&
+              vRaw.endsWith('"') &&
+              lines[i + 3] === '      )'
+            ) {
               hints[key] = this.unescapeTextMonitorString(vRaw.slice(1, -1));
             } else if (vType === 'boolean') {
               hints[key] = vRaw.trim() === 'true';
@@ -1045,11 +1082,11 @@ function normalizeDesktopIdentifier(raw: string): string {
 }
 
 function classifyVerifiedBrowserOrigin(rawOrigin: string): MessagePlatform | null {
-  const trimmed = rawOrigin.trim();
-  // Require explicit `https://` scheme and canonical default HTTPS port (443 / empty parsed.port)!
-  if (!/^https:\/\//i.test(trimmed)) return null;
+  // Reject any control/newline/whitespace characters BEFORE URL normalization (WHATWG URL strips `\r\n\t` inside hostnames!)
+  if (!rawOrigin || !/^[\x21-\x7e]+$/.test(rawOrigin)) return null;
+  if (!/^https:\/\//i.test(rawOrigin)) return null;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(rawOrigin);
     if (
       parsed.protocol !== 'https:' ||
       parsed.port !== '' ||
@@ -1070,23 +1107,45 @@ function classifyVerifiedBrowserOrigin(rawOrigin: string): MessagePlatform | nul
 export function classifyNotificationPlatform(
   notif: Pick<ParsedDbusNotification, 'appName' | 'appIcon' | 'hints' | 'summary' | 'body'>
 ): MessagePlatform | null {
-  const appId = normalizeDesktopIdentifier(notif.appName);
-  const desktopId = normalizeDesktopIdentifier(String(notif.hints['desktop-entry'] ?? ''));
+  if (/[\r\n\u0000-\u001f\u007f]/.test(notif.appName)) {
+    return null;
+  }
+  const hasDesktopHintKey = Object.prototype.hasOwnProperty.call(notif.hints, 'desktop-entry');
+  const rawDesktopVal = hasDesktopHintKey ? notif.hints['desktop-entry'] : '';
+  if (
+    hasDesktopHintKey &&
+    (typeof rawDesktopVal !== 'string' ||
+      rawDesktopVal === '__invalid_hint_variant__' ||
+      /[\r\n\u0000-\u001f\u007f]/.test(rawDesktopVal))
+  ) {
+    return null;
+  }
+
   const hasOriginHintKey = Object.prototype.hasOwnProperty.call(
     notif.hints,
     'x-kde-origin-name'
   );
-  const originHint = hasOriginHintKey ? String(notif.hints['x-kde-origin-name'] ?? '').trim() : '';
+  const rawOriginVal = hasOriginHintKey ? notif.hints['x-kde-origin-name'] : '';
+
+  const appId = normalizeDesktopIdentifier(notif.appName);
+  const desktopId = normalizeDesktopIdentifier(rawDesktopVal as string);
 
   const appIsBrowser = Boolean(appId && BROWSER_EXACT_APP_IDS.has(appId));
   const desktopIsBrowser = Boolean(desktopId && BROWSER_EXACT_APP_IDS.has(desktopId));
 
   // Browser path: if either identifier is a browser, the other identifier (if present) MUST ALSO be
-  // a browser (never a conflicting native IM or third-party app), and an explicit canonical `https://` origin is required!
+  // a browser (never a conflicting native IM or third-party app), and an explicit single-line canonical `https://` origin is required!
   if (appIsBrowser || desktopIsBrowser) {
     if (appId && !appIsBrowser) return null;
     if (desktopId && !desktopIsBrowser) return null;
-    return classifyVerifiedBrowserOrigin(originHint);
+    if (
+      !hasOriginHintKey ||
+      typeof rawOriginVal !== 'string' ||
+      rawOriginVal === '__invalid_hint_variant__'
+    ) {
+      return null;
+    }
+    return classifyVerifiedBrowserOrigin(rawOriginVal);
   }
 
   // Native desktop IM apps must NEVER carry ANY `x-kde-origin-name` hint (not even empty or whitespace)!

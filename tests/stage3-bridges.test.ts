@@ -2435,17 +2435,69 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       expect(fs.readFileSync(capturePath, 'utf8')).toContain('ELECTRON_M1_SURVIVED');
     }
 
-    // 5. H2: Binary (LE & BE) AND Text parsers preserve security-sensitive key presence (`x-kde-origin-name` & `desktop-entry`)
-    //    even for non-primitive byte arrays AND multiline text strings!
+    // 5. H2: Binary (LE & BE) AND Text parsers accept security-sensitive hints (`x-kde-origin-name` & `desktop-entry`)
+    //    ONLY when direct single-line strings, preserving `'__invalid_hint_variant__'` on byte arrays, nested variants, and multiline values!
     for (const endian of ['l', 'B'] as const) {
-      for (const [appName, hintKey, hintVal, expected] of [
-        ['WeChat', 'x-kde-origin-name', Buffer.alloc(0), null],
-        ['WeChat', 'x-kde-origin-name', '', null],
-        ['WeChat', 'x-kde-origin-name', '   ', null],
-        ['Chromium', 'x-kde-origin-name', 'https://web.whatsapp.com:8443', null],
-        ['Chromium', 'x-kde-origin-name', 'https://web.whatsapp.com:443', 'whatsapp'],
-        ['Chromium', 'desktop-entry', Buffer.from([1]), null],
-        ['WeChat', 'x-kde-origin-name', null, 'wechat'],
+      // Positive control: Chromium + valid WhatsApp origin -> 'whatsapp', whereas adding binary `desktop-entry` byte-array MUST reject & expose sentinel!
+      const posCtrlFrames: ParsedDbusNotification[] = [];
+      new DbusBinaryWireParser((n) => posCtrlFrames.push(n)).push(
+        marshalDbusNotifyWireFrame({
+          endian,
+          serial: 6,
+          appName: 'Chromium',
+          summary: 'Room',
+          body: 'Hello',
+          stringHints: { 'x-kde-origin-name': 'https://web.whatsapp.com' },
+        })
+      );
+      expect(classifyNotificationPlatform(posCtrlFrames[0]!)).toBe('whatsapp');
+
+      const binDesktopSentinelFrames: ParsedDbusNotification[] = [];
+      new DbusBinaryWireParser((n) => binDesktopSentinelFrames.push(n)).push(
+        marshalDbusNotifyWireFrame({
+          endian,
+          serial: 6,
+          appName: 'Chromium',
+          summary: 'Room',
+          body: 'Hello',
+          stringHints: { 'x-kde-origin-name': 'https://web.whatsapp.com' },
+          rawByteHint: { key: 'desktop-entry', bytes: Buffer.from([1]) },
+        })
+      );
+      expect(binDesktopSentinelFrames[0]!.hints['desktop-entry']).toBe('__invalid_hint_variant__');
+      expect(classifyNotificationPlatform(binDesktopSentinelFrames[0]!)).toBeNull();
+
+      // Nested variant (`v` wrapping `'s'` `'https://web.whatsapp.com'`) MUST NOT be accepted as a direct string!
+      const binNestedOriginFrames: ParsedDbusNotification[] = [];
+      new DbusBinaryWireParser((n) => binNestedOriginFrames.push(n)).push(
+        marshalDbusNotifyWireFrame({
+          endian,
+          serial: 6,
+          appName: 'Chromium',
+          summary: 'Room',
+          body: 'Hello',
+          nestedStringVariantHint: {
+            key: 'x-kde-origin-name',
+            value: 'https://web.whatsapp.com',
+          },
+        })
+      );
+      expect(binNestedOriginFrames[0]!.hints['x-kde-origin-name']).toBe(
+        '__invalid_hint_variant__'
+      );
+      expect(classifyNotificationPlatform(binNestedOriginFrames[0]!)).toBeNull();
+
+      for (const [appName, stringHints, rawByteHint, expected] of [
+        ['WeChat', {}, { key: 'x-kde-origin-name', bytes: Buffer.alloc(0) }, null],
+        ['WeChat', { 'x-kde-origin-name': '' }, undefined, null],
+        ['WeChat', { 'x-kde-origin-name': '   ' }, undefined, null],
+        ['WeChat', { 'desktop-entry': 'com.tencent.WeChat\n' }, undefined, null],
+        ['WeChat', { 'desktop-entry': '\ncom.tencent.WeChat' }, undefined, null],
+        ['Chromium', { 'x-kde-origin-name': 'https://web.what\nsapp.com' }, undefined, null],
+        ['Chromium', { 'x-kde-origin-name': ' https://web.whatsapp.com' }, undefined, null],
+        ['Chromium', { 'x-kde-origin-name': 'https://web.whatsapp.com:8443' }, undefined, null],
+        ['Chromium', { 'x-kde-origin-name': 'https://web.whatsapp.com:443' }, undefined, 'whatsapp'],
+        ['WeChat', {}, undefined, 'wechat'],
       ] as const) {
         const frames: ParsedDbusNotification[] = [];
         const parser = new DbusBinaryWireParser(
@@ -2461,11 +2513,8 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
             appName,
             summary: 'Room',
             body: 'Hello',
-            ...(Buffer.isBuffer(hintVal)
-              ? { rawByteHint: { key: hintKey, bytes: hintVal } }
-              : hintVal === null
-                ? {}
-                : { stringHints: { [hintKey]: hintVal } }),
+            stringHints: { ...stringHints },
+            ...(rawByteHint ? { rawByteHint } : {}),
           })
         );
         expect(frames.length).toBe(1);
@@ -2473,20 +2522,35 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       }
     }
 
-    for (const [textAppName, textHintEntry, expectedTextClass] of [
+    for (const [textAppName, textHintEntry, expectedSentinelKey, expectedTextClass] of [
       [
         'WeChat',
         '      dict entry(\n         string "x-kde-origin-name"\n         variant             array [\n            byte 0\n         ]\n      )',
+        'x-kde-origin-name',
         null,
       ],
       [
         'WeChat',
         '      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com\nsecond-line"\n      )',
+        'x-kde-origin-name',
+        null,
+      ],
+      [
+        'WeChat',
+        '      dict entry(\n         string "desktop-entry"\n         variant             string "\ncom.tencent.WeChat"\n      )',
+        'desktop-entry',
+        null,
+      ],
+      [
+        'Chromium',
+        '      dict entry(\n         string "desktop-entry"\n         variant             string "\nchromium"\n      )\n      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\n      )',
+        'desktop-entry',
         null,
       ],
       [
         'Chromium',
         '      dict entry(\n         string "desktop-entry"\n         variant             array [\n            byte 1\n         ]\n      )\n      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\n      )',
+        'desktop-entry',
         null,
       ],
     ] as const) {
@@ -2511,10 +2575,12 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       );
       tp.flush();
       expect(parsedTextFrames.length).toBe(1);
+      expect(parsedTextFrames[0]!.hints[expectedSentinelKey]).toBe('__invalid_hint_variant__');
       expect(classifyNotificationPlatform(parsedTextFrames[0]!)).toBe(expectedTextClass);
     }
 
-    // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries asserted BEFORE `b.stop()`, and `BridgeManager.stop()` SQLite persistence!
+    // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries asserted BEFORE `b.stop()`
+    //    with `autoDestroy: false` so `stdout.end()` and `stdout.destroy()` are independently mutation-tested!
     const dHead = [
       'method call time=1797199595.432297 sender=:1.727 -> destination=:1.8 serial=9 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
       '   string "WeChat"',
@@ -2529,8 +2595,8 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     for (const boundary of ['header', 'end', 'stdout-close', 'child-close', 'stop'] as const) {
       let seenArgs: string[] = [];
       const proc = Object.assign(new EventEmitter(), {
-        stdout: new PassThrough(),
-        stderr: new PassThrough(),
+        stdout: new PassThrough({ autoDestroy: false }),
+        stderr: new PassThrough({ autoDestroy: false }),
         kill: () => true,
       });
       const b = new PassiveDbusNotifyBridge({
@@ -2634,21 +2700,25 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
         }
       }
       for (const scheme of ['ws', 'http'] as const) {
-        for (const rawTrailing of ['\r', '\n', '\t', ' ', '\u00a0', '\u0001']) {
-          const badTrailingUrl = `${scheme}://127.0.0.1:29341/base${rawTrailing}`;
-          expect(() => validateWhatsAppSidecarUrl(badTrailingUrl)).toThrow(
-            WhatsAppSidecarSecurityError
-          );
-          expect(() =>
-            depthDb.saveWorkbenchSettings({
-              whatsappSidecarEnabled: true,
-              whatsappSidecarUrl: badTrailingUrl,
-            })
-          ).toThrow(WhatsAppSidecarSecurityError);
-          const cur = depthDb.db
-            .prepare("SELECT value_json FROM app_settings WHERE key = 'workbench'")
-            .get() as { value_json: string } | undefined;
-          expect(cur).toEqual(snap);
+        for (const rawControl of ['\r', '\n', '\t', ' ', '\u00a0', '\u0001']) {
+          for (const badRawUrl of [
+            `${scheme}://127.0.0.1:29341/base${rawControl}`,
+            `${rawControl}${scheme}://127.0.0.1:29341/base`,
+          ]) {
+            expect(() => validateWhatsAppSidecarUrl(badRawUrl)).toThrow(
+              WhatsAppSidecarSecurityError
+            );
+            expect(() =>
+              depthDb.saveWorkbenchSettings({
+                whatsappSidecarEnabled: true,
+                whatsappSidecarUrl: badRawUrl,
+              })
+            ).toThrow(WhatsAppSidecarSecurityError);
+            const cur = depthDb.db
+              .prepare("SELECT value_json FROM app_settings WHERE key = 'workbench'")
+              .get() as { value_json: string } | undefined;
+            expect(cur).toEqual(snap);
+          }
         }
       }
     } finally {
@@ -2704,6 +2774,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     for (const which of ['poll', 'send'] as const) {
       for (const statusCode of [200, 302] as const) {
         let seenMethod = '';
+        let rawHeaderEntries: Array<[string, string]> = [];
         let normalizedHeaders = new Map<string, string>();
         let sentBodyText = '';
         const overrideOpts: SafeFetchOptions = {
@@ -2716,9 +2787,10 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
           ]) as unknown as SafeFetchOptions['lookupImpl'],
           requestImpl: ((o: import('node:http').RequestOptions, cb: (res: unknown) => void) => {
             seenMethod = String(o.method ?? '');
+            rawHeaderEntries = Object.entries(o.headers ?? {}).map(([k, v]) => [k, String(v)]);
             normalizedHeaders = new Map<string, string>();
-            for (const [hk, hv] of Object.entries(o.headers ?? {})) {
-              normalizedHeaders.set(hk.toLowerCase(), String(hv));
+            for (const [hk, hv] of rawHeaderEntries) {
+              normalizedHeaders.set(hk.toLowerCase(), hv);
             }
             const buf: Buffer[] = [];
             return Object.assign(new EventEmitter(), {
@@ -2769,6 +2841,12 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
           await runPromise;
         }
 
+        // Assert NO duplicate case-variant keys (e.g. lowercase `host: 'bad.test'` alongside `Host: 'api.telegram.org'`)
+        // survived in raw `o.headers`!
+        expect(rawHeaderEntries.length).toBe(normalizedHeaders.size);
+        expect(rawHeaderEntries.some(([, v]) => v === 'bad.test' || v === 'evil.test')).toBe(
+          false
+        );
         expect(normalizedHeaders.get('x-request-id')).toBe('keep-me');
         expect(normalizedHeaders.get('host')).toBe('api.telegram.org');
         expect(normalizedHeaders.has('transfer-encoding')).toBe(false);
