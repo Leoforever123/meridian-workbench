@@ -373,6 +373,11 @@ async function dispatch(
     case 'listMessages':
       return db.listMessages(params.platform as MessagePlatform | undefined);
 
+    case 'markMessageRead': {
+      const message = db.markMessageRead(String(params.messageId));
+      return { message, unreadCounts: db.getUnreadCounts() };
+    }
+
     case 'triageMessage': {
       const msgId = String(params.messageId);
       const all = db.listMessages();
