@@ -125,8 +125,12 @@ function readDbusString(
   const strEnd = strStart + byteLen;
   if (strEnd + 1 > limit) throw new Error('Truncated D-Bus string payload');
   if (buf[strEnd] !== 0) throw new Error('Missing NUL terminator on D-Bus string');
+  const payload = buf.subarray(strStart, strEnd);
+  if (payload.includes(0)) {
+    throw new Error('Embedded NUL byte prohibited in D-Bus string');
+  }
   return {
-    value: stripNul(buf.subarray(strStart, strEnd).toString('utf8')),
+    value: payload.toString('utf8'),
     nextPos: strEnd + 1,
   };
 }
@@ -142,8 +146,12 @@ function readDbusSignature(
   const sigEnd = sigStart + sigLen;
   if (sigEnd + 1 > limit) throw new Error('Truncated D-Bus signature payload');
   if (buf[sigEnd] !== 0) throw new Error('Missing NUL terminator on D-Bus signature');
+  const sigPayload = buf.subarray(sigStart, sigEnd);
+  if (sigPayload.includes(0)) {
+    throw new Error('Embedded NUL byte prohibited in D-Bus signature');
+  }
   return {
-    value: buf.subarray(sigStart, sigEnd).toString('ascii'),
+    value: sigPayload.toString('ascii'),
     nextPos: sigEnd + 1,
   };
 }
@@ -457,15 +465,21 @@ export class DbusBinaryWireParser {
         throw new Error(`Invalid hint variant signature: ${vSigRes.value}`);
       }
       const vValRes = decodeOrSkipDbusValue(frame, vSigRes.nextPos, vInnerSig, le, hintsEnd);
-      const isSecuritySensitiveHint =
-        keyRes.value === 'x-kde-origin-name' || keyRes.value === 'desktop-entry';
-      if (isSecuritySensitiveHint) {
-        // Accept security-sensitive hints ONLY when their original D-Bus variant type is a direct string (`vInnerSig === 's'`)
-        // and the complete raw string is single-line without control characters!
+      if (keyRes.value === 'x-kde-origin-name') {
         if (
           vInnerSig === 's' &&
           typeof vValRes.primitive === 'string' &&
-          !/[\r\n\u0000-\u001f\u007f]/.test(vValRes.primitive)
+          isValidOriginHintString(vValRes.primitive)
+        ) {
+          hints[keyRes.value] = vValRes.primitive;
+        } else {
+          hints[keyRes.value] = '__invalid_hint_variant__';
+        }
+      } else if (keyRes.value === 'desktop-entry') {
+        if (
+          vInnerSig === 's' &&
+          typeof vValRes.primitive === 'string' &&
+          isCleanSingleLineIdentifier(vValRes.primitive)
         ) {
           hints[keyRes.value] = vValRes.primitive;
         } else {
@@ -768,6 +782,7 @@ export class DbusTextNotifyParser {
   }
 
   private emitParsedAndReset(parsed: {
+    hasEmbeddedNul: boolean;
     appName: string;
     replacesId: number;
     appIcon: string;
@@ -781,6 +796,10 @@ export class DbusTextNotifyParser {
     const hdr = this.currentHeader;
     this.currentHeader = null;
     this.frameLines = [];
+
+    // Per D-Bus Specification, embedded NUL (`\u0000`) is prohibited in D-Bus strings: drop the malformed frame
+    // while keeping stream synchronization intact for all subsequent frames!
+    if (parsed.hasEmbeddedNul) return;
 
     this.onNotification({
       serial: hdr.serial,
@@ -798,6 +817,7 @@ export class DbusTextNotifyParser {
   }
 
   private parseNotifyFrameLines(lines: string[]): {
+    hasEmbeddedNul: boolean;
     appName: string;
     replacesId: number;
     appIcon: string;
@@ -808,6 +828,7 @@ export class DbusTextNotifyParser {
     expireTimeout: number;
   } | null {
     if (lines.length < 7) return null;
+    const hasEmbeddedNul = lines.some((line) => line.includes('\u0000'));
     const lastMatch = lines[lines.length - 1]!.match(/^   int32 (-?\d+)$/);
     if (!lastMatch) return null;
     const expireTimeout = Number(lastMatch[1]);
@@ -910,29 +931,19 @@ export class DbusTextNotifyParser {
           if (vm) {
             const vType = vm[1]!;
             const vRaw = vm[2]!;
+            const parsedStr = this.parseSingleLineTextVariantString(vType, vRaw, lines[i + 3]);
             if (isSecuritySensitiveKey) {
-              // Require direct `string` variant whose opening & closing quotes appear on the SAME single line (`vRaw.length >= 2`)
-              // AND whose `dict entry(` closes immediately on `lines[i + 3] === '      )'`!
-              if (
-                vType === 'string' &&
-                vRaw.length >= 2 &&
-                vRaw.startsWith('"') &&
-                vRaw.endsWith('"') &&
-                lines[i + 3] === '      )'
-              ) {
-                const decodedVal = this.unescapeTextMonitorString(vRaw.slice(1, -1));
-                if (!/[\r\n\u0000-\u001f\u007f]/.test(decodedVal)) {
-                  hints[key] = decodedVal;
+              if (parsedStr !== null) {
+                const isValidHint =
+                  key === 'x-kde-origin-name'
+                    ? isValidOriginHintString(parsedStr)
+                    : isCleanSingleLineIdentifier(parsedStr);
+                if (isValidHint) {
+                  hints[key] = parsedStr;
                 }
               }
-            } else if (
-              vType === 'string' &&
-              vRaw.length >= 2 &&
-              vRaw.startsWith('"') &&
-              vRaw.endsWith('"') &&
-              lines[i + 3] === '      )'
-            ) {
-              hints[key] = this.unescapeTextMonitorString(vRaw.slice(1, -1));
+            } else if (parsedStr !== null) {
+              hints[key] = parsedStr;
             } else if (vType === 'boolean') {
               hints[key] = vRaw.trim() === 'true';
             } else if (vType !== 'string') {
@@ -945,6 +956,7 @@ export class DbusTextNotifyParser {
     }
 
     return {
+      hasEmbeddedNul,
       appName,
       replacesId,
       appIcon,
@@ -956,6 +968,23 @@ export class DbusTextNotifyParser {
     };
   }
 
+  private parseSingleLineTextVariantString(
+    vType: string,
+    vRaw: string,
+    closingLine: string | undefined
+  ): string | null {
+    if (
+      vType !== 'string' ||
+      vRaw.length < 2 ||
+      !vRaw.startsWith('"') ||
+      !vRaw.endsWith('"') ||
+      closingLine !== '      )'
+    ) {
+      return null;
+    }
+    return this.unescapeTextMonitorString(vRaw.slice(1, -1));
+  }
+
   private unwrapTextStringSpan(span: string[]): string | null {
     if (span.length === 0) return null;
     const joined = span.join('\n');
@@ -964,7 +993,7 @@ export class DbusTextNotifyParser {
   }
 
   private unescapeTextMonitorString(raw: string): string {
-    return stripNul(raw.replace(/\\(["\\])/g, '$1'));
+    return raw.replace(/\\(["\\])/g, '$1');
   }
 }
 
@@ -1057,9 +1086,29 @@ function matchBoundedNativeImId(normalizedId: string): MessagePlatform | null {
   return null;
 }
 
+/**
+ * Validates a raw single-line FreeDesktop identifier (`app_name` or `desktop-entry`) BEFORE case normalization:
+ * - Must be non-empty
+ * - Must NOT contain any Unicode control (`Cc`), format (`Cf`), line separator (`Zl`, `\u2028`), or paragraph separator (`Zp`, `\u2029`)
+ * - Must NOT have leading or trailing whitespace (`val !== val.trim()`)
+ * - Must NOT contain any whitespace character other than standard internal ASCII space `0x20`
+ *   (preserving legitimate names like `"Telegram Desktop"` while rejecting `\t`, `\u00a0` NBSP, `\u3000`, etc.)
+ */
+function isCleanSingleLineIdentifier(val: string): boolean {
+  if (val.length === 0) return false;
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(val)) return false;
+  if (val !== val.trim()) return false;
+  if (/[^\S ]/.test(val)) return false;
+  return true;
+}
+
+function isValidOriginHintString(val: string): boolean {
+  return val.length > 0 && /^[\x21-\x7e]+$/.test(val);
+}
+
 function normalizeDesktopIdentifier(raw: string): string {
-  const lower = raw.trim().toLowerCase();
-  if (!lower) return '';
+  if (!isCleanSingleLineIdentifier(raw)) return '__invalid_identifier__';
+  const lower = raw.toLowerCase();
   // Preserve canonical reverse-DNS IDs ending in `.desktop` (such as `org.telegram.desktop` and `com.ayugram.desktop`)!
   if (
     BROWSER_EXACT_APP_IDS.has(lower) ||
@@ -1083,7 +1132,7 @@ function normalizeDesktopIdentifier(raw: string): string {
 
 function classifyVerifiedBrowserOrigin(rawOrigin: string): MessagePlatform | null {
   // Reject any control/newline/whitespace characters BEFORE URL normalization (WHATWG URL strips `\r\n\t` inside hostnames!)
-  if (!rawOrigin || !/^[\x21-\x7e]+$/.test(rawOrigin)) return null;
+  if (!isValidOriginHintString(rawOrigin)) return null;
   if (!/^https:\/\//i.test(rawOrigin)) return null;
   try {
     const parsed = new URL(rawOrigin);
@@ -1107,7 +1156,7 @@ function classifyVerifiedBrowserOrigin(rawOrigin: string): MessagePlatform | nul
 export function classifyNotificationPlatform(
   notif: Pick<ParsedDbusNotification, 'appName' | 'appIcon' | 'hints' | 'summary' | 'body'>
 ): MessagePlatform | null {
-  if (/[\r\n\u0000-\u001f\u007f]/.test(notif.appName)) {
+  if (notif.appName !== '' && !isCleanSingleLineIdentifier(notif.appName)) {
     return null;
   }
   const hasDesktopHintKey = Object.prototype.hasOwnProperty.call(notif.hints, 'desktop-entry');
@@ -1116,7 +1165,7 @@ export function classifyNotificationPlatform(
     hasDesktopHintKey &&
     (typeof rawDesktopVal !== 'string' ||
       rawDesktopVal === '__invalid_hint_variant__' ||
-      /[\r\n\u0000-\u001f\u007f]/.test(rawDesktopVal))
+      !isCleanSingleLineIdentifier(rawDesktopVal))
   ) {
     return null;
   }
@@ -1127,8 +1176,10 @@ export function classifyNotificationPlatform(
   );
   const rawOriginVal = hasOriginHintKey ? notif.hints['x-kde-origin-name'] : '';
 
-  const appId = normalizeDesktopIdentifier(notif.appName);
-  const desktopId = normalizeDesktopIdentifier(rawDesktopVal as string);
+  const appId = notif.appName === '' ? '' : normalizeDesktopIdentifier(notif.appName);
+  const desktopId = hasDesktopHintKey
+    ? normalizeDesktopIdentifier(rawDesktopVal as string)
+    : '';
 
   const appIsBrowser = Boolean(appId && BROWSER_EXACT_APP_IDS.has(appId));
   const desktopIsBrowser = Boolean(desktopId && BROWSER_EXACT_APP_IDS.has(desktopId));

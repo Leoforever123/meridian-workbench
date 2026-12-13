@@ -27,6 +27,7 @@ import {
 } from '../src/bridges/telegram-adapter.js';
 import {
   ensureWhatsAppSidecarBearerToken,
+  redactEndpointForDiagnostic,
   validateWhatsAppSidecarUrl,
   verifySidecarBearerAuthorization,
   WhatsAppSidecarAdapter,
@@ -2487,17 +2488,99 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       );
       expect(classifyNotificationPlatform(binNestedOriginFrames[0]!)).toBeNull();
 
-      for (const [appName, stringHints, rawByteHint, expected] of [
-        ['WeChat', {}, { key: 'x-kde-origin-name', bytes: Buffer.alloc(0) }, null],
-        ['WeChat', { 'x-kde-origin-name': '' }, undefined, null],
-        ['WeChat', { 'x-kde-origin-name': '   ' }, undefined, null],
-        ['WeChat', { 'desktop-entry': 'com.tencent.WeChat\n' }, undefined, null],
-        ['WeChat', { 'desktop-entry': '\ncom.tencent.WeChat' }, undefined, null],
-        ['Chromium', { 'x-kde-origin-name': 'https://web.what\nsapp.com' }, undefined, null],
-        ['Chromium', { 'x-kde-origin-name': ' https://web.whatsapp.com' }, undefined, null],
-        ['Chromium', { 'x-kde-origin-name': 'https://web.whatsapp.com:8443' }, undefined, null],
-        ['Chromium', { 'x-kde-origin-name': 'https://web.whatsapp.com:443' }, undefined, 'whatsapp'],
-        ['WeChat', {}, undefined, 'wechat'],
+      // Nested variant (`v` wrapping `'s'` `'chromium'`) on `desktop-entry` WITH a valid browser origin MUST ALSO expose sentinel and reject!
+      const binNestedDesktopFrames: ParsedDbusNotification[] = [];
+      new DbusBinaryWireParser((n) => binNestedDesktopFrames.push(n)).push(
+        marshalDbusNotifyWireFrame({
+          endian,
+          serial: 6,
+          appName: 'Chromium',
+          summary: 'Room',
+          body: 'Hello',
+          stringHints: { 'x-kde-origin-name': 'https://web.whatsapp.com' },
+          nestedStringVariantHint: {
+            key: 'desktop-entry',
+            value: 'chromium',
+          },
+        })
+      );
+      expect(binNestedDesktopFrames[0]!.hints['desktop-entry']).toBe(
+        '__invalid_hint_variant__'
+      );
+      expect(classifyNotificationPlatform(binNestedDesktopFrames[0]!)).toBeNull();
+
+      // Embedded NUL (`\u0000`) inside ANY binary D-Bus string MUST trigger protocol rejection without losing subsequent frame alignment!
+      const nulFrames: ParsedDbusNotification[] = [];
+      const nulErrors: Error[] = [];
+      const nulParser = new DbusBinaryWireParser(
+        (n) => nulFrames.push(n),
+        (e) => nulErrors.push(e)
+      );
+      nulParser.push(
+        Buffer.concat([
+          marshalDbusNotifyWireFrame({
+            endian,
+            serial: 70,
+            appName: 'WeChat\u0000',
+            summary: 'Spoof',
+            body: 'Embedded NUL appName',
+          }),
+          marshalDbusNotifyWireFrame({
+            endian,
+            serial: 71,
+            appName: 'WeChat',
+            summary: ' SpoofHint ',
+            body: 'Embedded NUL hint',
+            stringHints: { 'desktop-entry': 'com.tencent.WeChat\u0000' },
+          }),
+          marshalDbusNotifyWireFrame({
+            endian,
+            serial: 72,
+            appName: 'Telegram Desktop',
+            summary: 'Lab Group',
+            body: 'Clean frame after embedded NUL rejection',
+          }),
+        ])
+      );
+      expect(nulErrors.length).toBe(2);
+      expect(nulFrames.length).toBe(1);
+      expect(classifyNotificationPlatform(nulFrames[0]!)).toBe('telegram');
+
+      for (const [appName, stringHints, rawByteHint, expectedSentinelKey, expected] of [
+        ['WeChat', {}, { key: 'x-kde-origin-name', bytes: Buffer.alloc(0) }, 'x-kde-origin-name', null],
+        ['WeChat', { 'x-kde-origin-name': '' }, undefined, 'x-kde-origin-name', null],
+        ['WeChat', { 'x-kde-origin-name': '   ' }, undefined, 'x-kde-origin-name', null],
+        ['WeChat', { 'desktop-entry': 'com.tencent.WeChat\n' }, undefined, 'desktop-entry', null],
+        ['WeChat', { 'desktop-entry': '\ncom.tencent.WeChat' }, undefined, 'desktop-entry', null],
+        ['WeChat', { 'desktop-entry': 'com.tencent.WeChat\u2029' }, undefined, 'desktop-entry', null],
+        ['WeChat', { 'desktop-entry': 'com.tencent.WeChat ' }, undefined, 'desktop-entry', null],
+        ['WeChat', { 'desktop-entry': ' com.tencent.WeChat' }, undefined, 'desktop-entry', null],
+        [
+          'Chromium',
+          { 'desktop-entry': ' ', 'x-kde-origin-name': 'https://web.whatsapp.com' },
+          undefined,
+          'desktop-entry',
+          null,
+        ],
+        [
+          'Chromium',
+          { 'desktop-entry': 'chromium\u00a0', 'x-kde-origin-name': 'https://web.whatsapp.com' },
+          undefined,
+          'desktop-entry',
+          null,
+        ],
+        ['Chromium', { 'x-kde-origin-name': 'https://web.what\nsapp.com' }, undefined, 'x-kde-origin-name', null],
+        ['Chromium', { 'x-kde-origin-name': 'https://web.whatsapp.com\u2029' }, undefined, 'x-kde-origin-name', null],
+        ['Chromium', { 'x-kde-origin-name': ' https://web.whatsapp.com' }, undefined, 'x-kde-origin-name', null],
+        ['Chromium', { 'x-kde-origin-name': 'https://web.whatsapp.com ' }, undefined, 'x-kde-origin-name', null],
+        ['Chromium', { 'x-kde-origin-name': 'https://web.whatsapp.com:8443' }, undefined, null, null],
+        ['Chromium', { 'x-kde-origin-name': 'https://web.whatsapp.com:443' }, undefined, null, 'whatsapp'],
+        [' WeChat', {}, undefined, null, null],
+        ['WeChat ', {}, undefined, null, null],
+        ['WeChat\u2028', {}, undefined, null, null],
+        ['Telegram\u00a0Desktop', {}, undefined, null, null],
+        ['Telegram Desktop', {}, undefined, null, 'telegram'],
+        ['WeChat', {}, undefined, null, 'wechat'],
       ] as const) {
         const frames: ParsedDbusNotification[] = [];
         const parser = new DbusBinaryWireParser(
@@ -2518,6 +2601,9 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
           })
         );
         expect(frames.length).toBe(1);
+        if (expectedSentinelKey !== null) {
+          expect(frames[0]!.hints[expectedSentinelKey]).toBe('__invalid_hint_variant__');
+        }
         expect(classifyNotificationPlatform(frames[0]!)).toBe(expected);
       }
     }
@@ -2536,14 +2622,44 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
         null,
       ],
       [
+        'Chromium',
+        '      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\nevil.example"\n      )',
+        'x-kde-origin-name',
+        null,
+      ],
+      [
         'WeChat',
         '      dict entry(\n         string "desktop-entry"\n         variant             string "\ncom.tencent.WeChat"\n      )',
         'desktop-entry',
         null,
       ],
       [
+        'WeChat',
+        '      dict entry(\n         string "desktop-entry"\n         variant             string "\n      )',
+        'desktop-entry',
+        null,
+      ],
+      [
+        'Chromium',
+        '      dict entry(\n         string "desktop-entry"\n         variant             string "chromium"\ninjected-second-line"\n      )\n      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\n      )',
+        'desktop-entry',
+        null,
+      ],
+      [
         'Chromium',
         '      dict entry(\n         string "desktop-entry"\n         variant             string "\nchromium"\n      )\n      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\n      )',
+        'desktop-entry',
+        null,
+      ],
+      [
+        'Chromium',
+        '      dict entry(\n         string "desktop-entry"\n         variant             string " "\n      )\n      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\n      )',
+        'desktop-entry',
+        null,
+      ],
+      [
+        'Chromium',
+        '      dict entry(\n         string "desktop-entry"\n         variant             string "chromium\u00a0"\n      )\n      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\n      )',
         'desktop-entry',
         null,
       ],
@@ -2577,6 +2693,183 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       expect(parsedTextFrames.length).toBe(1);
       expect(parsedTextFrames[0]!.hints[expectedSentinelKey]).toBe('__invalid_hint_variant__');
       expect(classifyNotificationPlatform(parsedTextFrames[0]!)).toBe(expectedTextClass);
+    }
+
+    // Verify `vRaw.length >= 2` independently on non-security string hints (`variant string "` unclosed 1-quote line vs valid `variant string ""`)
+    // AND verify embedded NUL (`\u0000`) rejection in `DbusTextNotifyParser`!
+    const quoteEdgeFrames: ParsedDbusNotification[] = [];
+    const quoteEdgeParser = new DbusTextNotifyParser((n) => quoteEdgeFrames.push(n));
+    quoteEdgeParser.push(
+      [
+        'method call time=1797199595.432297 sender=:1.727 -> destination=:1.8 serial=11 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+        '   string "WeChat\u0000"',
+        '   uint32 0',
+        '   string ""',
+        '   string "Room"',
+        '   string "Embedded NUL text frame MUST be dropped"',
+        '   array [',
+        '   ]',
+        '   array [',
+        '   ]',
+        '   int32 -1',
+        'method call time=1797199595.432298 sender=:1.727 -> destination=:1.8 serial=12 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+        '   string "WeChat"',
+        '   uint32 0',
+        '   string ""',
+        '   string "Room"',
+        '   string "Quote length guard"',
+        '   array [',
+        '   ]',
+        '   array [',
+        '      dict entry(',
+        '         string "malformed-single-quote"',
+        '         variant             string "',
+        '      )',
+        '      dict entry(',
+        '         string "valid-empty-quote"',
+        '         variant             string ""',
+        '      )',
+        '   ]',
+        '   int32 -1',
+        '',
+      ].join('\n')
+    );
+    quoteEdgeParser.flush();
+    expect(quoteEdgeFrames.length).toBe(1);
+    expect(quoteEdgeFrames[0]!.body).toBe('Quote length guard');
+    expect(
+      Object.prototype.hasOwnProperty.call(quoteEdgeFrames[0]!.hints, 'malformed-single-quote')
+    ).toBe(false);
+    expect(quoteEdgeFrames[0]!.hints['valid-empty-quote']).toBe('');
+
+    // End-to-end `BridgeManager` -> real SQLite across LE binary, BE binary, and text modes:
+    // padded/whitespace/Unicode-line-separator/embedded-NUL identifiers MUST NEVER persist into SQLite!
+    for (const mode of ['binary-l', 'binary-B', 'text'] as const) {
+      const h2E2eDb = new MeridianDatabase(r5Dir, `h2-e2e-${mode}.sqlite`);
+      try {
+        h2E2eDb.saveWorkbenchSettings({
+          telegramPublicChannels: [],
+          whatsappSidecarEnabled: false,
+        });
+        const proc = Object.assign(new EventEmitter(), {
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          kill: () => true,
+        });
+        const mgr = new BridgeManager({
+          dataDir: r5Dir,
+          env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+          dbusOptions: {
+            wireMode: mode === 'text' ? 'text' : 'binary',
+            spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+          },
+          ledger: {
+            getWorkbenchSettings: async () => h2E2eDb.getWorkbenchSettings(),
+            ingestMessage: async (m) => h2E2eDb.upsertMessage(m),
+          },
+        });
+        await mgr.start();
+
+        const malformedCases: Array<{ appName: string; hints: Record<string, string> }> = [
+          { appName: ' WeChat', hints: {} },
+          { appName: '', hints: { 'desktop-entry': 'com.tencent.WeChat ' } },
+          {
+            appName: 'Chromium',
+            hints: { 'desktop-entry': ' ', 'x-kde-origin-name': 'https://web.whatsapp.com' },
+          },
+          {
+            appName: 'Chromium',
+            hints: {
+              'desktop-entry': 'chromium\u00a0',
+              'x-kde-origin-name': 'https://web.whatsapp.com',
+            },
+          },
+          { appName: 'WeChat\u2028', hints: {} },
+          { appName: 'WeChat\u0000', hints: {} },
+        ];
+
+        let serialNo = 100;
+        for (const bad of malformedCases) {
+          serialNo += 1;
+          if (mode === 'text') {
+            const hintLines = Object.entries(bad.hints).map(([hk, hv]) =>
+              [
+                '      dict entry(',
+                `         string "${hk}"`,
+                `         variant             string "${hv}"`,
+                '      )',
+              ].join('\n')
+            );
+            proc.stdout.write(
+              [
+                `method call time=1797199600.${serialNo} sender=:1.727 -> destination=:1.8 serial=${serialNo} path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify`,
+                `   string "${bad.appName}"`,
+                '   uint32 0',
+                '   string ""',
+                '   string "SpoofSender"',
+                `   string "Malformed-${serialNo}"`,
+                '   array [',
+                '   ]',
+                '   array [',
+                ...(hintLines.length > 0 ? [hintLines.join('\n')] : []),
+                '   ]',
+                '   int32 -1',
+                '',
+              ].join('\n')
+            );
+          } else {
+            proc.stdout.write(
+              marshalDbusNotifyWireFrame({
+                endian: mode === 'binary-l' ? 'l' : 'B',
+                serial: serialNo,
+                appName: bad.appName,
+                summary: 'SpoofSender',
+                body: `Malformed-${serialNo}`,
+                stringHints: bad.hints,
+              })
+            );
+          }
+        }
+
+        // Positive control with legitimate internal ASCII space (`Telegram Desktop`)
+        if (mode === 'text') {
+          proc.stdout.write(
+            [
+              'method call time=1797199600.999 sender=:1.727 -> destination=:1.8 serial=199 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+              '   string "Telegram Desktop"',
+              '   uint32 0',
+              '   string ""',
+              '   string "ValidPeer"',
+              '   string "Legitimate Telegram Note"',
+              '   array [',
+              '   ]',
+              '   array [',
+              '   ]',
+              '   int32 -1',
+              '',
+            ].join('\n')
+          );
+        } else {
+          proc.stdout.write(
+            marshalDbusNotifyWireFrame({
+              endian: mode === 'binary-l' ? 'l' : 'B',
+              serial: 199,
+              appName: 'Telegram Desktop',
+              summary: 'ValidPeer',
+              body: 'Legitimate Telegram Note',
+            })
+          );
+        }
+
+        await mgr.stop();
+        expect(h2E2eDb.listMessages('wechat')).toEqual([]);
+        expect(h2E2eDb.listMessages('whatsapp')).toEqual([]);
+        expect(h2E2eDb.listMessages('telegram').map((m) => m.body)).toEqual([
+          'Legitimate Telegram Note',
+        ]);
+      } finally {
+        h2E2eDb.close();
+      }
     }
 
     // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries asserted BEFORE `b.stop()`
@@ -2699,12 +2992,17 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
           expect(cur).toEqual(snap);
         }
       }
+      expect(redactEndpointForDiagnostic('http://127.0.0.1:29341/base')).toBe(
+        'http://127.0.0.1:29341'
+      );
       for (const scheme of ['ws', 'http'] as const) {
-        for (const rawControl of ['\r', '\n', '\t', ' ', '\u00a0', '\u0001']) {
+        for (const rawControl of ['\r', '\n', '\t', ' ', '\u00a0', '\u0001', '\u2028']) {
           for (const badRawUrl of [
             `${scheme}://127.0.0.1:29341/base${rawControl}`,
             `${rawControl}${scheme}://127.0.0.1:29341/base`,
           ]) {
+            expect(redactEndpointForDiagnostic(badRawUrl)).toBe('<invalid-url>');
+            expect(() => validateWhatsAppSidecarUrl(badRawUrl)).toThrow(/<invalid-url>/);
             expect(() => validateWhatsAppSidecarUrl(badRawUrl)).toThrow(
               WhatsAppSidecarSecurityError
             );
