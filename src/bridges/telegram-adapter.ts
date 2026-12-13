@@ -4,7 +4,12 @@ import path from 'node:path';
 import { parseHTML } from 'linkedom';
 import { z } from 'zod';
 import { parseStrictCalendarIsoTimestamp } from '../core/pipelines/connectors.js';
-import { safeFetchJson, safeFetchText, type SafeFetchOptions } from '../core/ssrf-fetcher.js';
+import {
+  safeFetchBytes,
+  safeFetchJson,
+  safeFetchText,
+  type SafeFetchOptions,
+} from '../core/ssrf-fetcher.js';
 
 export interface ParsedTelegramChannelMessage {
   platform: 'telegram';
@@ -84,34 +89,49 @@ function extractTelegramFormattedText(el: {
 
 interface TelegramDomElement {
   innerHTML?: string;
+  outerHTML?: string;
   textContent?: string | null;
   parentNode?: TelegramDomElement | null;
+  cloneNode?(deep?: boolean): TelegramDomElement;
+  remove?(): void;
   getAttribute(name: string): string | null;
   querySelector(selector: string): TelegramDomElement | null;
   querySelectorAll(selector: string): ArrayLike<TelegramDomElement>;
 }
 
-function queryOwnMessageDescendant(
-  msgEl: TelegramDomElement,
-  selector: string
-): TelegramDomElement | null {
-  const candidates = Array.from(msgEl.querySelectorAll(selector));
-  for (const el of candidates) {
-    let cur = el.parentNode ?? null;
-    let nestedInsideAnotherPost = false;
-    while (cur && cur !== msgEl) {
-      const cls = cur.getAttribute?.('class') ?? '';
-      if (/\btgme_widget_message\b/.test(cls) && cur.getAttribute?.('data-post')) {
-        nestedInsideAnotherPost = true;
-        break;
-      }
-      cur = cur.parentNode ?? null;
+function isInsideWidgetMessage(el: TelegramDomElement | null): boolean {
+  let cur = el?.parentNode ?? null;
+  while (cur) {
+    const cls = cur.getAttribute?.('class') ?? '';
+    if (/\btgme_widget_message\b/.test(cls)) {
+      return true;
     }
-    if (!nestedInsideAnotherPost) {
-      return el;
+    cur = cur.parentNode ?? null;
+  }
+  return false;
+}
+
+/**
+ * Clones a `.tgme_widget_message` DOM node and removes all nested `.tgme_widget_message`
+ * subtrees BEFORE extracting text, poll, media, author, timestamp, or views, preventing
+ * any nested foreign post from contaminating the outer post's body or metadata!
+ */
+function isolateOwnPostDom(msgEl: TelegramDomElement): TelegramDomElement {
+  let isolated: TelegramDomElement;
+  if (typeof msgEl.cloneNode === 'function') {
+    isolated = msgEl.cloneNode(true);
+  } else {
+    const { document } = parseHTML(msgEl.outerHTML ?? `<div>${msgEl.innerHTML ?? ''}</div>`);
+    isolated = (document.querySelector('.tgme_widget_message') ??
+      document.documentElement) as unknown as TelegramDomElement;
+  }
+  const nestedPosts = Array.from(isolated.querySelectorAll('.tgme_widget_message'));
+  for (const nested of nestedPosts) {
+    if (nested !== isolated) {
+      nested.remove?.();
     }
   }
-  return null;
+  return isolated;
 }
 
 export function parseTelegramPublicChannelHtml(
@@ -124,38 +144,39 @@ export function parseTelegramPublicChannelHtml(
   }
 
   const { document } = parseHTML(html);
+  const titleCandidates = [
+    ...Array.from(document.querySelectorAll('.tgme_channel_info_header_title')),
+    ...Array.from(document.querySelectorAll('.tgme_header_title')),
+  ] as unknown as TelegramDomElement[];
   const channelTitle =
-    document.querySelector('.tgme_channel_info_header_title')?.textContent?.trim() ||
-    document.querySelector('.tgme_header_title')?.textContent?.trim() ||
-    `@${handle}`;
+    titleCandidates
+      .find((el) => !isInsideWidgetMessage(el))
+      ?.textContent?.trim() || `@${handle}`;
 
   const nodes = Array.from(
     document.querySelectorAll('.tgme_widget_message')
   ) as unknown as TelegramDomElement[];
   const out: ParsedTelegramChannelMessage[] = [];
 
-  for (const msgEl of nodes) {
-    const dataPost = (msgEl.getAttribute('data-post') ?? '').trim();
+  for (const rawMsgEl of nodes) {
+    if (isInsideWidgetMessage(rawMsgEl)) continue;
+    const dataPost = (rawMsgEl.getAttribute('data-post') ?? '').trim();
     const postMatch = dataPost.match(/^([A-Za-z][A-Za-z0-9_]{3,31})\/(\d+)$/);
     if (!postMatch) continue;
 
     const postChannel = postMatch[1]!.toLowerCase();
     if (postChannel !== handle) continue;
     const postId = postMatch[2]!;
-    const textEl = queryOwnMessageDescendant(msgEl, '.tgme_widget_message_text');
+    const msgEl = isolateOwnPostDom(rawMsgEl);
+    const textEl = msgEl.querySelector('.tgme_widget_message_text');
     let body = extractTelegramFormattedText(textEl);
 
     if (!body) {
-      const pollQuestion = queryOwnMessageDescendant(
-        msgEl,
-        '.tgme_widget_message_poll_question'
-      )?.textContent?.trim();
-      const hasPhoto = Boolean(
-        queryOwnMessageDescendant(msgEl, '.tgme_widget_message_photo_wrap')
-      );
-      const hasVideo = Boolean(
-        queryOwnMessageDescendant(msgEl, '.tgme_widget_message_video_wrap')
-      );
+      const pollQuestion = msgEl
+        .querySelector('.tgme_widget_message_poll_question')
+        ?.textContent?.trim();
+      const hasPhoto = Boolean(msgEl.querySelector('.tgme_widget_message_photo_wrap'));
+      const hasVideo = Boolean(msgEl.querySelector('.tgme_widget_message_video_wrap'));
       if (pollQuestion) body = `[投票] ${pollQuestion}`;
       else if (hasVideo) body = '[视频动态 — 点击在原频道查看]';
       else if (hasPhoto) body = '[图片动态 — 点击在原频道查看]';
@@ -163,17 +184,17 @@ export function parseTelegramPublicChannelHtml(
     }
 
     const author =
-      queryOwnMessageDescendant(msgEl, '.tgme_widget_message_from_author')?.textContent?.trim() ||
-      queryOwnMessageDescendant(msgEl, '.tgme_widget_message_owner_name')?.textContent?.trim() ||
+      msgEl.querySelector('.tgme_widget_message_from_author')?.textContent?.trim() ||
+      msgEl.querySelector('.tgme_widget_message_owner_name')?.textContent?.trim() ||
       channelTitle;
 
     const rawDatetime =
-      queryOwnMessageDescendant(msgEl, 'time[datetime]')?.getAttribute('datetime')?.trim() ?? '';
+      msgEl.querySelector('time[datetime]')?.getAttribute('datetime')?.trim() ?? '';
     const receivedAt =
       parseStrictCalendarIsoTimestamp(rawDatetime) ?? new Date().toISOString();
 
     const views =
-      queryOwnMessageDescendant(msgEl, '.tgme_widget_message_views')?.textContent?.trim() ?? null;
+      msgEl.querySelector('.tgme_widget_message_views')?.textContent?.trim() ?? null;
 
     out.push({
       platform: 'telegram',
@@ -338,9 +359,9 @@ export class TelegramCredentialVault {
       throw new Error('受验证的系统密钥环不可用，拒绝解密 Telegram 凭据');
     }
     const stat = fs.lstatSync(this.vaultFilePath);
-    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) {
+    if (!stat.isFile() || (stat.mode & 0o7777) !== 0o600) {
       throw new Error(
-        `Telegram 凭据文件必须为严格 0o600 普通文件 (当前 0o${(stat.mode & 0o777).toString(8)})，拒绝读取`
+        `Telegram 凭据文件必须为严格 0o0600 普通文件 (当前 0o${(stat.mode & 0o7777).toString(8)})，拒绝读取`
       );
     }
     const cipher = fs.readFileSync(this.vaultFilePath);
@@ -355,6 +376,24 @@ export class TelegramCredentialVault {
       // ignore missing file
     }
   }
+}
+
+function sanitizeTelegramApiDiagnostic(
+  rawError: unknown,
+  secretsToRedact: string[]
+): string {
+  let msg = rawError instanceof Error ? rawError.message : String(rawError);
+  for (const secret of secretsToRedact) {
+    if (!secret) continue;
+    msg = msg.replaceAll(secret, '[REDACTED]');
+    const urlEncoded = encodeURIComponent(secret);
+    if (urlEncoded && urlEncoded !== secret) {
+      msg = msg.replaceAll(urlEncoded, '[REDACTED]');
+    }
+  }
+  // Strip any full api.telegram.org URL path/query so neither token nor parameters ever leak
+  msg = msg.replace(/https?:\/\/api\.telegram\.org\/[^\s)'"]*/gi, 'https://api.telegram.org/[REDACTED]');
+  return msg;
 }
 
 export async function pollTelegramBotUpdates(
@@ -392,11 +431,12 @@ export async function pollTelegramBotUpdates(
       maxRedirects: 0,
     });
   } catch (err) {
-    const safeMsg = (err instanceof Error ? err.message : String(err)).replaceAll(
-      creds.botToken,
-      '[REDACTED_BOT_TOKEN]'
+    throw new Error(
+      `Telegram Bot API 拉取失败: ${sanitizeTelegramApiDiagnostic(err, [
+        creds.botToken,
+        creds.allowedChatId,
+      ])}`
     );
-    throw new Error(`Telegram Bot API 拉取失败: ${safeMsg}`);
   }
 
   if (!payload.ok || !Array.isArray(payload.result)) {
@@ -411,14 +451,17 @@ export async function pollTelegramBotUpdates(
     }
     const m = upd.message;
     if (!m || String(m.chat?.id ?? '') !== creds.allowedChatId) continue;
+    if (typeof m.message_id !== 'number' || !Number.isInteger(m.message_id) || m.message_id <= 0) {
+      continue;
+    }
     const text = (m.text ?? m.caption ?? '').replace(/\u0000/g, '').trim();
     if (!text) continue;
-    const msgId = String(m.message_id ?? upd.update_id ?? Date.now());
+    const msgId = String(m.message_id);
     const threadName =
       m.chat?.title?.trim() ||
       m.chat?.first_name?.trim() ||
       m.chat?.username?.trim() ||
-      `Telegram Chat ${creds.allowedChatId}`;
+      'Telegram Verified Chat';
     const senderName =
       m.from?.first_name?.trim() || m.from?.username?.trim() || threadName;
     const receivedAt =
@@ -436,7 +479,7 @@ export async function pollTelegramBotUpdates(
       receivedAt,
       dedupeKey: `tg:bot:${creds.allowedChatId}/${msgId}`,
       meta: {
-        channelHandle: m.chat?.username ?? creds.allowedChatId,
+        channelHandle: m.chat?.username ?? 'bot_chat',
         postId: msgId,
         postUrl: m.chat?.username ? `https://t.me/${m.chat.username}/${msgId}` : 'https://t.me',
         views: null,
@@ -460,26 +503,60 @@ export async function sendTelegramBotReply(
   if (!cleanText) {
     throw new Error('Telegram 回复正文不能为空');
   }
-  const url = `https://api.telegram.org/bot${creds.botToken}/sendMessage?chat_id=${encodeURIComponent(
-    creds.allowedChatId
-  )}&text=${encodeURIComponent(cleanText)}`;
 
-  let payload: { ok?: boolean; result?: { message_id?: number } };
+  // Send chat_id and private reply text strictly inside a JSON POST body (never in the URL!)
+  const url = `https://api.telegram.org/bot${creds.botToken}/sendMessage`;
+  const jsonBody = JSON.stringify({
+    chat_id: creds.allowedChatId,
+    text: cleanText,
+  });
+
+  let statusCode = 0;
+  let bodyText = '';
   try {
-    payload = await safeFetchJson(url, {
+    const res = await safeFetchBytes(url, {
+      method: 'POST',
+      body: jsonBody,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      accept: 'application/json',
       timeoutMs: 10_000,
+      maxBytes: 512 * 1024,
       ...fetchOpts,
       maxRedirects: 0,
     });
+    statusCode = res.status;
+    bodyText = res.body.toString('utf8');
   } catch (err) {
-    const safeMsg = (err instanceof Error ? err.message : String(err)).replaceAll(
-      creds.botToken,
-      '[REDACTED_BOT_TOKEN]'
+    throw new Error(
+      `Telegram Bot API 发送失败: ${sanitizeTelegramApiDiagnostic(err, [
+        creds.botToken,
+        creds.allowedChatId,
+        cleanText,
+      ])}`
     );
-    throw new Error(`Telegram Bot API 发送失败: ${safeMsg}`);
   }
-  if (!payload.ok) {
-    throw new Error('Telegram Bot API 拒绝发送消息');
+
+  if (statusCode < 200 || statusCode >= 300) {
+    throw new Error(`Telegram Bot API 发送失败 (HTTP ${statusCode})`);
   }
-  return { messageId: String(payload.result?.message_id ?? Date.now()) };
+
+  let payload: { ok?: boolean; result?: { message_id?: unknown } };
+  try {
+    payload = JSON.parse(bodyText) as { ok?: boolean; result?: { message_id?: unknown } };
+  } catch {
+    throw new Error('Telegram Bot API 返回非 JSON 响应');
+  }
+
+  const returnedId = payload.result?.message_id;
+  if (
+    !payload.ok ||
+    typeof returnedId !== 'number' ||
+    !Number.isInteger(returnedId) ||
+    returnedId <= 0
+  ) {
+    throw new Error('Telegram Bot API 响应缺少有效的 message_id');
+  }
+  return { messageId: String(returnedId) };
 }

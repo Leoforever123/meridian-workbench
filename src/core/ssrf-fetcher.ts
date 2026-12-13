@@ -389,6 +389,8 @@ export async function validateAndResolvePublicTarget(
 export type HttpRequestImpl = typeof https.request;
 
 export interface SafeFetchOptions {
+  method?: 'GET' | 'POST';
+  body?: Buffer | string;
   timeoutMs?: number;
   maxBytes?: number;
   maxRedirects?: number;
@@ -431,14 +433,17 @@ export async function safeFetchBytes(
   initialUrl: string,
   options: SafeFetchOptions = {}
 ): Promise<SafeFetchResponse> {
+  const method = options.method ?? 'GET';
   const timeoutMs = options.timeoutMs ?? 12_000;
   const maxBytes = options.maxBytes ?? 5 * 1024 * 1024;
-  const maxRedirects = options.maxRedirects ?? 3;
+  const maxRedirects = method === 'GET' ? (options.maxRedirects ?? 3) : 0;
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const target = await validateAndResolvePublicTarget(currentUrl, options.lookupImpl);
     const response = await performPinnedRequest(target, {
+      method,
+      body: options.body,
       timeoutMs,
       maxBytes,
       requestImpl: options.requestImpl,
@@ -470,6 +475,8 @@ export async function safeFetchBytes(
 function performPinnedRequest(
   target: ValidatedTarget,
   opts: {
+    method: 'GET' | 'POST';
+    body?: Buffer | string;
     timeoutMs: number;
     maxBytes: number;
     headers: Record<string, string>;
@@ -479,6 +486,12 @@ function performPinnedRequest(
   return new Promise((resolve, reject) => {
     const isHttps = target.url.protocol === 'https:';
     const requestFn = opts.requestImpl ?? (isHttps ? https.request : http.request);
+    const bodyBuf =
+      opts.body === undefined
+        ? null
+        : Buffer.isBuffer(opts.body)
+          ? opts.body
+          : Buffer.from(opts.body, 'utf8');
 
     const pinnedLookup: net.LookupFunction = (_hostname, lookupOpts, callback) => {
       if (typeof lookupOpts === 'object' && lookupOpts !== null && lookupOpts.all) {
@@ -498,11 +511,12 @@ function performPinnedRequest(
       port: target.port,
       family: target.pinnedFamily,
       path: `${target.url.pathname}${target.url.search}`,
-      method: 'GET',
+      method: opts.method,
       timeout: opts.timeoutMs,
       lookup: pinnedLookup,
       headers: {
         ...opts.headers,
+        ...(bodyBuf !== null ? { 'Content-Length': String(bodyBuf.length) } : {}),
         Host: target.isIpLiteral ? target.url.host : hostHeader,
       },
       ...(isHttps && !target.isIpLiteral
@@ -582,6 +596,9 @@ function performPinnedRequest(
       req.destroy(new Error(`Request timed out after ${opts.timeoutMs}ms: ${target.url.origin}`));
     });
     req.on('error', reject);
+    if (bodyBuf !== null && bodyBuf.length > 0) {
+      req.write(bodyBuf);
+    }
     req.end();
   });
 }

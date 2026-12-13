@@ -5,6 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
+import { TextDecoder } from 'node:util';
 import { z } from 'zod';
 import { parseStrictCalendarIsoTimestamp } from '../core/pipelines/connectors.js';
 
@@ -27,24 +28,47 @@ export interface ValidatedLoopbackEndpoint {
   wsUrl: string;
 }
 
-// Dedicated proxy-disabled HTTP agent (`proxyEnv: {}`) + direct IPv4 127.0.0.1 socket creation
-// guarantees `NODE_USE_ENV_PROXY=1` / `HTTP_PROXY` can NEVER route Bearer tokens or replies off-host!
-export const LOOPBACK_DIRECT_HTTP_AGENT = new http.Agent({
-  keepAlive: false,
-  proxyEnv: {},
-  createConnection: (
-    opts: net.TcpSocketConnectOpts,
-    oncreate: (err: Error | null, socket: net.Socket) => void
-  ) =>
-    net.connect(
+/**
+ * Dedicated proxy-disabled HTTP agent (`proxyEnv: {}`) with an actual `createConnection` method override
+ * on the Agent subclass, pinning every socket strictly to IPv4 `127.0.0.1` (`family: 4`) so neither
+ * `NODE_USE_ENV_PROXY=1`, `HTTP_PROXY`, nor `http.setGlobalProxyFromEnv` can ever route Bearer tokens off-host!
+ */
+export class LoopbackDirectHttpAgent extends http.Agent {
+  createConnectionCalls = 0;
+
+  constructor() {
+    super({ keepAlive: false, proxyEnv: {} } as http.AgentOptions);
+  }
+
+  override createConnection(
+    opts: http.ClientRequestArgs,
+    oncreate?: (err: Error | null, stream: net.Socket) => void
+  ): net.Socket {
+    this.createConnectionCalls += 1;
+    const port = Number(opts.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      const err = new WhatsAppSidecarSecurityError(
+        `Loopback agent blocked invalid port: ${String(opts.port)}`
+      );
+      if (oncreate) {
+        queueMicrotask(() => oncreate(err, undefined as unknown as net.Socket));
+      }
+      throw err;
+    }
+    return super.createConnection(
       {
+        ...opts,
         host: '127.0.0.1',
-        port: Number(opts.port),
+        hostname: '127.0.0.1',
+        port,
         family: 4,
       },
-      () => undefined
-    ),
-} as unknown as http.AgentOptions);
+      oncreate as never
+    ) as net.Socket;
+  }
+}
+
+export const LOOPBACK_DIRECT_HTTP_AGENT = new LoopbackDirectHttpAgent();
 
 // Raw authority guard prevents non-canonical IPv4 spellings (`0x7f000001`, `2130706433`, `0177.0.0.1`, `localhost`, `user:pass@`)
 const STRICT_LOOPBACK_RAW_RE = /^(http|ws):\/\/127\.0\.0\.1:(\d{4,5})(\/[^\s#?]*)?$/i;
@@ -150,8 +174,8 @@ export function validateWhatsAppSidecarUrl(rawUrl: string): ValidatedLoopbackEnd
 }
 
 /**
- * Creates or loads a per-install 32-byte (64-hex) Bearer token stored as an exact `0600` regular file.
- * Rejects symlinks, directories, `0400`, `0700`, and any group/world-accessible modes.
+ * Creates or loads a per-install 32-byte (64-hex) Bearer token stored as an exact `0o0600` regular file
+ * (`(stat.mode & 0o7777) === 0o600`, rejecting symlinks, special suid/sgid/sticky bits, `0400`, `0700`, and `0644`).
  */
 export function ensureWhatsAppSidecarBearerToken(dataDir: string): {
   token: string;
@@ -162,9 +186,9 @@ export function ensureWhatsAppSidecarBearerToken(dataDir: string): {
 
   if (fs.existsSync(tokenPath)) {
     const stat = fs.lstatSync(tokenPath);
-    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) {
+    if (!stat.isFile() || (stat.mode & 0o7777) !== 0o600) {
       throw new WhatsAppSidecarSecurityError(
-        `WhatsApp sidecar 令牌文件必须为严格 0o600 普通文件 (当前 0o${(stat.mode & 0o777).toString(8)})，已拒绝加载`
+        `WhatsApp sidecar 令牌文件必须为严格 0o0600 普通文件 (当前 0o${(stat.mode & 0o7777).toString(8)})，已拒绝加载`
       );
     }
     const existing = fs.readFileSync(tokenPath, 'utf8').trim();
@@ -249,7 +273,6 @@ export type LoopbackHttpRequestFn = (
 
 const defaultLoopbackHttpRequest: LoopbackHttpRequestFn = (options, body) =>
   new Promise((resolve, reject) => {
-    // Dedicated proxy-disabled agent pinned to 127.0.0.1 with ZERO redirect following!
     const req = http.request(
       {
         ...options,
@@ -287,9 +310,17 @@ const defaultLoopbackHttpRequest: LoopbackHttpRequestFn = (options, body) =>
     req.end();
   });
 
-// ── RFC 6455 Loopback WebSocket Framing Helpers (`ws://127.0.0.1:<port>/...`) ─
+// ── RFC 6455 Loopback WebSocket Framing (`ws://127.0.0.1:<port>/...`) ───────
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_WS_PAYLOAD_BYTES = 1024 * 1024;
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+export interface ParsedRawWsFrame {
+  fin: boolean;
+  opcode: number;
+  payload: Buffer;
+}
 
 export function encodeMaskedClientWsFrame(opcode: number, payload: Buffer): Buffer {
   const maskKey = crypto.randomBytes(4);
@@ -317,61 +348,126 @@ export function encodeMaskedClientWsFrame(opcode: number, payload: Buffer): Buff
   return Buffer.concat([header, maskKey, masked]);
 }
 
+/**
+ * Unmasks a client-originated RFC 6455 frame in unit tests (verifying client outbound masking).
+ */
+export function decodeMaskedClientWsFrame(buffer: Buffer): ParsedRawWsFrame {
+  if (buffer.length < 6) {
+    throw new Error('Truncated client WebSocket frame');
+  }
+  const b0 = buffer[0]!;
+  const b1 = buffer[1]!;
+  if ((b1 & 0x80) === 0) {
+    throw new Error('RFC 6455 client frame must be masked');
+  }
+  const fin = (b0 & 0x80) !== 0;
+  const opcode = b0 & 0x0f;
+  let payloadLen = b1 & 0x7f;
+  let cursor = 2;
+  if (payloadLen === 126) {
+    payloadLen = buffer.readUInt16BE(cursor);
+    cursor += 2;
+  } else if (payloadLen === 127) {
+    payloadLen = Number(buffer.readBigUInt64BE(cursor));
+    cursor += 8;
+  }
+  const mask = buffer.subarray(cursor, cursor + 4);
+  const raw = buffer.subarray(cursor + 4, cursor + 4 + payloadLen);
+  const unmasked = Buffer.alloc(payloadLen);
+  for (let i = 0; i < payloadLen; i++) {
+    unmasked[i] = raw[i]! ^ mask[i & 3]!;
+  }
+  return { fin, opcode, payload: unmasked };
+}
+
+/**
+ * Strictly parses server-to-client RFC 6455 frames:
+ * - Rejects RSV1/RSV2/RSV3 non-zero extension bits (`(b0 & 0x70) !== 0`)
+ * - Rejects ANY masked server frame (`(b1 & 0x80) !== 0` per RFC 6455 §5.1)
+ * - Rejects reserved opcodes (`0x3..0x7`, `0xB..0xF`)
+ * - Rejects fragmented control frames (`opcode >= 0x8 && !fin`) and control frames with length > 125
+ * - Rejects non-minimal extended length encodings
+ */
 export function decodeServerWsFrames(buffer: Buffer): {
-  frames: Array<{ opcode: number; payload: Buffer }>;
+  frames: ParsedRawWsFrame[];
   remaining: Buffer;
 } {
-  const frames: Array<{ opcode: number; payload: Buffer }> = [];
+  const frames: ParsedRawWsFrame[] = [];
   let offset = 0;
 
   while (offset + 2 <= buffer.length) {
     const b0 = buffer[offset]!;
     const b1 = buffer[offset + 1]!;
+    if ((b0 & 0x70) !== 0) {
+      throw new WhatsAppSidecarSecurityError('RFC 6455 协议错误：未协商扩展但 RSV 位非零');
+    }
+    const fin = (b0 & 0x80) !== 0;
     const opcode = b0 & 0x0f;
-    const isMasked = (b1 & 0x80) !== 0;
-    let payloadLen = b1 & 0x7f;
+    const isControl = (opcode & 0x08) !== 0;
+
+    if (
+      (opcode >= 0x3 && opcode <= 0x7) ||
+      opcode >= 0xb
+    ) {
+      throw new WhatsAppSidecarSecurityError(`RFC 6455 协议错误：非法保留 opcode 0x${opcode.toString(16)}`);
+    }
+    if ((b1 & 0x80) !== 0) {
+      throw new WhatsAppSidecarSecurityError('RFC 6455 §5.1 协议错误：服务端发送的帧严禁设置 MASK 位');
+    }
+
+    const len7 = b1 & 0x7f;
+    if (isControl && (!fin || len7 > 125)) {
+      throw new WhatsAppSidecarSecurityError(
+        'RFC 6455 §5.5 协议错误：控制帧不得分片且负载长度不得超过 125 字节'
+      );
+    }
+
+    let payloadLen = len7;
     let cursor = offset + 2;
 
-    if (payloadLen === 126) {
+    if (len7 === 126) {
       if (cursor + 2 > buffer.length) break;
       payloadLen = buffer.readUInt16BE(cursor);
+      if (payloadLen < 126) {
+        throw new WhatsAppSidecarSecurityError('RFC 6455 协议错误：非最小化 16-bit 帧长度编码');
+      }
       cursor += 2;
-    } else if (payloadLen === 127) {
+    } else if (len7 === 127) {
       if (cursor + 8 > buffer.length) break;
       const bigLen = buffer.readBigUInt64BE(cursor);
-      if (bigLen > BigInt(1024 * 1024)) {
+      if (bigLen <= BigInt(0xffff)) {
+        throw new WhatsAppSidecarSecurityError('RFC 6455 协议错误：非最小化 64-bit 帧长度编码');
+      }
+      if (bigLen > BigInt(MAX_WS_PAYLOAD_BYTES)) {
         throw new WhatsAppSidecarSecurityError('WhatsApp WebSocket 帧超出 1 MiB 安全上限');
       }
       payloadLen = Number(bigLen);
       cursor += 8;
     }
 
-    if (payloadLen > 1024 * 1024) {
+    if (payloadLen > MAX_WS_PAYLOAD_BYTES) {
       throw new WhatsAppSidecarSecurityError('WhatsApp WebSocket 帧超出 1 MiB 安全上限');
     }
 
-    const maskLen = isMasked ? 4 : 0;
-    if (cursor + maskLen + payloadLen > buffer.length) break;
+    if (cursor + payloadLen > buffer.length) break;
 
-    let payload = buffer.subarray(cursor + maskLen, cursor + maskLen + payloadLen);
-    if (isMasked) {
-      const mask = buffer.subarray(cursor, cursor + 4);
-      const unmasked = Buffer.alloc(payloadLen);
-      for (let i = 0; i < payloadLen; i++) {
-        unmasked[i] = payload[i]! ^ mask[i & 3]!;
-      }
-      payload = unmasked;
-    } else {
-      payload = Buffer.from(payload);
+    if (opcode === 0x8 && payloadLen === 1) {
+      throw new WhatsAppSidecarSecurityError('RFC 6455 §5.5.1 协议错误：Close 控制帧负载不能为 1 字节');
     }
 
-    frames.push({ opcode, payload });
-    offset = cursor + maskLen + payloadLen;
+    const payload = Buffer.from(buffer.subarray(cursor, cursor + payloadLen));
+    frames.push({ fin, opcode, payload });
+    offset = cursor + payloadLen;
   }
 
   return {
     frames,
-    remaining: offset === 0 ? buffer : offset === buffer.length ? Buffer.alloc(0) : Buffer.from(buffer.subarray(offset)),
+    remaining:
+      offset === 0
+        ? buffer
+        : offset === buffer.length
+          ? Buffer.alloc(0)
+          : Buffer.from(buffer.subarray(offset)),
   };
 }
 
@@ -382,6 +478,8 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
   private authenticated = false;
   private wsSocket: Duplex | null = null;
   private wsAuthenticated = false;
+  private pendingUpgradeReq: http.ClientRequest | null = null;
+  private connectionGen = 0;
 
   constructor(
     private readonly dataDir: string,
@@ -391,23 +489,25 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
   }
 
   configure(options: { enabled: boolean; url: string }): void {
-    this.disconnectWebSocket();
+    this.connectionGen += 1;
+    this.teardownActiveTransport(/* clearAuth */ true);
     if (!options.enabled) {
       this.enabled = false;
       this.endpoint = null;
       this.lastError = null;
-      this.authenticated = false;
       return;
     }
     try {
       this.endpoint = validateWhatsAppSidecarUrl(options.url);
       this.enabled = true;
       this.authenticated = false;
+      this.wsAuthenticated = false;
       this.lastError = null;
     } catch (err) {
       this.enabled = false;
       this.endpoint = null;
       this.authenticated = false;
+      this.wsAuthenticated = false;
       this.lastError = err instanceof Error ? err.message : String(err);
       throw err;
     }
@@ -434,10 +534,56 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
           ? this.endpoint.wsUrl
           : this.endpoint?.httpBaseUrl ?? null,
       protocol: this.endpoint?.protocol ?? null,
-      wsConnected: this.wsSocket !== null && this.wsAuthenticated,
+      wsConnected: this.wsSocket !== null && !this.wsSocket.destroyed,
       lastError: this.lastError,
       riskNotice: WHATSAPP_SIDECAR_RISK_NOTICE,
     };
+  }
+
+  private invalidateAuthAndClose(reason: string, closeSocket: boolean): void {
+    const wasAuth = this.authenticated || this.wsAuthenticated;
+    this.authenticated = false;
+    this.wsAuthenticated = false;
+    this.lastError = reason;
+    if (closeSocket) {
+      this.connectionGen += 1;
+      this.teardownActiveTransport(/* clearAuth */ true);
+    }
+    if (wasAuth) {
+      this.emit('auth_changed', false);
+    }
+  }
+
+  private teardownActiveTransport(clearAuth: boolean): void {
+    const pendingReq = this.pendingUpgradeReq;
+    this.pendingUpgradeReq = null;
+    if (pendingReq) {
+      try {
+        pendingReq.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    const sock = this.wsSocket;
+    this.wsSocket = null;
+    if (clearAuth) {
+      this.wsAuthenticated = false;
+      this.authenticated = false;
+    }
+    if (sock) {
+      sock.removeAllListeners();
+      sock.on('error', () => undefined);
+      try {
+        sock.write(encodeMaskedClientWsFrame(0x8, Buffer.alloc(0)));
+      } catch {
+        // ignore write on closed socket
+      }
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   async connectLoopbackWebSocket(
@@ -451,10 +597,17 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
     if (!this.enabled || !this.endpoint || this.endpoint.protocol !== 'ws:') {
       throw new WhatsAppSidecarSecurityError('WhatsApp WebSocket sidecar 未启用或协议非 ws://');
     }
-    this.disconnectWebSocket();
+
+    const myGen = ++this.connectionGen;
+    this.teardownActiveTransport(/* clearAuth */ true);
+    const targetEndpoint = this.endpoint;
 
     try {
       const { token } = ensureWhatsAppSidecarBearerToken(this.dataDir);
+      if (!this.enabled || this.connectionGen !== myGen) {
+        return;
+      }
+
       const wsKey = crypto.randomBytes(16).toString('base64');
       const expectedAccept = crypto
         .createHash('sha1')
@@ -465,9 +618,9 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
         method: 'GET',
         agent: LOOPBACK_DIRECT_HTTP_AGENT,
         hostname: '127.0.0.1',
-        host: `127.0.0.1:${this.endpoint.port}`,
-        port: this.endpoint.port,
-        path: this.endpoint.pathname || '/',
+        host: `127.0.0.1:${targetEndpoint.port}`,
+        port: targetEndpoint.port,
+        path: targetEndpoint.pathname || '/',
         headers: {
           Connection: 'Upgrade',
           Upgrade: 'websocket',
@@ -486,10 +639,12 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
             head: Buffer;
           }>((resolve, reject) => {
             const req = http.request(reqOpts);
+            this.pendingUpgradeReq = req;
             req.setTimeout(4000, () => {
               req.destroy(new Error('WhatsApp WebSocket 握手超时'));
             });
             req.on('upgrade', (res, socket, head) => {
+              if (this.pendingUpgradeReq === req) this.pendingUpgradeReq = null;
               resolve({
                 statusCode: res.statusCode ?? 101,
                 headers: res.headers,
@@ -498,6 +653,7 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
               });
             });
             req.on('response', (res) => {
+              if (this.pendingUpgradeReq === req) this.pendingUpgradeReq = null;
               res.destroy();
               reject(
                 new WhatsAppSidecarSecurityError(
@@ -505,123 +661,216 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
                 )
               );
             });
-            req.on('error', reject);
+            req.on('error', (err) => {
+              if (this.pendingUpgradeReq === req) this.pendingUpgradeReq = null;
+              reject(err);
+            });
             req.end();
           });
+
+      // Stale-upgrade guard: if `stop()`, `configure(...)`, or a newer `connectLoopbackWebSocket()`
+      // ran while the upgrade was pending, immediately destroy the late socket and discard!
+      if (!this.enabled || this.connectionGen !== myGen) {
+        upgraded.socket.removeAllListeners();
+        upgraded.socket.on('error', () => undefined);
+        upgraded.socket.destroy();
+        return;
+      }
 
       if (
         upgraded.statusCode !== 101 ||
         String(upgraded.headers['sec-websocket-accept'] ?? '').trim() !== expectedAccept
       ) {
+        upgraded.socket.removeAllListeners();
+        upgraded.socket.on('error', () => undefined);
         upgraded.socket.destroy();
         throw new WhatsAppSidecarSecurityError('WhatsApp WebSocket 101 握手校验失败');
       }
 
-      this.wsSocket = upgraded.socket;
+      const boundSocket = upgraded.socket;
+      this.wsSocket = boundSocket;
       this.wsAuthenticated = false;
+      this.authenticated = false;
+
       let wsBuf: Buffer = upgraded.head.length > 0 ? Buffer.from(upgraded.head) : Buffer.alloc(0);
+      let fragOpcode: number | null = null;
+      let fragChunks: Buffer[] = [];
+      let fragTotalBytes = 0;
+
+      const isCurrentConnection = () =>
+        this.enabled && this.connectionGen === myGen && this.wsSocket === boundSocket;
+
+      const handleCompleteTextMessage = (payloadBuf: Buffer) => {
+        if (!isCurrentConnection()) return;
+        let jsonText: string;
+        try {
+          jsonText = strictUtf8Decoder.decode(payloadBuf);
+        } catch {
+          throw new WhatsAppSidecarSecurityError('WhatsApp WebSocket sidecar 返回非法 UTF-8 帧');
+        }
+        let rawParsed: unknown;
+        try {
+          rawParsed = JSON.parse(jsonText);
+        } catch {
+          throw new WhatsAppSidecarSecurityError('WhatsApp WebSocket sidecar 返回非 JSON 消息帧');
+        }
+        if (typeof rawParsed !== 'object' || rawParsed === null || Array.isArray(rawParsed)) {
+          throw new WhatsAppSidecarSecurityError('WhatsApp WebSocket sidecar 返回非法消息对象');
+        }
+        const payloadObj = rawParsed as Record<string, unknown>;
+
+        if ('authenticated' in payloadObj) {
+          if (typeof payloadObj.authenticated !== 'boolean') {
+            throw new WhatsAppSidecarSecurityError(
+              'WhatsApp WebSocket sidecar 返回非法 authenticated 字段类型'
+            );
+          }
+          if (!payloadObj.authenticated) {
+            this.wsAuthenticated = false;
+            this.authenticated = false;
+            this.lastError = 'WhatsApp WebSocket sidecar 尚未完成或已撤销设备扫码认证';
+            this.emit('auth_changed', false);
+            return;
+          }
+          this.wsAuthenticated = true;
+          this.authenticated = true;
+          this.lastError = null;
+          this.emit('auth_changed', true);
+        }
+
+        // Fail-closed: NEVER accept message events unless THIS socket is authenticated!
+        if (!isCurrentConnection() || !this.wsAuthenticated || !this.authenticated) {
+          return;
+        }
+
+        if (Array.isArray(payloadObj.messages)) {
+          for (const rawMsg of payloadObj.messages) {
+            if (!isCurrentConnection() || !this.wsAuthenticated) break;
+            const valid = SidecarMessageEventSchema.safeParse(rawMsg);
+            if (valid.success) {
+              this.emit('message', mapVerifiedSidecarMessage(valid.data));
+            }
+          }
+        } else if (payloadObj.type === 'message' && payloadObj.message) {
+          const valid = SidecarMessageEventSchema.safeParse(payloadObj.message);
+          if (valid.success) {
+            this.emit('message', mapVerifiedSidecarMessage(valid.data));
+          }
+        }
+      };
 
       const processBuffer = () => {
+        if (!isCurrentConnection()) return;
         try {
           const decoded = decodeServerWsFrames(wsBuf);
           wsBuf = decoded.remaining;
           for (const frame of decoded.frames) {
+            if (!isCurrentConnection()) return;
+
+            // Control frames (0x8 Close, 0x9 Ping, 0xA Pong) may arrive even mid-fragmentation!
             if (frame.opcode === 0x8) {
-              this.disconnectWebSocket();
+              this.invalidateAuthAndClose('WhatsApp WebSocket 服务端主动关闭连接', true);
               return;
             }
             if (frame.opcode === 0x9) {
-              this.wsSocket?.write(encodeMaskedClientWsFrame(0xa, frame.payload));
+              boundSocket.write(encodeMaskedClientWsFrame(0xa, frame.payload));
               continue;
             }
-            if (frame.opcode !== 0x1) continue;
+            if (frame.opcode === 0xa) {
+              continue;
+            }
 
-            const payloadObj = JSON.parse(frame.payload.toString('utf8')) as Record<
-              string,
-              unknown
-            >;
-            if (typeof payloadObj.authenticated === 'boolean') {
-              this.wsAuthenticated = payloadObj.authenticated;
-              this.authenticated = payloadObj.authenticated;
-              if (!payloadObj.authenticated) {
-                this.lastError = 'WhatsApp WebSocket sidecar 尚未完成设备扫码认证';
-                this.emit('auth_changed', false);
-                continue;
+            // Data frames (`0x1` Text, `0x2` Binary, `0x0` Continuation)
+            if (frame.opcode === 0x1 || frame.opcode === 0x2) {
+              if (fragOpcode !== null) {
+                throw new WhatsAppSidecarSecurityError(
+                  'RFC 6455 §5.4 协议错误：分片消息尚未结束即收到新数据帧'
+                );
               }
-              this.lastError = null;
-              this.emit('auth_changed', true);
-            }
-
-            // Fail-closed: NEVER accept message events until authenticated === true!
-            if (!this.wsAuthenticated) {
-              continue;
-            }
-
-            if (Array.isArray(payloadObj.messages)) {
-              for (const rawMsg of payloadObj.messages) {
-                const valid = SidecarMessageEventSchema.safeParse(rawMsg);
-                if (valid.success) {
-                  this.emit('message', mapVerifiedSidecarMessage(valid.data));
+              if (frame.fin) {
+                if (frame.opcode === 0x1) {
+                  handleCompleteTextMessage(frame.payload);
                 }
+              } else {
+                fragOpcode = frame.opcode;
+                fragChunks = [frame.payload];
+                fragTotalBytes = frame.payload.length;
               }
-            } else if (payloadObj.type === 'message' && payloadObj.message) {
-              const valid = SidecarMessageEventSchema.safeParse(payloadObj.message);
-              if (valid.success) {
-                this.emit('message', mapVerifiedSidecarMessage(valid.data));
+              continue;
+            }
+
+            if (frame.opcode === 0x0) {
+              if (fragOpcode === null) {
+                throw new WhatsAppSidecarSecurityError(
+                  'RFC 6455 §5.4 协议错误：未起始分片却收到 Continuation 帧'
+                );
+              }
+              fragTotalBytes += frame.payload.length;
+              if (fragTotalBytes > MAX_WS_PAYLOAD_BYTES) {
+                throw new WhatsAppSidecarSecurityError(
+                  'WhatsApp WebSocket 分片重组超出 1 MiB 安全上限'
+                );
+              }
+              fragChunks.push(frame.payload);
+              if (frame.fin) {
+                const assembled = Buffer.concat(fragChunks, fragTotalBytes);
+                const doneOpcode = fragOpcode;
+                fragOpcode = null;
+                fragChunks = [];
+                fragTotalBytes = 0;
+                if (doneOpcode === 0x1) {
+                  handleCompleteTextMessage(assembled);
+                }
               }
             }
           }
         } catch (err) {
-          this.lastError = err instanceof Error ? err.message : String(err);
-          this.disconnectWebSocket();
+          const msg = err instanceof Error ? err.message : String(err);
+          this.invalidateAuthAndClose(msg, true);
         }
       };
 
-      upgraded.socket.on('data', (chunk: Buffer) => {
+      boundSocket.on('data', (chunk: Buffer) => {
+        if (!isCurrentConnection()) return;
         wsBuf = wsBuf.length === 0 ? chunk : Buffer.concat([wsBuf, chunk]);
-        if (wsBuf.length > 2 * 1024 * 1024) {
-          this.lastError = 'WhatsApp WebSocket 缓冲区超出安全上限';
-          this.disconnectWebSocket();
+        if (wsBuf.length > 2 * MAX_WS_PAYLOAD_BYTES) {
+          this.invalidateAuthAndClose('WhatsApp WebSocket 缓冲区超出安全上限', true);
           return;
         }
         processBuffer();
       });
-      upgraded.socket.on('error', (err) => {
-        this.lastError = err.message;
-        this.disconnectWebSocket();
+
+      boundSocket.on('error', (err) => {
+        if (!isCurrentConnection()) return;
+        this.invalidateAuthAndClose(err.message, true);
       });
-      upgraded.socket.on('close', () => {
-        if (this.wsSocket === upgraded.socket) {
-          this.wsSocket = null;
-          this.wsAuthenticated = false;
-        }
+
+      boundSocket.on('close', () => {
+        if (!isCurrentConnection()) return;
+        this.wsSocket = null;
+        this.invalidateAuthAndClose(
+          this.lastError ?? 'WhatsApp WebSocket 连接已关闭',
+          false
+        );
       });
 
       if (wsBuf.length > 0) {
         processBuffer();
       }
     } catch (err) {
-      this.authenticated = false;
-      this.wsAuthenticated = false;
-      this.lastError = err instanceof Error ? err.message : String(err);
+      if (this.connectionGen === myGen) {
+        this.invalidateAuthAndClose(
+          err instanceof Error ? err.message : String(err),
+          true
+        );
+      }
       throw err;
     }
   }
 
   disconnectWebSocket(): void {
-    const sock = this.wsSocket;
-    this.wsSocket = null;
-    this.wsAuthenticated = false;
-    if (sock) {
-      sock.removeAllListeners();
-      sock.on('error', () => undefined);
-      try {
-        sock.write(encodeMaskedClientWsFrame(0x8, Buffer.alloc(0)));
-        sock.destroy();
-      } catch {
-        // ignore close error
-      }
-    }
+    this.connectionGen += 1;
+    this.teardownActiveTransport(/* clearAuth */ true);
   }
 
   async pollMessages(): Promise<ParsedWhatsAppSidecarMessage[]> {
@@ -649,30 +898,38 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
       );
 
       if (res.status === 401 || res.status === 403) {
-        this.authenticated = false;
-        this.lastError = 'WhatsApp sidecar Bearer 鉴权失败或尚未扫码登录';
-        throw new WhatsAppSidecarSecurityError(this.lastError);
+        throw new WhatsAppSidecarSecurityError('WhatsApp sidecar Bearer 鉴权失败或尚未扫码登录');
       }
       // Reject 3xx redirects explicitly (never follow!)
       if (res.status !== 200) {
-        this.authenticated = false;
-        this.lastError = `WhatsApp sidecar 返回非 200 状态码 (${res.status})`;
-        throw new Error(this.lastError);
+        throw new Error(`WhatsApp sidecar 返回非 200 状态码 (${res.status})`);
       }
 
-      const parsed = SidecarPollResponseSchema.parse(JSON.parse(res.bodyText));
+      let rawPollJson: unknown;
+      try {
+        rawPollJson = JSON.parse(res.bodyText);
+      } catch {
+        throw new WhatsAppSidecarSecurityError('WhatsApp sidecar /messages 返回非 JSON 响应');
+      }
+      const checkedPoll = SidecarPollResponseSchema.safeParse(rawPollJson);
+      if (!checkedPoll.success) {
+        throw new WhatsAppSidecarSecurityError(
+          'WhatsApp sidecar /messages 响应结构校验失败（需布尔型 authenticated 与合规 messages 列表）'
+        );
+      }
+      const parsed = checkedPoll.data;
       if (!parsed.authenticated) {
-        this.authenticated = false;
-        this.lastError = 'WhatsApp sidecar 尚未完成设备扫码认证 (authenticated=false)';
-        throw new WhatsAppSidecarSecurityError(this.lastError);
+        throw new WhatsAppSidecarSecurityError(
+          'WhatsApp sidecar 尚未完成设备扫码认证 (authenticated=false)'
+        );
       }
 
       this.authenticated = true;
       this.lastError = null;
       return parsed.messages.map((m) => mapVerifiedSidecarMessage(m));
     } catch (err) {
-      this.authenticated = false;
-      this.lastError = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      this.invalidateAuthAndClose(msg, true);
       throw err;
     }
   }
@@ -687,16 +944,37 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
       throw new Error('回复目标会话与正文不能为空');
     }
 
+    // Re-verify exact 0600 Bearer token on every manual reply; any permission/token violation
+    // immediately revokes authentication and closes any active WebSocket!
+    let token: string;
     try {
-      // Ensure valid 0600 Bearer token even when replying over active loopback WebSocket
-      const { token } = ensureWhatsAppSidecarBearerToken(this.dataDir);
-      const payload = JSON.stringify({ type: 'reply', chatId: cleanChat, text: cleanText });
+      token = ensureWhatsAppSidecarBearerToken(this.dataDir).token;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.invalidateAuthAndClose(msg, true);
+      throw err;
+    }
 
-      if (this.wsSocket && this.wsAuthenticated) {
-        this.wsSocket.write(encodeMaskedClientWsFrame(0x1, Buffer.from(payload, 'utf8')));
+    if (this.endpoint.protocol === 'ws:') {
+      // Never silently fall back to HTTP when configured as ws:// or when WebSocket is unauthenticated!
+      if (!this.wsSocket || !this.wsAuthenticated || !this.authenticated) {
+        const msg = 'WhatsApp WebSocket 未连接或尚未完成设备认证，已拒绝发送回复';
+        this.invalidateAuthAndClose(msg, false);
+        throw new WhatsAppSidecarSecurityError(msg);
+      }
+      try {
+        const wsPayload = JSON.stringify({ type: 'reply', chatId: cleanChat, text: cleanText });
+        this.wsSocket.write(encodeMaskedClientWsFrame(0x1, Buffer.from(wsPayload, 'utf8')));
         this.lastError = null;
         return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.invalidateAuthAndClose(msg, true);
+        throw err;
       }
+    }
+
+    try {
 
       const httpPayload = JSON.stringify({ chatId: cleanChat, text: cleanText });
       const res = await this.requestImpl(
@@ -716,18 +994,42 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
       );
 
       if (res.status === 401 || res.status === 403) {
-        this.authenticated = false;
-        this.lastError = 'WhatsApp sidecar Bearer 鉴权失败或尚未扫码登录';
-        throw new WhatsAppSidecarSecurityError(this.lastError);
+        throw new WhatsAppSidecarSecurityError('WhatsApp sidecar Bearer 鉴权失败或尚未扫码登录');
       }
       if (res.status !== 200) {
-        this.lastError = `WhatsApp sidecar 发送失败 (HTTP ${res.status})`;
-        throw new Error(this.lastError);
+        throw new Error(`WhatsApp sidecar 发送失败 (HTTP ${res.status})`);
       }
+
+      let rawReplyJson: unknown;
+      try {
+        rawReplyJson = JSON.parse(res.bodyText);
+      } catch {
+        throw new WhatsAppSidecarSecurityError('WhatsApp sidecar /reply 返回非 JSON 响应');
+      }
+      if (
+        typeof rawReplyJson !== 'object' ||
+        rawReplyJson === null ||
+        Array.isArray(rawReplyJson)
+      ) {
+        throw new WhatsAppSidecarSecurityError('WhatsApp sidecar /reply 返回非法响应对象');
+      }
+      const replyAck = rawReplyJson as Record<string, unknown>;
+      if (
+        ('authenticated' in replyAck && replyAck.authenticated !== true) ||
+        ('ok' in replyAck && replyAck.ok !== true) ||
+        (replyAck.authenticated !== true && replyAck.ok !== true)
+      ) {
+        throw new WhatsAppSidecarSecurityError(
+          'WhatsApp sidecar 拒绝回复请求（未认证或发送失败）'
+        );
+      }
+
+      this.authenticated = true;
       this.lastError = null;
       return { ok: true };
     } catch (err) {
-      this.lastError = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      this.invalidateAuthAndClose(msg, true);
       throw err;
     }
   }

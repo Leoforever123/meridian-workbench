@@ -174,6 +174,9 @@ export class BridgeManager extends EventEmitter {
         enabled: settings.whatsappSidecarEnabled,
         url: settings.whatsappSidecarUrl,
       });
+      if (!this.started && this.whatsappSidecar.isEnabled()) {
+        this.whatsappSidecar.configure({ enabled: false, url: '' });
+      }
     } catch {
       // Security rejection recorded in `whatsappSidecar.getStatus().lastError`
     }

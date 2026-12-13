@@ -676,6 +676,28 @@ export class DbusTextNotifyParser {
     }
   }
 
+  /**
+   * Non-destructive idle check for live `dbus-monitor` pipes:
+   * NEVER ends `StringDecoder` (preserving split multibyte UTF-8 sequences across arbitrary delays)
+   * and NEVER discards in-progress `currentHeader` / `frameLines` when a frame is still incomplete!
+   * Returns `true` if a candidate frame has an odd double-quote count and should be re-checked after
+   * a short grace window before emitting.
+   */
+  flushIdle(allowOddQuote = false): boolean {
+    if (!this.currentHeader || this.lineBuf.length > 0) return false;
+    const parsed = this.parseNotifyFrameLines(this.frameLines);
+    if (!parsed) return false;
+    if (!allowOddQuote) {
+      const quoteCount = (parsed.body.match(/"/g) ?? []).length;
+      if (quoteCount % 2 !== 0) return true;
+    }
+    this.emitParsedAndReset(parsed);
+    return false;
+  }
+
+  /**
+   * End-of-stream flush: drains trailing UTF-8 decoder state and finalizes any buffered frame.
+   */
   flush(): void {
     const trailing = this.decoder.end();
     if (trailing) this.lineBuf += trailing;
@@ -693,7 +715,7 @@ export class DbusTextNotifyParser {
         this.lineBuf = '';
       }
     }
-    this.tryFinalizeFrame();
+    this.tryFinalizeFrameOnBoundary();
   }
 
   private processLine(line: string): void {
@@ -716,9 +738,9 @@ export class DbusTextNotifyParser {
       return;
     }
 
-    // Check if we already have a complete `(susssasa{sv}i)` frame and a new real D-Bus header begins
-    if (TEXT_HEADER_RE.test(line) && this.hasCompleteNotifyTail(this.frameLines)) {
-      this.tryFinalizeFrame();
+    // Genuine top-level D-Bus message header begins -> finalize previous frame and start new message
+    if (TEXT_HEADER_RE.test(line)) {
+      this.tryFinalizeFrameOnBoundary();
       this.processLine(line);
       return;
     }
@@ -726,20 +748,31 @@ export class DbusTextNotifyParser {
     this.frameLines.push(line);
   }
 
-  private hasCompleteNotifyTail(lines: string[]): boolean {
-    if (lines.length < 7) return false;
-    const last = lines[lines.length - 1]!;
-    if (!/^   int32 -?\d+$/.test(last)) return false;
-    return this.parseNotifyFrameLines(lines) !== null;
+  private tryFinalizeFrameOnBoundary(): void {
+    if (!this.currentHeader) return;
+    const parsed = this.parseNotifyFrameLines(this.frameLines);
+    if (!parsed) {
+      this.currentHeader = null;
+      this.frameLines = [];
+      return;
+    }
+    this.emitParsedAndReset(parsed);
   }
 
-  private tryFinalizeFrame(): void {
+  private emitParsedAndReset(parsed: {
+    appName: string;
+    replacesId: number;
+    appIcon: string;
+    summary: string;
+    body: string;
+    actions: string[];
+    hints: Record<string, string | number | boolean>;
+    expireTimeout: number;
+  }): void {
     if (!this.currentHeader) return;
     const hdr = this.currentHeader;
-    const parsed = this.parseNotifyFrameLines(this.frameLines);
     this.currentHeader = null;
     this.frameLines = [];
-    if (!parsed) return;
 
     this.onNotification({
       serial: hdr.serial,
@@ -988,11 +1021,36 @@ function matchBoundedNativeImId(normalizedId: string): MessagePlatform | null {
   return null;
 }
 
+function normalizeDesktopIdentifier(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return '';
+  // Preserve canonical reverse-DNS IDs ending in `.desktop` (such as `org.telegram.desktop` and `com.ayugram.desktop`)!
+  if (
+    BROWSER_EXACT_APP_IDS.has(lower) ||
+    WECHAT_EXACT_APP_IDS.has(lower) ||
+    TELEGRAM_EXACT_APP_IDS.has(lower) ||
+    WHATSAPP_EXACT_APP_IDS.has(lower)
+  ) {
+    return lower;
+  }
+  const withoutFileExt = lower.replace(/\.desktop$/, '');
+  if (
+    BROWSER_EXACT_APP_IDS.has(withoutFileExt) ||
+    WECHAT_EXACT_APP_IDS.has(withoutFileExt) ||
+    TELEGRAM_EXACT_APP_IDS.has(withoutFileExt) ||
+    WHATSAPP_EXACT_APP_IDS.has(withoutFileExt)
+  ) {
+    return withoutFileExt;
+  }
+  return lower;
+}
+
 function classifyVerifiedBrowserOrigin(rawOrigin: string): MessagePlatform | null {
   const trimmed = rawOrigin.trim();
-  if (!trimmed) return null;
+  // Require explicit `https://` scheme — never synthesize HTTPS for bare hostnames or `http://`!
+  if (!/^https:\/\//i.test(trimmed)) return null;
   try {
-    const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+    const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
       return null;
     }
@@ -1008,23 +1066,24 @@ function classifyVerifiedBrowserOrigin(rawOrigin: string): MessagePlatform | nul
 export function classifyNotificationPlatform(
   notif: Pick<ParsedDbusNotification, 'appName' | 'appIcon' | 'hints' | 'summary' | 'body'>
 ): MessagePlatform | null {
-  const appId = notif.appName.trim().toLowerCase();
-  const desktopId = String(notif.hints['desktop-entry'] ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/\.desktop$/, '');
-  const originHint = String(notif.hints['x-kde-origin-name'] ?? '');
+  const appId = normalizeDesktopIdentifier(notif.appName);
+  const desktopId = normalizeDesktopIdentifier(String(notif.hints['desktop-entry'] ?? ''));
+  const originHint = String(notif.hints['x-kde-origin-name'] ?? '').trim();
 
-  // Browser notifications NEVER trust `summary`, `body`, or `appIcon`; require an exact verified origin hostname!
-  if (BROWSER_EXACT_APP_IDS.has(appId) || BROWSER_EXACT_APP_IDS.has(desktopId)) {
+  const appIsBrowser = Boolean(appId && BROWSER_EXACT_APP_IDS.has(appId));
+  const desktopIsBrowser = Boolean(desktopId && BROWSER_EXACT_APP_IDS.has(desktopId));
+
+  // Browser path: if either identifier is a browser, the other identifier (if present) MUST ALSO be
+  // a browser (never a conflicting native IM or third-party app), and an explicit `https://` origin is required!
+  if (appIsBrowser || desktopIsBrowser) {
+    if (appId && !appIsBrowser) return null;
+    if (desktopId && !desktopIsBrowser) return null;
     return classifyVerifiedBrowserOrigin(originHint);
   }
 
-  // Native desktop IM apps: match strictly on bounded `appName` and `desktop-entry` identifiers (never `appIcon`),
-  // and reject conflicting non-IM identifiers (e.g. an updater passing an IM icon or mismatched desktop-entry).
-  if (originHint.trim()) {
-    const browserOriginPlatform = classifyVerifiedBrowserOrigin(originHint);
-    if (!browserOriginPlatform) return null;
+  // Native desktop IM apps must NEVER carry a browser `x-kde-origin-name` hint!
+  if (originHint) {
+    return null;
   }
 
   const appMatch = matchBoundedNativeImId(appId);
@@ -1210,8 +1269,16 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
         if (this.textFlushTimer) clearTimeout(this.textFlushTimer);
         this.textFlushTimer = setTimeout(() => {
           this.textFlushTimer = null;
-          if (!this.stopped) textParser.flush();
-        }, 15);
+          if (this.stopped) return;
+          const heldForOddQuote = textParser.flushIdle(false);
+          if (heldForOddQuote && !this.stopped) {
+            this.textFlushTimer = setTimeout(() => {
+              this.textFlushTimer = null;
+              if (!this.stopped) textParser.flushIdle(true);
+            }, 70);
+            this.textFlushTimer.unref();
+          }
+        }, 20);
         this.textFlushTimer.unref();
       }
     });
