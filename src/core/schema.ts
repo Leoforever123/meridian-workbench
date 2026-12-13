@@ -194,6 +194,21 @@ export function canonicalizeStoredFeedHandleUrl(rawUrl: string): string {
   }
 }
 
+export function pickNewestNumericIsoTimestamp(
+  candidates: Array<string | null | undefined>,
+  fallbackIso = new Date().toISOString()
+): string {
+  let bestMs = -Infinity;
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const ms = Date.parse(cand);
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms;
+    }
+  }
+  return Number.isFinite(bestMs) ? new Date(bestMs).toISOString() : fallbackIso;
+}
+
 function mergeCopilotThreadsOnDuplicateItem(
   db: DatabaseSync,
   survivingItemId: string,
@@ -232,19 +247,23 @@ function mergeCopilotThreadsOnDuplicateItem(
         mergedMessages.push(m);
       }
     }
-    mergedMessages.sort((x, y) => String(x.createdAt ?? '').localeCompare(String(y.createdAt ?? '')));
+    mergedMessages.sort((x, y) => {
+      const tx = Date.parse(String(x.createdAt ?? ''));
+      const ty = Date.parse(String(y.createdAt ?? ''));
+      if (Number.isFinite(tx) && Number.isFinite(ty) && tx !== ty) {
+        return tx - ty;
+      }
+      return String(x.createdAt ?? '').localeCompare(String(y.createdAt ?? ''));
+    });
   } catch {
     mergedMessages = [];
   }
 
-  const candidateTimestamps = [
+  const newestUpdatedAt = pickNewestNumericIsoTimestamp([
     oldThread.updated_at,
     newThread.updated_at,
-    ...mergedMessages.map((m) => String(m.createdAt ?? '')),
-  ].filter((t) => Boolean(t) && !Number.isNaN(Date.parse(t)));
-  candidateTimestamps.sort();
-  const newestUpdatedAt =
-    candidateTimestamps[candidateTimestamps.length - 1] ?? new Date().toISOString();
+    ...mergedMessages.map((m) => m.createdAt),
+  ]);
 
   if (mergedMessages.length > 0) {
     db.prepare(

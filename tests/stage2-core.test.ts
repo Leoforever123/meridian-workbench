@@ -30,6 +30,7 @@ import {
   parseOpmlSubscriptions,
   parseOpmlSubscriptionsWithStats,
   parsePodcastRssXml,
+  parseStrictCalendarIsoTimestamp,
   parseYouTubeAtomXml,
   parseYouTubeTakeoutCsv,
   parseYouTubeTakeoutCsvWithStats,
@@ -687,6 +688,7 @@ describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late
         stdout: new PassThrough(),
         stderr: new PassThrough(),
         kill: () => {
+          proc.stdout.end();
           queueMicrotask(() => proc.emit('close', 137));
           return true;
         },
@@ -701,13 +703,13 @@ describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late
       });
       setTimeout(() => {
         if (mode === '--version') {
-          proc.stdout.write('0.2.2-rc.5\n');
+          proc.stdout.end('0.2.2-rc.5\n');
           proc.emit('close', 0);
         } else if (mode === '--dump-config') {
-          proc.stdout.write(validDumpYaml);
+          proc.stdout.end(validDumpYaml);
           proc.emit('close', 0);
         } else {
-          proc.stdout.write(
+          proc.stdout.end(
             `${JSON.stringify({
               type: 'final',
               reason: { kind: 'completed' },
@@ -1019,6 +1021,49 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         );
         expect(k1).toBeTruthy();
         expect(k1).not.toBe(k2);
+
+        // Verify installation-anchor-only bundle & hoisted unexported manifest resolution!
+        const installRoot = path.dirname(dirExec);
+        fs.writeFileSync(
+          path.join(installRoot, 'package.json'),
+          JSON.stringify({ name: 'fake-dsh-install', version: '0.2.2' }),
+          'utf8'
+        );
+        const installOnlyBundle = path.join(
+          installRoot,
+          'node_modules/@install-only/unexported-bundle'
+        );
+        fs.mkdirSync(installOnlyBundle, { recursive: true });
+        const installPatch = path.join(installOnlyBundle, 'install.patch.yml');
+        fs.writeFileSync(installPatch, '- id: tool-web\n  disabled: true\n', 'utf8');
+        fs.writeFileSync(
+          path.join(installOnlyBundle, 'package.json'),
+          JSON.stringify({
+            name: '@install-only/unexported-bundle',
+            exports: { '.': './index.js' },
+            dsh: { bundle: { patch: 'install.patch.yml' } },
+          }),
+          'utf8'
+        );
+        fs.writeFileSync(
+          pkgManifest,
+          JSON.stringify({
+            dsh: { profile: { bundles: ['@install-only/unexported-bundle'] } },
+          }),
+          'utf8'
+        );
+        const k3 = computePreflightIdentityKey(
+          'meridian-fake-dsh',
+          resolveZeroToolGuardPath(),
+          'patch'
+        );
+        fs.writeFileSync(installPatch, '- id: tool-web\n  disabled: false\n', 'utf8');
+        const k4 = computePreflightIdentityKey(
+          'meridian-fake-dsh',
+          resolveZeroToolGuardPath(),
+          'patch'
+        );
+        expect(k3).not.toBe(k4);
       } finally {
         process.env.PATH = prevPath;
         if (prevDshHome === undefined) delete process.env.DSH_HOME;
@@ -1039,6 +1084,7 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         stdout: new PassThrough(),
         stderr: new PassThrough(),
         kill: () => {
+          proc.stdout.end();
           queueMicrotask(() => proc.emit('close', 137));
           return true;
         },
@@ -1051,7 +1097,7 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         }, 5);
       }
       setTimeout(() => {
-        proc.stdout.write('0.2.2-rc.5\n');
+        proc.stdout.end('0.2.2-rc.5\n');
         proc.emit('close', 0);
       }, 30);
       return proc as unknown as ReturnType<SpawnProcessFn>;
@@ -1085,10 +1131,47 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
 
     expect(cancelledRes.provenance).toBe('local_extractive');
     expect(spawnedModes).toEqual(['--version']);
+
+    // M12 Delayed-output regression test: `process close -> delayed stdout write -> stdout end` must capture full output!
+    const delayedStdoutSpawn: SpawnProcessFn = ((_bin: string, args: readonly string[]) => {
+      const mode = args[args.length - 1] ?? '';
+      const proc = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: () => {
+          proc.stdout.end();
+          return true;
+        },
+      });
+      // Emit process 'close' BEFORE writing and ending stdout 15ms later!
+      setTimeout(() => {
+        proc.emit('close', 0);
+        setTimeout(() => {
+          if (mode === '--version') {
+            proc.stdout.end('0.2.2-rc.5\n');
+          } else {
+            proc.stdout.end(baseDump);
+          }
+        }, 15);
+      }, 5);
+      return proc as unknown as ReturnType<SpawnProcessFn>;
+    }) as SpawnProcessFn;
+
+    const delayedPre = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS, {
+      spawnImpl: delayedStdoutSpawn,
+    });
+    expect(delayedPre.ok).toBe(true);
+    expect(delayedPre.version).toBe('0.2.2-rc.5');
   });
 
   it('M6, M7, M9, M11 & Minors: validates strict timestamps, venue-checked academic fallbacks, case-preserving feed handles, v2 migration, discovery clearing/exclusion/16-topics/CJK, and CSS/PDF/FTS5 guards', async () => {
-    // M6: Malformed timestamps & malformed VTT cue suffix rejected; 59.999s formatted without [00:60.0] rollover bug
+    // M7: Strict ISO calendar validator rejects lowercase `t`/`z` Feb 30 and non-ISO `02/30/2025` rollover!
+    expect(parseStrictCalendarIsoTimestamp('2025-02-30t00:00:00z')).toBeNull();
+    expect(parseStrictCalendarIsoTimestamp('02/30/2025')).toBeNull();
+    expect(parseStrictCalendarIsoTimestamp('2025-07-07T09:30:00+02:00')).toBe(
+      '2025-07-07T07:30:00.000Z'
+    );
     expect(parseTimestampToSeconds(':')).toBeNull();
     expect(parseTimestampToSeconds('00::01')).toBeNull();
     expect(formatTranscriptTimestamp(59.999)).toBe('00:59.999');
@@ -1488,11 +1571,13 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       });
       expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
 
-      // HTTP 200 HTML error page from arXiv (with other upstreams failing) MUST NOT count as valid Atom or wipe cache!
+      // HTTP 200 HTML error page (even containing `<!-- <feed> -->` in comments!) MUST NOT count as valid Atom or wipe cache!
       await runDiscoveryRefresh(
         db,
         makeMockHttp((u) => {
-          if (u.includes('arxiv.org')) return '<html><body>503 Rate Limited</body></html>';
+          if (u.includes('arxiv.org')) {
+            return '<html><body><!-- <feed> -->503 Rate Limited</body></html>';
+          }
           throw new Error('upstream unavailable');
         })
       );
@@ -1560,6 +1645,28 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         []
       );
 
+      // Pruning expired messages from a thread MUST NOT regress a newer thread `updated_at` timestamp,
+      // and numeric offset comparison (`+08:00` vs `Z`) must select the true chronological maximum!
+      const newerThreadTouchIso = new Date(Date.now() - 60_000).toISOString();
+      const olderSurvivingMsgIso = new Date(Date.now() - 5 * 86_400_000).toISOString();
+      const expiredMsgIso = new Date(Date.now() - 35 * 86_400_000).toISOString();
+      db.db
+        .prepare(
+          `INSERT INTO copilot_threads(id, context_kind, context_id, model_id, messages_json, updated_at)
+           VALUES ('thd_no_regress', 'global', 'g1', 'deepseek-flash', ?, ?)`
+        )
+        .run(
+          JSON.stringify([
+            { id: 'old_exp', role: 'user', content: 'expired', createdAt: expiredMsgIso },
+            { id: 'surv_5d', role: 'assistant', content: 'kept', createdAt: olderSurvivingMsgIso },
+          ]),
+          newerThreadTouchIso
+        );
+      db.pruneOldCopilotThreads();
+      const keptThread = db.db
+        .prepare("SELECT updated_at FROM copilot_threads WHERE id = 'thd_no_regress'")
+        .get() as { updated_at: string };
+      expect(keptThread.updated_at).toBe(newerThreadTouchIso);
       // Periodic maintenance prunes inactive >30d Copilot threads during a running session
       const staleIso = new Date(Date.now() - 40 * 86_400_000).toISOString();
       db.db

@@ -6,6 +6,7 @@ import {
 } from '../database.js';
 import { safeFetchJson, safeFetchText, type SafeFetchOptions } from '../ssrf-fetcher.js';
 import {
+  isStructurallyValidAtomFeedXml,
   parseArxivAtomXml,
   parseStrictCalendarIsoTimestamp,
   reconstructOpenAlexAbstract,
@@ -415,11 +416,11 @@ export async function fetchLiveDiscoveryCandidatesWithStats(
               `https://export.arxiv.org/api/query?search_query=${arxivQuery}&sortBy=submittedDate&sortOrder=descending&max_results=3`,
               { ...fetchOpts, timeoutMs: 9000 }
             );
-            if (!/<feed[\s>]/i.test(arxivXml.text)) {
+            if (!isStructurallyValidAtomFeedXml(arxivXml.text)) {
               throw new Error('Non-Atom error response from arXiv');
             }
-            succeededQueries++;
             const parsed = parseArxivAtomXml(arxivXml.text, null, 'arXiv Discovery');
+            succeededQueries++;
             for (const p of parsed) {
               candidates.push({
                 platform: 'arxiv',

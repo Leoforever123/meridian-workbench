@@ -22,7 +22,11 @@ import {
   type WorkbenchSettings,
   WorkbenchSettingsSchema,
 } from '../shared/types.js';
-import { initializeDatabaseSchema, verifyRuntimeAndSqliteCapabilities } from './schema.js';
+import {
+  initializeDatabaseSchema,
+  pickNewestNumericIsoTimestamp,
+  verifyRuntimeAndSqliteCapabilities,
+} from './schema.js';
 
 export const DEFAULT_DISCOVERY_SETTINGS: DiscoverySettings = {
   mode: 'topic_guided',
@@ -987,11 +991,20 @@ export class MeridianDatabase {
           this.db.prepare('DELETE FROM copilot_threads WHERE id = ?').run(row.id);
         }
       } else {
-        const newestMsgIso = fresh[fresh.length - 1]!.createdAt;
-        if (fresh.length !== all.length || Date.parse(row.updated_at) < Date.parse(newestMsgIso)) {
+        const nextUpdatedAt = pickNewestNumericIsoTimestamp([
+          row.updated_at,
+          ...fresh.map((m) => m.createdAt),
+        ]);
+        const prevUpdatedMs = Date.parse(row.updated_at);
+        const nextUpdatedMs = Date.parse(nextUpdatedAt);
+        if (
+          fresh.length !== all.length ||
+          !Number.isFinite(prevUpdatedMs) ||
+          prevUpdatedMs < nextUpdatedMs
+        ) {
           this.db
             .prepare('UPDATE copilot_threads SET messages_json = ?, updated_at = ? WHERE id = ?')
-            .run(JSON.stringify(fresh), newestMsgIso, row.id);
+            .run(JSON.stringify(fresh), nextUpdatedAt, row.id);
         }
       }
     }

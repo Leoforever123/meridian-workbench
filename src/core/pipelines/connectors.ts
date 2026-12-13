@@ -426,31 +426,91 @@ function parseStrictIntegerComponent(val: unknown): number | null {
   return null;
 }
 
+export function isStructurallyValidAtomFeedXml(rawXml: string): boolean {
+  const trimmed = rawXml.trim();
+  if (!trimmed || /^<!doctype\s+html/i.test(trimmed)) {
+    return false;
+  }
+  try {
+    const withoutComments = trimmed.replace(/<!--[\s\S]*?-->/g, '').trim();
+    if (!withoutComments) return false;
+    const doc = xmlParser.parse(withoutComments) as Record<string, unknown>;
+    if (!doc || typeof doc !== 'object') return false;
+    if ('html' in doc || 'HTML' in doc || 'body' in doc) return false;
+    return (
+      typeof doc.feed === 'object' && doc.feed !== null && !Array.isArray(doc.feed)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function parseStrictCalendarIsoTimestamp(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  // Reject impossible calendar dates (such as `2025-02-30` or `2025-02-30T00:00:00Z`) that JS Date.parse rolls over!
-  const ymdPrefix = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|T|\s)/);
-  if (ymdPrefix) {
-    const y = Number(ymdPrefix[1]);
-    const m = Number(ymdPrefix[2]);
-    const d = Number(ymdPrefix[3]);
-    if (!isValidUtcCalendarDate(y, m, d)) {
-      return null;
-    }
+  // 1. Year-only `YYYY`
+  const yearOnly = trimmed.match(/^(\d{4})$/);
+  if (yearOnly) {
+    const y = Number(yearOnly[1]);
+    return y >= 1990 && y <= 2100 ? `${y}-01-01T00:00:00.000Z` : null;
   }
 
-  const parsedMs = Date.parse(trimmed);
-  if (Number.isNaN(parsedMs)) {
+  // 2. Year-month `YYYY-MM` or `YYYY/MM`
+  const yearMonth = trimmed.match(/^(\d{4})[-/](\d{1,2})$/);
+  if (yearMonth) {
+    const y = Number(yearMonth[1]);
+    const m = Number(yearMonth[2]);
+    return isValidUtcCalendarDate(y, m, 1)
+      ? `${y}-${String(m).padStart(2, '0')}-01T00:00:00.000Z`
+      : null;
+  }
+
+  // 3. Explicit ISO-8601 / RFC-3339 `YYYY-MM-DD` or `YYYY/MM/DD` with optional time & offset
+  //    (strictly rejects non-ISO formats like `02/30/2025` and validates calendar components before constructing Date!)
+  const isoMatch = trimmed.match(
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[Tt\s](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?\s*(Z|[zZ]|[+-]\d{2}:?\d{2})?)?$/
+  );
+  if (!isoMatch) {
     return null;
   }
-  const dt = new Date(parsedMs);
-  const year = dt.getUTCFullYear();
-  if (year < 1990 || year > 2100) {
+
+  const y = Number(isoMatch[1]);
+  const m = Number(isoMatch[2]);
+  const d = Number(isoMatch[3]);
+  if (!isValidUtcCalendarDate(y, m, d)) {
     return null;
   }
-  return dt.toISOString();
+
+  if (isoMatch[4] === undefined) {
+    return new Date(Date.UTC(y, m - 1, d)).toISOString();
+  }
+
+  const hh = Number(isoMatch[4]);
+  const mm = Number(isoMatch[5]);
+  const ss = isoMatch[6] !== undefined ? Number(isoMatch[6]) : 0;
+  const ms =
+    isoMatch[7] !== undefined ? Number(isoMatch[7].padEnd(3, '0').slice(0, 3)) : 0;
+  if (hh > 23 || mm > 59 || ss > 59) {
+    return null;
+  }
+
+  let offsetMinutes = 0;
+  const rawTz = isoMatch[8];
+  if (rawTz && rawTz.toUpperCase() !== 'Z') {
+    const sign = rawTz.startsWith('-') ? -1 : 1;
+    const digits = rawTz.slice(1).replace(':', '');
+    const offH = Number(digits.slice(0, 2));
+    const offM = Number(digits.slice(2, 4));
+    if (offH > 23 || offM > 59) {
+      return null;
+    }
+    offsetMinutes = sign * (offH * 60 + offM);
+  }
+
+  const utcMs =
+    Date.UTC(y, m - 1, d, hh, mm, ss, ms) - offsetMinutes * 60_000;
+  return new Date(utcMs).toISOString();
 }
 
 function parseCrossrefIssuedIso(item: Record<string, unknown>): {

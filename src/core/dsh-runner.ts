@@ -311,6 +311,7 @@ function runProcessCapture(
       if (!settled) {
         try {
           child.kill('SIGKILL');
+          child.stdout?.destroy();
         } catch {
           // ignore
         }
@@ -322,6 +323,7 @@ function runProcessCapture(
       if (!settled) {
         try {
           child.kill('SIGKILL');
+          child.stdout?.destroy();
         } catch {
           // ignore
         }
@@ -381,11 +383,6 @@ function runProcessCapture(
     child.on('close', (code) => {
       procClosed = true;
       exitCode = code;
-      // Fallback microtask if mock EventEmitter does not emit stdout 'end'
-      queueMicrotask(() => {
-        stdoutEnded = true;
-        tryFinalize();
-      });
       tryFinalize();
     });
 
@@ -425,7 +422,43 @@ export function resolveExecutableOnDisk(bin: string): string | null {
   return null;
 }
 
-function resolveBundlePackageJsonPath(fromManifestPath: string, bundleSpec: string): string | null {
+function findDshInstallAnchorPackageJson(resolvedBin: string): string {
+  let cur = path.dirname(resolvedBin);
+  for (let i = 0; i < 6; i++) {
+    const cand = path.join(cur, 'package.json');
+    if (fs.existsSync(cand)) {
+      return cand;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return path.join(path.dirname(resolvedBin), 'package.json');
+}
+
+function packageDirFromAnchor(anchorFile: string, packageName: string): string | null {
+  try {
+    const anchorTarget = fs.existsSync(anchorFile)
+      ? anchorFile
+      : path.join(path.dirname(anchorFile), '__anchor__.js');
+    const searchPaths = createRequire(anchorTarget).resolve.paths(packageName) ?? [];
+    for (const searchPath of searchPaths) {
+      const candidateDir = path.join(searchPath, packageName);
+      if (fs.existsSync(path.join(candidateDir, 'package.json'))) {
+        return candidateDir;
+      }
+    }
+  } catch {
+    // ignore invalid package spec
+  }
+  return null;
+}
+
+function resolveBundlePackageJsonPath(
+  fromManifestPath: string,
+  bundleSpec: string,
+  installAnchor: string
+): string | null {
   const baseDir = path.dirname(fromManifestPath);
   if (bundleSpec.startsWith('.') || bundleSpec.startsWith('/')) {
     const direct = path.resolve(baseDir, bundleSpec);
@@ -433,18 +466,22 @@ function resolveBundlePackageJsonPath(fromManifestPath: string, bundleSpec: stri
     const pkgInDir = path.join(direct, 'package.json');
     if (fs.existsSync(pkgInDir)) return pkgInDir;
   }
-  try {
-    const req = createRequire(fromManifestPath);
-    return req.resolve(`${bundleSpec}/package.json`);
-  } catch {
-    const fallback = path.join(baseDir, 'node_modules', bundleSpec, 'package.json');
-    return fs.existsSync(fallback) ? fallback : null;
+  // Match DSH's native two-anchor lookup order (`resolveBundleDir` in `@deepseek-ai/dsh-app-boot`):
+  // 1. Installation anchor first (handles installation-owned & hoisted unexported manifests)
+  // 2. Profile / parent manifest anchor second (handles profile-installed & hoisted unexported manifests)
+  for (const anchor of [installAnchor, fromManifestPath]) {
+    const dir = packageDirFromAnchor(anchor, bundleSpec);
+    if (dir) {
+      return path.join(dir, 'package.json');
+    }
   }
+  return null;
 }
 
 function hashDirectoryOrFileRecursively(
   hasher: crypto.Hash,
   targetPath: string,
+  installAnchor: string,
   visited = new Set<string>(),
   depth = 0
 ): void {
@@ -494,6 +531,7 @@ function hashDirectoryOrFileRecursively(
               hashDirectoryOrFileRecursively(
                 hasher,
                 path.resolve(baseDir, relPatch),
+                installAnchor,
                 visited,
                 depth + 1
               );
@@ -513,9 +551,19 @@ function hashDirectoryOrFileRecursively(
                   ? entry.name
                   : '';
             if (!bundleName) continue;
-            const resolvedPkgJson = resolveBundlePackageJsonPath(targetPath, bundleName);
+            const resolvedPkgJson = resolveBundlePackageJsonPath(
+              targetPath,
+              bundleName,
+              installAnchor
+            );
             if (resolvedPkgJson) {
-              hashDirectoryOrFileRecursively(hasher, resolvedPkgJson, visited, depth + 1);
+              hashDirectoryOrFileRecursively(
+                hasher,
+                resolvedPkgJson,
+                installAnchor,
+                visited,
+                depth + 1
+              );
             } else {
               hasher.update(`unresolved-bundle:${bundleName};`);
             }
@@ -535,6 +583,7 @@ function hashDirectoryOrFileRecursively(
           hashDirectoryOrFileRecursively(
             hasher,
             path.join(targetPath, entry),
+            installAnchor,
             visited,
             depth + 1
           );
@@ -558,6 +607,7 @@ export function computePreflightIdentityKey(
   }
   const binStat = fs.statSync(resolvedBin);
   const binDir = path.dirname(resolvedBin);
+  const installAnchor = findDshInstallAnchorPackageJson(resolvedBin);
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
 
   const hasher = crypto.createHash('sha256');
@@ -568,6 +618,7 @@ export function computePreflightIdentityKey(
 
   const visited = new Set<string>();
   for (const p of [
+    installAnchor,
     path.resolve(binDir, '../package.json'),
     path.resolve(binDir, '../cordis.patch.yml'),
     path.resolve(binDir, '../../dsh-base/package.json'),
@@ -581,7 +632,7 @@ export function computePreflightIdentityKey(
     path.join(dshHome, 'profiles/base'),
     ...extraConfigPaths,
   ]) {
-    hashDirectoryOrFileRecursively(hasher, p, visited, 0);
+    hashDirectoryOrFileRecursively(hasher, p, installAnchor, visited, 0);
   }
 
   return hasher.digest('hex');
