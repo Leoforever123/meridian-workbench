@@ -1,4 +1,4 @@
-import { XMLParser } from 'fast-xml-parser';
+import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { parseHTML } from 'linkedom';
 import type {
   AmbiguousPodcastCandidate,
@@ -426,20 +426,79 @@ function parseStrictIntegerComponent(val: unknown): number | null {
   return null;
 }
 
+const orderedAtomValidatorParser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  preserveOrder: true,
+  trimValues: true,
+  parseTagValue: false,
+});
+
+const ATOM_NAMESPACES = new Set([
+  'http://www.w3.org/2005/atom',
+  'https://www.w3.org/2005/atom',
+]);
+
 export function isStructurallyValidAtomFeedXml(rawXml: string): boolean {
   const trimmed = rawXml.trim();
-  if (!trimmed || /^<!doctype\s+html/i.test(trimmed)) {
+  if (!trimmed || /<!doctype\b|<!entity\b/i.test(trimmed)) {
     return false;
   }
+
+  // 1. Strict XML well-formedness check (rejects truncated `<feed>` missing `</feed>`, unclosed HTML tags, etc.)
+  const validation = XMLValidator.validate(trimmed, {
+    allowBooleanAttributes: false,
+  });
+  if (validation !== true) {
+    return false;
+  }
+
+  // 2. Enforce unique document element + Atom root + compatible Atom namespace
   try {
-    const withoutComments = trimmed.replace(/<!--[\s\S]*?-->/g, '').trim();
-    if (!withoutComments) return false;
-    const doc = xmlParser.parse(withoutComments) as Record<string, unknown>;
-    if (!doc || typeof doc !== 'object') return false;
-    if ('html' in doc || 'HTML' in doc || 'body' in doc) return false;
-    return (
-      typeof doc.feed === 'object' && doc.feed !== null && !Array.isArray(doc.feed)
-    );
+    const orderedNodes = orderedAtomValidatorParser.parse(trimmed) as Array<
+      Record<string, unknown>
+    >;
+    if (!Array.isArray(orderedNodes)) return false;
+
+    const rootElements = orderedNodes.filter((node) => {
+      if (!node || typeof node !== 'object') return false;
+      const tagKeys = Object.keys(node).filter((k) => k !== ':@');
+      if (tagKeys.length !== 1) return false;
+      const tag = tagKeys[0]!;
+      return !tag.startsWith('?') && !tag.startsWith('#');
+    });
+
+    // Reject documents with 0 or >=2 top-level sibling elements (e.g. `<error/><feed/>`)
+    if (rootElements.length !== 1) {
+      return false;
+    }
+
+    const rootNode = rootElements[0]!;
+    const rootTag = Object.keys(rootNode).find((k) => k !== ':@') ?? '';
+    const attrs = (rootNode[':@'] ?? {}) as Record<string, unknown>;
+
+    if (rootTag === 'feed') {
+      const defaultNs = attrs['@_xmlns'];
+      if (defaultNs === undefined) {
+        return true;
+      }
+      return (
+        typeof defaultNs === 'string' &&
+        ATOM_NAMESPACES.has(defaultNs.trim().toLowerCase())
+      );
+    }
+
+    const colonIdx = rootTag.indexOf(':');
+    if (colonIdx > 0 && rootTag.slice(colonIdx + 1) === 'feed') {
+      const prefix = rootTag.slice(0, colonIdx);
+      const boundNs = attrs[`@_xmlns:${prefix}`];
+      return (
+        typeof boundNs === 'string' &&
+        ATOM_NAMESPACES.has(boundNs.trim().toLowerCase())
+      );
+    }
+
+    return false;
   } catch {
     return false;
   }
@@ -456,8 +515,8 @@ export function parseStrictCalendarIsoTimestamp(raw: string): string | null {
     return y >= 1990 && y <= 2100 ? `${y}-01-01T00:00:00.000Z` : null;
   }
 
-  // 2. Year-month `YYYY-MM` or `YYYY/MM`
-  const yearMonth = trimmed.match(/^(\d{4})[-/](\d{1,2})$/);
+  // 2. Fixed-width year-month `YYYY-MM` (literal hyphen + 2-digit month only)
+  const yearMonth = trimmed.match(/^(\d{4})-(\d{2})$/);
   if (yearMonth) {
     const y = Number(yearMonth[1]);
     const m = Number(yearMonth[2]);
@@ -466,10 +525,10 @@ export function parseStrictCalendarIsoTimestamp(raw: string): string | null {
       : null;
   }
 
-  // 3. Explicit ISO-8601 / RFC-3339 `YYYY-MM-DD` or `YYYY/MM/DD` with optional time & offset
-  //    (strictly rejects non-ISO formats like `02/30/2025` and validates calendar components before constructing Date!)
+  // 3. Strict fixed-width ISO-8601 / RFC-3339 `YYYY-MM-DD` with optional `[Tt ]HH:MM(:SS(.sss))?(Z|[+-]HH:?MM)`
+  //    (literal hyphens only, fixed 2-digit month/day, literal `T`/`t`/` ` separator — rejects `/`, single-digit components, and `\t`)
   const isoMatch = trimmed.match(
-    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[Tt\s](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?\s*(Z|[zZ]|[+-]\d{2}:?\d{2})?)?$/
+    /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|z|[+-]\d{2}:?\d{2})?)?$/
   );
   if (!isoMatch) {
     return null;

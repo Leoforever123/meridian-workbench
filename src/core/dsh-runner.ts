@@ -286,10 +286,24 @@ function runProcessCapture(
     spawnImpl?: SpawnProcessFn;
     onLine?: (line: string) => void;
   }
-): Promise<{ code: number | null; stdout: string; stderr: string; aborted: boolean }> {
+): Promise<{
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  aborted: boolean;
+  timedOut: boolean;
+  stdoutCleanlyEnded: boolean;
+}> {
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) {
-      resolve({ code: null, stdout: '', stderr: 'Aborted before launch', aborted: true });
+      resolve({
+        code: null,
+        stdout: '',
+        stderr: 'Aborted before launch',
+        aborted: true,
+        timedOut: false,
+        stdoutCleanlyEnded: false,
+      });
       return;
     }
 
@@ -305,6 +319,7 @@ function runProcessCapture(
     let lineBuf = '';
     let settled = false;
     let aborted = false;
+    let timedOut = false;
 
     const onAbort = () => {
       aborted = true;
@@ -312,6 +327,7 @@ function runProcessCapture(
         try {
           child.kill('SIGKILL');
           child.stdout?.destroy();
+          child.stderr?.destroy();
         } catch {
           // ignore
         }
@@ -321,32 +337,43 @@ function runProcessCapture(
 
     const timer = setTimeout(() => {
       if (!settled) {
+        timedOut = true;
         try {
           child.kill('SIGKILL');
           child.stdout?.destroy();
+          child.stderr?.destroy();
         } catch {
           // ignore
         }
       }
     }, opts.timeoutMs);
 
-    let stdoutEnded = !child.stdout;
+    let stdoutCleanlyEnded = !child.stdout;
+    let stdoutDone = !child.stdout;
     let procClosed = false;
     let exitCode: number | null = null;
 
     const tryFinalize = () => {
-      if (settled || !procClosed || !stdoutEnded) return;
+      if (settled || !procClosed || !stdoutDone) return;
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', onAbort);
-      if (opts.onLine && lineBuf.trim()) {
+      if (!timedOut && !aborted && stdoutCleanlyEnded && opts.onLine && lineBuf.trim()) {
         opts.onLine(lineBuf);
       }
       settled = true;
-      resolve({ code: exitCode, stdout, stderr, aborted });
+      resolve({
+        code: timedOut || aborted ? null : exitCode,
+        stdout,
+        stderr,
+        aborted,
+        timedOut,
+        stdoutCleanlyEnded: stdoutCleanlyEnded && !timedOut && !aborted,
+      });
     };
 
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
+      if (timedOut || aborted) return;
       stdout += chunk;
       if (opts.onLine) {
         lineBuf += chunk;
@@ -358,11 +385,12 @@ function runProcessCapture(
       }
     });
     child.stdout?.on('end', () => {
-      stdoutEnded = true;
+      stdoutCleanlyEnded = true;
+      stdoutDone = true;
       tryFinalize();
     });
     child.stdout?.on('close', () => {
-      stdoutEnded = true;
+      stdoutDone = true;
       tryFinalize();
     });
 
@@ -482,10 +510,10 @@ function hashDirectoryOrFileRecursively(
   hasher: crypto.Hash,
   targetPath: string,
   installAnchor: string,
-  visited = new Set<string>(),
+  visitedMinDepth = new Map<string, number>(),
   depth = 0
 ): void {
-  if (depth > 5) return;
+  if (depth > 6) return;
   const canonicalTarget = fs.existsSync(targetPath)
     ? (() => {
         try {
@@ -495,8 +523,11 @@ function hashDirectoryOrFileRecursively(
         }
       })()
     : path.resolve(targetPath);
-  if (visited.has(canonicalTarget)) return;
-  visited.add(canonicalTarget);
+  const previousDepth = visitedMinDepth.get(canonicalTarget);
+  if (previousDepth !== undefined && previousDepth <= depth) {
+    return;
+  }
+  visitedMinDepth.set(canonicalTarget, depth);
 
   try {
     if (!fs.existsSync(targetPath)) {
@@ -526,24 +557,25 @@ function hashDirectoryOrFileRecursively(
             : typeof rawPatchSpec === 'string'
               ? [rawPatchSpec]
               : ['cordis.patch.yml'];
+          // Always fingerprint declared bundle patches directly (exempt from depth cutoff!)
           for (const relPatch of patchFiles) {
             if (typeof relPatch === 'string' && relPatch.trim()) {
               hashDirectoryOrFileRecursively(
                 hasher,
                 path.resolve(baseDir, relPatch),
                 installAnchor,
-                visited,
-                depth + 1
+                visitedMinDepth,
+                Math.min(depth + 1, 2)
               );
             }
           }
 
-          const rawBundles = [
+          const explicitProfileBundles = [
             ...(Array.isArray(pkg.dsh?.profile?.bundles) ? pkg.dsh!.profile!.bundles! : []),
             ...(Array.isArray(pkg.dsh?.bundles) ? pkg.dsh!.bundles! : []),
-            ...Object.keys(pkg.dependencies ?? {}),
           ];
-          for (const entry of rawBundles) {
+          // Selected profile bundles reset depth to 1 so prior deep dependency traversal can never shadow them!
+          for (const entry of explicitProfileBundles) {
             const bundleName =
               typeof entry === 'string'
                 ? entry
@@ -561,11 +593,30 @@ function hashDirectoryOrFileRecursively(
                 hasher,
                 resolvedPkgJson,
                 installAnchor,
-                visited,
-                depth + 1
+                visitedMinDepth,
+                1
               );
             } else {
               hasher.update(`unresolved-bundle:${bundleName};`);
+            }
+          }
+
+          for (const depName of Object.keys(pkg.dependencies ?? {})) {
+            const resolvedPkgJson = resolveBundlePackageJsonPath(
+              targetPath,
+              depName,
+              installAnchor
+            );
+            if (resolvedPkgJson) {
+              hashDirectoryOrFileRecursively(
+                hasher,
+                resolvedPkgJson,
+                installAnchor,
+                visitedMinDepth,
+                depth + 1
+              );
+            } else {
+              hasher.update(`unresolved-dep:${depName};`);
             }
           }
         } catch {
@@ -584,7 +635,7 @@ function hashDirectoryOrFileRecursively(
             hasher,
             path.join(targetPath, entry),
             installAnchor,
-            visited,
+            visitedMinDepth,
             depth + 1
           );
         }
@@ -616,7 +667,7 @@ export function computePreflightIdentityKey(
   hasher.update(fs.readFileSync(guardPath));
   hasher.update(`|patch:${patchYaml}|`);
 
-  const visited = new Set<string>();
+  const visitedMinDepth = new Map<string, number>();
   for (const p of [
     installAnchor,
     path.resolve(binDir, '../package.json'),
@@ -632,7 +683,7 @@ export function computePreflightIdentityKey(
     path.join(dshHome, 'profiles/base'),
     ...extraConfigPaths,
   ]) {
-    hashDirectoryOrFileRecursively(hasher, p, installAnchor, visited, 0);
+    hashDirectoryOrFileRecursively(hasher, p, installAnchor, visitedMinDepth, 0);
   }
 
   return hasher.digest('hex');
@@ -691,6 +742,7 @@ export async function verifyDshZeroToolPreflight(
     reasoningEffort?: 'low' | 'high';
     spawnImpl?: SpawnProcessFn;
     bypassCache?: boolean;
+    timeoutMs?: number;
     signal?: AbortSignal;
     beforeStepCheck?: () => boolean;
     extraConfigPaths?: string[];
@@ -732,7 +784,7 @@ export async function verifyDshZeroToolPreflight(
     const verRes = await runProcessCapture(bin, ['--version'], {
       cwd: workspace.dir,
       env,
-      timeoutMs: 5000,
+      timeoutMs: options.timeoutMs ?? 5000,
       signal: options.signal,
       spawnImpl: options.spawnImpl,
     });
@@ -745,6 +797,13 @@ export async function verifyDshZeroToolPreflight(
         ok: false,
         version: null,
         detail: 'Operation cancelled or consent revoked during preflight version check',
+      };
+    }
+    if (verRes.timedOut || !verRes.stdoutCleanlyEnded) {
+      return {
+        ok: false,
+        version: null,
+        detail: 'DeepSeek Harness (`dsh --version`) timed out or left stdout unclosed',
       };
     }
 
@@ -761,7 +820,7 @@ export async function verifyDshZeroToolPreflight(
       {
         cwd: workspace.dir,
         env,
-        timeoutMs: 8000,
+        timeoutMs: options.timeoutMs ?? 8000,
         signal: options.signal,
         spawnImpl: options.spawnImpl,
       }
@@ -775,6 +834,13 @@ export async function verifyDshZeroToolPreflight(
         ok: false,
         version,
         detail: 'Operation cancelled or consent revoked during preflight config dump',
+      };
+    }
+    if (dump.timedOut || !dump.stdoutCleanlyEnded) {
+      return {
+        ok: false,
+        version,
+        detail: 'dsh --dump-config timed out or terminated with incomplete stdout stream',
       };
     }
 
@@ -951,6 +1017,13 @@ export async function executeZeroToolDshPrompt(options: {
       (options.beforeAcceptCheck && !options.beforeAcceptCheck())
     ) {
       return { ok: false, reason: 'Operation cancelled or consent revoked during execution' };
+    }
+
+    if (res.timedOut || !res.stdoutCleanlyEnded) {
+      return {
+        ok: false,
+        reason: 'dsh execution timed out or terminated with incomplete stdout stream',
+      };
     }
 
     if (res.code !== 0) {

@@ -26,6 +26,7 @@ import { generateLocalExtractiveItemDigest } from '../src/core/local-extractive.
 import {
   canonicalizeFeedHandleUrl,
   fetchUsenixVenuePapers,
+  isStructurallyValidAtomFeedXml,
   parseArxivAtomXml,
   parseOpmlSubscriptions,
   parseOpmlSubscriptionsWithStats,
@@ -37,6 +38,7 @@ import {
   reconstructOpenAlexAbstract,
   resolveSpotifyShowToPodcastRss,
 } from '../src/core/pipelines/connectors.js';
+import { pickNewestNumericIsoTimestamp } from '../src/core/schema.js';
 import {
   buildArxivTopicSearchExpr,
   computeDepthScore,
@@ -1064,6 +1066,59 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
           'patch'
         );
         expect(k3).not.toBe(k4);
+
+        // Selected profile bundle previously encountered at dependency depth 5 MUST still hash its patch!
+        let parentDir = installRoot;
+        for (let d = 1; d <= 5; d++) {
+          const depDir = path.join(installRoot, `node_modules/@chain/dep-${d}`);
+          fs.mkdirSync(depDir, { recursive: true });
+          const nextDep = d < 5 ? `@chain/dep-${d + 1}` : '@chain/selected-deep';
+          fs.writeFileSync(
+            path.join(depDir, 'package.json'),
+            JSON.stringify({ name: `@chain/dep-${d}`, dependencies: { [nextDep]: '1.0.0' } }),
+            'utf8'
+          );
+          if (d === 1) {
+            fs.writeFileSync(
+              path.join(parentDir, 'package.json'),
+              JSON.stringify({
+                name: 'fake-dsh-install',
+                dependencies: { '@chain/dep-1': '1.0.0' },
+              }),
+              'utf8'
+            );
+          }
+          parentDir = depDir;
+        }
+        const deepSelectedDir = path.join(installRoot, 'node_modules/@chain/selected-deep');
+        fs.mkdirSync(deepSelectedDir, { recursive: true });
+        const deepPatch = path.join(deepSelectedDir, 'deep.patch.yml');
+        fs.writeFileSync(deepPatch, '- id: tool-fs\n  disabled: true\n', 'utf8');
+        fs.writeFileSync(
+          path.join(deepSelectedDir, 'package.json'),
+          JSON.stringify({
+            name: '@chain/selected-deep',
+            dsh: { bundle: { patch: 'deep.patch.yml' } },
+          }),
+          'utf8'
+        );
+        fs.writeFileSync(
+          pkgManifest,
+          JSON.stringify({ dsh: { profile: { bundles: ['@chain/selected-deep'] } } }),
+          'utf8'
+        );
+        const kDeep1 = computePreflightIdentityKey(
+          'meridian-fake-dsh',
+          resolveZeroToolGuardPath(),
+          'patch'
+        );
+        fs.writeFileSync(deepPatch, '- id: tool-fs\n  disabled: false\n', 'utf8');
+        const kDeep2 = computePreflightIdentityKey(
+          'meridian-fake-dsh',
+          resolveZeroToolGuardPath(),
+          'patch'
+        );
+        expect(kDeep1).not.toBe(kDeep2);
       } finally {
         process.env.PATH = prevPath;
         if (prevDshHome === undefined) delete process.env.DSH_HOME;
@@ -1163,15 +1218,70 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
     });
     expect(delayedPre.ok).toBe(true);
     expect(delayedPre.version).toBe('0.2.2-rc.5');
+
+    // M12 Timeout-without-stdout-end regression: process closes with code 0 after writing valid config,
+    // but NEVER ends stdout -> timeout fires and MUST reject (`ok: false`) regardless of buffered stdout!
+    const unclosedStdoutSpawn: SpawnProcessFn = ((_bin: string, args: readonly string[]) => {
+      const mode = args[args.length - 1] ?? '';
+      const proc = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: () => true,
+      });
+      setTimeout(() => {
+        if (mode === '--version') {
+          proc.stdout.end('0.2.2-rc.5\n');
+          proc.emit('close', 0);
+        } else {
+          // Write valid dump YAML and emit close(0), but intentionally NEVER call proc.stdout.end()!
+          proc.stdout.write(baseDump);
+          proc.emit('close', 0);
+        }
+      }, 5);
+      return proc as unknown as ReturnType<SpawnProcessFn>;
+    }) as SpawnProcessFn;
+
+    const timedOutPre = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS, {
+      spawnImpl: unclosedStdoutSpawn,
+      timeoutMs: 40,
+    });
+    expect(timedOutPre.ok).toBe(false);
   });
 
   it('M6, M7, M9, M11 & Minors: validates strict timestamps, venue-checked academic fallbacks, case-preserving feed handles, v2 migration, discovery clearing/exclusion/16-topics/CJK, and CSS/PDF/FTS5 guards', async () => {
-    // M7: Strict ISO calendar validator rejects lowercase `t`/`z` Feb 30 and non-ISO `02/30/2025` rollover!
-    expect(parseStrictCalendarIsoTimestamp('2025-02-30t00:00:00z')).toBeNull();
-    expect(parseStrictCalendarIsoTimestamp('02/30/2025')).toBeNull();
+    // M7: Strict fixed-width literal-hyphen ISO calendar validator rejects slashes, single-digit components, tabs, Feb 30, and non-ISO dates!
+    for (const badIso of [
+      '2025/07',
+      '2025-7',
+      '2025/07-7',
+      '2025-07-07\t09:30Z',
+      '2025-02-30t00:00:00z',
+      '02/30/2025',
+    ]) {
+      expect(parseStrictCalendarIsoTimestamp(badIso), `Expected ${badIso} to be rejected`).toBeNull();
+    }
     expect(parseStrictCalendarIsoTimestamp('2025-07-07T09:30:00+02:00')).toBe(
       '2025-07-07T07:30:00.000Z'
     );
+
+    // M9: Explicit mixed UTC-offset numeric comparison (`23:30+08:00` = `15:30Z` < `18:00Z`)
+    expect(
+      pickNewestNumericIsoTimestamp([
+        '2026-12-10T23:30:00+08:00',
+        '2026-12-10T18:00:00Z',
+      ])
+    ).toBe('2026-12-10T18:00:00.000Z');
+
+    // M11: Well-formed Atom XML root + namespace validation
+    expect(
+      isStructurallyValidAtomFeedXml('<feed xmlns="http://www.w3.org/2005/Atom"></feed>')
+    ).toBe(true);
+    expect(isStructurallyValidAtomFeedXml('<feed><entry><title>Truncated')).toBe(false);
+    expect(isStructurallyValidAtomFeedXml('<error>bad</error><feed></feed>')).toBe(false);
+    expect(
+      isStructurallyValidAtomFeedXml('<feed xmlns="http://example.org/not-atom"></feed>')
+    ).toBe(false);
     expect(parseTimestampToSeconds(':')).toBeNull();
     expect(parseTimestampToSeconds('00::01')).toBeNull();
     expect(formatTranscriptTimestamp(59.999)).toBe('00:59.999');
@@ -1571,17 +1681,22 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       });
       expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
 
-      // HTTP 200 HTML error page (even containing `<!-- <feed> -->` in comments!) MUST NOT count as valid Atom or wipe cache!
-      await runDiscoveryRefresh(
-        db,
-        makeMockHttp((u) => {
-          if (u.includes('arxiv.org')) {
-            return '<html><body><!-- <feed> -->503 Rate Limited</body></html>';
-          }
-          throw new Error('upstream unavailable');
-        })
-      );
-      expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
+      // Malformed/non-Atom HTTP 200 responses (HTML comment, truncated XML, sibling roots, unrelated namespace) MUST NOT wipe cache!
+      for (const badArxivBody of [
+        '<html><body><!-- <feed> -->503 Rate Limited</body></html>',
+        '<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Truncated',
+        '<error>upstream error</error><feed xmlns="http://www.w3.org/2005/Atom"></feed>',
+        '<feed xmlns="http://example.org/unrelated-ns"></feed>',
+      ]) {
+        await runDiscoveryRefresh(
+          db,
+          makeMockHttp((u) => {
+            if (u.includes('arxiv.org')) return badArxivBody;
+            throw new Error('upstream unavailable');
+          })
+        );
+        expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
+      }
 
       // Supplementary Unicode UTF-8 BINARY tie ordering matches SQLite BINARY ordering (`\uFF00` < `😀` in UTF-8, opposite in UTF-16!)
       const utf8Tied = scoreAndRankDiscoveryCandidates(
