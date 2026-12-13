@@ -1,0 +1,518 @@
+import dns from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
+import zlib from 'node:zlib';
+
+export class SsrfBlockedError extends Error {
+  readonly code = 'ERR_SSRF_BLOCKED';
+  constructor(message: string) {
+    super(message);
+    this.name = 'SsrfBlockedError';
+  }
+}
+
+const DEFAULT_USER_AGENT =
+  'MeridianWorkbench/0.1 (+https://local.meridian; Linux x86_64; Research Reader)';
+
+const BLOCKED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa'];
+
+function ipv4ToUint32(ip: string): number {
+  const parts = ip.split('.');
+  if (parts.length !== 4) {
+    throw new SsrfBlockedError(`Malformed IPv4 literal: ${ip}`);
+  }
+  let out = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) {
+      throw new SsrfBlockedError(`Malformed IPv4 octet in ${ip}`);
+    }
+    const n = Number(part);
+    if (n < 0 || n > 255) {
+      throw new SsrfBlockedError(`Out-of-range IPv4 octet in ${ip}`);
+    }
+    out = ((out << 8) | n) >>> 0;
+  }
+  return out;
+}
+
+function inCidr4(u32: number, baseIp: string, prefixBits: number): boolean {
+  const base = ipv4ToUint32(baseIp);
+  const mask = prefixBits === 0 ? 0 : (~0 << (32 - prefixBits)) >>> 0;
+  return (u32 & mask) >>> 0 === (base & mask) >>> 0;
+}
+
+export function assertPublicGlobalIpv4(
+  ip: string,
+  options: { allowTunFakeIpFromDns?: boolean } = {}
+): void {
+  const u32 = ipv4ToUint32(ip);
+  // Always block local TUN interface subnet 198.18.0.0/30 (e.g. clashctl gateway 198.18.0.1)
+  if (inCidr4(u32, '198.18.0.0', 30)) {
+    throw new SsrfBlockedError(`Blocked local TUN gateway IPv4 address ${ip} (198.18.0.0/30)`);
+  }
+  const blockedRanges: Array<[string, number, string]> = [
+    ['0.0.0.0', 8, 'unspecified/this-network'],
+    ['10.0.0.0', 8, 'RFC1918 private'],
+    ['100.64.0.0', 10, 'CGNAT RFC6598'],
+    ['127.0.0.0', 8, 'loopback'],
+    ['169.254.0.0', 16, 'link-local / metadata'],
+    ['172.16.0.0', 12, 'RFC1918 private'],
+    ['192.0.0.0', 24, 'IETF protocol assignments'],
+    ['192.0.2.0', 24, 'TEST-NET-1'],
+    ['192.88.99.0', 24, '6to4 relay anycast'],
+    ['192.168.0.0', 16, 'RFC1918 private'],
+    ...(options.allowTunFakeIpFromDns
+      ? []
+      : ([['198.18.0.0', 15, 'RFC2544 benchmarking / raw Fake-IP literal']] as Array<
+          [string, number, string]
+        >)),
+    ['198.51.100.0', 24, 'TEST-NET-2'],
+    ['203.0.113.0', 24, 'TEST-NET-3'],
+    ['224.0.0.0', 4, 'multicast'],
+    ['240.0.0.0', 4, 'reserved/broadcast'],
+  ];
+  for (const [cidrBase, bits, reason] of blockedRanges) {
+    if (inCidr4(u32, cidrBase, bits)) {
+      throw new SsrfBlockedError(`Blocked non-public IPv4 address ${ip} (${reason})`);
+    }
+  }
+}
+
+export function parseIpv6Words(rawIp: string): Uint16Array {
+  if (rawIp.includes('%')) {
+    throw new SsrfBlockedError(`Blocked IPv6 zone index in ${rawIp}`);
+  }
+  let working = rawIp.toLowerCase();
+  // Convert trailing dotted-quad IPv4 (e.g. ::ffff:127.0.0.1) into two 16-bit hex groups
+  const lastColon = working.lastIndexOf(':');
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes('.')) {
+    const v4Part = working.slice(lastColon + 1);
+    const u32 = ipv4ToUint32(v4Part);
+    const hi = ((u32 >>> 16) & 0xffff).toString(16);
+    const lo = (u32 & 0xffff).toString(16);
+    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const doubleColonParts = working.split('::');
+  if (doubleColonParts.length > 2) {
+    throw new SsrfBlockedError(`Invalid IPv6 address ${rawIp}`);
+  }
+  const head = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
+  const tail =
+    doubleColonParts.length === 2 && doubleColonParts[1]
+      ? doubleColonParts[1].split(':')
+      : [];
+  const missing = doubleColonParts.length === 2 ? 8 - (head.length + tail.length) : 0;
+  if (
+    (doubleColonParts.length === 1 && head.length !== 8) ||
+    (doubleColonParts.length === 2 && missing < 1)
+  ) {
+    throw new SsrfBlockedError(`Invalid IPv6 group count in ${rawIp}`);
+  }
+
+  const groups = [...head, ...Array<string>(missing).fill('0'), ...tail];
+  if (groups.length !== 8) {
+    throw new SsrfBlockedError(`Invalid expanded IPv6 length in ${rawIp}`);
+  }
+  const words = new Uint16Array(8);
+  for (let i = 0; i < 8; i++) {
+    const g = groups[i]!;
+    if (!/^[0-9a-f]{1,4}$/.test(g)) {
+      throw new SsrfBlockedError(`Invalid IPv6 hex group "${g}" in ${rawIp}`);
+    }
+    words[i] = parseInt(g, 16);
+  }
+  return words;
+}
+
+function wordsToIpv4(hi: number, lo: number): string {
+  return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+}
+
+export function assertPublicGlobalIp(
+  rawIp: string,
+  options: { allowTunFakeIpFromDns?: boolean } = {}
+): { ip: string; family: 4 | 6 } {
+  if (rawIp.includes('%')) {
+    throw new SsrfBlockedError(`Blocked IPv6 zone identifier: ${rawIp}`);
+  }
+  const kind = net.isIP(rawIp);
+  if (kind === 4) {
+    assertPublicGlobalIpv4(rawIp, options);
+    return { ip: rawIp, family: 4 };
+  }
+  if (kind !== 6) {
+    throw new SsrfBlockedError(`Not a valid IP literal: ${rawIp}`);
+  }
+
+  const w = parseIpv6Words(rawIp);
+  const allZeroPrefix5 = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0;
+
+  // ::/128 unspecified or ::1/128 loopback or IPv4-compatible ::w6:w7
+  if (allZeroPrefix5 && w[5] === 0) {
+    if (w[6] === 0 && w[7] === 0) {
+      throw new SsrfBlockedError('Blocked IPv6 unspecified address ::');
+    }
+    if (w[6] === 0 && w[7] === 1) {
+      throw new SsrfBlockedError('Blocked IPv6 loopback address ::1');
+    }
+    const embedded = wordsToIpv4(w[6]!, w[7]!);
+    assertPublicGlobalIpv4(embedded);
+    throw new SsrfBlockedError(`Blocked deprecated IPv4-compatible IPv6 ${rawIp} (${embedded})`);
+  }
+
+  // IPv4-mapped ::ffff:w6:w7
+  if (allZeroPrefix5 && w[5] === 0xffff) {
+    const embedded = wordsToIpv4(w[6]!, w[7]!);
+    assertPublicGlobalIpv4(embedded);
+    return { ip: embedded, family: 4 };
+  }
+
+  // IPv4-translated ::ffff:0:w6:w7 (RFC 2765)
+  if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0xffff && w[5] === 0) {
+    const embedded = wordsToIpv4(w[6]!, w[7]!);
+    assertPublicGlobalIpv4(embedded);
+    throw new SsrfBlockedError(`Blocked IPv4-translated IPv6 ${rawIp}`);
+  }
+
+  // NAT64 well-known prefix 64:ff9b::/96 and 64:ff9b:1::/48
+  if (w[0] === 0x0064 && w[1] === 0xff9b) {
+    const embedded = wordsToIpv4(w[6]!, w[7]!);
+    assertPublicGlobalIpv4(embedded);
+    throw new SsrfBlockedError(`Blocked NAT64 transition address ${rawIp}`);
+  }
+
+  // 6to4 2002::/16 embeds IPv4 in w[1]:w[2]
+  if (w[0] === 0x2002) {
+    const embedded = wordsToIpv4(w[1]!, w[2]!);
+    assertPublicGlobalIpv4(embedded);
+  }
+
+  // Documentation 2001:db8::/32 & Teredo 2001:0000::/32 & IETF 2001:0002::/48 (benchmarking)
+  if (w[0] === 0x2001 && (w[1] === 0x0db8 || w[1] === 0x0000 || w[1] === 0x0002)) {
+    throw new SsrfBlockedError(`Blocked reserved/documentation/Teredo IPv6 ${rawIp}`);
+  }
+
+  // Unique-local fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
+  if ((w[0]! & 0xfe00) === 0xfc00) {
+    throw new SsrfBlockedError(`Blocked unique-local IPv6 ${rawIp}`);
+  }
+  if ((w[0]! & 0xffc0) === 0xfe80 || (w[0]! & 0xffc0) === 0xfec0) {
+    throw new SsrfBlockedError(`Blocked link/site-local IPv6 ${rawIp}`);
+  }
+  if ((w[0]! & 0xff00) === 0xff00) {
+    throw new SsrfBlockedError(`Blocked multicast IPv6 ${rawIp}`);
+  }
+
+  // Require Global Unicast 2000::/3
+  if ((w[0]! & 0xe000) !== 0x2000) {
+    throw new SsrfBlockedError(`Blocked non-global-unicast IPv6 ${rawIp}`);
+  }
+
+  return { ip: rawIp, family: 6 };
+}
+
+export interface ValidatedTarget {
+  url: URL;
+  bareHost: string;
+  port: number;
+  isIpLiteral: boolean;
+  pinnedIp: string;
+  pinnedFamily: 4 | 6;
+}
+
+export async function validateAndResolvePublicTarget(
+  rawUrl: string,
+  lookupImpl: typeof dns.promises.lookup = dns.promises.lookup
+): Promise<ValidatedTarget> {
+  if (/%25/i.test(rawUrl) && rawUrl.includes('[')) {
+    throw new SsrfBlockedError(`Blocked percent-encoded IPv6 zone identifier in URL`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new SsrfBlockedError(`Invalid URL: ${rawUrl}`);
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new SsrfBlockedError(`Disallowed URL scheme: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new SsrfBlockedError('Disallowed credentials in URL');
+  }
+
+  const defaultPort = parsed.protocol === 'https:' ? 443 : 80;
+  const port = parsed.port ? Number(parsed.port) : defaultPort;
+  if (port !== 80 && port !== 443) {
+    throw new SsrfBlockedError(`Disallowed port ${port}; only 80 and 443 are permitted`);
+  }
+
+  const hostname = parsed.hostname;
+  if (!hostname || hostname.includes('%')) {
+    throw new SsrfBlockedError(`Invalid or zone-indexed hostname: ${hostname}`);
+  }
+
+  const bareHost =
+    hostname.startsWith('[') && hostname.endsWith(']')
+      ? hostname.slice(1, -1)
+      : hostname;
+
+  const lower = bareHost.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    BLOCKED_HOST_SUFFIXES.some((suffix) => lower.endsWith(suffix))
+  ) {
+    throw new SsrfBlockedError(`Blocked local hostname: ${bareHost}`);
+  }
+
+  // Pre-socket IP-literal check (Node net.Socket skips lookup() for IP literals!)
+  const literalKind = net.isIP(bareHost);
+  if (literalKind !== 0) {
+    const validated = assertPublicGlobalIp(bareHost);
+    return {
+      url: parsed,
+      bareHost,
+      port,
+      isIpLiteral: true,
+      pinnedIp: validated.ip,
+      pinnedFamily: validated.family,
+    };
+  }
+
+  // Domain hostname: resolve ALL records upfront and fail closed if ANY record is non-public
+  const records = await lookupImpl(bareHost, { all: true, verbatim: true });
+  if (!records || records.length === 0) {
+    throw new SsrfBlockedError(`DNS lookup returned zero addresses for ${bareHost}`);
+  }
+
+  let chosen: { ip: string; family: 4 | 6 } | null = null;
+  for (const rec of records) {
+    // Allow Linux Clash/Mihomo TUN Fake-IP allocations (198.18.0.4 - 198.19.255.254) ONLY when returned
+    // by OS DNS for a verified public domain name (raw IP literals and 198.18.0.0/30 gateway remain blocked).
+    const checked = assertPublicGlobalIp(rec.address, { allowTunFakeIpFromDns: true });
+    if (!chosen || (chosen.family === 6 && checked.family === 4)) {
+      chosen = checked;
+    }
+  }
+
+  return {
+    url: parsed,
+    bareHost,
+    port,
+    isIpLiteral: false,
+    pinnedIp: chosen!.ip,
+    pinnedFamily: chosen!.family,
+  };
+}
+
+export interface SafeFetchOptions {
+  timeoutMs?: number;
+  maxBytes?: number;
+  maxRedirects?: number;
+  headers?: Record<string, string>;
+  accept?: string;
+  lookupImpl?: typeof dns.promises.lookup;
+}
+
+export interface SafeFetchResponse {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  finalUrl: string;
+  body: Buffer;
+}
+
+function decompressBounded(buf: Buffer, encoding: string | undefined, maxBytes: number): Buffer {
+  const enc = (encoding || '').toLowerCase().trim();
+  if (!enc || enc === 'identity') {
+    return buf;
+  }
+  const opts: zlib.ZlibOptions = { maxOutputLength: maxBytes };
+  if (enc === 'gzip' || enc === 'x-gzip') {
+    return zlib.gunzipSync(buf, opts);
+  }
+  if (enc === 'deflate') {
+    try {
+      return zlib.inflateSync(buf, opts);
+    } catch {
+      return zlib.inflateRawSync(buf, opts);
+    }
+  }
+  if (enc === 'br') {
+    return zlib.brotliDecompressSync(buf, { maxOutputLength: maxBytes });
+  }
+  return buf;
+}
+
+export async function safeFetchBytes(
+  initialUrl: string,
+  options: SafeFetchOptions = {}
+): Promise<SafeFetchResponse> {
+  const timeoutMs = options.timeoutMs ?? 12_000;
+  const maxBytes = options.maxBytes ?? 5 * 1024 * 1024;
+  const maxRedirects = options.maxRedirects ?? 3;
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const target = await validateAndResolvePublicTarget(currentUrl, options.lookupImpl);
+    const response = await performPinnedRequest(target, {
+      timeoutMs,
+      maxBytes,
+      headers: {
+        'User-Agent': DEFAULT_USER_AGENT,
+        Accept: options.accept ?? '*/*',
+        'Accept-Encoding': 'gzip, deflate, br',
+        ...options.headers,
+      },
+    });
+
+    if (
+      [301, 302, 303, 307, 308].includes(response.status) &&
+      typeof response.headers.location === 'string'
+    ) {
+      if (hop === maxRedirects) {
+        throw new Error(`Exceeded maximum redirects (${maxRedirects}) fetching ${initialUrl}`);
+      }
+      currentUrl = new URL(response.headers.location, target.url).toString();
+      continue;
+    }
+
+    return response;
+  }
+
+  throw new Error(`Unreachable redirect state for ${initialUrl}`);
+}
+
+function performPinnedRequest(
+  target: ValidatedTarget,
+  opts: { timeoutMs: number; maxBytes: number; headers: Record<string, string> }
+): Promise<SafeFetchResponse> {
+  return new Promise((resolve, reject) => {
+    const isHttps = target.url.protocol === 'https:';
+    const transport = isHttps ? https : http;
+
+    const pinnedLookup: net.LookupFunction = (_hostname, lookupOpts, callback) => {
+      if (typeof lookupOpts === 'object' && lookupOpts !== null && lookupOpts.all) {
+        callback(null, [{ address: target.pinnedIp, family: target.pinnedFamily }]);
+        return;
+      }
+      callback(null, target.pinnedIp, target.pinnedFamily);
+    };
+
+    const reqOpts: https.RequestOptions = {
+      protocol: target.url.protocol,
+      host: target.pinnedIp,
+      port: target.port,
+      family: target.pinnedFamily,
+      path: `${target.url.pathname}${target.url.search}`,
+      method: 'GET',
+      timeout: opts.timeoutMs,
+      lookup: pinnedLookup,
+      headers: {
+        ...opts.headers,
+        Host: target.url.host,
+      },
+      ...(isHttps && !target.isIpLiteral
+        ? {
+            servername: target.bareHost,
+            checkServerIdentity: ( _host, cert) =>
+              tls.checkServerIdentity(target.bareHost, cert),
+          }
+        : {}),
+    };
+
+    const req = transport.request(reqOpts, (res) => {
+      const status = res.statusCode ?? 0;
+      const isRedirect = [301, 302, 303, 307, 308].includes(status);
+      if (isRedirect) {
+        res.resume();
+        resolve({
+          status,
+          headers: res.headers,
+          finalUrl: target.url.toString(),
+          body: Buffer.alloc(0),
+        });
+        return;
+      }
+
+      const declaredLength = Number(res.headers['content-length'] ?? 0);
+      if (Number.isFinite(declaredLength) && declaredLength > opts.maxBytes) {
+        req.destroy(new Error(`Response Content-Length ${declaredLength} exceeds cap ${opts.maxBytes}`));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let received = 0;
+
+      res.on('data', (chunk: Buffer) => {
+        received += chunk.length;
+        if (received > opts.maxBytes) {
+          req.destroy(new Error(`Response stream exceeded byte cap (${opts.maxBytes} bytes)`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+
+      res.on('end', () => {
+        try {
+          const raw = Buffer.concat(chunks);
+          const body = decompressBounded(
+            raw,
+            typeof res.headers['content-encoding'] === 'string'
+              ? res.headers['content-encoding']
+              : undefined,
+            opts.maxBytes
+          );
+          resolve({
+            status,
+            headers: res.headers,
+            finalUrl: target.url.toString(),
+            body,
+          });
+        } catch (err) {
+          reject(err);
+        }
+      });
+
+      res.on('error', reject);
+    });
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Request timed out after ${opts.timeoutMs}ms: ${target.url.origin}`));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+export async function safeFetchText(
+  url: string,
+  options: SafeFetchOptions = {}
+): Promise<{ status: number; finalUrl: string; text: string; contentType: string }> {
+  const res = await safeFetchBytes(url, {
+    maxBytes: 5 * 1024 * 1024,
+    ...options,
+  });
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`HTTP ${res.status} fetching ${url}`);
+  }
+  return {
+    status: res.status,
+    finalUrl: res.finalUrl,
+    text: res.body.toString('utf8'),
+    contentType: String(res.headers['content-type'] ?? ''),
+  };
+}
+
+export async function safeFetchJson<T = unknown>(
+  url: string,
+  options: SafeFetchOptions = {}
+): Promise<T> {
+  const { text } = await safeFetchText(url, {
+    accept: 'application/json',
+    ...options,
+  });
+  return JSON.parse(text) as T;
+}

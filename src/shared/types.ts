@@ -1,0 +1,225 @@
+import { z } from 'zod';
+
+export const PartitionSchema = z.enum([
+  'all',
+  'video',
+  'podcast',
+  'newsletter',
+  'paper',
+  'discovery',
+  'messages',
+]);
+export type PartitionId = z.infer<typeof PartitionSchema>;
+
+export type ItemPartition = Exclude<PartitionId, 'all' | 'messages'>;
+
+export const SourceKindSchema = z.enum([
+  'video',
+  'podcast',
+  'newsletter',
+  'paper',
+  'discovery',
+]);
+export type SourceKind = z.infer<typeof SourceKindSchema>;
+
+export const FulltextStatusSchema = z.enum([
+  'abstract_only',
+  'markdown_full',
+  'pdf_extracted',
+]);
+export type FulltextStatus = z.infer<typeof FulltextStatusSchema>;
+
+export const TranscriptKindSchema = z.enum(['none', 'timed', 'untimed_guide']);
+export type TranscriptKind = z.infer<typeof TranscriptKindSchema>;
+
+export const AiProvenanceSchema = z.enum(['none', 'dsh_live', 'local_extractive']);
+export type AiProvenance = z.infer<typeof AiProvenanceSchema>;
+
+export interface SourceRecord {
+  id: string;
+  kind: SourceKind;
+  platform: string;
+  canonicalHandle: string;
+  title: string;
+  feedUrl: string | null;
+  siteUrl: string;
+  avatarUrl: string | null;
+  subscribed: boolean;
+  enabled: boolean;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  meta: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface TranscriptSegment {
+  startSec: number | null;
+  endSec?: number | null;
+  speaker?: string;
+  text: string;
+}
+
+export interface PaperPage {
+  page: number;
+  text: string;
+}
+
+export interface DiscoveryMeta {
+  mode: 'topic_guided' | 'zero_topic_serendipity';
+  matchedTopics: string[];
+  scores: {
+    depth: number;
+    recency: number;
+    novelty: number;
+    composite: number;
+  };
+  weights: {
+    depth: number;
+    recency: number;
+    novelty: number;
+  };
+  dshVerdict: 'kept' | 'filtered_out' | 'not_run';
+  dshRationale: string;
+}
+
+export interface FeedItem {
+  id: string;
+  sourceId: string | null;
+  sourceTitle?: string;
+  platform: string;
+  canonicalExternalId: string;
+  partition: ItemPartition;
+  venue: string | null;
+  title: string;
+  author: string | null;
+  url: string;
+  mediaUrl: string | null;
+  pdfUrl: string | null;
+  localPdfPath: string | null;
+  thumbnailUrl: string | null;
+  publishedAt: string;
+  durationSec: number | null;
+  summaryText: string;
+  contentMd: string;
+  fulltextStatus: FulltextStatus;
+  pagesCount: number;
+  transcriptKind: TranscriptKind;
+  transcript: TranscriptSegment[];
+  tags: string[];
+  metrics: Record<string, number | string>;
+  discovery: DiscoveryMeta | null;
+  aiDigestMd: string | null;
+  aiProvenance: AiProvenance;
+  isRead: boolean;
+  isStarred: boolean;
+  createdAt: string;
+}
+
+export type MessagePlatform = 'wechat' | 'telegram' | 'whatsapp';
+
+export type BridgeStatusState =
+  | 'active'
+  | 'bus_unavailable'
+  | 'monitoring_denied'
+  | 'notifications_redacted'
+  | 'auth_required'
+  | 'disabled';
+
+export interface BridgeHealth {
+  platform: MessagePlatform;
+  bridgeType: string;
+  state: BridgeStatusState;
+  detail: string;
+  capturedCount: number;
+  lastEventAt: string | null;
+}
+
+export interface MessageRecord {
+  id: string;
+  platform: MessagePlatform;
+  bridgeType: string;
+  threadName: string;
+  senderName: string;
+  body: string;
+  isRedacted: boolean;
+  receivedAt: string;
+  isUnread: boolean;
+  priority: 'normal' | 'high' | 'low';
+  aiSummary: string | null;
+  aiDraftReply: string | null;
+  aiProvenance: AiProvenance;
+  dedupeKey: string;
+  meta: Record<string, unknown>;
+}
+
+export const DiscoverySettingsSchema = z.object({
+  mode: z.enum(['topic_guided', 'zero_topic_serendipity']),
+  topics: z.array(z.string().trim().min(1).max(64)).max(16),
+  depthSlider: z.number().int().min(0).max(100),
+  recencySlider: z.number().int().min(0).max(100),
+  noveltySlider: z.number().int().min(0).max(100),
+  runDshFilter: z.boolean(),
+});
+export type DiscoverySettings = z.infer<typeof DiscoverySettingsSchema>;
+
+export const WorkbenchSettingsSchema = z.object({
+  theme: z.enum(['dark', 'paper']),
+  dshProvider: z.enum(['deepseek-account', 'deepseek-official']),
+  dshModel: z.enum(['deepseek-flash', 'deepseek-v4-pro']),
+  imCloudAiConsent: z.boolean(),
+  whatsappSidecarEnabled: z.boolean(),
+  whatsappSidecarUrl: z.string(),
+  telegramPublicChannels: z.array(z.string()),
+});
+export type WorkbenchSettings = z.infer<typeof WorkbenchSettingsSchema>;
+
+export interface AmbiguousPodcastCandidate {
+  spotifyTitle: string;
+  spotifyPublisher: string;
+  options: Array<{
+    title: string;
+    author: string;
+    feedUrl: string;
+    siteUrl: string;
+    artworkUrl: string | null;
+    confidence: number;
+  }>;
+}
+
+export interface SessionSyncReport {
+  platform: 'bilibili' | 'youtube' | 'spotify' | 'manual';
+  authenticated: boolean;
+  imported: number;
+  updated: number;
+  skipped: number;
+  ambiguous: AmbiguousPodcastCandidate[];
+  warnings: string[];
+}
+
+export interface CopilotMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  provenance?: AiProvenance;
+  modelId?: string;
+  createdAt: string;
+}
+
+export interface DshStatusInfo {
+  available: boolean;
+  version: string | null;
+  zeroToolVerified: boolean;
+  provider: string;
+  model: string;
+  accountReady: boolean;
+  detail: string;
+}
+
+export interface MediaBoundsPayload {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+  mode: 'media' | 'pdf';
+}
