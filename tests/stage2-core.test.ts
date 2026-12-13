@@ -1067,12 +1067,12 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         );
         expect(k3).not.toBe(k4);
 
-        // Selected profile bundle previously encountered at dependency depth 5 MUST still hash its patch!
+        // Selected profile bundle previously encountered at exact dependency depth 5 (4 intermediate deps) MUST still hash its patch!
         let parentDir = installRoot;
-        for (let d = 1; d <= 5; d++) {
+        for (let d = 1; d <= 4; d++) {
           const depDir = path.join(installRoot, `node_modules/@chain/dep-${d}`);
           fs.mkdirSync(depDir, { recursive: true });
-          const nextDep = d < 5 ? `@chain/dep-${d + 1}` : '@chain/selected-deep';
+          const nextDep = d < 4 ? `@chain/dep-${d + 1}` : '@chain/selected-deep';
           fs.writeFileSync(
             path.join(depDir, 'package.json'),
             JSON.stringify({ name: `@chain/dep-${d}`, dependencies: { [nextDep]: '1.0.0' } }),
@@ -1273,15 +1273,41 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       ])
     ).toBe('2026-12-10T18:00:00.000Z');
 
-    // M11: Well-formed Atom XML root + namespace validation
+    // M11: Well-formed Atom XML root + case-sensitive namespace + trailing-content validation + prefixed extraction
     expect(
       isStructurallyValidAtomFeedXml('<feed xmlns="http://www.w3.org/2005/Atom"></feed>')
     ).toBe(true);
+    expect(
+      isStructurallyValidAtomFeedXml(
+        '<feed xmlns="http://www.w3.org/2005/Atom"/>Service Unavailable'
+      )
+    ).toBe(false);
+    expect(
+      isStructurallyValidAtomFeedXml('<feed xmlns="http://www.w3.org/2005/ATOM"/>')
+    ).toBe(false);
+    expect(isStructurallyValidAtomFeedXml('<feed/>')).toBe(false);
     expect(isStructurallyValidAtomFeedXml('<feed><entry><title>Truncated')).toBe(false);
     expect(isStructurallyValidAtomFeedXml('<error>bad</error><feed></feed>')).toBe(false);
     expect(
       isStructurallyValidAtomFeedXml('<feed xmlns="http://example.org/not-atom"></feed>')
     ).toBe(false);
+
+    const prefixedAtomEntries = parseArxivAtomXml(
+      `<a:feed xmlns:a="http://www.w3.org/2005/Atom">
+        <a:entry>
+          <a:id>http://arxiv.org/abs/2603.54321v1</a:id>
+          <a:title>Prefixed Atom Extraction Parity</a:title>
+          <a:summary>Substantial abstract for prefixed Atom feed verification.</a:summary>
+          <a:published>2026-03-10T00:00:00Z</a:published>
+          <a:author><a:name>Alice Systems</a:name></a:author>
+          <a:category term="cs.OS" />
+        </a:entry>
+      </a:feed>`,
+      null
+    );
+    expect(prefixedAtomEntries.length).toBe(1);
+    expect(prefixedAtomEntries[0]!.canonicalExternalId).toBe('arxiv:2603.54321');
+    expect(prefixedAtomEntries[0]!.author).toBe('Alice Systems');
     expect(parseTimestampToSeconds(':')).toBeNull();
     expect(parseTimestampToSeconds('00::01')).toBeNull();
     expect(formatTranscriptTimestamp(59.999)).toBe('00:59.999');
@@ -1638,7 +1664,7 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
             ],
           };
         }
-        if (u.includes('arxiv.org')) return '<feed></feed>';
+        if (u.includes('arxiv.org')) return '<feed xmlns="http://www.w3.org/2005/Atom"></feed>';
         return {
           hits: [
             {
@@ -1681,9 +1707,14 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       });
       expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
 
-      // Malformed/non-Atom HTTP 200 responses (HTML comment, truncated XML, sibling roots, unrelated namespace) MUST NOT wipe cache!
+      // Malformed/non-Atom HTTP 200 responses (HTML comment, trailing text after self-closing root,
+      // wrong-case ATOM namespace, truncated XML, sibling roots, unrelated namespace) MUST NOT wipe cache!
       for (const badArxivBody of [
         '<html><body><!-- <feed> -->503 Rate Limited</body></html>',
+        '<feed xmlns="http://www.w3.org/2005/Atom"/>Service Unavailable',
+        '<feed xmlns="http://www.w3.org/2005/ATOM"/>',
+        '<feed xmlns="http://www.w3.org/2005/Atom" undeclared:attr="1"/>',
+        '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:a="urn:x" xmlns:b="urn:x" a:dup="1" b:dup="2"/>',
         '<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Truncated',
         '<error>upstream error</error><feed xmlns="http://www.w3.org/2005/Atom"></feed>',
         '<feed xmlns="http://example.org/unrelated-ns"></feed>',
@@ -1696,7 +1727,43 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
           })
         );
         expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
+        expect(db.listItems({ partition: 'discovery' })[0]!.aiDigestMd).toBe(
+          'Preserved discovery digest'
+        );
       }
+
+      // Valid prefixed Atom feed containing an entry MUST extract that entry (not discard cache to 0!)
+      await runDiscoveryRefresh(
+        db,
+        makeMockHttp((u) => {
+          if (u.includes('arxiv.org')) {
+            return `<a:feed xmlns:a="http://www.w3.org/2005/Atom">
+              <a:entry>
+                <a:id>http://arxiv.org/abs/2604.77777v1</a:id>
+                <a:title>Prefixed Discovery Atom Paper</a:title>
+                <a:summary>Valid prefixed Atom discovery candidate abstract.</a:summary>
+                <a:published>2026-04-01T00:00:00Z</a:published>
+                <a:category term="cs.DC" />
+              </a:entry>
+            </a:feed>`;
+          }
+          throw new Error('upstream unavailable');
+        })
+      );
+      expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
+      expect(db.listItems({ partition: 'discovery' })[0]!.canonicalExternalId).toBe(
+        'disc:arxiv:2604.77777'
+      );
+
+      // Legitimate empty Atom feed cleanly updates discovery results to 0
+      await runDiscoveryRefresh(
+        db,
+        makeMockHttp((u) => {
+          if (u.includes('arxiv.org')) return '<feed xmlns="http://www.w3.org/2005/Atom"/>';
+          throw new Error('upstream unavailable');
+        })
+      );
+      expect(db.listItems({ partition: 'discovery' }).length).toBe(0);
 
       // Supplementary Unicode UTF-8 BINARY tie ordering matches SQLite BINARY ordering (`\uFF00` < `😀` in UTF-8, opposite in UTF-16!)
       const utf8Tied = scoreAndRankDiscoveryCandidates(
