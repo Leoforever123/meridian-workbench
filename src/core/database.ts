@@ -44,6 +44,51 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
 };
 
 const COPILOT_RETENTION_DAYS = 30;
+const AUTO_PRUNE_INTERVAL_MS = 10 * 60_000;
+
+export function extractItemCanonicalFingerprints(input: {
+  canonicalExternalId: string;
+  url: string;
+  title: string;
+  contentMd?: string;
+}): string[] {
+  const keys = new Set<string>();
+  const rawExt = input.canonicalExternalId.replace(/^disc:/, '').trim();
+  if (rawExt) {
+    keys.add(`ext:${rawExt.toLowerCase()}`);
+  }
+
+  const combinedText = `${rawExt} ${input.url} ${input.contentMd ?? ''}`;
+  const doiMatches = combinedText.match(/10\.\d{4,9}\/[-._;()/:a-zA-Z0-9]+/g) ?? [];
+  for (const rawDoi of doiMatches) {
+    const cleanDoi = rawDoi.replace(/[.,;)\]]+$/, '').toLowerCase();
+    if (cleanDoi) keys.add(`doi:${cleanDoi}`);
+  }
+
+  const arxivMatches = combinedText.match(/\b(\d{4}\.\d{4,5})(?:v\d+)?\b/g) ?? [];
+  for (const m of arxivMatches) {
+    const base = m.replace(/v\d+$/i, '');
+    keys.add(`arxiv:${base}`);
+  }
+
+  try {
+    const u = new URL(input.url);
+    const normPath = u.pathname.replace(/\/+$/, '');
+    keys.add(`url:${u.hostname.toLowerCase()}${normPath}`);
+  } catch {
+    // ignore malformed URL
+  }
+
+  const normTitle = input.title
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+    .trim();
+  if (normTitle.length >= 16) {
+    keys.add(`title:${normTitle}`);
+  }
+
+  return [...keys];
+}
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -134,6 +179,7 @@ export class MeridianDatabase {
   readonly db: DatabaseSync;
   readonly dbPath: string;
   readonly dataDir: string;
+  private lastAutoPruneAtMs = 0;
 
   constructor(dataDir: string, filename = 'meridian.sqlite') {
     this.dataDir = path.resolve(dataDir);
@@ -148,6 +194,19 @@ export class MeridianDatabase {
     this.db = new DatabaseSync(this.dbPath);
     initializeDatabaseSchema(this.db, isMemory);
     this.pruneOldCopilotThreads(COPILOT_RETENTION_DAYS);
+    this.lastAutoPruneAtMs = Date.now();
+  }
+
+  maybeRunPeriodicMaintenance(
+    nowMs = Date.now(),
+    intervalMs = AUTO_PRUNE_INTERVAL_MS
+  ): boolean {
+    if (nowMs - this.lastAutoPruneAtMs < intervalMs) {
+      return false;
+    }
+    this.pruneOldCopilotThreads(COPILOT_RETENTION_DAYS);
+    this.lastAutoPruneAtMs = nowMs;
+    return true;
   }
 
   close(): void {
@@ -270,7 +329,7 @@ export class MeridianDatabase {
           summary_text = CASE WHEN length(excluded.summary_text) > 0 THEN excluded.summary_text ELSE items.summary_text END,
           content_md = CASE WHEN length(excluded.content_md) >= length(items.content_md) THEN excluded.content_md ELSE items.content_md END,
           fulltext_status = CASE
-            WHEN items.fulltext_status = 'pdf_extracted' THEN 'pdf_extracted'
+            WHEN items.fulltext_status = 'pdf_extracted' AND items.pages_json != '[]' THEN 'pdf_extracted'
             WHEN excluded.fulltext_status = 'pdf_extracted' THEN 'pdf_extracted'
             WHEN items.fulltext_status = 'markdown_full' OR excluded.fulltext_status = 'markdown_full' THEN 'markdown_full'
             ELSE 'abstract_only'
@@ -350,17 +409,28 @@ export class MeridianDatabase {
       limit?: number;
     } = {}
   ): FeedItem[] {
+    this.maybeRunPeriodicMaintenance();
+    if (options.partition === 'messages') {
+      return [];
+    }
     const limit = Math.min(Math.max(options.limit ?? 150, 1), 500);
     const clauses: string[] = [];
     const params: Array<string | number> = [];
 
-    if (options.partition && options.partition !== 'all' && options.partition !== 'messages') {
+    if (options.partition && options.partition !== 'all') {
       clauses.push('i.partition = ?');
       params.push(options.partition);
-      if (options.partition === 'discovery' && !options.includeFilteredDiscovery) {
-        clauses.push(
-          "COALESCE(json_extract(i.discovery_json, '$.dshVerdict'), 'not_run') != 'filtered_out'"
-        );
+      if (options.partition === 'discovery') {
+        const discSettings = this.getDiscoverySettings();
+        const activeTopics = discSettings.topics.map((t) => t.trim()).filter(Boolean);
+        if (discSettings.mode === 'topic_guided' && activeTopics.length === 0) {
+          return [];
+        }
+        if (!options.includeFilteredDiscovery) {
+          clauses.push(
+            "COALESCE(json_extract(i.discovery_json, '$.dshVerdict'), 'not_run') != 'filtered_out'"
+          );
+        }
       }
     } else if (!options.partition || options.partition === 'all') {
       if (!options.searchQuery) {
@@ -468,6 +538,40 @@ export class MeridianDatabase {
     return Boolean(hit);
   }
 
+  buildSubscribedFingerprintSet(): Set<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT i.canonical_external_id, i.url, i.title, i.content_md
+         FROM items i
+         LEFT JOIN sources s ON s.id = i.source_id
+         WHERE i.partition != 'discovery'
+           AND (i.is_starred = 1 OR s.subscribed = 1)`
+      )
+      .all() as Array<{
+      canonical_external_id: string;
+      url: string;
+      title: string;
+      content_md: string;
+    }>;
+
+    const set = new Set<string>();
+    for (const r of rows) {
+      for (const fp of extractItemCanonicalFingerprints({
+        canonicalExternalId: r.canonical_external_id,
+        url: r.url,
+        title: r.title,
+        contentMd: r.content_md,
+      })) {
+        set.add(fp);
+      }
+    }
+    return set;
+  }
+
+  clearUnstarredDiscoveryItems(): void {
+    this.db.prepare("DELETE FROM items WHERE partition = 'discovery' AND is_starred = 0").run();
+  }
+
   markItemRead(itemId: string, isRead = true): FeedItem | null {
     this.db.prepare('UPDATE items SET is_read = ? WHERE id = ?').run(isRead ? 1 : 0, itemId);
     return this.getItemById(itemId);
@@ -506,10 +610,19 @@ export class MeridianDatabase {
     const nonBlankPages = pages.filter((p) => p.text.trim().length > 0);
     if (nonBlankPages.length === 0) {
       // Blank/image-only PDF without extractable text: keep localPdfPath for visual reading,
-      // but do NOT falsely elevate fulltext_status to 'pdf_extracted'!
+      // and explicitly downgrade/clear any stale prior PDF extraction or digest!
       this.db
-        .prepare('UPDATE items SET local_pdf_path = ?, pages_json = ? WHERE id = ?')
-        .run(localPdfPath, JSON.stringify(pages), itemId);
+        .prepare(
+          `UPDATE items
+           SET local_pdf_path = ?,
+               pages_json = '[]',
+               content_md = summary_text,
+               fulltext_status = 'abstract_only',
+               ai_digest_md = NULL,
+               ai_provenance = 'none'
+           WHERE id = ?`
+        )
+        .run(localPdfPath, itemId);
       return this.getItemById(itemId);
     }
 
@@ -720,6 +833,7 @@ export class MeridianDatabase {
     contextId: string,
     maxAgeDays = COPILOT_RETENTION_DAYS
   ): CopilotMessage[] {
+    this.maybeRunPeriodicMaintenance();
     const row = this.db
       .prepare(
         'SELECT id, messages_json FROM copilot_threads WHERE context_kind = ? AND context_id = ?'

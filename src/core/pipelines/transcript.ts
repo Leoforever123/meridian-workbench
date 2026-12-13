@@ -8,33 +8,43 @@ import { stripHtmlToPlainText } from './markdown.js';
 
 const execFileAsync = promisify(execFile);
 
+export function formatTranscriptTimestamp(sec: number): string {
+  const totalMs = Math.max(0, Math.round(sec * 1000));
+  const totalSeconds = Math.floor(totalMs / 1000);
+  const ms = totalMs % 1000;
+  const hh = Math.floor(totalSeconds / 3600);
+  const mm = Math.floor((totalSeconds % 3600) / 60);
+  const ss = totalSeconds % 60;
+  const base =
+    hh > 0
+      ? `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
+      : `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+  if (ms === 0) return base;
+  const frac = String(ms).padStart(3, '0').replace(/0+$/, '');
+  return `${base}.${frac}`;
+}
+
 export function parseTimestampToSeconds(ts: string): number | null {
-  const clean = ts.trim().replace(',', '.');
+  const clean = ts.trim();
   if (!clean) return null;
-  const parts = clean.split(':');
-  if (parts.length === 2) {
-    const mm = Number(parts[0]);
-    const ss = Number(parts[1]);
-    if (Number.isFinite(mm) && Number.isFinite(ss) && mm >= 0 && ss >= 0 && ss < 60) {
-      return Math.round((mm * 60 + ss) * 1000) / 1000;
-    }
-  } else if (parts.length === 3) {
-    const hh = Number(parts[0]);
-    const mm = Number(parts[1]);
-    const ss = Number(parts[2]);
-    if (
-      Number.isFinite(hh) &&
-      Number.isFinite(mm) &&
-      Number.isFinite(ss) &&
-      hh >= 0 &&
-      mm >= 0 &&
-      mm < 60 &&
-      ss >= 0 &&
-      ss < 60
-    ) {
-      return Math.round((hh * 3600 + mm * 60 + ss) * 1000) / 1000;
-    }
+
+  const mmSs = clean.match(/^(\d{1,3}):([0-5]\d)(?:[.,](\d{1,6}))?$/);
+  if (mmSs) {
+    const mm = Number(mmSs[1]);
+    const ss = Number(mmSs[2]);
+    const frac = mmSs[3] ? Number(`0.${mmSs[3]}`) : 0;
+    return Math.round((mm * 60 + ss + frac) * 1000) / 1000;
   }
+
+  const hhMmSs = clean.match(/^(\d{1,3}):([0-5]\d):([0-5]\d)(?:[.,](\d{1,6}))?$/);
+  if (hhMmSs) {
+    const hh = Number(hhMmSs[1]);
+    const mm = Number(hhMmSs[2]);
+    const ss = Number(hhMmSs[3]);
+    const frac = hhMmSs[4] ? Number(`0.${hhMmSs[4]}`) : 0;
+    return Math.round((hh * 3600 + mm * 60 + ss + frac) * 1000) / 1000;
+  }
+
   return null;
 }
 
@@ -112,6 +122,9 @@ function parseStrictNonNegativeNumber(val: unknown): number | null {
     if (trimmed.includes(':')) {
       return parseTimestampToSeconds(trimmed);
     }
+    if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      return null;
+    }
     const num = Number(trimmed);
     return Number.isFinite(num) && num >= 0 ? Math.round(num * 1000) / 1000 : null;
   }
@@ -138,12 +151,22 @@ export function parsePodcastJsonTranscript(raw: string): TranscriptSegment[] {
     if (typeof entry !== 'object' || entry === null) continue;
     const obj = entry as Record<string, unknown>;
     const startRaw = obj.startTime ?? obj.start ?? obj.startSec;
+    const hasExplicitEnd =
+      (obj.endTime !== undefined && obj.endTime !== null) ||
+      (obj.end !== undefined && obj.end !== null) ||
+      (obj.endSec !== undefined && obj.endSec !== null);
     const endRaw = obj.endTime ?? obj.end ?? obj.endSec;
     const body = String(obj.body ?? obj.text ?? '').trim();
     const startSec = parseStrictNonNegativeNumber(startRaw);
-    const endSec = parseStrictNonNegativeNumber(endRaw);
     if (startSec === null || !body) continue;
-    if (endSec !== null && endSec < startSec) continue;
+
+    let endSec: number | null = null;
+    if (hasExplicitEnd) {
+      endSec = parseStrictNonNegativeNumber(endRaw);
+      if (endSec === null || endSec < startSec) {
+        continue;
+      }
+    }
 
     out.push({
       startSec,

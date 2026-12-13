@@ -55,11 +55,46 @@ function parseItunesDuration(raw: unknown): number | null {
   return sec !== null ? Math.round(sec) : null;
 }
 
+export function canonicalizeFeedHandleUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl.trim());
+    const protocol = u.protocol.toLowerCase();
+    const hostname = u.hostname.toLowerCase();
+    const port =
+      (protocol === 'https:' && u.port === '443') || (protocol === 'http:' && u.port === '80')
+        ? ''
+        : u.port
+          ? `:${u.port}`
+          : '';
+    // Preserve exact case of pathname and search query so distinct case-sensitive feeds never collide!
+    return `${protocol}//${hostname}${port}${u.pathname}${u.search}`;
+  } catch {
+    return rawUrl.trim();
+  }
+}
+
+function resolveCasePreservingFeedScope(
+  source: Pick<SourceRecord, 'id' | 'siteUrl'> & { canonicalHandle?: string }
+): string {
+  const raw = (source.canonicalHandle || source.id || source.siteUrl).trim();
+  if (raw.toLowerCase().startsWith('rss:')) {
+    return `rss:${canonicalizeFeedHandleUrl(raw.slice(4))}`;
+  }
+  if (/^https?:\/\//i.test(raw)) {
+    return `rss:${canonicalizeFeedHandleUrl(raw)}`;
+  }
+  return raw;
+}
+
 export function canonicalizeYouTubeFeedOrChannelUrl(
   rawUrl: string
 ): { channelId: string; feedUrl: string; siteUrl: string } | null {
   try {
     const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    if (host !== 'youtube.com' && host !== 'www.youtube.com' && host !== 'm.youtube.com') {
+      return null;
+    }
     const qId = u.searchParams.get('channel_id') ?? '';
     if (/^UC[a-zA-Z0-9_-]{20,28}$/.test(qId)) {
       return {
@@ -169,8 +204,8 @@ export async function parsePodcastRssXml(
     (channel['itunes:image'] as Record<string, unknown> | undefined)?.['@_href'] ??
     readXmlText((channel.image as Record<string, unknown> | undefined)?.url);
 
-  // Scope feed-local GUIDs by feed canonicalHandle/id so two shows using `<guid>1</guid>` never collide!
-  const feedScope = (source.canonicalHandle || source.id || source.siteUrl).toLowerCase();
+  // Scope feed-local GUIDs by case-preserving canonical feed handle so distinct case-sensitive feeds never collide!
+  const feedScope = resolveCasePreservingFeedScope(source);
 
   const items = asArray(channel.item as Record<string, unknown> | Record<string, unknown>[]);
   const out: UpsertItemInput[] = [];
@@ -261,7 +296,7 @@ export function parseNewsletterFeedXml(
   }
 ): UpsertItemInput[] {
   const doc = xmlParser.parse(xml) as Record<string, unknown>;
-  const feedScope = (source.canonicalHandle || source.id || source.siteUrl).toLowerCase();
+  const feedScope = resolveCasePreservingFeedScope(source);
   const out: UpsertItemInput[] = [];
 
   if (doc.rss) {
@@ -343,6 +378,41 @@ export function parseNewsletterFeedXml(
 
 // ── 4. Academic Frontier Papers: USENIX OSDI / NSDI + OpenAlex/Crossref + arXiv ─
 
+function matchesUsenixVenueMembership(
+  venueText: string,
+  venueShort: 'OSDI' | 'NSDI'
+): boolean {
+  if (!venueText.trim()) return false;
+  if (venueShort === 'OSDI') {
+    return /\bosdi\b|operating systems design and implementation/i.test(venueText);
+  }
+  return /\bnsdi\b|networked systems design and implementation/i.test(venueText);
+}
+
+function parseCrossrefIssuedIso(item: Record<string, unknown>): {
+  iso: string;
+  year: string;
+  precision: 'exact' | 'month' | 'year';
+} | null {
+  for (const field of ['published-print', 'published-online', 'issued', 'published']) {
+    const node = item[field] as { 'date-parts'?: unknown[][] } | undefined;
+    const parts = node?.['date-parts']?.[0];
+    if (!Array.isArray(parts) || parts.length === 0) continue;
+    const yearNum = Number(parts[0]);
+    if (!Number.isInteger(yearNum) || yearNum < 1990 || yearNum > 2100) continue;
+    const monthNum = parts.length >= 2 && Number.isInteger(Number(parts[1])) ? Number(parts[1]) : 1;
+    const dayNum = parts.length >= 3 && Number.isInteger(Number(parts[2])) ? Number(parts[2]) : 1;
+    if (monthNum < 1 || monthNum > 12 || dayNum < 1 || dayNum > 31) continue;
+    const precision = parts.length >= 3 ? 'exact' : parts.length === 2 ? 'month' : 'year';
+    const iso = `${String(yearNum)}-${String(monthNum).padStart(2, '0')}-${String(dayNum).padStart(
+      2,
+      '0'
+    )}T00:00:00.000Z`;
+    return { iso, year: String(yearNum), precision };
+  }
+  return null;
+}
+
 export async function fetchUsenixVenuePapers(
   venueShort: 'OSDI' | 'NSDI',
   sourceId: string | null,
@@ -382,9 +452,9 @@ export async function fetchUsenixVenuePapers(
 
   const enriched: UpsertItemInput[] = await Promise.all(
     discovered.slice(0, 10).map(async (entry): Promise<UpsertItemInput> => {
-      const defaultMonth = venueShort === 'OSDI' ? '07' : '04';
-      const defaultDateIso = `${entry.year}-${defaultMonth}-10T00:00:00.000Z`;
-      let publishedAt = defaultDateIso;
+      const yearOnlyIso = `${entry.year}-01-01T00:00:00.000Z`;
+      let publishedAt = yearOnlyIso;
+      let datePrecision: 'exact' | 'year' = 'year';
       let authors = `USENIX ${venueShort} '${entry.year.slice(-2)}`;
       let abstractText = '';
       let pdfUrl: string | null = null;
@@ -395,10 +465,14 @@ export async function fetchUsenixVenuePapers(
 
         const metaDate =
           document
-            .querySelector('meta[name="citation_publication_date"], meta[property="article:published_time"]')
-            ?.getAttribute('content') ?? '';
-        if (metaDate) {
-          publishedAt = normalizeIsoDate(metaDate, defaultDateIso);
+            .querySelector(
+              'meta[name="citation_publication_date"], meta[name="citation_date"], meta[property="article:published_time"]'
+            )
+            ?.getAttribute('content')
+            ?.trim() ?? '';
+        if (metaDate && !Number.isNaN(Date.parse(metaDate))) {
+          publishedAt = new Date(Date.parse(metaDate)).toISOString();
+          datePrecision = 'exact';
         }
 
         const peopleEl = document.querySelector(
@@ -433,7 +507,7 @@ export async function fetchUsenixVenuePapers(
           }
         }
       } catch {
-        // Keepproceedings metadata if detail fetch times out
+        // Keep proceedings metadata if detail fetch times out
       }
 
       const canonicalSlug = entry.url.replace(/^https?:\/\/www\.usenix\.org\/conference\//, '');
@@ -458,22 +532,22 @@ export async function fetchUsenixVenuePapers(
           : `### ${entry.title}\n\n- **Conference**: USENIX ${venueShort} ${entry.year}\n- **Authors**: ${authors}\n- **Proceedings Page**: [${entry.url}](${entry.url})`,
         fulltextStatus: 'abstract_only',
         tags: [venueShort, `USENIX '${entry.year.slice(-2)}`, 'Systems'],
-        metrics: { year: entry.year, venue: `USENIX ${venueShort}` },
+        metrics: { year: entry.year, venue: `USENIX ${venueShort}`, datePrecision },
       };
     })
   );
 
-  // Prefer entries with published open-access PDFs/abstracts when sorting within equal timestamps,
-  // and supplement with OpenAlex / Crossref venue API if direct USENIX returned fewer than 4 records.
+  const venueFullName =
+    venueShort === 'OSDI'
+      ? 'Operating Systems Design and Implementation'
+      : 'Networked Systems Design and Implementation';
+
+  // Supplement with OpenAlex (strictly verifying venue membership!) if direct USENIX returned < 4 records
   if (enriched.length < 4) {
-    const venueFullName =
-      venueShort === 'OSDI'
-        ? 'Operating Systems Design and Implementation'
-        : 'Networked Systems Design and Implementation';
     try {
       const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(
         `USENIX ${venueShort} ${venueFullName}`
-      )}&filter=from_publication_date:2023-01-01&sort=cited_by_count:desc&per-page=5`;
+      )}&filter=from_publication_date:2023-01-01&sort=cited_by_count:desc&per-page=8`;
       const oa = await safeFetchJson<{ results?: Array<Record<string, unknown>> }>(oaUrl, {
         ...fetchOpts,
         timeoutMs: 8000,
@@ -481,13 +555,38 @@ export async function fetchUsenixVenuePapers(
       for (const work of oa.results ?? []) {
         const title = String(work.title ?? '').trim();
         if (!title) continue;
+
+        const primaryLoc = (work.primary_location ?? {}) as Record<string, unknown>;
+        const bestOa = (work.best_oa_location ?? primaryLoc) as Record<string, unknown>;
+        const hostVenue = (work.host_venue ?? {}) as Record<string, unknown>;
+        const venueCandidates = [
+          (primaryLoc.source as Record<string, unknown> | undefined)?.display_name,
+          (bestOa.source as Record<string, unknown> | undefined)?.display_name,
+          hostVenue.display_name,
+        ]
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .join(' | ');
+
+        if (!matchesUsenixVenueMembership(venueCandidates, venueShort)) {
+          continue;
+        }
+
+        const rawPubDate =
+          typeof work.publication_date === 'string' ? work.publication_date.trim() : '';
+        const rawPubYear = Number(work.publication_year);
+        let publishedAt: string | null = null;
+        let datePrecision: 'exact' | 'year' = 'exact';
+        if (rawPubDate && !Number.isNaN(Date.parse(rawPubDate))) {
+          publishedAt = new Date(Date.parse(rawPubDate)).toISOString();
+        } else if (Number.isInteger(rawPubYear) && rawPubYear >= 1990 && rawPubYear <= 2100) {
+          publishedAt = `${rawPubYear}-01-01T00:00:00.000Z`;
+          datePrecision = 'year';
+        }
+        if (!publishedAt) continue;
+
         const abstractText = reconstructOpenAlexAbstract(
           work.abstract_inverted_index as Record<string, number[]> | null
         );
-        const bestOa = (work.best_oa_location ?? work.primary_location ?? {}) as Record<
-          string,
-          unknown
-        >;
         const landingUrl =
           (typeof bestOa.landing_page_url === 'string' && bestOa.landing_page_url) ||
           (typeof work.doi === 'string' && work.doi) ||
@@ -504,7 +603,7 @@ export async function fetchUsenixVenuePapers(
           .filter(Boolean)
           .slice(0, 6)
           .join(', ');
-        const year = String(work.publication_year ?? '2025');
+        const year = publishedAt.slice(0, 4);
         enriched.push({
           sourceId,
           platform: 'usenix',
@@ -517,60 +616,78 @@ export async function fetchUsenixVenuePapers(
           author: authors || `USENIX ${venueShort}`,
           url: landingUrl,
           pdfUrl,
-          publishedAt: normalizeIsoDate(
-            String(work.publication_date ?? ''),
-            `${year}-07-01T00:00:00.000Z`
-          ),
+          publishedAt,
           summaryText: abstractText.slice(0, 500) || title,
           contentMd: abstractText ? `### Abstract\n\n${abstractText}` : `### ${title}`,
           fulltextStatus: 'abstract_only',
           tags: [venueShort, 'OpenAlex', year],
-          metrics: { citations: Number(work.cited_by_count ?? 0), year },
+          metrics: { citations: Number(work.cited_by_count ?? 0), year, datePrecision },
         });
       }
     } catch {
-      // Crossref open bibliographic fallback (no PoW gate)
-      try {
-        const crUrl = `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(
-          `USENIX ${venueShort}`
-        )}&rows=5`;
-        const cr = await safeFetchJson<{
-          message?: { items?: Array<Record<string, unknown>> };
-        }>(crUrl, { ...fetchOpts, timeoutMs: 8000 });
-        for (const item of cr.message?.items ?? []) {
-          const title = asArray(item.title as string[])[0]?.trim() ?? '';
-          const url = String(item.URL ?? '');
-          if (!title || !url.startsWith('http')) continue;
-          const doi = String(item.DOI ?? title).toLowerCase();
-          const authors = asArray(
-            item.author as Array<{ given?: string; family?: string }>
-          )
-            .map((a) => `${a.given ?? ''} ${a.family ?? ''}`.trim())
-            .filter(Boolean)
-            .slice(0, 6)
-            .join(', ');
-          enriched.push({
-            sourceId,
-            platform: 'usenix',
-            canonicalExternalId: `doi:${doi}`,
-            partition: 'paper',
-            venue: venueShort,
-            title,
-            author: authors || `USENIX ${venueShort}`,
-            url,
-            pdfUrl: null,
-            publishedAt: normalizeIsoDate(
-              (item.created as { 'date-time'?: string } | undefined)?.['date-time']
-            ),
-            summaryText: `${venueShort} bibliographic record — ${authors}`,
-            contentMd: `### ${title}\n\n- **Authors**: ${authors}\n- **DOI / URL**: [${url}](${url})`,
-            fulltextStatus: 'abstract_only',
-            tags: [venueShort, 'Crossref'],
-          });
+      // Proceed to Crossref fallback below
+    }
+  }
+
+  // Cascade to Crossref whenever enriched < 4 (including when OpenAlex returned empty or non-venue results!)
+  if (enriched.length < 4) {
+    try {
+      const crUrl = `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(
+        `USENIX ${venueShort} ${venueFullName}`
+      )}&rows=8`;
+      const cr = await safeFetchJson<{
+        message?: { items?: Array<Record<string, unknown>> };
+      }>(crUrl, { ...fetchOpts, timeoutMs: 8000 });
+      for (const item of cr.message?.items ?? []) {
+        const title = asArray(item.title as string[])[0]?.trim() ?? '';
+        const url = String(item.URL ?? '');
+        if (!title || !url.startsWith('http')) continue;
+
+        const eventObj = (item.event ?? {}) as Record<string, unknown>;
+        const containerText = [
+          ...asArray(item['container-title'] as string[]),
+          ...asArray(item['short-container-title'] as string[]),
+          typeof eventObj.name === 'string' ? eventObj.name : '',
+          typeof eventObj.acronym === 'string' ? eventObj.acronym : '',
+        ]
+          .filter(Boolean)
+          .join(' | ');
+
+        if (!matchesUsenixVenueMembership(containerText, venueShort)) {
+          continue;
         }
-      } catch {
-        // Handled by caller Promise.allSettled
+
+        const issued = parseCrossrefIssuedIso(item);
+        if (!issued) continue;
+
+        const doi = String(item.DOI ?? title).toLowerCase();
+        const authors = asArray(
+          item.author as Array<{ given?: string; family?: string }>
+        )
+          .map((a) => `${a.given ?? ''} ${a.family ?? ''}`.trim())
+          .filter(Boolean)
+          .slice(0, 6)
+          .join(', ');
+        enriched.push({
+          sourceId,
+          platform: 'usenix',
+          canonicalExternalId: `doi:${doi}`,
+          partition: 'paper',
+          venue: venueShort,
+          title,
+          author: authors || `USENIX ${venueShort}`,
+          url,
+          pdfUrl: null,
+          publishedAt: issued.iso,
+          summaryText: `${venueShort} bibliographic record — ${authors || containerText}`,
+          contentMd: `### ${title}\n\n- **Proceedings**: ${containerText}\n- **Authors**: ${authors}\n- **DOI / URL**: [${url}](${url})`,
+          fulltextStatus: 'abstract_only',
+          tags: [venueShort, 'Crossref', issued.year],
+          metrics: { year: issued.year, venue: `USENIX ${venueShort}`, datePrecision: issued.precision },
+        });
       }
+    } catch {
+      // Handled by caller Promise.allSettled
     }
   }
 
@@ -718,7 +835,7 @@ export async function resolveSpotifyShowToPodcastRss(
       return { title, author, feedUrl, siteUrl, artworkUrl, confidence };
     })
     .filter((c) => {
-      const key = c.feedUrl.toLowerCase();
+      const key = canonicalizeFeedHandleUrl(c.feedUrl);
       if (c.confidence < 0.5 || seenFeeds.has(key)) return false;
       seenFeeds.add(key);
       return true;
@@ -731,14 +848,14 @@ export async function resolveSpotifyShowToPodcastRss(
 
   const best = qualified[0]!;
   // Auto-import ONLY when there is a single unambiguous qualified candidate scoring >= 0.85;
-  // when multiple candidates score >= 0.50 or best is 0.50..0.84, queue for explicit user confirmation!
+  // when multiple candidates score >= 0.50 (including feeds differing by case-sensitive path!) or best is 0.50..0.84, queue for confirmation!
   if (qualified.length === 1 && best.confidence >= 0.85) {
     return {
       status: 'matched',
       source: {
         kind: 'podcast',
         platform: 'podcast',
-        canonicalHandle: `rss:${best.feedUrl.toLowerCase()}`,
+        canonicalHandle: `rss:${canonicalizeFeedHandleUrl(best.feedUrl)}`,
         title: best.title,
         feedUrl: best.feedUrl,
         siteUrl: best.siteUrl,
@@ -758,75 +875,184 @@ export async function resolveSpotifyShowToPodcastRss(
   };
 }
 
-export function parseOpmlSubscriptions(opmlXml: string): UpsertSourceInput[] {
+function isLikelyPodcastOpmlOutline(
+  node: Record<string, unknown>,
+  parentHint: string,
+  xmlUrl: string,
+  htmlUrl: string
+): boolean {
+  const typeAttr = String(node['@_type'] ?? '').toLowerCase();
+  const catAttr = String(node['@_category'] ?? '').toLowerCase();
+  const combinedHint = `${parentHint} ${catAttr} ${typeAttr}`;
+  if (/\bpodcasts?\b|\baudio\b/i.test(combinedHint)) {
+    return true;
+  }
+  try {
+    const u = new URL(xmlUrl);
+    const host = u.hostname.toLowerCase();
+    if (
+      /(?:^|\.)(?:anchor\.fm|megaphone\.fm|libsyn\.com|podbean\.com|simplecast\.com|transistor\.fm|art19\.com|omnycontent\.com|buzzsprout\.com|acast\.com|fireside\.fm|captivate\.fm|spreaker\.com|audioboom\.com|castos\.com|blubrry\.com)$/i.test(
+        host
+      )
+    ) {
+      return true;
+    }
+    if (/\/podcasts?(?:\/|\.xml|\.rss|$)|podcast[-_]?rss/i.test(`${u.pathname} ${htmlUrl}`)) {
+      return true;
+    }
+  } catch {
+    // ignore URL parse error
+  }
+  return false;
+}
+
+export function parseOpmlSubscriptionsWithStats(opmlXml: string): {
+  sources: UpsertSourceInput[];
+  skipped: number;
+} {
   const doc = xmlParser.parse(opmlXml) as Record<string, unknown>;
   const opml = (doc.opml ?? {}) as Record<string, unknown>;
   const body = (opml.body ?? {}) as Record<string, unknown>;
-  const results: UpsertSourceInput[] = [];
+  const sources: UpsertSourceInput[] = [];
+  let skipped = 0;
 
-  const visit = (nodes: unknown) => {
+  const visit = (nodes: unknown, parentHint = '') => {
     for (const node of asArray(nodes as Record<string, unknown>[])) {
       if (!node || typeof node !== 'object') continue;
-      const xmlUrl = String(node['@_xmlUrl'] ?? '').trim();
+      const rawXmlUrl = node['@_xmlUrl'];
+      const xmlUrl = typeof rawXmlUrl === 'string' ? rawXmlUrl.trim() : '';
       const htmlUrl = String(node['@_htmlUrl'] ?? xmlUrl).trim();
       const title = String(node['@_title'] ?? node['@_text'] ?? xmlUrl).trim();
-      if (xmlUrl.startsWith('http')) {
-        // Canonicalize YouTube channel feeds identically to Takeout CSV & Session Sync (`channel:UC...`)!
-        const yt = canonicalizeYouTubeFeedOrChannelUrl(xmlUrl) ?? canonicalizeYouTubeFeedOrChannelUrl(htmlUrl);
-        if (yt) {
-          results.push({
-            kind: 'video',
-            platform: 'youtube',
-            canonicalHandle: `channel:${yt.channelId}`,
-            title: title || yt.channelId,
-            feedUrl: yt.feedUrl,
-            siteUrl: yt.siteUrl,
-          });
+      const hasChildren = Boolean(node.outline);
+
+      if (rawXmlUrl !== undefined) {
+        if (/^https?:\/\//i.test(xmlUrl)) {
+          const yt =
+            canonicalizeYouTubeFeedOrChannelUrl(xmlUrl) ??
+            canonicalizeYouTubeFeedOrChannelUrl(htmlUrl);
+          if (yt) {
+            sources.push({
+              kind: 'video',
+              platform: 'youtube',
+              canonicalHandle: `channel:${yt.channelId}`,
+              title: title || yt.channelId,
+              feedUrl: yt.feedUrl,
+              siteUrl: yt.siteUrl,
+            });
+          } else if (isLikelyPodcastOpmlOutline(node, parentHint, xmlUrl, htmlUrl)) {
+            sources.push({
+              kind: 'podcast',
+              platform: 'podcast',
+              canonicalHandle: `rss:${canonicalizeFeedHandleUrl(xmlUrl)}`,
+              title: title || xmlUrl,
+              feedUrl: xmlUrl,
+              siteUrl: /^https?:\/\//i.test(htmlUrl) ? htmlUrl : xmlUrl,
+            });
+          } else {
+            sources.push({
+              kind: 'newsletter',
+              platform: 'rss',
+              canonicalHandle: `rss:${canonicalizeFeedHandleUrl(xmlUrl)}`,
+              title: title || xmlUrl,
+              feedUrl: xmlUrl,
+              siteUrl: /^https?:\/\//i.test(htmlUrl) ? htmlUrl : xmlUrl,
+            });
+          }
         } else {
-          results.push({
-            kind: 'newsletter',
-            platform: 'rss',
-            canonicalHandle: `rss:${xmlUrl.toLowerCase()}`,
-            title: title || xmlUrl,
-            feedUrl: xmlUrl,
-            siteUrl: htmlUrl || xmlUrl,
-          });
+          skipped++;
         }
+      } else if (!hasChildren && (title || htmlUrl)) {
+        skipped++;
       }
-      if (node.outline) {
-        visit(node.outline);
+
+      if (hasChildren) {
+        const nextHint = `${parentHint} ${title} ${String(node['@_category'] ?? '')}`.trim();
+        visit(node.outline, nextHint);
       }
     }
   };
 
   visit(body.outline);
-  return results;
+  return { sources, skipped };
 }
 
-export function parseYouTubeTakeoutCsv(csvText: string): UpsertSourceInput[] {
-  const lines = csvText.replace(/\r\n/g, '\n').split('\n').filter(Boolean);
-  const out: UpsertSourceInput[] = [];
-  for (const line of lines.slice(1)) {
-    const cols = line.split(',');
+export function parseOpmlSubscriptions(opmlXml: string): UpsertSourceInput[] {
+  return parseOpmlSubscriptionsWithStats(opmlXml).sources;
+}
+
+export function parseCsvRow(line: string): string[] {
+  const fields: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      fields.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  fields.push(cur);
+  return fields;
+}
+
+export function parseYouTubeTakeoutCsvWithStats(csvText: string): {
+  sources: UpsertSourceInput[];
+  skipped: number;
+} {
+  const lines = csvText
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const sources: UpsertSourceInput[] = [];
+  let skipped = 0;
+
+  if (lines.length === 0) {
+    return { sources, skipped: 0 };
+  }
+
+  const firstCols = parseCsvRow(lines[0]!);
+  const firstCell = firstCols[0]?.trim() ?? '';
+  const startIdx = /^UC[a-zA-Z0-9_-]{20,28}$/.test(firstCell) ? 0 : 1;
+
+  for (const line of lines.slice(startIdx)) {
+    const cols = parseCsvRow(line);
     const channelId = cols[0]?.trim() ?? '';
     const channelUrl = cols[1]?.trim() ?? '';
-    const channelTitle = cols
-      .slice(2)
-      .join(',')
-      .replace(/^"|"$/g, '')
-      .trim();
+    const channelTitle = cols.slice(2).join(',').trim();
     if (/^UC[a-zA-Z0-9_-]{20,28}$/.test(channelId)) {
-      out.push({
+      sources.push({
         kind: 'video',
         platform: 'youtube',
         canonicalHandle: `channel:${channelId}`,
         title: channelTitle || channelId,
         feedUrl: `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`,
-        siteUrl: channelUrl.startsWith('http')
+        siteUrl: /^https?:\/\//i.test(channelUrl)
           ? channelUrl
           : `https://www.youtube.com/channel/${channelId}`,
       });
+    } else {
+      skipped++;
     }
   }
-  return out;
+  return { sources, skipped };
+}
+
+export function parseYouTubeTakeoutCsv(csvText: string): UpsertSourceInput[] {
+  return parseYouTubeTakeoutCsvWithStats(csvText).sources;
 }

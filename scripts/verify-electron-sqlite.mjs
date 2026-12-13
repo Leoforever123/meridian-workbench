@@ -57,17 +57,24 @@ if (!isMainThread) {
   const res = runProductionLedgerProbe(workerData.dataDir, workerData.filename);
   parentPort.postMessage(res);
 } else {
-  const baseTmp = process.env.MERIDIAN_TMP_DIR || os.tmpdir();
+  const candidateRoots = [process.env.MERIDIAN_TMP_DIR, os.tmpdir(), '/dev/shm'].filter(Boolean);
   let tmpDir = null;
   let filename = 'meridian-probe.sqlite';
-  try {
-    tmpDir = fs.mkdtempSync(path.join(baseTmp, 'meridian-electron-sqlite-'));
-  } catch (err) {
-    if (err && err.code === 'EROFS' && process.env.MERIDIAN_ALLOW_MEMORY_FALLBACK === '1') {
+  let lastErr = null;
+  for (const root of candidateRoots) {
+    try {
+      tmpDir = fs.mkdtempSync(path.join(root, 'meridian-electron-sqlite-'));
+      break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (!tmpDir) {
+    if (lastErr && lastErr.code === 'EROFS' && process.env.MERIDIAN_ALLOW_MEMORY_FALLBACK === '1') {
       tmpDir = '/tmp';
       filename = ':memory:';
     } else {
-      throw err;
+      throw lastErr || new Error('Failed to create temp directory for SQLite WAL verification');
     }
   }
 

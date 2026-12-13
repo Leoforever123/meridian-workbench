@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.electron.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "noEmit": true
+  },
+  "include": [
+    "src/shared/**/*",
+    "src/core/**/*",
+    "src/bridges/**/*",
+    "src/electron/**/*",
+    "tests/**/*"
+  ]
+}

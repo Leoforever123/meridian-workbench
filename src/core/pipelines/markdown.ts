@@ -19,7 +19,19 @@ function createTurndown(): TurndownService {
     hr: '---',
   });
   td.use(gfm);
-  td.remove(['script', 'style', 'noscript', 'iframe', 'form', 'object', 'embed', 'svg']);
+  const blockedTags = new Set([
+    'script',
+    'style',
+    'noscript',
+    'iframe',
+    'form',
+    'object',
+    'embed',
+    'svg',
+  ]);
+  td.remove((node: { nodeName?: string }) =>
+    blockedTags.has(String(node.nodeName ?? '').toLowerCase())
+  );
   return td;
 }
 
@@ -37,14 +49,64 @@ export function stripHtmlToPlainText(rawHtml: string): string {
 function isCssHiddenOrTinyImage(styleAttr: string): boolean {
   if (!styleAttr) return false;
   const s = styleAttr.toLowerCase();
-  if (/display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/.test(s)) {
+  if (
+    /(?:^|;|\s)display\s*:\s*none\s*(?:!important)?\s*(?:;|$)/.test(s) ||
+    /(?:^|;|\s)visibility\s*:\s*hidden\s*(?:!important)?\s*(?:;|$)/.test(s) ||
+    /(?:^|;|\s)opacity\s*:\s*0(?:\.0+)?\s*(?:!important)?\s*(?:;|$)/.test(s)
+  ) {
     return true;
   }
-  const wMatch = s.match(/(?:^|;|\s)(?:max-)?width\s*:\s*(\d+(?:\.\d+)?)\s*(px|pt|rem|em)?/);
-  const hMatch = s.match(/(?:^|;|\s)(?:max-)?height\s*:\s*(\d+(?:\.\d+)?)\s*(px|pt|rem|em)?/);
-  if (wMatch && Number(wMatch[1]) <= 2) return true;
-  if (hMatch && Number(hMatch[1]) <= 2) return true;
+  if (
+    /(?:^|;|\s)(?:max-)?(?:width|height)\s*:\s*(?:0(?:\.0+)?(?:px|pt|em|rem|%)?|(?:1|2)(?:\.0+)?(?:px|pt)?)\s*(?:!important)?\s*(?:;|$)/.test(
+      s
+    )
+  ) {
+    return true;
+  }
   return false;
+}
+
+function isTinyPixelDimensionAttribute(attrVal: string | null): boolean {
+  if (attrVal === null) return false;
+  const trimmed = attrVal.trim();
+  if (!trimmed) return false;
+  return /^(?:0(?:\.0+)?|(?:1|2)(?:\.0+)?)\s*(?:px)?$/i.test(trimmed);
+}
+
+interface DomStyleQueryRoot {
+  querySelectorAll(selector: string): Iterable<{
+    textContent?: string | null;
+    tagName?: string;
+    remove(): void;
+  }>;
+}
+
+function removeStylesheetHiddenOrTinyImages(document: DomStyleQueryRoot): void {
+  for (const styleEl of document.querySelectorAll('style')) {
+    const cssText = (styleEl.textContent ?? '').replace(/\/\*[\s\S]*?\*\//g, '');
+    const ruleRx = /([^{}]+)\{([^{}]+)\}/g;
+    let match: RegExpExecArray | null;
+    while ((match = ruleRx.exec(cssText)) !== null) {
+      const selectorGroup = match[1]?.trim() ?? '';
+      const declarations = match[2]?.trim() ?? '';
+      if (!selectorGroup || !declarations || !isCssHiddenOrTinyImage(declarations)) {
+        continue;
+      }
+      for (const rawSel of selectorGroup.split(',')) {
+        const sel = rawSel.trim();
+        if (!sel || sel.includes(':') || sel.length > 80) continue;
+        try {
+          for (const target of document.querySelectorAll(sel)) {
+            if (target.tagName?.toLowerCase() === 'img') {
+              target.remove();
+            }
+          }
+        } catch {
+          // Ignore unsupported CSS selector syntax in linkedom
+        }
+      }
+    }
+  }
 }
 
 export function purifyHtmlToMarkdown(
@@ -62,6 +124,9 @@ export function purifyHtmlToMarkdown(
       }" /></head><body><article>${rawHtml}</article></body></html>`;
 
   const { document } = parseHTML(wrapped);
+
+  // Evaluate stylesheet rules for 1x1 / hidden tracking images BEFORE stripping <style> tags
+  removeStylesheetHiddenOrTinyImages(document as unknown as DomStyleQueryRoot);
 
   for (const selector of [
     'script',
@@ -82,13 +147,11 @@ export function purifyHtmlToMarkdown(
   for (const img of document.querySelectorAll('img')) {
     const wAttr = img.getAttribute('width');
     const hAttr = img.getAttribute('height');
-    const w = wAttr !== null && wAttr !== '' ? Number(wAttr) : NaN;
-    const h = hAttr !== null && hAttr !== '' ? Number(hAttr) : NaN;
     const style = img.getAttribute('style') ?? '';
     const src = img.getAttribute('src') ?? '';
     if (
-      (Number.isFinite(w) && w <= 2) ||
-      (Number.isFinite(h) && h <= 2) ||
+      isTinyPixelDimensionAttribute(wAttr) ||
+      isTinyPixelDimensionAttribute(hAttr) ||
       isCssHiddenOrTinyImage(style) ||
       /open\.substack\.com\/pub\/.*\/open|pixel|track|beacon|1x1|spacer\.gif/i.test(src) ||
       (!src.startsWith('http') && !baseUrl)

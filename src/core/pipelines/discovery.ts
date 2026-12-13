@@ -1,5 +1,9 @@
 import type { DiscoveryMeta, DiscoverySettings } from '../../shared/types.js';
-import type { MeridianDatabase, UpsertItemInput } from '../database.js';
+import {
+  extractItemCanonicalFingerprints,
+  type MeridianDatabase,
+  type UpsertItemInput,
+} from '../database.js';
 import { safeFetchJson, safeFetchText, type SafeFetchOptions } from '../ssrf-fetcher.js';
 import { parseArxivAtomXml, reconstructOpenAlexAbstract } from './connectors.js';
 
@@ -119,7 +123,11 @@ export function scoreAndRankDiscoveryCandidates(
   rawCandidates: RawDiscoveryCandidate[],
   settings: DiscoverySettings,
   recentLedgerItems: Array<{ title: string; summaryText: string; tags: string[] }>,
-  existingSubscribedChecker?: (platform: string, canonicalExternalId: string) => boolean,
+  existingSubscribedChecker?: (
+    platform: string,
+    canonicalExternalId: string,
+    candidate?: RawDiscoveryCandidate
+  ) => boolean,
   nowMs = Date.now()
 ): UpsertItemInput[] {
   const weights = normalizeSimplexWeights(
@@ -131,22 +139,29 @@ export function scoreAndRankDiscoveryCandidates(
     tokenizeForNovelty(`${item.title} ${item.summaryText} ${item.tags.join(' ')}`)
   );
 
-  const seenExternalIds = new Set<string>();
-  const seenUrls = new Set<string>();
+  const seenFingerprints = new Set<string>();
   const scored: Array<{ item: UpsertItemInput; composite: number }> = [];
 
   for (const cand of rawCandidates) {
     const rawExtId = cand.canonicalExternalId.replace(/^disc:/, '');
-    if (existingSubscribedChecker && existingSubscribedChecker(cand.platform, rawExtId)) {
+    if (
+      existingSubscribedChecker &&
+      existingSubscribedChecker(cand.platform, rawExtId, cand)
+    ) {
       continue;
     }
-    const extKey = rawExtId.trim().toLowerCase();
-    const urlKey = normalizeUrlKey(cand.url);
-    if ((extKey && seenExternalIds.has(extKey)) || (urlKey && seenUrls.has(urlKey))) {
+    const candFingerprints = extractItemCanonicalFingerprints({
+      canonicalExternalId: rawExtId,
+      url: cand.url,
+      title: cand.title,
+      contentMd: cand.contentMd,
+    });
+    if (candFingerprints.some((fp) => seenFingerprints.has(fp))) {
       continue;
     }
-    if (extKey) seenExternalIds.add(extKey);
-    if (urlKey) seenUrls.add(urlKey);
+    for (const fp of candFingerprints) {
+      seenFingerprints.add(fp);
+    }
 
     const candTokens = tokenizeForNovelty(
       `${cand.title} ${cand.summaryText} ${cand.tags.join(' ')}`
@@ -214,9 +229,14 @@ export function scoreAndRankDiscoveryCandidates(
   scored.sort((a, b) => {
     if (b.composite !== a.composite) return b.composite - a.composite;
     if (b.item.publishedAt !== a.item.publishedAt) {
-      return b.item.publishedAt.localeCompare(a.item.publishedAt);
+      return b.item.publishedAt < a.item.publishedAt ? -1 : 1;
     }
-    return a.item.canonicalExternalId.localeCompare(b.item.canonicalExternalId);
+    // Binary codepoint order matching SQLite's default BINARY collation (`ORDER BY canonical_external_id ASC`)
+    return a.item.canonicalExternalId < b.item.canonicalExternalId
+      ? -1
+      : a.item.canonicalExternalId > b.item.canonicalExternalId
+        ? 1
+        : 0;
   });
 
   return scored.slice(0, 24).map((s) => s.item);
@@ -229,168 +249,208 @@ const SERENDIPITY_FRONTIER_QUERIES = [
   'Cryptography Zero-Knowledge Hardware Acceleration',
 ];
 
+const CJK_ARXIV_TOPIC_HINTS: Array<[RegExp, string]> = [
+  [/操作系统|内核/, 'operating system kernel'],
+  [/调度/, 'scheduling'],
+  [/网络|数据中心/, 'datacenter networking'],
+  [/分布式|共识/, 'distributed systems consensus'],
+  [/大模型|语言模型|推理/, 'LLM inference'],
+  [/存储|文件系统/, 'storage file system'],
+  [/数据库/, 'database'],
+  [/虚拟化|容器/, 'virtualization'],
+  [/编译器/, 'compiler'],
+  [/安全|隐私|密码/, 'systems security cryptography'],
+  [/机器学习|深度学习|人工智能/, 'machine learning'],
+];
+
+export function buildArxivTopicSearchExpr(topic: string): string | null {
+  const asciiWords = topic.match(/[A-Za-z0-9][A-Za-z0-9_+-]*/g) ?? [];
+  const mappedCjk: string[] = [];
+  for (const [rx, en] of CJK_ARXIV_TOPIC_HINTS) {
+    if (rx.test(topic)) {
+      mappedCjk.push(en);
+    }
+  }
+  const combined = [...asciiWords, ...mappedCjk].join(' ').trim();
+  if (!combined) {
+    return null;
+  }
+  return `all:${encodeURIComponent(combined)}`;
+}
+
 export async function fetchLiveDiscoveryCandidates(
   settings: DiscoverySettings,
   fetchOpts: SafeFetchOptions = {}
 ): Promise<RawDiscoveryCandidate[]> {
+  const cleanedTopics = settings.topics.map((t) => t.trim()).filter(Boolean);
   // Explicit mode contract: never implicitly flip empty topic_guided into zero_topic_serendipity!
-  if (settings.mode === 'topic_guided' && settings.topics.length === 0) {
+  if (settings.mode === 'topic_guided' && cleanedTopics.length === 0) {
     return [];
   }
 
   const queries =
     settings.mode === 'zero_topic_serendipity'
       ? SERENDIPITY_FRONTIER_QUERIES
-      : settings.topics.slice(0, 4);
+      : cleanedTopics.slice(0, 16);
 
   const candidates: RawDiscoveryCandidate[] = [];
 
-  await Promise.allSettled(
-    queries.map(async (topic) => {
-      // 1. OpenAlex recent high-impact papers
-      try {
-        const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(
-          topic
-        )}&filter=from_publication_date:2024-01-01&sort=cited_by_count:desc&per-page=4`;
-        const oa = await safeFetchJson<{ results?: Array<Record<string, unknown>> }>(oaUrl, {
-          ...fetchOpts,
-          timeoutMs: 9000,
-        });
-        for (const work of oa.results ?? []) {
-          const title = String(work.title ?? '').trim();
-          if (!title) continue;
-          const abstract = reconstructOpenAlexAbstract(
-            work.abstract_inverted_index as Record<string, number[]> | null
-          );
-          const bestOa = (work.best_oa_location ?? work.primary_location ?? {}) as Record<
-            string,
-            unknown
-          >;
-          const url =
-            (typeof bestOa.landing_page_url === 'string' && bestOa.landing_page_url) ||
-            (typeof work.doi === 'string' && work.doi) ||
-            String(work.id ?? '');
-          if (!url.startsWith('http')) continue;
-          const pdfUrl =
-            typeof bestOa.pdf_url === 'string' && bestOa.pdf_url.startsWith('https://')
-              ? bestOa.pdf_url
-              : null;
-          const authors = (
-            (work.authorships as Array<{ author?: { display_name?: string } }>) ?? []
-          )
-            .map((a) => a.author?.display_name)
-            .filter(Boolean)
-            .slice(0, 5)
-            .join(', ');
-          const sourceDisplay = String(
-            ((bestOa.source as Record<string, unknown> | undefined)?.display_name as string) ??
-              'OpenAlex Frontier'
-          );
-
-          candidates.push({
-            platform: 'openalex',
-            canonicalExternalId: String(work.doi || work.id)
-              .toLowerCase()
-              .replace(/^https?:\/\/doi\.org\//, 'doi:'),
-            venue: sourceDisplay.slice(0, 28),
-            title,
-            author: authors || 'Research Authors',
-            url,
-            pdfUrl,
-            publishedAt: new Date(
-              String(work.publication_date ?? '2025-01-01')
-            ).toISOString(),
-            summaryText:
-              abstract || `Frontier research paper related to ${topic} (${sourceDisplay}).`,
-            contentMd: abstract
-              ? `### Abstract\n\n${abstract}\n\n---\n- **Source**: ${sourceDisplay}\n- **Link**: [${url}](${url})`
-              : `### ${title}\n\n- **Source**: ${sourceDisplay}\n- **Link**: [${url}](${url})`,
-            isPeerReviewedOrPreprint: true,
-            citationsOrPoints: Number(work.cited_by_count ?? 0),
-            matchedTopics:
-              settings.mode === 'topic_guided' ? [topic] : ['Serendipity Frontier'],
-            tags: [topic, 'Paper'],
+  for (let offset = 0; offset < queries.length; offset += 4) {
+    const batch = queries.slice(offset, offset + 4);
+    await Promise.allSettled(
+      batch.map(async (topic) => {
+        // 1. OpenAlex recent high-impact papers (supports multilingual/CJK & English queries)
+        try {
+          const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(
+            topic
+          )}&filter=from_publication_date:2024-01-01&sort=cited_by_count:desc&per-page=4`;
+          const oa = await safeFetchJson<{ results?: Array<Record<string, unknown>> }>(oaUrl, {
+            ...fetchOpts,
+            timeoutMs: 9000,
           });
-        }
-      } catch {
-        // Fault-isolated
-      }
+          for (const work of oa.results ?? []) {
+            const title = String(work.title ?? '').trim();
+            if (!title) continue;
+            const abstract = reconstructOpenAlexAbstract(
+              work.abstract_inverted_index as Record<string, number[]> | null
+            );
+            const bestOa = (work.best_oa_location ?? work.primary_location ?? {}) as Record<
+              string,
+              unknown
+            >;
+            const url =
+              (typeof bestOa.landing_page_url === 'string' && bestOa.landing_page_url) ||
+              (typeof work.doi === 'string' && work.doi) ||
+              String(work.id ?? '');
+            if (!url.startsWith('http')) continue;
+            const pdfUrl =
+              typeof bestOa.pdf_url === 'string' && bestOa.pdf_url.startsWith('https://')
+                ? bestOa.pdf_url
+                : null;
+            const authors = (
+              (work.authorships as Array<{ author?: { display_name?: string } }>) ?? []
+            )
+              .map((a) => a.author?.display_name)
+              .filter(Boolean)
+              .slice(0, 5)
+              .join(', ');
+            const sourceDisplay = String(
+              ((bestOa.source as Record<string, unknown> | undefined)?.display_name as string) ??
+                'OpenAlex Frontier'
+            );
+            const doiText = typeof work.doi === 'string' ? work.doi : '';
 
-      // 2. Topic-aligned arXiv preprints (0 synthetic citations — preprints score via venue/abstract + recency + novelty)
-      try {
-        const arxivQuery =
-          settings.mode === 'zero_topic_serendipity'
-            ? 'cat:cs.AR+OR+cat:cs.PL+OR+cat:cs.DB'
-            : `all:${encodeURIComponent(topic.replace(/[^\w\s-]+/g, ' ').trim())}`;
-        const arxivXml = await safeFetchText(
-          `https://export.arxiv.org/api/query?search_query=${arxivQuery}&sortBy=submittedDate&sortOrder=descending&max_results=3`,
-          { ...fetchOpts, timeoutMs: 9000 }
-        );
-        const parsed = parseArxivAtomXml(arxivXml.text, null, 'arXiv Discovery');
-        for (const p of parsed) {
-          candidates.push({
-            platform: 'arxiv',
-            canonicalExternalId: p.canonicalExternalId,
-            venue: p.venue ?? 'arXiv Discovery',
-            title: p.title,
-            author: p.author ?? 'arXiv',
-            url: p.url,
-            pdfUrl: p.pdfUrl,
-            publishedAt: p.publishedAt,
-            summaryText: p.summaryText ?? '',
-            contentMd: p.contentMd ?? '',
-            isPeerReviewedOrPreprint: true,
-            citationsOrPoints: 0,
-            matchedTopics:
-              settings.mode === 'zero_topic_serendipity'
-                ? ['Cross-Domain Preprint']
-                : [topic],
-            tags: [...(p.tags ?? ['arXiv']), topic],
+            candidates.push({
+              platform: 'openalex',
+              canonicalExternalId: String(work.doi || work.id)
+                .toLowerCase()
+                .replace(/^https?:\/\/doi\.org\//, 'doi:'),
+              venue: sourceDisplay.slice(0, 28),
+              title,
+              author: authors || 'Research Authors',
+              url,
+              pdfUrl,
+              publishedAt: new Date(
+                String(work.publication_date ?? '2025-01-01')
+              ).toISOString(),
+              summaryText:
+                abstract || `Frontier research paper related to ${topic} (${sourceDisplay}).`,
+              contentMd: abstract
+                ? `### Abstract\n\n${abstract}\n\n---\n- **Source**: ${sourceDisplay}\n- **Link**: [${url}](${url})${
+                    doiText ? `\n- **DOI**: ${doiText}` : ''
+                  }`
+                : `### ${title}\n\n- **Source**: ${sourceDisplay}\n- **Link**: [${url}](${url})${
+                    doiText ? `\n- **DOI**: ${doiText}` : ''
+                  }`,
+              isPeerReviewedOrPreprint: true,
+              citationsOrPoints: Number(work.cited_by_count ?? 0),
+              matchedTopics:
+                settings.mode === 'topic_guided' ? [topic] : ['Serendipity Frontier'],
+              tags: [topic, 'Paper'],
+            });
+          }
+        } catch {
+          // Fault-isolated
+        }
+
+        // 2. Topic-aligned arXiv preprints (never emit an empty `all:` query for non-Latin topics!)
+        try {
+          const arxivQuery =
+            settings.mode === 'zero_topic_serendipity'
+              ? 'cat:cs.AR+OR+cat:cs.PL+OR+cat:cs.DB'
+              : buildArxivTopicSearchExpr(topic);
+          if (arxivQuery) {
+            const arxivXml = await safeFetchText(
+              `https://export.arxiv.org/api/query?search_query=${arxivQuery}&sortBy=submittedDate&sortOrder=descending&max_results=3`,
+              { ...fetchOpts, timeoutMs: 9000 }
+            );
+            const parsed = parseArxivAtomXml(arxivXml.text, null, 'arXiv Discovery');
+            for (const p of parsed) {
+              candidates.push({
+                platform: 'arxiv',
+                canonicalExternalId: p.canonicalExternalId,
+                venue: p.venue ?? 'arXiv Discovery',
+                title: p.title,
+                author: p.author ?? 'arXiv',
+                url: p.url,
+                pdfUrl: p.pdfUrl,
+                publishedAt: p.publishedAt,
+                summaryText: p.summaryText ?? '',
+                contentMd: p.contentMd ?? '',
+                isPeerReviewedOrPreprint: true,
+                citationsOrPoints: 0,
+                matchedTopics:
+                  settings.mode === 'zero_topic_serendipity'
+                    ? ['Cross-Domain Preprint']
+                    : [topic],
+                tags: [...(p.tags ?? ['arXiv']), topic],
+              });
+            }
+          }
+        } catch {
+          // Fault-isolated
+        }
+
+        // 3. Hacker News Algolia high-signal technical essays
+        try {
+          const hnUrl = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
+            topic
+          )}&tags=story&numericFilters=points>80&hitsPerPage=3`;
+          const hn = await safeFetchJson<{ hits?: Array<Record<string, unknown>> }>(hnUrl, {
+            ...fetchOpts,
+            timeoutMs: 8000,
           });
-        }
-      } catch {
-        // Fault-isolated
-      }
+          for (const hit of hn.hits ?? []) {
+            const title = String(hit.title ?? '').trim();
+            const url = String(hit.url ?? '').trim();
+            if (!title || !url.startsWith('http')) continue;
+            const points = Number(hit.points ?? 0);
+            const comments = Number(hit.num_comments ?? 0);
+            const objectId = String(hit.objectID ?? url);
 
-      // 3. Hacker News Algolia high-signal technical essays
-      try {
-        const hnUrl = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
-          topic
-        )}&tags=story&numericFilters=points>80&hitsPerPage=3`;
-        const hn = await safeFetchJson<{ hits?: Array<Record<string, unknown>> }>(hnUrl, {
-          ...fetchOpts,
-          timeoutMs: 8000,
-        });
-        for (const hit of hn.hits ?? []) {
-          const title = String(hit.title ?? '').trim();
-          const url = String(hit.url ?? '').trim();
-          if (!title || !url.startsWith('http')) continue;
-          const points = Number(hit.points ?? 0);
-          const comments = Number(hit.num_comments ?? 0);
-          const objectId = String(hit.objectID ?? url);
-
-          candidates.push({
-            platform: 'hackernews',
-            canonicalExternalId: `hn:${objectId}`,
-            venue: 'HN Technical Essay',
-            title,
-            author: String(hit.author ?? 'HN Author'),
-            url,
-            publishedAt: new Date(String(hit.created_at ?? Date.now())).toISOString(),
-            summaryText: `High-signal engineering discussion (${points} pts · ${comments} comments on Hacker News) — ${url}`,
-            contentMd: `### ${title}\n\n- **Original Article**: [${url}](${url})\n- **Community Signal**: ${points} points · [HN Discussion (${comments} comments)](https://news.ycombinator.com/item?id=${objectId})`,
-            isPeerReviewedOrPreprint: false,
-            citationsOrPoints: points,
-            matchedTopics:
-              settings.mode === 'topic_guided' ? [topic] : ['Serendipity Essay'],
-            tags: [topic, 'Engineering Essay'],
-          });
+            candidates.push({
+              platform: 'hackernews',
+              canonicalExternalId: `hn:${objectId}`,
+              venue: 'HN Technical Essay',
+              title,
+              author: String(hit.author ?? 'HN Author'),
+              url,
+              publishedAt: new Date(String(hit.created_at ?? Date.now())).toISOString(),
+              summaryText: `High-signal engineering discussion (${points} pts · ${comments} comments on Hacker News) — ${url}`,
+              contentMd: `### ${title}\n\n- **Original Article**: [${url}](${url})\n- **Community Signal**: ${points} points · [HN Discussion (${comments} comments)](https://news.ycombinator.com/item?id=${objectId})`,
+              isPeerReviewedOrPreprint: false,
+              citationsOrPoints: points,
+              matchedTopics:
+                settings.mode === 'topic_guided' ? [topic] : ['Serendipity Essay'],
+              tags: [topic, 'Engineering Essay'],
+            });
+          }
+        } catch {
+          // Fault-isolated
         }
-      } catch {
-        // Fault-isolated
-      }
-    })
-  );
+      })
+    );
+  }
 
   return candidates;
 }
@@ -400,13 +460,31 @@ export async function runDiscoveryRefresh(
   fetchOpts: SafeFetchOptions = {}
 ): Promise<UpsertItemInput[]> {
   const settings = db.getDiscoverySettings();
+  db.clearUnstarredDiscoveryItems();
+
+  const cleanedTopics = settings.topics.map((t) => t.trim()).filter(Boolean);
+  if (settings.mode === 'topic_guided' && cleanedTopics.length === 0) {
+    return [];
+  }
+
   const recent = db.getRecentSubscribedItemsForNovelty(200);
+  const subscribedFingerprints = db.buildSubscribedFingerprintSet();
   const raw = await fetchLiveDiscoveryCandidates(settings, fetchOpts);
   const ranked = scoreAndRankDiscoveryCandidates(
     raw,
     settings,
     recent,
-    (platform, extId) => db.hasSubscribedCanonicalItem(platform, extId)
+    (platform, extId, cand) => {
+      if (db.hasSubscribedCanonicalItem(platform, extId)) return true;
+      if (!cand) return false;
+      const fps = extractItemCanonicalFingerprints({
+        canonicalExternalId: extId,
+        url: cand.url,
+        title: cand.title,
+        contentMd: cand.contentMd,
+      });
+      return fps.some((fp) => subscribedFingerprints.has(fp));
+    }
   );
   for (const item of ranked) {
     db.upsertItem(item);

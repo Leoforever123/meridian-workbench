@@ -226,9 +226,38 @@ export function assertPublicGlobalIp(
   return { ip: rawIp, family: 6 };
 }
 
+const RESERVED_OR_SPECIAL_USE_TLDS = new Set([
+  'localhost',
+  'local',
+  'internal',
+  'intranet',
+  'lan',
+  'home',
+  'corp',
+  'private',
+  'invalid',
+  'test',
+  'example',
+  'onion',
+  'alt',
+  'arpa',
+  'localdomain',
+  'belkin',
+  'dlink',
+  'router',
+]);
+
+const RESERVED_SECOND_LEVEL_DOMAINS = new Set([
+  'example.com',
+  'example.net',
+  'example.org',
+  'example.edu',
+  'home.arpa',
+]);
+
 export function assertEligiblePublicDomainName(rawHost: string): string {
   const trimmed = rawHost.replace(/\.+$/, '').toLowerCase();
-  if (!trimmed || trimmed.includes('..') || trimmed.startsWith('.')) {
+  if (!trimmed || trimmed.length > 253 || trimmed.includes('..') || trimmed.startsWith('.')) {
     throw new SsrfBlockedError(`Invalid domain hostname: ${rawHost}`);
   }
   if (
@@ -241,11 +270,29 @@ export function assertEligiblePublicDomainName(rawHost: string): string {
   if (labels.length < 2) {
     throw new SsrfBlockedError(`Blocked single-label non-public hostname: ${rawHost}`);
   }
+  for (const label of labels) {
+    if (
+      label.length < 1 ||
+      label.length > 63 ||
+      !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)
+    ) {
+      throw new SsrfBlockedError(`Invalid RFC 1123 DNS label "${label}" in hostname: ${rawHost}`);
+    }
+  }
   const tld = labels[labels.length - 1]!;
-  if (tld.length < 2 || /^\d+$/.test(tld) || !/^[a-z0-9-]+$/.test(tld)) {
+  if (!/^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/.test(tld)) {
     throw new SsrfBlockedError(`Invalid TLD in domain hostname: ${rawHost}`);
   }
+  if (RESERVED_OR_SPECIAL_USE_TLDS.has(tld) || labels.slice(-2).join('.') === 'home.arpa') {
+    throw new SsrfBlockedError(`Blocked reserved/special-use TLD ".${tld}" in hostname: ${rawHost}`);
+  }
   return trimmed;
+}
+
+export function isDomainEligibleForTunFakeIp(normalizedDomain: string): boolean {
+  const labels = normalizedDomain.split('.');
+  const secondLevel = labels.slice(-2).join('.');
+  return !RESERVED_SECOND_LEVEL_DOMAINS.has(secondLevel);
 }
 
 export interface ValidatedTarget {
@@ -310,6 +357,7 @@ export async function validateAndResolvePublicTarget(
 
   // Normalize trailing root dots and verify syntactic public-domain eligibility BEFORE DNS lookup
   const normalizedDomain = assertEligiblePublicDomainName(rawBare);
+  const allowFakeIp = isDomainEligibleForTunFakeIp(normalizedDomain);
 
   const records = await lookupImpl(normalizedDomain, { all: true, verbatim: true });
   if (!records || records.length === 0) {
@@ -318,7 +366,7 @@ export async function validateAndResolvePublicTarget(
 
   let chosen: { ip: string; family: 4 | 6 } | null = null;
   for (const rec of records) {
-    const checked = assertPublicGlobalIp(rec.address, { allowTunFakeIpFromDns: true });
+    const checked = assertPublicGlobalIp(rec.address, { allowTunFakeIpFromDns: allowFakeIp });
     if (!chosen || (chosen.family === 6 && checked.family === 4)) {
       chosen = checked;
     }

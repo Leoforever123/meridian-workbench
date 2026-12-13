@@ -1,5 +1,6 @@
 import type { FeedItem, MessageRecord, PaperPage } from '../shared/types.js';
 import { validatePageCitations } from './pipelines/pdf-grounding.js';
+import { formatTranscriptTimestamp } from './pipelines/transcript.js';
 
 function pickTopSentences(text: string, maxSentences = 4): string[] {
   const cleaned = text
@@ -70,9 +71,7 @@ export function generateLocalExtractiveItemDigest(
     const timedBullets = hasTimed
       ? item.transcript.slice(0, 5).map((seg) => {
           if (seg.startSec === null) return `- ${seg.text}`;
-          const mm = String(Math.floor(seg.startSec / 60)).padStart(2, '0');
-          const ss = String(Math.floor(seg.startSec % 60)).padStart(2, '0');
-          return `- **[${mm}:${ss}]** ${seg.text}`;
+          return `- **[${formatTranscriptTimestamp(seg.startSec)}]** ${seg.text}`;
         })
       : pickTopSentences(`${item.summaryText}\n${item.contentMd}`, 4).map((b) => `- ${b}`);
 

@@ -17,16 +17,33 @@ import {
   triageMessageWithConsentGate,
 } from './dsh-runner.js';
 import {
-  parseOpmlSubscriptions,
-  parseYouTubeTakeoutCsv,
+  parseOpmlSubscriptionsWithStats,
+  parseYouTubeTakeoutCsvWithStats,
   resolveSpotifyShowToPodcastRss,
 } from './pipelines/connectors.js';
 import { runDiscoveryRefresh } from './pipelines/discovery.js';
 import { downloadAndExtractPaperPdf } from './pipelines/pdf-grounding.js';
 import { ensureSeedSourcesAndSync, syncSingleSource } from './pipelines/seeds.js';
 
-const initData = (workerData ?? {}) as { dataDir: string; dbFilename?: string };
+const initData = (workerData ?? {}) as {
+  dataDir: string;
+  dbFilename?: string;
+  maintenanceIntervalMs?: number;
+};
 const db = new MeridianDatabase(initData.dataDir, initData.dbFilename ?? 'meridian.sqlite');
+
+// Periodic background 30-day Copilot retention enforcement during long-running sessions
+const maintenanceInterval = setInterval(
+  () => {
+    try {
+      db.pruneOldCopilotThreads();
+    } catch {
+      // ignore background prune errors after close
+    }
+  },
+  Math.max(1000, initData.maintenanceIntervalMs ?? 10 * 60_000)
+);
+maintenanceInterval.unref();
 
 // Tracks all in-flight cloud IM operations so revoking `imCloudAiConsent` immediately aborts them!
 const activeImCloudAborters = new Set<AbortController>();
@@ -91,10 +108,10 @@ async function dispatch(
     case 'importOpmlOrCsv': {
       const format = String(params.format);
       const content = String(params.content ?? '');
-      const parsed =
+      const { sources: parsed, skipped } =
         format === 'youtube_csv'
-          ? parseYouTubeTakeoutCsv(content)
-          : parseOpmlSubscriptions(content);
+          ? parseYouTubeTakeoutCsvWithStats(content)
+          : parseOpmlSubscriptionsWithStats(content);
       let imported = 0;
       let updated = 0;
       const upsertedRecords = [];
@@ -110,7 +127,7 @@ async function dispatch(
       return {
         imported,
         updated,
-        skipped: 0,
+        skipped,
         totalParsed: parsed.length,
         unreadCounts: db.getUnreadCounts(),
       };
@@ -270,12 +287,19 @@ async function dispatch(
       }
       const settings = db.getDiscoverySettings();
       const wbSettings = db.getWorkbenchSettings();
-      await runDiscoveryRefresh(db);
-      let items = db.listItems({
-        partition: 'discovery',
-        includeFilteredDiscovery: true,
-        limit: 30,
-      });
+      const refreshedInputs = await runDiscoveryRefresh(db);
+      if (refreshedInputs.length === 0) {
+        return { items: [], settings, unreadCounts: db.getUnreadCounts() };
+      }
+
+      const refreshedExtIds = new Set(refreshedInputs.map((r) => r.canonicalExternalId));
+      let items = db
+        .listItems({
+          partition: 'discovery',
+          includeFilteredDiscovery: true,
+          limit: 30,
+        })
+        .filter((it) => refreshedExtIds.has(it.canonicalExternalId));
 
       if (settings.runDshFilter && items.length > 0) {
         const batchSummary = items
@@ -449,6 +473,7 @@ async function dispatch(
       return getDshRuntimeStatus(db.getWorkbenchSettings());
 
     case 'shutdown':
+      clearInterval(maintenanceInterval);
       for (const aborter of activeImCloudAborters) {
         aborter.abort();
       }
