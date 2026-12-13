@@ -81,6 +81,44 @@ interface DomStyleQueryRoot {
   }>;
 }
 
+function splitCssSelectors(selectorGroup: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let bracketDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < selectorGroup.length; i++) {
+    const ch = selectorGroup[i]!;
+    if (inSingle) {
+      if (ch === "'" && selectorGroup[i - 1] !== '\\') inSingle = false;
+      cur += ch;
+    } else if (inDouble) {
+      if (ch === '"' && selectorGroup[i - 1] !== '\\') inDouble = false;
+      cur += ch;
+    } else if (ch === "'") {
+      inSingle = true;
+      cur += ch;
+    } else if (ch === '"') {
+      inDouble = true;
+      cur += ch;
+    } else if (ch === '[') {
+      bracketDepth++;
+      cur += ch;
+    } else if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      cur += ch;
+    } else if (ch === ',' && bracketDepth === 0) {
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
 function removeStylesheetHiddenOrTinyImages(document: DomStyleQueryRoot): void {
   for (const styleEl of document.querySelectorAll('style')) {
     const cssText = (styleEl.textContent ?? '').replace(/\/\*[\s\S]*?\*\//g, '');
@@ -92,11 +130,9 @@ function removeStylesheetHiddenOrTinyImages(document: DomStyleQueryRoot): void {
       if (!selectorGroup || !declarations || !isCssHiddenOrTinyImage(declarations)) {
         continue;
       }
-      for (const rawSel of selectorGroup.split(',')) {
-        const sel = rawSel.trim();
-        // Strip bracketed attribute selectors (like `img[src="https://.../p.gif"]`) before checking for pseudo-classes/elements
+      for (const sel of splitCssSelectors(selectorGroup)) {
         const outsideAttrs = sel.replace(/\[[^\]]*\]/g, '');
-        if (!sel || outsideAttrs.includes(':') || sel.length > 160) continue;
+        if (!sel || outsideAttrs.includes(':') || sel.length > 2048) continue;
         try {
           for (const target of document.querySelectorAll(sel)) {
             if (target.tagName?.toLowerCase() === 'img') {

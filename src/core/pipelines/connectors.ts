@@ -415,6 +415,44 @@ function isValidUtcCalendarDate(year: number, month: number, day: number): boole
   );
 }
 
+function parseStrictIntegerComponent(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isInteger(val)) {
+    return val;
+  }
+  if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+    const n = Number(val.trim());
+    return Number.isInteger(n) ? n : null;
+  }
+  return null;
+}
+
+export function parseStrictCalendarIsoTimestamp(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Reject impossible calendar dates (such as `2025-02-30` or `2025-02-30T00:00:00Z`) that JS Date.parse rolls over!
+  const ymdPrefix = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|T|\s)/);
+  if (ymdPrefix) {
+    const y = Number(ymdPrefix[1]);
+    const m = Number(ymdPrefix[2]);
+    const d = Number(ymdPrefix[3]);
+    if (!isValidUtcCalendarDate(y, m, d)) {
+      return null;
+    }
+  }
+
+  const parsedMs = Date.parse(trimmed);
+  if (Number.isNaN(parsedMs)) {
+    return null;
+  }
+  const dt = new Date(parsedMs);
+  const year = dt.getUTCFullYear();
+  if (year < 1990 || year > 2100) {
+    return null;
+  }
+  return dt.toISOString();
+}
+
 function parseCrossrefIssuedIso(item: Record<string, unknown>): {
   iso: string;
   year: string;
@@ -423,24 +461,24 @@ function parseCrossrefIssuedIso(item: Record<string, unknown>): {
   for (const field of ['published-print', 'published-online', 'issued', 'published']) {
     const node = item[field] as { 'date-parts'?: unknown[][] } | undefined;
     const parts = node?.['date-parts']?.[0];
-    if (!Array.isArray(parts) || parts.length === 0 || parts[0] === null || parts[0] === undefined) {
+    if (!Array.isArray(parts) || parts.length === 0) {
       continue;
     }
-    const yearNum = Number(parts[0]);
-    if (!Number.isInteger(yearNum) || yearNum < 1990 || yearNum > 2100) continue;
+    const yearNum = parseStrictIntegerComponent(parts[0]);
+    if (yearNum === null || yearNum < 1990 || yearNum > 2100) continue;
 
     let monthNum = 1;
     if (parts.length >= 2) {
-      if (parts[1] === null || parts[1] === undefined) continue;
-      monthNum = Number(parts[1]);
-      if (!Number.isInteger(monthNum) || monthNum < 1 || monthNum > 12) continue;
+      const m = parseStrictIntegerComponent(parts[1]);
+      if (m === null || m < 1 || m > 12) continue;
+      monthNum = m;
     }
 
     let dayNum = 1;
     if (parts.length >= 3) {
-      if (parts[2] === null || parts[2] === undefined) continue;
-      dayNum = Number(parts[2]);
-      if (!Number.isInteger(dayNum)) continue;
+      const d = parseStrictIntegerComponent(parts[2]);
+      if (d === null) continue;
+      dayNum = d;
     }
 
     if (!isValidUtcCalendarDate(yearNum, monthNum, dayNum)) {
@@ -514,8 +552,9 @@ export async function fetchUsenixVenuePapers(
             )
             ?.getAttribute('content')
             ?.trim() ?? '';
-        if (metaDate && !Number.isNaN(Date.parse(metaDate))) {
-          publishedAt = new Date(Date.parse(metaDate)).toISOString();
+        const strictMetaIso = metaDate ? parseStrictCalendarIsoTimestamp(metaDate) : null;
+        if (strictMetaIso) {
+          publishedAt = strictMetaIso;
           datePrecision = 'exact';
         }
 
@@ -617,12 +656,13 @@ export async function fetchUsenixVenuePapers(
 
         const rawPubDate =
           typeof work.publication_date === 'string' ? work.publication_date.trim() : '';
-        const rawPubYear = Number(work.publication_year);
+        const strictOaDate = rawPubDate ? parseStrictCalendarIsoTimestamp(rawPubDate) : null;
+        const rawPubYear = parseStrictIntegerComponent(work.publication_year);
         let publishedAt: string | null = null;
         let datePrecision: 'exact' | 'year' = 'exact';
-        if (rawPubDate && !Number.isNaN(Date.parse(rawPubDate))) {
-          publishedAt = new Date(Date.parse(rawPubDate)).toISOString();
-        } else if (Number.isInteger(rawPubYear) && rawPubYear >= 1990 && rawPubYear <= 2100) {
+        if (strictOaDate) {
+          publishedAt = strictOaDate;
+        } else if (rawPubYear !== null && rawPubYear >= 1990 && rawPubYear <= 2100) {
           publishedAt = `${rawPubYear}-01-01T00:00:00.000Z`;
           datePrecision = 'year';
         }
@@ -1072,16 +1112,23 @@ export function parseCsvRow(line: string): string[] {
 }
 
 function isYouTubeTakeoutHeaderRow(cols: string[]): boolean {
-  const c0 = (cols[0] ?? '').trim().toLowerCase();
-  const c1 = (cols[1] ?? '').trim().toLowerCase();
-  if (/^uc[a-z0-9_-]{20,28}$/i.test(c0)) {
+  const c0 = (cols[0] ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[_\s-]+/g, ' ');
+  const c1 = (cols[1] ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[_\s-]+/g, ' ');
+  if (/^uc[a-z0-9_-]{20,28}$/i.test(cols[0]?.trim() ?? '')) {
     return false;
   }
   return (
-    (c0.includes('channel') && c0.includes('id')) ||
-    c0.includes('频道') ||
-    (c1.includes('channel') && c1.includes('url')) ||
-    c1.includes('网址')
+    c0 === 'channel id' ||
+    c0 === '频道 id' ||
+    c0 === '订阅频道 id' ||
+    c1 === 'channel url' ||
+    c1 === '频道网址'
   );
 }
 

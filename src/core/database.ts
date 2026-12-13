@@ -79,9 +79,10 @@ export function extractItemCanonicalFingerprints(input: {
     if (cleanDoi) keys.add(`doi:${cleanDoi}`);
   }
 
-  const arxivMatches = identityText.match(
-    /(?:arxiv[:/]|export\.arxiv\.org\/(?:abs|pdf)\/)(\d{4}\.\d{4,5})(?:v\d+)?/gi
-  ) ?? [];
+  const arxivMatches =
+    identityText.match(
+      /(?:arxiv:|(?:^|[\s/])(?:export\.|www\.)?arxiv\.org\/(?:abs|pdf|html)\/)(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?/gi
+    ) ?? [];
   for (const m of arxivMatches) {
     const idMatch = m.match(/(\d{4}\.\d{4,5})/);
     if (idMatch?.[1]) {
@@ -970,22 +971,28 @@ export class MeridianDatabase {
    * removing expired individual messages even in recently active threads.
    */
   pruneOldCopilotThreads(maxAgeDays = COPILOT_RETENTION_DAYS): void {
-    const cutoffIso = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
-    this.db.prepare('DELETE FROM copilot_threads WHERE updated_at < ?').run(cutoffIso);
+    const allRows = this.db
+      .prepare('SELECT id, messages_json, updated_at FROM copilot_threads')
+      .all() as Array<{ id: string; messages_json: string; updated_at: string }>;
 
-    const remainingRows = this.db
-      .prepare('SELECT id, messages_json FROM copilot_threads')
-      .all() as Array<{ id: string; messages_json: string }>;
+    const cutoffMs = Date.now() - maxAgeDays * 86_400_000;
 
-    for (const row of remainingRows) {
+    for (const row of allRows) {
       const all = safeJsonParse<CopilotMessage[]>(row.messages_json, []);
       const fresh = filterNonExpiredCopilotMessages(all, maxAgeDays);
       if (fresh.length === 0) {
-        this.db.prepare('DELETE FROM copilot_threads WHERE id = ?').run(row.id);
-      } else if (fresh.length !== all.length) {
-        this.db
-          .prepare('UPDATE copilot_threads SET messages_json = ? WHERE id = ?')
-          .run(JSON.stringify(fresh), row.id);
+        // Delete thread only when zero non-expired messages remain (and thread itself is expired or empty)
+        const updatedMs = Date.parse(row.updated_at);
+        if (all.length > 0 || !Number.isFinite(updatedMs) || updatedMs < cutoffMs) {
+          this.db.prepare('DELETE FROM copilot_threads WHERE id = ?').run(row.id);
+        }
+      } else {
+        const newestMsgIso = fresh[fresh.length - 1]!.createdAt;
+        if (fresh.length !== all.length || Date.parse(row.updated_at) < Date.parse(newestMsgIso)) {
+          this.db
+            .prepare('UPDATE copilot_threads SET messages_json = ?, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify(fresh), newestMsgIso, row.id);
+        }
       }
     }
   }

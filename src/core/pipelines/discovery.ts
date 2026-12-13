@@ -5,7 +5,11 @@ import {
   type UpsertItemInput,
 } from '../database.js';
 import { safeFetchJson, safeFetchText, type SafeFetchOptions } from '../ssrf-fetcher.js';
-import { parseArxivAtomXml, reconstructOpenAlexAbstract } from './connectors.js';
+import {
+  parseArxivAtomXml,
+  parseStrictCalendarIsoTimestamp,
+  reconstructOpenAlexAbstract,
+} from './connectors.js';
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'over', 'under',
@@ -282,25 +286,19 @@ export function buildArxivTopicSearchExpr(topic: string): string | null {
 
 function parseStrictOpenAlexDateIso(work: Record<string, unknown>): string | null {
   const rawDate = typeof work.publication_date === 'string' ? work.publication_date.trim() : '';
-  const m = rawDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (m) {
-    const y = Number(m[1]);
-    const mo = Number(m[2]);
-    const d = Number(m[3]);
-    const dt = new Date(Date.UTC(y, mo - 1, d));
-    if (
-      y >= 1990 &&
-      y <= 2100 &&
-      dt.getUTCFullYear() === y &&
-      dt.getUTCMonth() === mo - 1 &&
-      dt.getUTCDate() === d
-    ) {
-      return dt.toISOString();
-    }
+  if (rawDate) {
+    const strictIso = parseStrictCalendarIsoTimestamp(rawDate);
+    if (strictIso) return strictIso;
   }
-  const rawYear = Number(work.publication_year);
-  if (Number.isInteger(rawYear) && rawYear >= 1990 && rawYear <= 2100) {
-    return `${rawYear}-01-01T00:00:00.000Z`;
+  const rawYear = work.publication_year;
+  const yearNum =
+    typeof rawYear === 'number' && Number.isInteger(rawYear)
+      ? rawYear
+      : typeof rawYear === 'string' && /^\d{4}$/.test(rawYear.trim())
+        ? Number(rawYear.trim())
+        : null;
+  if (yearNum !== null && yearNum >= 1990 && yearNum <= 2100) {
+    return `${yearNum}-01-01T00:00:00.000Z`;
   }
   return null;
 }
@@ -336,6 +334,9 @@ export async function fetchLiveDiscoveryCandidatesWithStats(
             ...fetchOpts,
             timeoutMs: 9000,
           });
+          if (!oa || typeof oa !== 'object' || !Array.isArray(oa.results)) {
+            throw new Error('Malformed OpenAlex payload');
+          }
           succeededQueries++;
           for (const work of oa.results ?? []) {
             const title = String(work.title ?? '').trim();
@@ -414,6 +415,9 @@ export async function fetchLiveDiscoveryCandidatesWithStats(
               `https://export.arxiv.org/api/query?search_query=${arxivQuery}&sortBy=submittedDate&sortOrder=descending&max_results=3`,
               { ...fetchOpts, timeoutMs: 9000 }
             );
+            if (!/<feed[\s>]/i.test(arxivXml.text)) {
+              throw new Error('Non-Atom error response from arXiv');
+            }
             succeededQueries++;
             const parsed = parseArxivAtomXml(arxivXml.text, null, 'arXiv Discovery');
             for (const p of parsed) {
@@ -451,12 +455,18 @@ export async function fetchLiveDiscoveryCandidatesWithStats(
             ...fetchOpts,
             timeoutMs: 8000,
           });
+          if (!hn || typeof hn !== 'object' || !Array.isArray(hn.hits)) {
+            throw new Error('Malformed Hacker News payload');
+          }
           succeededQueries++;
           for (const hit of hn.hits ?? []) {
             const title = String(hit.title ?? '').trim();
             const url = String(hit.url ?? '').trim();
             const rawCreated = typeof hit.created_at === 'string' ? hit.created_at.trim() : '';
-            if (!title || !url.startsWith('http') || !rawCreated || Number.isNaN(Date.parse(rawCreated))) {
+            const strictCreatedIso = rawCreated
+              ? parseStrictCalendarIsoTimestamp(rawCreated)
+              : null;
+            if (!title || !url.startsWith('http') || !strictCreatedIso) {
               continue;
             }
             const points = Number(hit.points ?? 0);
@@ -470,7 +480,7 @@ export async function fetchLiveDiscoveryCandidatesWithStats(
               title,
               author: String(hit.author ?? 'HN Author'),
               url,
-              publishedAt: new Date(Date.parse(rawCreated)).toISOString(),
+              publishedAt: strictCreatedIso,
               summaryText: `High-signal engineering discussion (${points} pts · ${comments} comments on Hacker News) — ${url}`,
               contentMd: `### ${title}\n\n- **Original Article**: [${url}](${url})\n- **Community Signal**: ${points} points · [HN Discussion (${comments} comments)](https://news.ycombinator.com/item?id=${objectId})`,
               isPeerReviewedOrPreprint: false,

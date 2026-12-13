@@ -201,16 +201,16 @@ function mergeCopilotThreadsOnDuplicateItem(
 ): void {
   const oldThread = db
     .prepare(
-      "SELECT id, messages_json FROM copilot_threads WHERE context_kind = 'item' AND context_id = ?"
+      "SELECT id, messages_json, updated_at FROM copilot_threads WHERE context_kind = 'item' AND context_id = ?"
     )
-    .get(obsoleteItemId) as { id: string; messages_json: string } | undefined;
+    .get(obsoleteItemId) as { id: string; messages_json: string; updated_at: string } | undefined;
   if (!oldThread) return;
 
   const newThread = db
     .prepare(
-      "SELECT id, messages_json FROM copilot_threads WHERE context_kind = 'item' AND context_id = ?"
+      "SELECT id, messages_json, updated_at FROM copilot_threads WHERE context_kind = 'item' AND context_id = ?"
     )
-    .get(survivingItemId) as { id: string; messages_json: string } | undefined;
+    .get(survivingItemId) as { id: string; messages_json: string; updated_at: string } | undefined;
 
   if (!newThread) {
     db.prepare('UPDATE copilot_threads SET context_id = ? WHERE id = ?').run(
@@ -237,11 +237,19 @@ function mergeCopilotThreadsOnDuplicateItem(
     mergedMessages = [];
   }
 
+  const candidateTimestamps = [
+    oldThread.updated_at,
+    newThread.updated_at,
+    ...mergedMessages.map((m) => String(m.createdAt ?? '')),
+  ].filter((t) => Boolean(t) && !Number.isNaN(Date.parse(t)));
+  candidateTimestamps.sort();
+  const newestUpdatedAt =
+    candidateTimestamps[candidateTimestamps.length - 1] ?? new Date().toISOString();
+
   if (mergedMessages.length > 0) {
-    db.prepare('UPDATE copilot_threads SET messages_json = ? WHERE id = ?').run(
-      JSON.stringify(mergedMessages.slice(-40)),
-      newThread.id
-    );
+    db.prepare(
+      'UPDATE copilot_threads SET messages_json = ?, updated_at = ? WHERE id = ?'
+    ).run(JSON.stringify(mergedMessages.slice(-40)), newestUpdatedAt, newThread.id);
   }
   db.prepare('DELETE FROM copilot_threads WHERE id = ?').run(oldThread.id);
 }
@@ -421,6 +429,11 @@ function reconcileLegacySourcesAndItems(db: DatabaseSync): void {
       );
     }
   }
+
+  // 4. Clean up any orphaned item-scoped Copilot threads left behind by earlier migrations (e.g. v2 `UPDATE OR IGNORE`)
+  db.prepare(
+    "DELETE FROM copilot_threads WHERE context_kind = 'item' AND context_id NOT IN (SELECT id FROM items)"
+  ).run();
 }
 
 export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): void {
@@ -443,7 +456,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     db.prepare('INSERT INTO schema_migrations(version) VALUES (1)').run();
   }
 
-  for (const migVersion of [2, 3]) {
+  for (const migVersion of [2, 3, 4]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;

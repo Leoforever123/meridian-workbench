@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import url from 'node:url';
@@ -61,22 +62,19 @@ const CORDIS_DUMP_YAML_SCHEMA = yaml.YAML11_SCHEMA.withTags(
 );
 
 export function resolveDshBinary(): string {
-  if (process.env.MERIDIAN_DSH_BIN) {
-    return process.env.MERIDIAN_DSH_BIN;
+  if (process.env.MERIDIAN_DSH_BIN !== undefined) {
+    return (
+      resolveExecutableOnDisk(process.env.MERIDIAN_DSH_BIN) ??
+      '__unexecutable_meridian_dsh_bin__'
+    );
   }
   const candidates = [
     path.join(os.homedir(), '.local/npm/bin/dsh'),
     '/home/leo/.local/npm/bin/dsh',
   ];
   for (const cand of candidates) {
-    try {
-      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-        fs.accessSync(cand, fs.constants.X_OK);
-        return cand;
-      }
-    } catch {
-      // continue
-    }
+    const resolved = resolveExecutableOnDisk(cand);
+    if (resolved) return resolved;
   }
   return resolveExecutableOnDisk('dsh') ?? 'dsh';
 }
@@ -330,6 +328,21 @@ function runProcessCapture(
       }
     }, opts.timeoutMs);
 
+    let stdoutEnded = !child.stdout;
+    let procClosed = false;
+    let exitCode: number | null = null;
+
+    const tryFinalize = () => {
+      if (settled || !procClosed || !stdoutEnded) return;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
+      if (opts.onLine && lineBuf.trim()) {
+        opts.onLine(lineBuf);
+      }
+      settled = true;
+      resolve({ code: exitCode, stdout, stderr, aborted });
+    };
+
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
       stdout += chunk;
@@ -341,6 +354,14 @@ function runProcessCapture(
           if (l.trim()) opts.onLine(l);
         }
       }
+    });
+    child.stdout?.on('end', () => {
+      stdoutEnded = true;
+      tryFinalize();
+    });
+    child.stdout?.on('close', () => {
+      stdoutEnded = true;
+      tryFinalize();
     });
 
     child.stderr?.setEncoding('utf8');
@@ -358,15 +379,14 @@ function runProcessCapture(
     });
 
     child.on('close', (code) => {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener('abort', onAbort);
-      if (opts.onLine && lineBuf.trim()) {
-        opts.onLine(lineBuf);
-      }
-      if (!settled) {
-        settled = true;
-        resolve({ code, stdout, stderr, aborted });
-      }
+      procClosed = true;
+      exitCode = code;
+      // Fallback microtask if mock EventEmitter does not emit stdout 'end'
+      queueMicrotask(() => {
+        stdoutEnded = true;
+        tryFinalize();
+      });
+      tryFinalize();
     });
 
     if (opts.stdinText !== undefined) {
@@ -376,16 +396,12 @@ function runProcessCapture(
   });
 }
 
-const verifiedPreflightKeys = new Map<
-  string,
-  { version: string; detail: string; cachedAtMs: number }
->();
-
 export function clearPreflightVerificationCache(): void {
-  verifiedPreflightKeys.clear();
+  // Cross-invocation preflight caching is permanently removed; every preflight runs live validation.
 }
 
 export function resolveExecutableOnDisk(bin: string): string | null {
+  if (!bin) return null;
   const isExecutableFile = (p: string): boolean => {
     try {
       if (!fs.existsSync(p) || !fs.statSync(p).isFile()) return false;
@@ -409,12 +425,42 @@ export function resolveExecutableOnDisk(bin: string): string | null {
   return null;
 }
 
+function resolveBundlePackageJsonPath(fromManifestPath: string, bundleSpec: string): string | null {
+  const baseDir = path.dirname(fromManifestPath);
+  if (bundleSpec.startsWith('.') || bundleSpec.startsWith('/')) {
+    const direct = path.resolve(baseDir, bundleSpec);
+    if (fs.existsSync(direct) && fs.statSync(direct).isFile()) return direct;
+    const pkgInDir = path.join(direct, 'package.json');
+    if (fs.existsSync(pkgInDir)) return pkgInDir;
+  }
+  try {
+    const req = createRequire(fromManifestPath);
+    return req.resolve(`${bundleSpec}/package.json`);
+  } catch {
+    const fallback = path.join(baseDir, 'node_modules', bundleSpec, 'package.json');
+    return fs.existsSync(fallback) ? fallback : null;
+  }
+}
+
 function hashDirectoryOrFileRecursively(
   hasher: crypto.Hash,
   targetPath: string,
+  visited = new Set<string>(),
   depth = 0
 ): void {
-  if (depth > 3) return;
+  if (depth > 5) return;
+  const canonicalTarget = fs.existsSync(targetPath)
+    ? (() => {
+        try {
+          return fs.realpathSync(targetPath);
+        } catch {
+          return path.resolve(targetPath);
+        }
+      })()
+    : path.resolve(targetPath);
+  if (visited.has(canonicalTarget)) return;
+  visited.add(canonicalTarget);
+
   try {
     if (!fs.existsSync(targetPath)) {
       hasher.update(`missing:${targetPath};`);
@@ -422,29 +468,57 @@ function hashDirectoryOrFileRecursively(
     }
     const st = fs.statSync(targetPath);
     if (st.isFile()) {
-      hasher.update(`file:${targetPath}:${st.mtimeMs}:${st.size}:`);
+      hasher.update(`file:${canonicalTarget}:${st.mtimeMs}:${st.size}:`);
       const content = fs.readFileSync(targetPath);
       hasher.update(content);
-      // If this is a profile/bundle package.json, also fingerprint its resolved bundle patch manifests
+      // Resolve DSH-native `dsh.profile.bundles` + `dsh.bundle.patch` (string or ordered string[]) + `dependencies`
       if (path.basename(targetPath) === 'package.json') {
         try {
           const pkg = JSON.parse(content.toString('utf8')) as {
             dependencies?: Record<string, string>;
-            dsh?: { bundles?: string[] };
+            dsh?: {
+              bundles?: Array<string | { name?: string }>;
+              profile?: { bundles?: Array<string | { name?: string }> };
+              bundle?: { patch?: string | string[] };
+            };
           };
-          const depNames = [
-            ...Object.keys(pkg.dependencies ?? {}),
-            ...(Array.isArray(pkg.dsh?.bundles) ? pkg.dsh!.bundles : []),
-          ];
           const baseDir = path.dirname(targetPath);
-          for (const dep of depNames) {
-            const nmDir = path.join(baseDir, 'node_modules', dep);
-            hashDirectoryOrFileRecursively(hasher, path.join(nmDir, 'package.json'), depth + 1);
-            hashDirectoryOrFileRecursively(
-              hasher,
-              path.join(nmDir, 'cordis.patch.yml'),
-              depth + 1
-            );
+          const rawPatchSpec = pkg.dsh?.bundle?.patch;
+          const patchFiles = Array.isArray(rawPatchSpec)
+            ? rawPatchSpec
+            : typeof rawPatchSpec === 'string'
+              ? [rawPatchSpec]
+              : ['cordis.patch.yml'];
+          for (const relPatch of patchFiles) {
+            if (typeof relPatch === 'string' && relPatch.trim()) {
+              hashDirectoryOrFileRecursively(
+                hasher,
+                path.resolve(baseDir, relPatch),
+                visited,
+                depth + 1
+              );
+            }
+          }
+
+          const rawBundles = [
+            ...(Array.isArray(pkg.dsh?.profile?.bundles) ? pkg.dsh!.profile!.bundles! : []),
+            ...(Array.isArray(pkg.dsh?.bundles) ? pkg.dsh!.bundles! : []),
+            ...Object.keys(pkg.dependencies ?? {}),
+          ];
+          for (const entry of rawBundles) {
+            const bundleName =
+              typeof entry === 'string'
+                ? entry
+                : entry && typeof entry.name === 'string'
+                  ? entry.name
+                  : '';
+            if (!bundleName) continue;
+            const resolvedPkgJson = resolveBundlePackageJsonPath(targetPath, bundleName);
+            if (resolvedPkgJson) {
+              hashDirectoryOrFileRecursively(hasher, resolvedPkgJson, visited, depth + 1);
+            } else {
+              hasher.update(`unresolved-bundle:${bundleName};`);
+            }
           }
         } catch {
           // ignore malformed JSON
@@ -455,10 +529,15 @@ function hashDirectoryOrFileRecursively(
         .readdirSync(targetPath)
         .filter((e) => e !== 'node_modules' && !e.startsWith('.'))
         .sort();
-      hasher.update(`dir:${targetPath}:${st.mtimeMs}:${entries.join(',')};`);
+      hasher.update(`dir:${canonicalTarget}:${st.mtimeMs}:${entries.join(',')};`);
       for (const entry of entries) {
         if (/\.(?:yml|yaml|json|mjs|js)$/i.test(entry) || depth < 2) {
-          hashDirectoryOrFileRecursively(hasher, path.join(targetPath, entry), depth + 1);
+          hashDirectoryOrFileRecursively(
+            hasher,
+            path.join(targetPath, entry),
+            visited,
+            depth + 1
+          );
         }
       }
     }
@@ -487,17 +566,14 @@ export function computePreflightIdentityKey(
   hasher.update(fs.readFileSync(guardPath));
   hasher.update(`|patch:${patchYaml}|`);
 
+  const visited = new Set<string>();
   for (const p of [
     path.resolve(binDir, '../package.json'),
     path.resolve(binDir, '../cordis.patch.yml'),
     path.resolve(binDir, '../../dsh-base/package.json'),
-    path.resolve(binDir, '../../dsh-base/cordis.patch.yml'),
     path.resolve(binDir, '../../dsh-headless/package.json'),
-    path.resolve(binDir, '../../dsh-headless/cordis.patch.yml'),
     path.resolve(binDir, '../node_modules/@deepseek-ai/dsh-base/package.json'),
-    path.resolve(binDir, '../node_modules/@deepseek-ai/dsh-base/cordis.patch.yml'),
     path.resolve(binDir, '../node_modules/@deepseek-ai/dsh-headless/package.json'),
-    path.resolve(binDir, '../node_modules/@deepseek-ai/dsh-headless/cordis.patch.yml'),
     path.join(dshHome, 'package.json'),
     path.join(dshHome, 'cordis.yml'),
     path.join(dshHome, 'cordis.patch.yml'),
@@ -505,7 +581,7 @@ export function computePreflightIdentityKey(
     path.join(dshHome, 'profiles/base'),
     ...extraConfigPaths,
   ]) {
-    hashDirectoryOrFileRecursively(hasher, p, 0);
+    hashDirectoryOrFileRecursively(hasher, p, visited, 0);
   }
 
   return hasher.digest('hex');
@@ -564,7 +640,6 @@ export async function verifyDshZeroToolPreflight(
     reasoningEffort?: 'low' | 'high';
     spawnImpl?: SpawnProcessFn;
     bypassCache?: boolean;
-    enableCache?: boolean;
     signal?: AbortSignal;
     beforeStepCheck?: () => boolean;
     extraConfigPaths?: string[];
@@ -596,20 +671,6 @@ export async function verifyDshZeroToolPreflight(
       yamlText,
       options.extraConfigPaths
     );
-    // By default (`enableCache !== true`), preflight ALWAYS validates live `--dump-config` with zero stale-cache window!
-    if (
-      options.enableCache === true &&
-      cacheKey &&
-      !options.bypassCache &&
-      !options.spawnImpl &&
-      verifiedPreflightKeys.has(cacheKey)
-    ) {
-      const hit = verifiedPreflightKeys.get(cacheKey)!;
-      if (Date.now() - hit.cachedAtMs < 15_000) {
-        return { ok: true, version: hit.version, detail: hit.detail, cacheKey };
-      }
-      verifiedPreflightKeys.delete(cacheKey);
-    }
 
     workspace = createIsolatedTempWorkspace(
       'meridian-dsh-preflight-',
@@ -629,7 +690,6 @@ export async function verifyDshZeroToolPreflight(
       options.signal?.aborted ||
       (options.beforeStepCheck && !options.beforeStepCheck())
     ) {
-      if (cacheKey) verifiedPreflightKeys.delete(cacheKey);
       return {
         ok: false,
         version: null,
@@ -639,7 +699,6 @@ export async function verifyDshZeroToolPreflight(
 
     const version = verRes.code === 0 ? verRes.stdout.trim() : null;
     if (!version) {
-      if (cacheKey) verifiedPreflightKeys.delete(cacheKey);
       return { ok: false, version: null, detail: 'DeepSeek Harness (`dsh`) CLI not reachable' };
     }
 
@@ -661,7 +720,6 @@ export async function verifyDshZeroToolPreflight(
       options.signal?.aborted ||
       (options.beforeStepCheck && !options.beforeStepCheck())
     ) {
-      if (cacheKey) verifiedPreflightKeys.delete(cacheKey);
       return {
         ok: false,
         version,
@@ -670,7 +728,6 @@ export async function verifyDshZeroToolPreflight(
     }
 
     if (dump.code !== 0) {
-      if (cacheKey) verifiedPreflightKeys.delete(cacheKey);
       return {
         ok: false,
         version,
@@ -680,14 +737,10 @@ export async function verifyDshZeroToolPreflight(
 
     const structCheck = validateComposedDshConfigDump(dump.stdout, guardFileUrl);
     if (!structCheck.ok) {
-      if (cacheKey) verifiedPreflightKeys.delete(cacheKey);
       return { ok: false, version, detail: structCheck.detail };
     }
 
     const detail = `dsh v${version} · 零工具沙箱已校验 (23 rows disabled + guard verified)`;
-    if (options.enableCache === true && cacheKey && !options.spawnImpl) {
-      verifiedPreflightKeys.set(cacheKey, { version, detail, cachedAtMs: Date.now() });
-    }
     return { ok: true, version, detail, cacheKey: cacheKey ?? undefined };
   } catch (err) {
     return {

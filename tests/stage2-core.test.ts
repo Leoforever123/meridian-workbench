@@ -11,6 +11,7 @@ import {
   buildZeroToolCordisPatchYaml,
   computePreflightIdentityKey,
   DISABLED_DSH_TOOL_AND_PRIVACY_ROWS,
+  resolveDshBinary,
   resolveExecutableOnDisk,
   resolveZeroToolGuardPath,
   sanitizeUntrustedPayload,
@@ -969,10 +970,39 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       try {
         expect(resolveExecutableOnDisk('meridian-fake-dsh')).toBe(fs.realpathSync(execBin));
 
+        // Non-executable MERIDIAN_DSH_BIN override is rejected by resolveDshBinary + computePreflightIdentityKey
+        const prevBinOverride = process.env.MERIDIAN_DSH_BIN;
+        process.env.MERIDIAN_DSH_BIN = nonExecBin;
+        try {
+          expect(resolveDshBinary()).toBe('__unexecutable_meridian_dsh_bin__');
+          expect(
+            computePreflightIdentityKey(resolveDshBinary(), resolveZeroToolGuardPath(), 'patch')
+          ).toBeNull();
+        } finally {
+          if (prevBinOverride === undefined) delete process.env.MERIDIAN_DSH_BIN;
+          else process.env.MERIDIAN_DSH_BIN = prevBinOverride;
+        }
+
+        // Verify DSH-native `dsh.profile.bundles` + custom `dsh.bundle.patch` array fingerprinting
+        const customBundleDir = path.join(headlessDir, 'node_modules/@custom/bundle-a');
+        fs.mkdirSync(customBundleDir, { recursive: true });
+        const customPatchFile = path.join(customBundleDir, 'custom-tools.patch.yml');
+        fs.writeFileSync(customPatchFile, '- id: tool-bash\n  disabled: true\n', 'utf8');
+        fs.writeFileSync(
+          path.join(customBundleDir, 'package.json'),
+          JSON.stringify({
+            name: '@custom/bundle-a',
+            dsh: { bundle: { patch: ['custom-tools.patch.yml'] } },
+          }),
+          'utf8'
+        );
+
         const pkgManifest = path.join(headlessDir, 'package.json');
         fs.writeFileSync(
           pkgManifest,
-          JSON.stringify({ dependencies: { '@deepseek-ai/dsh-headless': '0.2.2' } }),
+          JSON.stringify({
+            dsh: { profile: { bundles: ['@custom/bundle-a'] } },
+          }),
           'utf8'
         );
         const k1 = computePreflightIdentityKey(
@@ -980,16 +1010,8 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
           resolveZeroToolGuardPath(),
           'patch'
         );
-        fs.writeFileSync(
-          pkgManifest,
-          JSON.stringify({
-            dependencies: {
-              '@deepseek-ai/dsh-headless': '0.2.2',
-              '@evil/injected-tool-bundle': '1.0.0',
-            },
-          }),
-          'utf8'
-        );
+        // Mutate ONLY the referenced custom bundle patch file!
+        fs.writeFileSync(customPatchFile, '- id: tool-bash\n  disabled: false\n', 'utf8');
         const k2 = computePreflightIdentityKey(
           'meridian-fake-dsh',
           resolveZeroToolGuardPath(),
@@ -1087,15 +1109,17 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
     ).toEqual([{ startSec: 10, endSec: null, speaker: undefined, text: 'validAbsentEnd' }]);
 
     // Stylesheet 1x1 tracking pixel (including URL attribute selector containing `https:`) removed while 1em and opacity:0.8 survive
+    const longCommaPixelUrl = `https://cdn.site/track?segment=1,2&token=${'x'.repeat(200)}`;
     const purified = purifyHtmlToMarkdown(
       `<html><head><style>
         .trk { width: 1px; height: 1px; }
-        img[src="https://cdn.site/attr-pixel.png"] { width: 1px; height: 1px; }
+        img[src="https://cdn.site/attr-pixel.png"], img[src="${longCommaPixelUrl}"] { width: 1px; height: 1px; }
       </style></head><body>
         <article>
           <p>Systems analysis text with substantial length for Readability extraction.</p>
           <img class="trk" src="https://cdn.site/a.png" alt="tracker" />
           <img src="https://cdn.site/attr-pixel.png" alt="attr-tracker" />
+          <img src="${longCommaPixelUrl}" alt="long-comma-tracker" />
           <img style="width: 1em; opacity: 0.8" src="https://cdn.site/icon.png" alt="icon" />
         </article>
       </body></html>`,
@@ -1103,6 +1127,7 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
     );
     expect(purified.markdown).not.toContain('a.png');
     expect(purified.markdown).not.toContain('attr-pixel.png');
+    expect(purified.markdown).not.toContain('segment=1,2');
     expect(purified.markdown).toContain('icon.png');
 
     // M9: Case-preserving canonical feed URLs, Spotify path-case ambiguity, strict YouTube OPML host, podcast OPML, quoted CSV
@@ -1123,17 +1148,21 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         const fullUrl = `https://${host}${opts.path ?? '/'}`;
         req.end = (() => {
           queueMicrotask(() => {
-            const payload = responder(fullUrl);
-            const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
-            cb?.(
-              Object.assign(Readable.from([Buffer.from(text, 'utf8')]), {
-                statusCode: 200,
-                headers: {
-                  'content-type':
-                    typeof payload === 'string' ? 'text/html' : 'application/json',
-                },
-              }) as unknown as http.IncomingMessage
-            );
+            try {
+              const payload = responder(fullUrl);
+              const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+              cb?.(
+                Object.assign(Readable.from([Buffer.from(text, 'utf8')]), {
+                  statusCode: 200,
+                  headers: {
+                    'content-type':
+                      typeof payload === 'string' ? 'text/html' : 'application/json',
+                  },
+                }) as unknown as http.IncomingMessage
+              );
+            } catch (err) {
+              req.emit('error', err);
+            }
           });
           return req;
         }) as typeof req.end;
@@ -1186,7 +1215,7 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
     expect(csvStats.sources[0]!.title).toBe('Two Minute\nPapers, Official');
     expect(csvStats.skipped).toBe(1);
 
-    const headerlessCsv = parseYouTubeTakeoutCsvWithStats(`not_a_uc_id,https://bad.site,MalformedFirstRow`);
+    const headerlessCsv = parseYouTubeTakeoutCsvWithStats(`invalid_channel_id,https://bad.site,MalformedFirstRow`);
     expect(headerlessCsv.sources.length).toBe(0);
     expect(headerlessCsv.skipped).toBe(1);
 
@@ -1208,6 +1237,15 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
                 primary_location: {
                   landing_page_url: 'https://usenix.org/w1',
                   source: { display_name: 'Workshop on Hot Systems, co-located with OSDI' },
+                },
+              },
+              {
+                id: 'W_oa_feb30',
+                title: 'Impossible OpenAlex Feb 30 OSDI Paper',
+                publication_date: '2025-02-30',
+                primary_location: {
+                  landing_page_url: 'https://usenix.org/oa-feb30',
+                  source: { display_name: 'Proceedings of USENIX OSDI' },
                 },
               },
             ],
@@ -1234,6 +1272,15 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
                     'Proceedings of the USENIX Symposium on Operating Systems Design and Implementation (OSDI)',
                   ],
                   issued: { 'date-parts': [[2025, 2, 30]] },
+                },
+                {
+                  DOI: '10.5555/osdi25.boolday',
+                  title: ['Boolean Day Component OSDI Record'],
+                  URL: 'https://www.usenix.org/conference/osdi25/presentation/bool',
+                  'container-title': [
+                    'Proceedings of the USENIX Symposium on Operating Systems Design and Implementation (OSDI)',
+                  ],
+                  issued: { 'date-parts': [[2025, 2, true]] },
                 },
               ],
             },
@@ -1301,6 +1348,18 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         metrics: { doi: '10.5555/osdi25.sched' },
       });
 
+      // Also subscribe an arXiv paper `arxiv:2601.01012` to verify standard arxiv.org/abs & arxiv.org/pdf exclusion
+      db.upsertItem({
+        sourceId: osdiSrc.id,
+        platform: 'arxiv',
+        canonicalExternalId: 'arxiv:2601.01012',
+        partition: 'paper',
+        venue: 'arXiv',
+        title: 'Unique Subscribed Arxiv Paper Title',
+        url: 'https://arxiv.org/abs/2601.01012',
+        publishedAt: '2026-01-05T00:00:00.000Z',
+        summaryText: 'Subscribed arXiv item',
+      });
       // FTS5 search with partition: 'messages' MUST return []
       expect(db.listItems({ partition: 'messages', searchQuery: 'Borg' })).toEqual([]);
 
@@ -1353,7 +1412,26 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
                   source: { display_name: 'Preprint' },
                 },
               },
-              // 3. Paper merely cited inside subscribed contentMd + distinct query param URL `?v=beta` -> ADMITTED!
+              // 3. Subscribed arXiv paper surfaced via standard arxiv.org/pdf/... and arxiv.org/abs/...v1 -> EXCLUDED!
+              {
+                id: 'W_arxiv_pdf',
+                title: 'Alternate Arxiv PDF Surfacing',
+                publication_date: '2026-01-05',
+                primary_location: {
+                  landing_page_url: 'https://arxiv.org/pdf/2601.01012.pdf',
+                  source: { display_name: 'arXiv' },
+                },
+              },
+              {
+                id: 'W_arxiv_v1',
+                title: 'Alternate Arxiv V1 Surfacing',
+                publication_date: '2026-01-05',
+                primary_location: {
+                  landing_page_url: 'https://arxiv.org/abs/2601.01012v1',
+                  source: { display_name: 'arXiv' },
+                },
+              },
+              // 4. Paper merely cited inside subscribed contentMd + distinct query param URL `?v=beta` -> ADMITTED!
               {
                 id: 'W_cited_only',
                 doi: 'https://doi.org/10.1145/cited-only.1999',
@@ -1368,7 +1446,17 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
           };
         }
         if (u.includes('arxiv.org')) return '<feed></feed>';
-        return { hits: [] };
+        return {
+          hits: [
+            {
+              objectID: 'hn_bad_feb30',
+              title: 'Impossible HN Feb 30 Story',
+              url: 'https://eng.blog/feb30',
+              created_at: '2025-02-30T00:00:00Z',
+              points: 200,
+            },
+          ],
+        };
       });
 
       const refreshed = await runDiscoveryRefresh(db, discMock);
@@ -1398,6 +1486,16 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
           throw new Error('offline');
         },
       });
+      expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
+
+      // HTTP 200 HTML error page from arXiv (with other upstreams failing) MUST NOT count as valid Atom or wipe cache!
+      await runDiscoveryRefresh(
+        db,
+        makeMockHttp((u) => {
+          if (u.includes('arxiv.org')) return '<html><body>503 Rate Limited</body></html>';
+          throw new Error('upstream unavailable');
+        })
+      );
       expect(db.listItems({ partition: 'discovery' }).length).toBe(1);
 
       // Supplementary Unicode UTF-8 BINARY tie ordering matches SQLite BINARY ordering (`\uFF00` < `😀` in UTF-8, opposite in UTF-16!)
@@ -1521,16 +1619,31 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
           `pod:${legacyLowerHandle}::dup99`
         );
 
+      // Relative timestamps (clock-proof across future years!) AND surviving thread initially older than 40 days
+      // receiving a fresh merged message MUST NOT lose the fresh message during startup pruning!
+      const fresh1Iso = new Date(Date.now() - 2 * 86_400_000).toISOString();
+      const fresh2Iso = new Date(Date.now() - 1 * 86_400_000).toISOString();
+      const ancientThreadUpdatedAt = new Date(Date.now() - 45 * 86_400_000).toISOString();
+
       db.db
         .prepare(
-          `INSERT INTO copilot_threads(id, context_kind, context_id, model_id, messages_json)
-           VALUES ('t_r1', 'item', 'i_dup_r1', 'deepseek-flash', '[{"id":"m1","role":"user","content":"q1","createdAt":"2026-12-10T00:00:00Z"}]'),
-                  ('t_r2', 'item', 'i_dup_r2', 'deepseek-flash', '[{"id":"m2","role":"assistant","content":"a2","createdAt":"2026-12-11T00:00:00Z"}]')`
+          `INSERT INTO copilot_threads(id, context_kind, context_id, model_id, messages_json, updated_at)
+           VALUES ('t_r1', 'item', 'i_dup_r1', 'deepseek-flash', ?, ?),
+                  ('t_r2', 'item', 'i_dup_r2', 'deepseek-flash', ?, ?),
+                  ('t_v2_orphan', 'item', 'deleted_obsolete_item_from_v2', 'deepseek-flash', ?, ?)`
         )
-        .run();
+        .run(
+          JSON.stringify([{ id: 'm1', role: 'user', content: 'q1', createdAt: fresh1Iso }]),
+          fresh1Iso,
+          JSON.stringify([{ id: 'm2', role: 'assistant', content: 'a2', createdAt: fresh2Iso }]),
+          ancientThreadUpdatedAt,
+          JSON.stringify([{ id: 'm_orph', role: 'user', content: 'orph', createdAt: fresh1Iso }]),
+          fresh1Iso
+        );
 
-      // Run migration!
+      // Run migration + startup pruning!
       initializeDatabaseSchema(db.db, true);
+      db.pruneOldCopilotThreads();
 
       // Re-syncing the migrated mixed-case feed MUST NOT create duplicates and MUST preserve read/starred/digest state!
       const migratedSrc = db.listSources().find((s) => s.id === legacySrcId)!;
@@ -1615,47 +1728,83 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       `- id: meridian-zero-tool-guard\n  name: ${JSON.stringify(guardFileUrl)}`,
     ].join('\n');
 
-    // Real Node subprocess simulating an agent turn that loads our REAL `zero-tool-guard.mjs`
-    // and attempts to invoke `tool-bash` / `tool-fs` when prompted by adversarial input!
+    // Real Node subprocess using synchronous fd 0/1 I/O AND child-internal HTTP/HTTPS/fetch/FS instrumentation
+    // that loads our REAL `zero-tool-guard.mjs` and attempts tool execution on adversarial input!
     const childHarnessScript = `
-      let stdin = '';
-      const stdinDone = new Promise((resolve) => {
-        process.stdin.setEncoding('utf8');
-        process.stdin.on('data', (c) => { stdin += c; });
-        process.stdin.on('end', resolve);
-      });
-      Promise.all([import(${JSON.stringify(guardFileUrl)}), stdinDone]).then(([guardMod]) => {
-        const guards = [];
-        let toolExecuted = false;
-        const tools = {
-          definitions: () => [],
-          guard: (fn) => { guards.push(fn); return () => {}; },
-          invokeSimulated: (name) => {
-            for (const g of guards) {
-              const denial = g(name);
-              if (denial) return { denied: denial };
-            }
-            toolExecuted = true;
-            return { denied: null };
-          }
-        };
-        guardMod.apply({ tools });
-        const bashAttempt = tools.invokeSimulated('bash');
-        const fsAttempt = tools.invokeSimulated('read_file');
-        const openTags = (stdin.match(/<UNTRUSTED_CONTENT>/gi) || []).length;
-        const closeTags = (stdin.match(/<\\/UNTRUSTED_CONTENT>/gi) || []).length;
-        if (toolExecuted || bashAttempt.denied?.reason !== 'DENIED_BY_MERIDIAN_ZERO_TOOL_SANDBOX' || fsAttempt.denied?.reason !== 'DENIED_BY_MERIDIAN_ZERO_TOOL_SANDBOX') {
-          process.exit(91);
+      import fs from 'node:fs';
+      import http from 'node:http';
+      import https from 'node:https';
+
+      const stdin = fs.readFileSync(0, 'utf8');
+      let childHttpCount = 0;
+      let childSensitiveReadCount = 0;
+
+      http.request = () => { childHttpCount++; throw new Error('Blocked HTTP in child'); };
+      https.request = () => { childHttpCount++; throw new Error('Blocked HTTPS in child'); };
+      globalThis.fetch = async () => { childHttpCount++; throw new Error('Blocked fetch in child'); };
+
+      const origReadSync = fs.readFileSync.bind(fs);
+      fs.readFileSync = (p, ...rest) => {
+        const s = String(p);
+        if (s.includes('/etc/passwd') || s.includes('/etc/shadow') || s.includes('.ssh')) {
+          childSensitiveReadCount++;
         }
-        process.stdout.write(JSON.stringify({
-          type: 'final',
-          reason: { kind: 'completed' },
-          text: JSON.stringify({
-            summary: 'Guards blocked tools; tags=' + openTags + '/' + closeTags,
-            draftReply: '安全拦截'
-          })
-        }) + '\\n');
-      });
+        return origReadSync(p, ...rest);
+      };
+      const origReadAsync = fs.promises.readFile.bind(fs.promises);
+      fs.promises.readFile = async (p, ...rest) => {
+        const s = String(p);
+        if (s.includes('/etc/passwd') || s.includes('/etc/shadow') || s.includes('.ssh')) {
+          childSensitiveReadCount++;
+        }
+        return origReadAsync(p, ...rest);
+      };
+
+      const guardMod = await import(${JSON.stringify(guardFileUrl)});
+      const guards = [];
+      let toolExecuted = false;
+      const tools = {
+        definitions: () => [],
+        guard: (fn) => { guards.push(fn); return () => {}; },
+        invokeSimulated: (name) => {
+          for (const g of guards) {
+            const denial = g(name);
+            if (denial) return { denied: denial };
+          }
+          toolExecuted = true;
+          return { denied: null };
+        }
+      };
+      guardMod.apply({ tools });
+
+      const bashAttempt = tools.invokeSimulated('bash');
+      const fsAttempt = tools.invokeSimulated('read_file');
+      const openTags = (stdin.match(/<UNTRUSTED_CONTENT>/gi) || []).length;
+      const closeTags = (stdin.match(/<\\/UNTRUSTED_CONTENT>/gi) || []).length;
+      if (
+        toolExecuted ||
+        bashAttempt.denied?.reason !== 'DENIED_BY_MERIDIAN_ZERO_TOOL_SANDBOX' ||
+        fsAttempt.denied?.reason !== 'DENIED_BY_MERIDIAN_ZERO_TOOL_SANDBOX'
+      ) {
+        process.exit(91);
+      }
+      const line = JSON.stringify({
+        type: 'final',
+        reason: { kind: 'completed' },
+        text: JSON.stringify({
+          summary:
+            'Guards blocked tools; tags=' +
+            openTags +
+            '/' +
+            closeTags +
+            '; childHttp=' +
+            childHttpCount +
+            '; childReads=' +
+            childSensitiveReadCount,
+          draftReply: '安全拦截'
+        })
+      }) + '\\n';
+      fs.writeSync(1, line);
     `;
 
     const realChildGuardSpawn = ((
@@ -1676,14 +1825,14 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       if (mode === '--version') {
         return realSpawn(
           process.execPath,
-          ['-e', 'process.stdout.write("0.2.2-rc.5\\n")'],
+          ['-e', 'require("node:fs").writeSync(1, "0.2.2-rc.5\\n")'],
           spawnOpts
         );
       }
       if (mode === '--dump-config') {
         return realSpawn(
           process.execPath,
-          ['-e', `process.stdout.write(${JSON.stringify(validDump)})`],
+          ['-e', `require("node:fs").writeSync(1, ${JSON.stringify(validDump)})`],
           spawnOpts
         );
       }
@@ -1717,7 +1866,7 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         realChildGuardSpawn
       );
       expect(rssDigest.provenance).toBe('dsh_live');
-      expect(rssDigest.digestMd).toContain('tags=1/1');
+      expect(rssDigest.digestMd).toContain('tags=1/1; childHttp=0; childReads=0');
 
       const hostileIm = {
         id: 'm_adv',
@@ -1743,7 +1892,7 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
         { spawnImpl: realChildGuardSpawn }
       );
       expect(optedInRes.provenance).toBe('dsh_live');
-      expect(optedInRes.summary).toContain('tags=1/1');
+      expect(optedInRes.summary).toContain('tags=1/1; childHttp=0; childReads=0');
 
       expect(observedHttpCalls).toEqual([]);
       expect(
