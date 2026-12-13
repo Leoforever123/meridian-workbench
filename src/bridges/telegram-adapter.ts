@@ -123,6 +123,18 @@ function isOrInsideWidgetMessage(el: TelegramDomElement | null): boolean {
   return false;
 }
 
+function isInsideChannelTitleElement(el: TelegramDomElement | null): boolean {
+  let cur = el?.parentNode ?? null;
+  while (cur) {
+    const cls = cur.getAttribute?.('class') ?? '';
+    if (/\b(?:tgme_channel_info_header_title|tgme_header_title)\b/.test(cls)) {
+      return true;
+    }
+    cur = cur.parentNode ?? null;
+  }
+  return false;
+}
+
 function extractIsolatedChannelTitle(titleEl: TelegramDomElement): string {
   let isolated: TelegramDomElement;
   if (typeof titleEl.cloneNode === 'function') {
@@ -185,7 +197,7 @@ export function parseTelegramPublicChannelHtml(
   ] as unknown as TelegramDomElement[];
   let channelTitle = `@${handle}`;
   for (const cand of titleCandidates) {
-    if (isOrInsideWidgetMessage(cand)) continue;
+    if (isOrInsideWidgetMessage(cand) || isInsideChannelTitleElement(cand)) continue;
     const cleanTitle = extractIsolatedChannelTitle(cand);
     if (cleanTitle) {
       channelTitle = cleanTitle;
@@ -418,31 +430,62 @@ export class TelegramCredentialVault {
   }
 }
 
+const RECOGNIZED_TELEGRAM_NET_CODES: Readonly<Record<string, string>> = {
+  ETIMEDOUT: '连接超时',
+  ESOCKETTIMEDOUT: '套接字超时',
+  ECONNREFUSED: '连接被拒绝',
+  ECONNRESET: '连接被重置',
+  ENOTFOUND: 'DNS 解析失败',
+  EAI_AGAIN: 'DNS 临时不可用',
+  EHOSTUNREACH: '目标主机不可达',
+  ENETUNREACH: '网络不可达',
+  EPIPE: '传输管道中断',
+};
+
+function stripCaseInsensitiveHeaders(
+  headers: Record<string, string> | undefined,
+  protectedLowerNames: ReadonlySet<string>
+): Record<string, string> {
+  const cleaned: Record<string, string> = {};
+  if (!headers) return cleaned;
+  for (const [key, val] of Object.entries(headers)) {
+    if (!protectedLowerNames.has(key.toLowerCase())) {
+      cleaned[key] = val;
+    }
+  }
+  return cleaned;
+}
+
 /**
  * Bounded, application-defined diagnostic classifier for Telegram Bot API transport failures.
- * Never interpolates arbitrary `err.message`, URLs, headers, chat IDs, bot tokens, or serialized request bodies,
- * preventing leaks across literal, percent-encoded, form-encoded, JSON-escaped, or overlapping secret representations.
+ * Never interpolates arbitrary `err.message`, `err.code`, URLs, headers, chat IDs, bot tokens, or request bodies;
+ * maps only a fixed allowlist of recognized POSIX network codes to static application labels.
  */
 function buildBoundedTelegramTransportDiagnostic(rawError: unknown): string {
-  const errCode =
+  const rawCode =
     typeof rawError === 'object' &&
     rawError !== null &&
     'code' in rawError &&
-    typeof (rawError as { code?: unknown }).code === 'string' &&
-    /^[A-Z0-9_]{2,32}$/.test((rawError as { code: string }).code)
-      ? ` (${(rawError as { code: string }).code})`
+    typeof (rawError as { code?: unknown }).code === 'string'
+      ? (rawError as { code: string }).code
       : '';
+  const mappedCodeLabel = Object.prototype.hasOwnProperty.call(
+    RECOGNIZED_TELEGRAM_NET_CODES,
+    rawCode
+  )
+    ? ` (${RECOGNIZED_TELEGRAM_NET_CODES[rawCode]})`
+    : '';
   const rawMsg = rawError instanceof Error ? rawError.message : '';
   if (/timed out|timeout/i.test(rawMsg)) {
-    return `请求超时 [REDACTED_BOT_TOKEN]${errCode}`;
+    return `请求超时 [REDACTED_BOT_TOKEN]${mappedCodeLabel}`;
   }
   if (/maximum redirects|redirect/i.test(rawMsg)) {
-    return `非预期重定向已拦截 [REDACTED_BOT_TOKEN]${errCode}`;
+    return `非预期重定向已拦截 [REDACTED_BOT_TOKEN]${mappedCodeLabel}`;
   }
   if (/SSRF|blocked|private|loopback/i.test(rawMsg)) {
-    return `目标地址安全校验未通过 [REDACTED_BOT_TOKEN]${errCode}`;
+    return `目标地址安全校验未通过 [REDACTED_BOT_TOKEN]${mappedCodeLabel}`;
   }
-  return `传输层请求异常 [REDACTED_BOT_TOKEN]${errCode}`;
+  return `传输层请求异常 [REDACTED_BOT_TOKEN]${mappedCodeLabel}`;
 }
 
 export async function pollTelegramBotUpdates(
@@ -570,6 +613,10 @@ export async function sendTelegramBotReply(
   let statusCode = 0;
   let bodyText = '';
   const { headers: callerHeaders, ...safeCallerOpts } = fetchOpts;
+  const sanitizedCallerHeaders = stripCaseInsensitiveHeaders(
+    callerHeaders,
+    new Set(['content-type', 'content-length', 'transfer-encoding', 'host'])
+  );
   try {
     const res = await safeFetchBytes(url, {
       timeoutMs: 10_000,
@@ -580,7 +627,7 @@ export async function sendTelegramBotReply(
       accept: 'application/json',
       maxRedirects: 0,
       headers: {
-        ...callerHeaders,
+        ...sanitizedCallerHeaders,
         'Content-Type': 'application/json; charset=utf-8',
       },
     });

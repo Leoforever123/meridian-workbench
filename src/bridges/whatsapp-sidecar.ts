@@ -120,7 +120,11 @@ function validateAndNormalizeLoopbackPath(rawPath: string | undefined): string {
   for (const seg of rawSegments) {
     if (!seg) continue;
     let cur = seg;
+    let resolved = false;
     for (let depth = 0; depth < 3; depth++) {
+      if (/%(?![0-9A-Fa-f]{2})/.test(cur)) {
+        throw new WhatsAppSidecarSecurityError('WhatsApp sidecar 路径包含非法百分号编码');
+      }
       let next: string;
       try {
         next = decodeURIComponent(cur);
@@ -128,8 +132,16 @@ function validateAndNormalizeLoopbackPath(rawPath: string | undefined): string {
         throw new WhatsAppSidecarSecurityError('WhatsApp sidecar 路径包含非法百分号编码');
       }
       assertSafeDecodedSegment(next);
-      if (next === cur || !next.includes('%')) break;
+      if (!next.includes('%')) {
+        resolved = true;
+        break;
+      }
       cur = next;
+    }
+    if (!resolved) {
+      throw new WhatsAppSidecarSecurityError(
+        'WhatsApp sidecar 路径包含多层未决百分号编码，已拒绝加载或持久化'
+      );
     }
     cleanSegments.push(seg);
   }
@@ -524,6 +536,7 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
   private wsAuthenticated = false;
   private pendingUpgradeReq: http.ClientRequest | null = null;
   private readonly pendingHttpReqs = new Set<http.ClientRequest>();
+  private readonly pendingWsReplyRejectors = new Set<(err: Error) => void>();
   private readonly requestImpl: LoopbackHttpRequestFn;
   private connectionGen = 0;
 
@@ -661,6 +674,20 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
   }
 
   private teardownActiveTransport(clearAuth: boolean): void {
+    if (this.pendingWsReplyRejectors.size > 0) {
+      const rejectors = [...this.pendingWsReplyRejectors];
+      this.pendingWsReplyRejectors.clear();
+      const abortErr = new WhatsAppSidecarSecurityError(
+        'WhatsApp WebSocket 传输已关闭或配置变更，待决回复发送已中止'
+      );
+      for (const rejectPending of rejectors) {
+        try {
+          rejectPending(abortErr);
+        } catch {
+          // ignore
+        }
+      }
+    }
     for (const httpReq of this.pendingHttpReqs) {
       this.pendingHttpReqs.delete(httpReq);
       try {
@@ -1140,6 +1167,7 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
         await new Promise<void>((resolve, reject) => {
           let settled = false;
           const cleanup = () => {
+            this.pendingWsReplyRejectors.delete(onFail);
             sock.off('error', onFail);
             sock.off('close', onClose);
           };
@@ -1153,6 +1181,7 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
           };
           const onClose = () =>
             onFail(new WhatsAppSidecarSecurityError('WhatsApp WebSocket 发送回复时连接关闭'));
+          this.pendingWsReplyRejectors.add(onFail);
           sock.once('error', onFail);
           sock.once('close', onClose);
           try {
@@ -1257,17 +1286,20 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
         throw new WhatsAppSidecarSecurityError('WhatsApp sidecar /reply 返回非法响应对象');
       }
       const replyAck = rawReplyJson as Record<string, unknown>;
-      if (
-        ('authenticated' in replyAck && replyAck.authenticated !== true) ||
-        ('ok' in replyAck && replyAck.ok !== true) ||
-        (replyAck.authenticated !== true && replyAck.ok !== true)
-      ) {
+      if ('authenticated' in replyAck && replyAck.authenticated !== true) {
         throw new WhatsAppSidecarSecurityError(
-          'WhatsApp sidecar 拒绝回复请求（未认证或发送失败）'
+          'WhatsApp sidecar 拒绝回复请求（设备未认证 authenticated!=true）'
+        );
+      }
+      if (replyAck.ok !== true) {
+        throw new WhatsAppSidecarSecurityError(
+          'WhatsApp sidecar /reply 缺少明确的 ok=true 远端投递确认'
         );
       }
 
-      this.authenticated = true;
+      if (replyAck.authenticated === true) {
+        this.authenticated = true;
+      }
       this.lastError = null;
       return {
         ok: true,

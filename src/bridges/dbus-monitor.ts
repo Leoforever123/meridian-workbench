@@ -459,6 +459,12 @@ export class DbusBinaryWireParser {
       const vValRes = decodeOrSkipDbusValue(frame, vSigRes.nextPos, vInnerSig, le, hintsEnd);
       if (vValRes.primitive !== undefined) {
         hints[keyRes.value] = vValRes.primitive;
+      } else if (
+        keyRes.value === 'x-kde-origin-name' ||
+        keyRes.value === 'desktop-entry'
+      ) {
+        // Preserve security-sensitive hint key presence even when encoded as a non-primitive variant (e.g. `ay`)!
+        hints[keyRes.value] = '';
       }
       hPos = vValRes.nextPos;
     }
@@ -878,17 +884,21 @@ export class DbusTextNotifyParser {
       if (lines[i] === '      dict entry(') {
         const km = lines[i + 1]?.match(/^         string "(.*)"$/);
         const vm = lines[i + 2]?.match(/^         variant\s+(string|byte|int32|uint32|int64|boolean)\s+(.*)$/);
-        if (km && vm) {
+        if (km) {
           const key = this.unescapeTextMonitorString(km[1]!);
-          const vType = vm[1]!;
-          const vRaw = vm[2]!;
-          if (vType === 'string' && vRaw.startsWith('"') && vRaw.endsWith('"')) {
-            hints[key] = this.unescapeTextMonitorString(vRaw.slice(1, -1));
-          } else if (vType === 'boolean') {
-            hints[key] = vRaw.trim() === 'true';
-          } else {
-            const n = Number(vRaw.trim());
-            if (Number.isFinite(n)) hints[key] = n;
+          if (vm) {
+            const vType = vm[1]!;
+            const vRaw = vm[2]!;
+            if (vType === 'string' && vRaw.startsWith('"') && vRaw.endsWith('"')) {
+              hints[key] = this.unescapeTextMonitorString(vRaw.slice(1, -1));
+            } else if (vType === 'boolean') {
+              hints[key] = vRaw.trim() === 'true';
+            } else {
+              const n = Number(vRaw.trim());
+              if (Number.isFinite(n)) hints[key] = n;
+            }
+          } else if (key === 'x-kde-origin-name' || key === 'desktop-entry') {
+            hints[key] = '';
           }
         }
       }
@@ -1208,19 +1218,11 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
     }
 
     const wireMode = this.options.wireMode ?? 'binary';
-    const args =
-      wireMode === 'binary'
-        ? [
-            '--session',
-            '--binary',
-            "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-          ]
-        : [
-            '--session',
-            '--monitor',
-            "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-            "type='method_return'",
-          ];
+    const args = [
+      '--session',
+      wireMode === 'binary' ? '--binary' : '--monitor',
+      "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+    ];
     const spawnFn: SpawnDbusFn =
       this.options.spawnImpl ??
       ((cmd, a, opts) => spawn(cmd, a, opts));
@@ -1274,12 +1276,14 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
       }
     });
 
-    child.stdout?.on('end', () => {
+    const finalizeTextStreamOnce = () => {
       if (!this.stopped && this.activeTextParser === textParser) {
         this.activeTextParser = null;
         textParser?.flush();
       }
-    });
+    };
+    child.stdout?.on('end', finalizeTextStreamOnce);
+    child.stdout?.on('close', finalizeTextStreamOnce);
 
     let stderrText = '';
     child.stderr?.on('data', (chunk: Buffer | string) => {
@@ -1350,7 +1354,10 @@ export class PassiveDbusNotifyBridge extends EventEmitter {
       try {
         proc.stdout?.destroy();
         proc.stderr?.destroy();
-        proc.kill('SIGTERM');
+        // Guard against missing/non-positive PID when process creation fails (preventing `kill(0, SIGTERM)` in Electron!)
+        if (typeof proc.pid === 'number' && Number.isInteger(proc.pid) && proc.pid > 0) {
+          proc.kill('SIGTERM');
+        }
       } catch {
         // ignore teardown errors
       }

@@ -293,6 +293,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     const liveStderr = new PassThrough();
     let killedWith: string | undefined;
     const liveProc = Object.assign(new EventEmitter(), {
+      pid: 42424,
       stdout: liveStdout,
       stderr: liveStderr,
       kill: (sig?: string) => {
@@ -1738,7 +1739,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
         summary: 'Meridian Live Bus Check',
         body: `Alice: Live binary wire roundtrip ${uniqueToken}`,
       });
-      if (!sent.dispatched) return;
+      expect(sent.dispatched).toBe(true);
 
       const deadline = Date.now() + 2000;
       while (Date.now() < deadline && !received.some((m) => m.body.includes(uniqueToken))) {
@@ -2141,5 +2142,525 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
         raceDb.close();
       }
     }
+  });
+
+  it('Round-5 Closure Suite: WS pending-write teardown, HTTP reply ok===true confirmation, Electron M1 positive-PID guard, binary non-primitive origin hints, M2 manager stop flush, mixed headers, depth 1..5 paths, error-code redaction, and pendingHttpReqs destruction', async () => {
+    const cryptoMod = await import('node:crypto');
+    const httpMod = (await import('node:http')).default;
+    const { spawnSync } = await import('node:child_process');
+    const { LOOPBACK_DIRECT_HTTP_AGENT } = await import('../src/bridges/whatsapp-sidecar.js');
+    const { pollTelegramBotUpdates, sendTelegramBotReply } = await import(
+      '../src/bridges/telegram-adapter.js'
+    );
+
+    const r5Dir = createSandboxSafeTempDir('meridian-r5-');
+    ensureWhatsAppSidecarBearerToken(r5Dir);
+
+    const makeFrame = (obj: Buffer | string | object, opcode = 0x81) => {
+      const b = Buffer.isBuffer(obj)
+        ? obj
+        : Buffer.from(typeof obj === 'string' ? obj : JSON.stringify(obj), 'utf8');
+      return Buffer.concat([Buffer.from([opcode, b.length]), b]);
+    };
+    const makeUpgrade =
+      (socket: Duplex, head: Buffer = Buffer.alloc(0)) =>
+      async (opts: import('node:http').RequestOptions) => ({
+        statusCode: 101,
+        headers: {
+          'sec-websocket-accept': cryptoMod
+            .createHash('sha1')
+            .update(
+              `${String((opts.headers as Record<string, unknown> | undefined)?.['Sec-WebSocket-Key'] ?? '')}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`
+            )
+            .digest('base64'),
+        },
+        socket,
+        head,
+      });
+
+    // 1. H4: Every lifecycle teardown during a withheld WebSocket write callback MUST reject promptly (<80ms), never hang pending!
+    for (const teardownEvent of [
+      'revoke',
+      'server-close',
+      'disable',
+      'reconfigure',
+      'replace-conn',
+      'disconnect',
+    ] as const) {
+      const wa = new WhatsAppSidecarAdapter(r5Dir);
+      wa.configure({ enabled: true, url: 'ws://127.0.0.1:29341/fixture' });
+      const heldSock = new Duplex({
+        emitClose: false,
+        read() {},
+        write(_chunk, _enc, _cb) {
+          // Intentionally withhold write callback to test teardown rejection!
+        },
+      });
+      await wa.connectLoopbackWebSocket(makeUpgrade(heldSock, makeFrame({ authenticated: true })));
+      const pendingReply = wa.sendSingleChatManualReply('Room', 'Pending fixture');
+      await new Promise((r) => setImmediate(r));
+
+      if (teardownEvent === 'revoke') {
+        heldSock.emit('data', makeFrame({ authenticated: false }));
+      } else if (teardownEvent === 'server-close') {
+        heldSock.emit('data', makeFrame(Buffer.alloc(0), 0x88));
+      } else if (teardownEvent === 'disable') {
+        wa.configure({ enabled: false, url: '' });
+      } else if (teardownEvent === 'reconfigure') {
+        wa.configure({ enabled: true, url: 'http://127.0.0.1:29341/fixture' });
+      } else if (teardownEvent === 'replace-conn') {
+        const replacement = new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+        await wa.connectLoopbackWebSocket(makeUpgrade(replacement, makeFrame({ authenticated: true })));
+      } else {
+        wa.disconnectWebSocket();
+      }
+
+      const settledState = await Promise.race([
+        pendingReply.then(
+          () => 'resolved',
+          () => 'rejected'
+        ),
+        new Promise<string>((r) => setTimeout(() => r('pending'), 80)),
+      ]);
+      expect(settledState).toBe('rejected');
+      wa.configure({ enabled: false, url: '' });
+    }
+
+    // 2. H4: HTTP `/reply` requires explicit `ok: true` (authentication alone `{"authenticated":true}` MUST NOT confirm delivery!)
+    for (const [respObj, shouldConfirm, expectedAuthAfter] of [
+      [{ ok: true, authenticated: true }, true, true],
+      [{ ok: true }, true, false],
+      [{ authenticated: true }, false, false],
+      [{ authenticated: false, ok: true }, false, false],
+      [{ authenticated: true, ok: false }, false, false],
+      [{}, false, false],
+    ] as const) {
+      const httpWa = new WhatsAppSidecarAdapter(r5Dir, async () => ({
+        status: 200,
+        bodyText: JSON.stringify(respObj),
+      }));
+      httpWa.configure({ enabled: true, url: 'http://127.0.0.1:29341/fixture' });
+      if (shouldConfirm) {
+        const ack = await httpWa.sendSingleChatManualReply('Room', 'Hello');
+        expect(ack).toEqual({
+          ok: true,
+          delivery: 'http_remote_confirmed',
+          remoteConfirmed: true,
+        });
+        expect(httpWa.getStatus().authenticated).toBe(expectedAuthAfter);
+      } else {
+        await expect(httpWa.sendSingleChatManualReply('Room', 'Hello')).rejects.toThrow();
+        expect(httpWa.getStatus().authenticated).toBe(false);
+      }
+    }
+
+    // 3. H3: Production `pendingHttpReqs` destruction on disable/switch/disconnect + stale startup followed by `stop()` + Telegram settings invalidation
+    const origCreateConn = LOOPBACK_DIRECT_HTTP_AGENT.createConnection;
+    LOOPBACK_DIRECT_HTTP_AGENT.createConnection = (() => {
+      const s = new Duplex({
+        read() {},
+        write(_c, _e, cb) {
+          cb();
+        },
+      }) as unknown as ReturnType<typeof origCreateConn>;
+      const ext = s as unknown as Record<string, unknown>;
+      ext.setTimeout = () => s;
+      ext.setNoDelay = () => s;
+      ext.setKeepAlive = () => s;
+      return s;
+    }) as typeof origCreateConn;
+    try {
+      for (const action of ['disable', 'switch', 'disconnect'] as const) {
+        const wa = new WhatsAppSidecarAdapter(r5Dir);
+        wa.configure({ enabled: true, url: 'http://127.0.0.1:29341/fixture' });
+        const work = [
+          wa.pollMessages().then(() => 'ok', () => 'rejected'),
+          wa.sendSingleChatManualReply('Room', 'Msg').then(() => 'ok', () => 'rejected'),
+        ];
+        const internalReqs = [
+          ...((wa as unknown as { pendingHttpReqs: Set<InstanceType<typeof httpMod.ClientRequest>> })
+            .pendingHttpReqs),
+        ];
+        expect(internalReqs.length).toBe(2);
+        expect(internalReqs.every((r) => r instanceof httpMod.ClientRequest && !r.destroyed)).toBe(
+          true
+        );
+        if (action === 'disconnect') wa.disconnectWebSocket();
+        else if (action === 'disable') wa.configure({ enabled: false, url: '' });
+        else wa.configure({ enabled: true, url: 'ws://127.0.0.1:29341/fixture' });
+        expect(
+          (wa as unknown as { pendingHttpReqs: Set<unknown> }).pendingHttpReqs.size
+        ).toBe(0);
+        expect(internalReqs.every((r) => r.destroyed)).toBe(true);
+        expect(await Promise.all(work)).toEqual(['rejected', 'rejected']);
+      }
+    } finally {
+      LOOPBACK_DIRECT_HTTP_AGENT.createConnection = origCreateConn;
+    }
+
+    // Stale startup followed by `stop()` MUST make zero transport calls
+    let releaseStaleStop!: (v: ReturnType<MeridianDatabase['getWorkbenchSettings']>) => void;
+    const staleStopGate = new Promise<ReturnType<MeridianDatabase['getWorkbenchSettings']>>((r) => {
+      releaseStaleStop = r;
+    });
+    let staleTransportCalls = 0;
+    const staleStopMgr = new BridgeManager({
+      dataDir: r5Dir,
+      env: {},
+      sidecarRequestImpl: async () => {
+        staleTransportCalls++;
+        throw new Error('unexpected transport');
+      },
+      ledger: {
+        getWorkbenchSettings: () => staleStopGate,
+        ingestMessage: async (m) => ({ inserted: true, record: m as never }),
+      },
+    });
+    staleStopMgr.whatsappSidecar.connectLoopbackWebSocket = async () => {
+      staleTransportCalls++;
+    };
+    const startP = staleStopMgr.start();
+    const stopP = staleStopMgr.stop();
+    releaseStaleStop({
+      theme: 'dark',
+      dshProvider: 'deepseek-account',
+      dshModel: 'deepseek-flash',
+      imCloudAiConsent: false,
+      whatsappSidecarEnabled: true,
+      whatsappSidecarUrl: 'ws://127.0.0.1:29341/fixture',
+      telegramPublicChannels: [],
+    });
+    await Promise.all([startP, stopP]);
+    expect(staleTransportCalls).toBe(0);
+    expect(staleStopMgr.whatsappSidecar.isEnabled()).toBe(false);
+
+    // Telegram automatic startup poll invalidated by `applySettings({ telegramPublicChannels: [] })` MUST NOT write stale messages!
+    const tgRaceDb = new MeridianDatabase(r5Dir, 'tg-race.sqlite');
+    try {
+      tgRaceDb.saveWorkbenchSettings({
+        telegramPublicChannels: ['myfeed'],
+        whatsappSidecarEnabled: false,
+      });
+      let releaseTgFetch!: () => void;
+      const tgFetchGate = new Promise<void>((r) => {
+        releaseTgFetch = r;
+      });
+      let signalTgStarted!: () => void;
+      const tgStartedGate = new Promise<void>((r) => {
+        signalTgStarted = r;
+      });
+      const tgMgr = new BridgeManager({
+        dataDir: r5Dir,
+        env: {},
+        ledger: {
+          getWorkbenchSettings: async () => tgRaceDb.getWorkbenchSettings(),
+          ingestMessage: async (m) => tgRaceDb.upsertMessage(m),
+        },
+        fetchOptions: {
+          lookupImpl: (async () => [
+            { address: '149.154.167.220', family: 4 },
+          ]) as unknown as SafeFetchOptions['lookupImpl'],
+          requestImpl: ((_o: unknown, cb: (res: unknown) => void) =>
+            Object.assign(new EventEmitter(), {
+              destroy() {},
+              end() {
+                signalTgStarted();
+                void tgFetchGate.then(() =>
+                  cb(
+                    Object.assign(
+                      Readable.from([
+                        Buffer.from(
+                          '<div class="tgme_widget_message" data-post="myfeed/3"><span class="tgme_widget_message_text">stale sample</span></div>'
+                        ),
+                      ]),
+                      { statusCode: 200, headers: {} }
+                    )
+                  )
+                );
+              },
+            })) as never,
+        },
+      });
+      await tgMgr.start();
+      await tgStartedGate;
+      await tgMgr.applySettings(tgRaceDb.saveWorkbenchSettings({ telegramPublicChannels: [] }));
+      releaseTgFetch();
+      await tgMgr.flush();
+      expect(tgRaceDb.listMessages('telegram').length).toBe(0);
+      await tgMgr.stop();
+    } finally {
+      tgRaceDb.close();
+    }
+
+    // 4. M1: Isolated Electron 40 subprocess survival on immediate start()+stop() with nonexistent dbus-monitor binary
+    if (fs.existsSync('/usr/lib/electron40/electron')) {
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+      delete cleanEnv.NODE_OPTIONS;
+      const electronRes = spawnSync(
+        '/usr/lib/electron40/electron',
+        [
+          '--input-type=module',
+          '-e',
+          `import { PassiveDbusNotifyBridge } from './dist-electron/bridges/dbus-monitor.js';
+           for (const wireMode of ['binary', 'text']) {
+             const b = new PassiveDbusNotifyBridge({
+               wireMode,
+               dbusMonitorBin: '/missing/nonexistent-meridian-fixture',
+               env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/missing/bus' },
+             });
+             b.start();
+             b.stop();
+           }
+           await new Promise((r) => setTimeout(r, 40));
+           console.log('ELECTRON_M1_SURVIVED');`,
+        ],
+        {
+          cwd: url.fileURLToPath(new URL('..', import.meta.url)),
+          env: cleanEnv,
+          encoding: 'utf8',
+          timeout: 8000,
+        }
+      );
+      expect(electronRes.signal).toBeNull();
+      expect(electronRes.status).toBe(0);
+      expect(electronRes.stdout).toContain('ELECTRON_M1_SURVIVED');
+    }
+
+    // 5. H2: Binary wire parser (LE & BE) preserves non-primitive `ay` `x-kde-origin-name` key presence so native WeChat is rejected!
+    for (const endian of ['l', 'B'] as const) {
+      for (const [appName, hintVal, expected] of [
+        ['WeChat', Buffer.alloc(0), null],
+        ['WeChat', '', null],
+        ['WeChat', '   ', null],
+        ['Chromium', 'https://web.whatsapp.com:8443', null],
+        ['Chromium', 'https://web.whatsapp.com:443', 'whatsapp'],
+        ['WeChat', null, 'wechat'],
+      ] as const) {
+        const frames: ParsedDbusNotification[] = [];
+        const parser = new DbusBinaryWireParser(
+          (n) => frames.push(n),
+          (e) => {
+            throw e;
+          }
+        );
+        parser.push(
+          marshalDbusNotifyWireFrame({
+            endian,
+            serial: 7,
+            appName,
+            summary: 'Room',
+            body: 'Hello',
+            ...(Buffer.isBuffer(hintVal)
+              ? { rawByteHint: { key: 'x-kde-origin-name', bytes: hintVal } }
+              : hintVal === null
+                ? {}
+                : { stringHints: { 'x-kde-origin-name': hintVal } }),
+          })
+        );
+        expect(frames.length).toBe(1);
+        expect(classifyNotificationPlatform(frames[0]!)).toBe(expected);
+      }
+    }
+
+    // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries (`stdout-close` included), and `BridgeManager.stop()` SQLite persistence!
+    const dHead = [
+      'method call time=1797199595.432297 sender=:1.727 -> destination=:1.8 serial=9 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+      '   string "WeChat"',
+      '   uint32 0',
+      '   string ""',
+      '   string "Room"',
+      '   string "',
+    ].join('\n');
+    const dTail = '   array [\n   ]\n   array [\n   ]\n   int32 -1\n';
+    const dNextHdr =
+      'method call time=1797199596.000001 sender=:1.727 -> destination=:1.8 serial=10 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=CloseNotification\n';
+    for (const boundary of ['header', 'end', 'stdout-close', 'child-close', 'stop'] as const) {
+      let seenArgs: string[] = [];
+      const proc = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: () => true,
+      });
+      const b = new PassiveDbusNotifyBridge({
+        env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+        wireMode: 'text',
+        spawnImpl: ((_cmd: string, args: string[]) => {
+          seenArgs = [...args];
+          return proc;
+        }) as unknown as SpawnDbusFn,
+      });
+      const out: string[] = [];
+      b.on('notification', (m) => out.push(m.body));
+      b.start();
+      expect(seenArgs.some((a) => a.includes('method_return'))).toBe(false);
+      const frag = `first "quoted" 中文"\n${dTail}`;
+      proc.stdout.write(`${dHead}${frag}`);
+      await new Promise((r) => setTimeout(r, 35));
+      expect(out.length).toBe(0);
+      proc.stdout.write(`last line"\n${dTail}`);
+      if (boundary === 'header') proc.stdout.write(dNextHdr);
+      else if (boundary === 'end') proc.stdout.end();
+      else if (boundary === 'stdout-close') proc.stdout.destroy();
+      else if (boundary === 'child-close') proc.emit('close', 0);
+      else b.stop();
+      await new Promise((r) => setImmediate(r));
+      b.stop();
+      expect(out).toEqual([`${frag}last line`]);
+    }
+
+    // `BridgeManager.stop()` MUST persist the final buffered text D-Bus notification to SQLite before resolving!
+    const m2MgrDb = new MeridianDatabase(r5Dir, 'm2-mgr-stop.sqlite');
+    try {
+      m2MgrDb.saveWorkbenchSettings({
+        telegramPublicChannels: [],
+        whatsappSidecarEnabled: false,
+      });
+      const proc = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: () => true,
+      });
+      const m2Mgr = new BridgeManager({
+        dataDir: r5Dir,
+        env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+        dbusOptions: {
+          wireMode: 'text',
+          spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+        },
+        ledger: {
+          getWorkbenchSettings: async () => m2MgrDb.getWorkbenchSettings(),
+          ingestMessage: async (m) => m2MgrDb.upsertMessage(m),
+        },
+      });
+      await m2Mgr.start();
+      proc.stdout.write(`${dHead}Final buffered WeChat note"\n${dTail}`);
+      await m2Mgr.stop();
+      expect(m2MgrDb.listMessages('wechat').map((m) => m.body)).toEqual([
+        'Final buffered WeChat note',
+      ]);
+    } finally {
+      m2MgrDb.close();
+    }
+
+    // 7. M5: All 4 combinations of outer/inner `.tgme_header_title` and `.tgme_channel_info_header_title`
+    for (const outerCls of ['tgme_header_title', 'tgme_channel_info_header_title'] as const) {
+      for (const innerCls of ['tgme_header_title', 'tgme_channel_info_header_title'] as const) {
+        const html = `<div class="${outerCls}">Channel<div class="${innerCls}">Nested</div></div><div class="tgme_widget_message" data-post="myfeed/9"><div class="tgme_widget_message_text">own</div></div>`;
+        const res = parseTelegramPublicChannelHtml(html, 'myfeed');
+        expect(res.map((m) => [m.threadName, m.senderName, m.body])).toEqual([
+          ['Channel', 'Channel', 'own'],
+        ]);
+      }
+    }
+
+    // 8. M6: Percent-encoding depths 1..5 for `..`, `\r`, and `/` MUST ALL be rejected without mutating SQLite!
+    const depthDb = new MeridianDatabase(r5Dir, 'depth.sqlite');
+    try {
+      const snap = depthDb.db
+        .prepare("SELECT value_json FROM app_settings WHERE key = 'workbench'")
+        .get() as { value_json: string } | undefined;
+      for (const rawForbidden of ['..', '\r', '/']) {
+        let encoded = rawForbidden;
+        for (let depth = 1; depth <= 5; depth++) {
+          encoded =
+            depth === 1 && rawForbidden === '..' ? '%2e%2e' : encodeURIComponent(encoded);
+          const candidateUrl = `http://127.0.0.1:29341/base/${encoded}`;
+          expect(() => validateWhatsAppSidecarUrl(candidateUrl)).toThrow(
+            WhatsAppSidecarSecurityError
+          );
+          expect(() =>
+            depthDb.saveWorkbenchSettings({
+              whatsappSidecarEnabled: true,
+              whatsappSidecarUrl: candidateUrl,
+            })
+          ).toThrow(WhatsAppSidecarSecurityError);
+          const cur = depthDb.db
+            .prepare("SELECT value_json FROM app_settings WHERE key = 'workbench'")
+            .get() as { value_json: string } | undefined;
+          expect(cur).toEqual(snap);
+        }
+      }
+    } finally {
+      depthDb.close();
+    }
+
+    // 9. Telegram Bot API: error-code secret non-leakage on BOTH `poll` and `send`, plus duplicate case-variant `Content-Type` header normalization
+    const botCreds = {
+      mode: 'bot' as const,
+      botToken: `123456:${'T'.repeat(32)}`,
+      allowedChatId: '723456',
+    };
+    const botVault = { loadCredentials: () => botCreds } as unknown as TelegramCredentialVault;
+    for (const syntheticCode of ['723456', 'REPLY_12', 'ETIMEDOUT']) {
+      const makeFailOpts = (): SafeFetchOptions => ({
+        lookupImpl: (async () => {
+          const e = Object.assign(new Error('timeout fixture'), { code: syntheticCode });
+          throw e;
+        }) as unknown as SafeFetchOptions['lookupImpl'],
+      });
+      const pollErr = await pollTelegramBotUpdates(botVault, 0, makeFailOpts()).catch(
+        (e: Error) => e.message
+      );
+      const sendErr = await sendTelegramBotReply(botVault, 'REPLY_12', makeFailOpts()).catch(
+        (e: Error) => e.message
+      );
+      for (const diag of [pollErr, sendErr]) {
+        expect(diag).not.toContain('723456');
+        expect(diag).not.toContain('REPLY_12');
+        expect(diag).not.toContain(botCreds.botToken);
+      }
+    }
+
+    // Effective HTTP header normalization check when caller supplies BOTH `'Content-Type'` and `'content-type'`, plus `body` and `maxRedirects` overrides
+    let effectiveContentType = '';
+    let sentBodyText = '';
+    await sendTelegramBotReply(botVault, 'Actual reply', {
+      method: 'GET',
+      body: 'evil-override-body',
+      maxRedirects: 5,
+      headers: {
+        'Content-Type': 'text/plain',
+        'content-type': 'text/plain',
+        'X-Request-Id': 'keep-me',
+      },
+      lookupImpl: (async () => [
+        { address: '149.154.167.220', family: 4 },
+      ]) as unknown as SafeFetchOptions['lookupImpl'],
+      requestImpl: ((o: import('node:http').RequestOptions, cb: (res: unknown) => void) => {
+        // Simulate Node `ClientRequest` case-insensitive header normalization in insertion order
+        const normalized = new Map<string, string>();
+        for (const [hk, hv] of Object.entries(o.headers ?? {})) {
+          normalized.set(hk.toLowerCase(), String(hv));
+        }
+        effectiveContentType = normalized.get('content-type') ?? '';
+        expect(normalized.get('x-request-id')).toBe('keep-me');
+        const buf: Buffer[] = [];
+        return Object.assign(new EventEmitter(), {
+          write(c: Buffer | string) {
+            buf.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+            return true;
+          },
+          destroy() {},
+          end() {
+            sentBodyText = Buffer.concat(buf).toString('utf8');
+            queueMicrotask(() =>
+              cb(
+                Object.assign(
+                  Readable.from([
+                    Buffer.from(JSON.stringify({ ok: true, result: { message_id: 77 } })),
+                  ]),
+                  { statusCode: 200, headers: {} }
+                )
+              )
+            );
+          },
+        });
+      }) as never,
+    });
+    expect(effectiveContentType).toBe('application/json; charset=utf-8');
+    expect(JSON.parse(sentBodyText)).toEqual({
+      chat_id: '723456',
+      text: 'Actual reply',
+    });
   });
 });

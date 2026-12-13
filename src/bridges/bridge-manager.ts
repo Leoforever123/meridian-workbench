@@ -231,7 +231,7 @@ export class BridgeManager extends EventEmitter {
     const isStillCurrent = () =>
       this.started &&
       this.lifecycleEpoch === epoch &&
-      (explicitHandles !== undefined || this.settingsEpoch === sEpoch);
+      this.settingsEpoch === sEpoch;
 
     return this.runTrackedPoll(async () => {
       if (!isStillCurrent()) {
@@ -473,9 +473,6 @@ export class BridgeManager extends EventEmitter {
   }
 
   async stop(): Promise<void> {
-    this.started = false;
-    this.lifecycleEpoch += 1;
-    this.settingsEpoch += 1;
     if (this.telegramTimer) {
       clearInterval(this.telegramTimer);
       this.telegramTimer = null;
@@ -484,7 +481,11 @@ export class BridgeManager extends EventEmitter {
       clearInterval(this.whatsappTimer);
       this.whatsappTimer = null;
     }
+    // Flush any already-buffered text D-Bus notification synchronously into pendingIngests BEFORE flipping `started = false`
     this.dbusBridge.stop();
+    this.started = false;
+    this.lifecycleEpoch += 1;
+    this.settingsEpoch += 1;
     this.whatsappSidecar.configure({ enabled: false, url: '' });
     await this.flush();
     this.emit('health', this.getHealthSnapshot());
