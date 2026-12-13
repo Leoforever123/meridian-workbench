@@ -154,9 +154,15 @@ function validateAndNormalizeLoopbackPath(rawPath: string | undefined): string {
  * zero credentials, zero query/fragment, zero encoded traversal segments, zero DNS hostnames).
  */
 export function validateWhatsAppSidecarUrl(rawUrl: string): ValidatedLoopbackEndpoint {
-  const trimmed = rawUrl.trim();
-  const safeDiag = redactEndpointForDiagnostic(trimmed);
-  const rawMatch = trimmed.match(STRICT_LOOPBACK_RAW_RE);
+  const safeDiag = redactEndpointForDiagnostic(rawUrl);
+  // Validate the ORIGINAL untrimmed string so trailing/leading raw controls (`\r`, `\n`, `\t`, `\u00a0`, spaces)
+  // are rejected outright rather than stripped and persisted!
+  if (!/^[\x21-\x7e]+$/.test(rawUrl)) {
+    throw new WhatsAppSidecarSecurityError(
+      `WhatsApp 本地 sidecar URL 包含空白、控制字符或非 ASCII 字符，已拒绝 ${safeDiag}`
+    );
+  }
+  const rawMatch = rawUrl.match(STRICT_LOOPBACK_RAW_RE);
   if (!rawMatch) {
     throw new WhatsAppSidecarSecurityError(
       `WhatsApp 本地 sidecar 仅允许绑定规范环回地址 http://127.0.0.1:<1024..65535> 或 ws://127.0.0.1:<1024..65535>（不含凭据或查询参数），已拒绝 ${safeDiag}`
@@ -167,7 +173,7 @@ export function validateWhatsAppSidecarUrl(rawUrl: string): ValidatedLoopbackEnd
 
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(rawUrl);
   } catch {
     throw new WhatsAppSidecarSecurityError(`无效的 WhatsApp sidecar URL (${safeDiag})`);
   }

@@ -456,6 +456,13 @@ function stripCaseInsensitiveHeaders(
   return cleaned;
 }
 
+const PROTECTED_TELEGRAM_HTTP_HEADERS = new Set([
+  'content-type',
+  'content-length',
+  'transfer-encoding',
+  'host',
+]);
+
 /**
  * Bounded, application-defined diagnostic classifier for Telegram Bot API transport failures.
  * Never interpolates arbitrary `err.message`, `err.code`, URLs, headers, chat IDs, bot tokens, or request bodies;
@@ -476,14 +483,15 @@ function buildBoundedTelegramTransportDiagnostic(rawError: unknown): string {
     ? ` (${RECOGNIZED_TELEGRAM_NET_CODES[rawCode]})`
     : '';
   const rawMsg = rawError instanceof Error ? rawError.message : '';
-  if (/timed out|timeout/i.test(rawMsg)) {
-    return `请求超时 [REDACTED_BOT_TOKEN]${mappedCodeLabel}`;
-  }
+  // Match redirect & SSRF errors BEFORE timeout so URLs containing `timeout=0` are never misclassified!
   if (/maximum redirects|redirect/i.test(rawMsg)) {
     return `非预期重定向已拦截 [REDACTED_BOT_TOKEN]${mappedCodeLabel}`;
   }
   if (/SSRF|blocked|private|loopback/i.test(rawMsg)) {
     return `目标地址安全校验未通过 [REDACTED_BOT_TOKEN]${mappedCodeLabel}`;
+  }
+  if (/timed out|\btimeout\b(?!=)/i.test(rawMsg)) {
+    return `请求超时 [REDACTED_BOT_TOKEN]${mappedCodeLabel}`;
   }
   return `传输层请求异常 [REDACTED_BOT_TOKEN]${mappedCodeLabel}`;
 }
@@ -517,6 +525,10 @@ export async function pollTelegramBotUpdates(
     }>;
   };
   const { headers: callerPollHeaders, ...safePollOpts } = fetchOpts;
+  const sanitizedPollHeaders = stripCaseInsensitiveHeaders(
+    callerPollHeaders,
+    PROTECTED_TELEGRAM_HTTP_HEADERS
+  );
   try {
     payload = await safeFetchJson(url, {
       timeoutMs: 10_000,
@@ -524,7 +536,7 @@ export async function pollTelegramBotUpdates(
       method: 'GET',
       body: undefined,
       maxRedirects: 0,
-      headers: callerPollHeaders,
+      headers: sanitizedPollHeaders,
     });
   } catch (err) {
     throw new Error(`Telegram Bot API 拉取失败: ${buildBoundedTelegramTransportDiagnostic(err)}`);
@@ -615,7 +627,7 @@ export async function sendTelegramBotReply(
   const { headers: callerHeaders, ...safeCallerOpts } = fetchOpts;
   const sanitizedCallerHeaders = stripCaseInsensitiveHeaders(
     callerHeaders,
-    new Set(['content-type', 'content-length', 'transfer-encoding', 'host'])
+    PROTECTED_TELEGRAM_HTTP_HEADERS
   );
   try {
     const res = await safeFetchBytes(url, {

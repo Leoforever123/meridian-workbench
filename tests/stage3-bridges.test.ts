@@ -2393,48 +2393,59 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     }
 
     // 4. M1: Isolated Electron 40 subprocess survival on immediate start()+stop() with nonexistent dbus-monitor binary
+    //    Uses a 0600 temp file under `r5Dir` instead of anonymous pipes so restricted `bwrap` sandboxes (where `pipe2` is EPERM) succeed!
     if (fs.existsSync('/usr/lib/electron40/electron')) {
       const cleanEnv: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
       delete cleanEnv.NODE_OPTIONS;
-      const electronRes = spawnSync(
-        '/usr/lib/electron40/electron',
-        [
-          '--input-type=module',
-          '-e',
-          `import { PassiveDbusNotifyBridge } from './dist-electron/bridges/dbus-monitor.js';
-           for (const wireMode of ['binary', 'text']) {
-             const b = new PassiveDbusNotifyBridge({
-               wireMode,
-               dbusMonitorBin: '/missing/nonexistent-meridian-fixture',
-               env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/missing/bus' },
-             });
-             b.start();
-             b.stop();
-           }
-           await new Promise((r) => setTimeout(r, 40));
-           console.log('ELECTRON_M1_SURVIVED');`,
-        ],
-        {
-          cwd: url.fileURLToPath(new URL('..', import.meta.url)),
-          env: cleanEnv,
-          encoding: 'utf8',
-          timeout: 8000,
-        }
-      );
+      const capturePath = path.join(r5Dir, 'electron-m1-stdout.txt');
+      const captureFd = fs.openSync(capturePath, 'wx', 0o600);
+      let electronRes: ReturnType<typeof spawnSync>;
+      try {
+        electronRes = spawnSync(
+          '/usr/lib/electron40/electron',
+          [
+            '--input-type=module',
+            '-e',
+            `import { PassiveDbusNotifyBridge } from './dist-electron/bridges/dbus-monitor.js';
+             for (const wireMode of ['binary', 'text']) {
+               const b = new PassiveDbusNotifyBridge({
+                 wireMode,
+                 dbusMonitorBin: '/missing/nonexistent-meridian-fixture',
+                 env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/missing/bus' },
+               });
+               b.start();
+               b.stop();
+             }
+             await new Promise((r) => setTimeout(r, 40));
+             console.log('ELECTRON_M1_SURVIVED');`,
+          ],
+          {
+            cwd: url.fileURLToPath(new URL('..', import.meta.url)),
+            env: cleanEnv,
+            stdio: ['ignore', captureFd, 'ignore'],
+            timeout: 8000,
+          }
+        );
+      } finally {
+        fs.closeSync(captureFd);
+      }
+      expect(electronRes.error).toBeUndefined();
       expect(electronRes.signal).toBeNull();
       expect(electronRes.status).toBe(0);
-      expect(electronRes.stdout).toContain('ELECTRON_M1_SURVIVED');
+      expect(fs.readFileSync(capturePath, 'utf8')).toContain('ELECTRON_M1_SURVIVED');
     }
 
-    // 5. H2: Binary wire parser (LE & BE) preserves non-primitive `ay` `x-kde-origin-name` key presence so native WeChat is rejected!
+    // 5. H2: Binary (LE & BE) AND Text parsers preserve security-sensitive key presence (`x-kde-origin-name` & `desktop-entry`)
+    //    even for non-primitive byte arrays AND multiline text strings!
     for (const endian of ['l', 'B'] as const) {
-      for (const [appName, hintVal, expected] of [
-        ['WeChat', Buffer.alloc(0), null],
-        ['WeChat', '', null],
-        ['WeChat', '   ', null],
-        ['Chromium', 'https://web.whatsapp.com:8443', null],
-        ['Chromium', 'https://web.whatsapp.com:443', 'whatsapp'],
-        ['WeChat', null, 'wechat'],
+      for (const [appName, hintKey, hintVal, expected] of [
+        ['WeChat', 'x-kde-origin-name', Buffer.alloc(0), null],
+        ['WeChat', 'x-kde-origin-name', '', null],
+        ['WeChat', 'x-kde-origin-name', '   ', null],
+        ['Chromium', 'x-kde-origin-name', 'https://web.whatsapp.com:8443', null],
+        ['Chromium', 'x-kde-origin-name', 'https://web.whatsapp.com:443', 'whatsapp'],
+        ['Chromium', 'desktop-entry', Buffer.from([1]), null],
+        ['WeChat', 'x-kde-origin-name', null, 'wechat'],
       ] as const) {
         const frames: ParsedDbusNotification[] = [];
         const parser = new DbusBinaryWireParser(
@@ -2451,10 +2462,10 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
             summary: 'Room',
             body: 'Hello',
             ...(Buffer.isBuffer(hintVal)
-              ? { rawByteHint: { key: 'x-kde-origin-name', bytes: hintVal } }
+              ? { rawByteHint: { key: hintKey, bytes: hintVal } }
               : hintVal === null
                 ? {}
-                : { stringHints: { 'x-kde-origin-name': hintVal } }),
+                : { stringHints: { [hintKey]: hintVal } }),
           })
         );
         expect(frames.length).toBe(1);
@@ -2462,7 +2473,48 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       }
     }
 
-    // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries (`stdout-close` included), and `BridgeManager.stop()` SQLite persistence!
+    for (const [textAppName, textHintEntry, expectedTextClass] of [
+      [
+        'WeChat',
+        '      dict entry(\n         string "x-kde-origin-name"\n         variant             array [\n            byte 0\n         ]\n      )',
+        null,
+      ],
+      [
+        'WeChat',
+        '      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com\nsecond-line"\n      )',
+        null,
+      ],
+      [
+        'Chromium',
+        '      dict entry(\n         string "desktop-entry"\n         variant             array [\n            byte 1\n         ]\n      )\n      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\n      )',
+        null,
+      ],
+    ] as const) {
+      const parsedTextFrames: ParsedDbusNotification[] = [];
+      const tp = new DbusTextNotifyParser((n) => parsedTextFrames.push(n));
+      tp.push(
+        [
+          'method call time=1797199595.432297 sender=:1.727 -> destination=:1.8 serial=9 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+          `   string "${textAppName}"`,
+          '   uint32 0',
+          '   string ""',
+          '   string "Room"',
+          '   string "Hello"',
+          '   array [',
+          '   ]',
+          '   array [',
+          textHintEntry,
+          '   ]',
+          '   int32 -1',
+          '',
+        ].join('\n')
+      );
+      tp.flush();
+      expect(parsedTextFrames.length).toBe(1);
+      expect(classifyNotificationPlatform(parsedTextFrames[0]!)).toBe(expectedTextClass);
+    }
+
+    // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries asserted BEFORE `b.stop()`, and `BridgeManager.stop()` SQLite persistence!
     const dHead = [
       'method call time=1797199595.432297 sender=:1.727 -> destination=:1.8 serial=9 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
       '   string "WeChat"',
@@ -2504,8 +2556,9 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       else if (boundary === 'child-close') proc.emit('close', 0);
       else b.stop();
       await new Promise((r) => setImmediate(r));
-      b.stop();
+      // Assert emission BEFORE cleanup `b.stop()` so each individual boundary listener is directly verified!
       expect(out).toEqual([`${frag}last line`]);
+      b.stop();
     }
 
     // `BridgeManager.stop()` MUST persist the final buffered text D-Bus notification to SQLite before resolving!
@@ -2580,11 +2633,31 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
           expect(cur).toEqual(snap);
         }
       }
+      for (const scheme of ['ws', 'http'] as const) {
+        for (const rawTrailing of ['\r', '\n', '\t', ' ', '\u00a0', '\u0001']) {
+          const badTrailingUrl = `${scheme}://127.0.0.1:29341/base${rawTrailing}`;
+          expect(() => validateWhatsAppSidecarUrl(badTrailingUrl)).toThrow(
+            WhatsAppSidecarSecurityError
+          );
+          expect(() =>
+            depthDb.saveWorkbenchSettings({
+              whatsappSidecarEnabled: true,
+              whatsappSidecarUrl: badTrailingUrl,
+            })
+          ).toThrow(WhatsAppSidecarSecurityError);
+          const cur = depthDb.db
+            .prepare("SELECT value_json FROM app_settings WHERE key = 'workbench'")
+            .get() as { value_json: string } | undefined;
+          expect(cur).toEqual(snap);
+        }
+      }
     } finally {
       depthDb.close();
     }
 
-    // 9. Telegram Bot API: error-code secret non-leakage on BOTH `poll` and `send`, plus duplicate case-variant `Content-Type` header normalization
+    // 9. Telegram Bot API: error-code secret non-leakage + recognized-code static label mapping,
+    //    complete protected-header filtering (`Host`, `Content-Type`, `Content-Length`, `Transfer-Encoding`) on BOTH `poll` and `send`,
+    //    and `maxRedirects: 5` override rejection against HTTP 302 redirects on BOTH `poll` and `send`!
     const botCreds = {
       mode: 'bot' as const,
       botToken: `123456:${'T'.repeat(32)}`,
@@ -2594,7 +2667,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     for (const syntheticCode of ['723456', 'REPLY_12', 'ETIMEDOUT']) {
       const makeFailOpts = (): SafeFetchOptions => ({
         lookupImpl: (async () => {
-          const e = Object.assign(new Error('timeout fixture'), { code: syntheticCode });
+          const e = Object.assign(new Error('network failure fixture'), { code: syntheticCode });
           throw e;
         }) as unknown as SafeFetchOptions['lookupImpl'],
       });
@@ -2608,59 +2681,114 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
         expect(diag).not.toContain('723456');
         expect(diag).not.toContain('REPLY_12');
         expect(diag).not.toContain(botCreds.botToken);
+        if (syntheticCode === 'ETIMEDOUT') {
+          expect(diag).toContain('(连接超时)');
+        } else {
+          expect(diag).not.toContain('(');
+        }
       }
     }
 
-    // Effective HTTP header normalization check when caller supplies BOTH `'Content-Type'` and `'content-type'`, plus `body` and `maxRedirects` overrides
-    let effectiveContentType = '';
-    let sentBodyText = '';
-    await sendTelegramBotReply(botVault, 'Actual reply', {
-      method: 'GET',
-      body: 'evil-override-body',
-      maxRedirects: 5,
-      headers: {
-        'Content-Type': 'text/plain',
-        'content-type': 'text/plain',
-        'X-Request-Id': 'keep-me',
-      },
-      lookupImpl: (async () => [
-        { address: '149.154.167.220', family: 4 },
-      ]) as unknown as SafeFetchOptions['lookupImpl'],
-      requestImpl: ((o: import('node:http').RequestOptions, cb: (res: unknown) => void) => {
-        // Simulate Node `ClientRequest` case-insensitive header normalization in insertion order
-        const normalized = new Map<string, string>();
-        for (const [hk, hv] of Object.entries(o.headers ?? {})) {
-          normalized.set(hk.toLowerCase(), String(hv));
+    const adversarialCallerHeaders = {
+      'Content-Type': 'text/plain',
+      'content-type': 'text/plain',
+      Host: 'evil.test',
+      host: 'bad.test',
+      'Content-Length': '999',
+      'content-length': '400',
+      'Transfer-Encoding': 'chunked',
+      'tRansfeR-enCoding': 'chunked',
+      'X-Request-Id': 'keep-me',
+    };
+
+    for (const which of ['poll', 'send'] as const) {
+      for (const statusCode of [200, 302] as const) {
+        let seenMethod = '';
+        let normalizedHeaders = new Map<string, string>();
+        let sentBodyText = '';
+        const overrideOpts: SafeFetchOptions = {
+          method: which === 'send' ? 'GET' : 'POST',
+          body: 'evil-override-body',
+          maxRedirects: 5,
+          headers: adversarialCallerHeaders,
+          lookupImpl: (async () => [
+            { address: '149.154.167.220', family: 4 },
+          ]) as unknown as SafeFetchOptions['lookupImpl'],
+          requestImpl: ((o: import('node:http').RequestOptions, cb: (res: unknown) => void) => {
+            seenMethod = String(o.method ?? '');
+            normalizedHeaders = new Map<string, string>();
+            for (const [hk, hv] of Object.entries(o.headers ?? {})) {
+              normalizedHeaders.set(hk.toLowerCase(), String(hv));
+            }
+            const buf: Buffer[] = [];
+            return Object.assign(new EventEmitter(), {
+              write(c: Buffer | string) {
+                buf.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+                return true;
+              },
+              destroy() {},
+              end() {
+                sentBodyText = Buffer.concat(buf).toString('utf8');
+                queueMicrotask(() =>
+                  cb(
+                    Object.assign(
+                      Readable.from([
+                        Buffer.from(
+                          JSON.stringify({
+                            ok: true,
+                            result: which === 'send' ? { message_id: 77 } : [],
+                          })
+                        ),
+                      ]),
+                      {
+                        statusCode,
+                        headers:
+                          statusCode === 302 ? { location: 'https://example.org/fixture' } : {},
+                      }
+                    )
+                  )
+                );
+              },
+            });
+          }) as never,
+        };
+
+        const runPromise =
+          which === 'send'
+            ? sendTelegramBotReply(botVault, 'Actual reply', overrideOpts)
+            : pollTelegramBotUpdates(botVault, 0, overrideOpts);
+
+        if (statusCode === 302) {
+          const redirErr = await runPromise.then(
+            () => '',
+            (e: Error) => e.message
+          );
+          expect(redirErr).toContain('非预期重定向已拦截');
+          expect(redirErr).not.toContain(botCreds.botToken);
+        } else {
+          await runPromise;
         }
-        effectiveContentType = normalized.get('content-type') ?? '';
-        expect(normalized.get('x-request-id')).toBe('keep-me');
-        const buf: Buffer[] = [];
-        return Object.assign(new EventEmitter(), {
-          write(c: Buffer | string) {
-            buf.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-            return true;
-          },
-          destroy() {},
-          end() {
-            sentBodyText = Buffer.concat(buf).toString('utf8');
-            queueMicrotask(() =>
-              cb(
-                Object.assign(
-                  Readable.from([
-                    Buffer.from(JSON.stringify({ ok: true, result: { message_id: 77 } })),
-                  ]),
-                  { statusCode: 200, headers: {} }
-                )
-              )
-            );
-          },
-        });
-      }) as never,
-    });
-    expect(effectiveContentType).toBe('application/json; charset=utf-8');
-    expect(JSON.parse(sentBodyText)).toEqual({
-      chat_id: '723456',
-      text: 'Actual reply',
-    });
+
+        expect(normalizedHeaders.get('x-request-id')).toBe('keep-me');
+        expect(normalizedHeaders.get('host')).toBe('api.telegram.org');
+        expect(normalizedHeaders.has('transfer-encoding')).toBe(false);
+        if (which === 'send') {
+          expect(seenMethod).toBe('POST');
+          expect(normalizedHeaders.get('content-type')).toBe('application/json; charset=utf-8');
+          expect(normalizedHeaders.get('content-length')).toBe(
+            String(Buffer.byteLength(sentBodyText, 'utf8'))
+          );
+          expect(JSON.parse(sentBodyText)).toEqual({
+            chat_id: '723456',
+            text: 'Actual reply',
+          });
+        } else {
+          expect(seenMethod).toBe('GET');
+          expect(sentBodyText).toBe('');
+          expect(normalizedHeaders.has('content-type')).toBe(false);
+          expect(normalizedHeaders.has('content-length')).toBe(false);
+        }
+      }
+    }
   });
 });
