@@ -699,8 +699,15 @@ export function marshalDbusNotifyWireFrame(input: {
 
 // ── Text-Mode `dbus-monitor` Fallback Parser (for text fixtures & log audits) ─
 
+// Matches all top-level header forms emitted by `/usr/bin/dbus-monitor` (`dbus-tool-common.c:print_message`):
+// - `method call` / `signal` (including broadcast `destination=(null destination)` and `(null sender)`):
+//     `<type> [time=<sec.usec>] sender=<s|(null sender)> -> destination=<d|(null destination)> serial=<u32> path=<p>; interface=<i>; member=<m>`
+// - `method return`:
+//     `method return [time=<sec.usec>] sender=<...> -> destination=<...> serial=<u32> reply_serial=<u32>`
+// - `error`:
+//     `error [time=<sec.usec>] sender=<...> -> destination=<...> [serial=<u32>] error_name=<name> reply_serial=<u32>`
 const TEXT_HEADER_RE =
-  /^(method call|method return|signal|error)\s+time=(\d+(?:\.\d+)?)\s+sender=(\S+)\s+->\s+destination=(\S+)\s+serial=(\d+)(?:\s+reply_serial=\d+)?(?:\s+path=([^;]+);\s*interface=([^;]+);\s*member=(\S+))?$/;
+  /^(method call|method return|signal|error)\s+(?:time=(\d+(?:\.\d+)?)\s+)?sender=(\(null sender\)|\S+)\s+->\s+destination=(\(null destination\)|\S+)\s+(?:serial=(\d+)(?:\s+reply_serial=\d+)?(?:\s+path=([^;]+);\s*interface=([^;]+);\s*member=(\S+))?|(?:serial=\d+\s+)?error_name=\S+\s+reply_serial=\d+)$/;
 
 /**
  * Parses `dbus-monitor --session` text output frames for `org.freedesktop.Notifications.Notify`
@@ -775,12 +782,13 @@ export class DbusTextNotifyParser {
       if (
         m &&
         m[1] === 'method call' &&
+        m[5] !== undefined &&
         m[6]?.trim() === '/org/freedesktop/Notifications' &&
         m[7]?.trim() === 'org.freedesktop.Notifications' &&
         m[8]?.trim() === 'Notify'
       ) {
         this.currentHeader = {
-          timeSec: Number(m[2]),
+          timeSec: Number(m[2] ?? 0),
           sender: m[3]!,
           serial: Number(m[5]),
         };

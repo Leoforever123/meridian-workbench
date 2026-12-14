@@ -3147,6 +3147,181 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       }
     }
 
+    // H2-A + H2-B Interleaved Non-Notify Boundary Isolation:
+    // Addressed signals, broadcast signals (`destination=(null destination)`), error replies (`error_name=... reply_serial=...`),
+    // and method returns MUST immediately terminate/discard preceding poisoned or completed Notify frames across whole & 1-byte streams
+    // without merging subsequent notifications or allowing later valid hints to overwrite earlier duplicate-key sentinels!
+    const nonNotifyInterleavingBoundaries: Record<string, string> = {
+      addressedSignal:
+        'signal time=1800000000.112233 sender=:1.8 -> destination=:1.7 serial=9 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=NotificationClosed\n   uint32 9\n   uint32 2\n',
+      broadcastSignal:
+        'signal time=1800000000.112233 sender=:1.8 -> destination=(null destination) serial=9 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=NotificationClosed\n   uint32 9\n   uint32 2\n',
+      errorReply:
+        'error time=1800000000.112233 sender=org.freedesktop.DBus -> destination=:1.7 error_name=org.freedesktop.DBus.Error.ServiceUnknown reply_serial=9\n   string "Unrelated test error"\n',
+      methodReturn:
+        'method return time=1800000000.112233 sender=:1.8 -> destination=:1.7 serial=15 reply_serial=9\n   uint32 42\n',
+    };
+    const buildChromiumTextFrame = (
+      serialNum: number,
+      entries: Array<[string, string]> = [
+        ['desktop-entry', 'chromium'],
+        ['x-kde-origin-name', 'https://web.whatsapp.com'],
+      ]
+    ): Buffer => {
+      const dictLines = entries.flatMap(([k, v]) => [
+        '      dict entry(',
+        `         string "${k}"`,
+        `         variant             string "${v}"`,
+        '      )',
+      ]);
+      return Buffer.from(
+        [
+          `method call time=1800000000.${serialNum} sender=:1.1134 -> destination=org.freedesktop.Notifications serial=${serialNum} path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify`,
+          '   string "Chromium"',
+          '   uint32 17',
+          '   string "icon"',
+          '   string "Room 讨论"',
+          `   string "Test-${serialNum}\n第二行 🐧"`,
+          '   array [',
+          '      string "default"',
+          '   ]',
+          '   array [',
+          ...dictLines,
+          '   ]',
+          '   int32 -1',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+    };
+
+    const rawFrame10 = buildChromiumTextFrame(10);
+    const uintPos = rawFrame10.indexOf('uint32') + 3;
+    const nulPoisonedFrame10 = Buffer.concat([
+      rawFrame10.subarray(0, uintPos),
+      Buffer.of(0),
+      rawFrame10.subarray(uintPos),
+    ]);
+    const validFrame20 = buildChromiumTextFrame(20);
+    const dupOriginFrame20 = buildChromiumTextFrame(20, [
+      ['desktop-entry', 'chromium'],
+      ['x-kde-origin-name', 'https://other.example'],
+      ['x-kde-origin-name', 'https://web.whatsapp.com'],
+    ]);
+    const validFrame30 = buildChromiumTextFrame(30);
+
+    for (const [bKey, bText] of Object.entries(nonNotifyInterleavingBoundaries)) {
+      const bBuf = Buffer.from(bText, 'utf8');
+      for (const frag of ['whole', '1byte'] as const) {
+        // Scenario A: `[nulPoisoned(10), boundary, valid(20), boundary, valid(30)]` -> exact `[20, 30]` unmerged!
+        const dbA = new MeridianDatabase(r5Dir, `interleave-a-${bKey}-${frag}.sqlite`);
+        try {
+          dbA.saveWorkbenchSettings({
+            telegramPublicChannels: [],
+            whatsappSidecarEnabled: false,
+          });
+          const proc = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: () => true,
+          });
+          const seenSerialsA: number[] = [];
+          const mgrA = new BridgeManager({
+            dataDir: r5Dir,
+            env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+            dbusOptions: {
+              wireMode: 'text',
+              spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+            },
+            ledger: {
+              getWorkbenchSettings: async () => dbA.getWorkbenchSettings(),
+              ingestMessage: async (m) => {
+                seenSerialsA.push(Number(m.meta?.serial));
+                return dbA.upsertMessage(m);
+              },
+            },
+          });
+          await mgrA.start();
+          const streamA = Buffer.concat([
+            nulPoisonedFrame10,
+            bBuf,
+            validFrame20,
+            bBuf,
+            validFrame30,
+          ]);
+          if (frag === 'whole') {
+            proc.stdout.write(streamA);
+          } else {
+            for (let i = 0; i < streamA.length; i++) {
+              proc.stdout.write(streamA.subarray(i, i + 1));
+            }
+          }
+          await mgrA.stop();
+          expect(seenSerialsA).toEqual([20, 30]);
+          const rowsA = dbA.listMessages('whatsapp');
+          expect(rowsA.length).toBe(2);
+          expect(rowsA.map((r) => r.body).sort()).toEqual([
+            'Test-20\n第二行 🐧',
+            'Test-30\n第二行 🐧',
+          ]);
+        } finally {
+          dbA.close();
+        }
+
+        // Scenario B: `[nulPoisoned(10), boundary, dupOrigin(20), boundary, valid(30)]` -> ONLY `[30]` survives!
+        const dbB = new MeridianDatabase(r5Dir, `interleave-b-${bKey}-${frag}.sqlite`);
+        try {
+          dbB.saveWorkbenchSettings({
+            telegramPublicChannels: [],
+            whatsappSidecarEnabled: false,
+          });
+          const proc = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: () => true,
+          });
+          const seenSerialsB: number[] = [];
+          const mgrB = new BridgeManager({
+            dataDir: r5Dir,
+            env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+            dbusOptions: {
+              wireMode: 'text',
+              spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+            },
+            ledger: {
+              getWorkbenchSettings: async () => dbB.getWorkbenchSettings(),
+              ingestMessage: async (m) => {
+                seenSerialsB.push(Number(m.meta?.serial));
+                return dbB.upsertMessage(m);
+              },
+            },
+          });
+          await mgrB.start();
+          const streamB = Buffer.concat([
+            nulPoisonedFrame10,
+            bBuf,
+            dupOriginFrame20,
+            bBuf,
+            validFrame30,
+          ]);
+          if (frag === 'whole') {
+            proc.stdout.write(streamB);
+          } else {
+            for (let i = 0; i < streamB.length; i++) {
+              proc.stdout.write(streamB.subarray(i, i + 1));
+            }
+          }
+          await mgrB.stop();
+          expect(seenSerialsB).toEqual([30]);
+          const rowsB = dbB.listMessages('whatsapp');
+          expect(rowsB.length).toBe(1);
+          expect(rowsB[0]!.body).toBe('Test-30\n第二行 🐧');
+        } finally {
+          dbB.close();
+        }
+      }
+    }
+
     // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries asserted BEFORE `b.stop()`
     //    with `autoDestroy: false` so `stdout.end()` and `stdout.destroy()` are independently mutation-tested!
     const dHead = [
