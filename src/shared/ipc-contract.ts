@@ -247,6 +247,7 @@ export interface MeridianBridgeApi {
     stageMode: 'reader' | 'embed';
     activeTarget: 'media' | 'pdf' | null;
     occlusionCount: number;
+    navigationSeq?: number;
   }): Promise<StageStateSnapshotPayload>;
   closeEmbeddedStage(): Promise<StageStateSnapshotPayload>;
   openExternalSafe(url: string): Promise<{ opened: boolean }>;

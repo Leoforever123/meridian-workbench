@@ -75,6 +75,7 @@ export class MediaViewsManager {
   private occlusionCount = 0;
   private navigationSeq = 0;
   private foregroundTargetEpoch = 0;
+  private lastRendererNavSeq: number | null = null;
   private googleAuthFlowActive = false;
   private mediaFocused = false;
   private pdfFocused = false;
@@ -717,9 +718,17 @@ export class MediaViewsManager {
     stageMode: 'reader' | 'embed';
     activeTarget: 'media' | 'pdf' | null;
     occlusionCount: number;
+    navigationSeq?: number;
   }): StageStateSnapshot {
     const wasOccludedOrReader = this.occlusionCount > 0 || this.stageMode !== 'embed';
     this.lastRect = payload.rect;
+    if (typeof payload.navigationSeq === 'number') {
+      if (this.lastRendererNavSeq !== null && payload.navigationSeq !== this.lastRendererNavSeq) {
+        // Reader-to-reader partition/item navigation in React advances Main's foreground target epoch (`P1-04`)
+        this.foregroundTargetEpoch += 1;
+      }
+      this.lastRendererNavSeq = payload.navigationSeq;
+    }
     if (payload.stageMode !== 'embed') {
       if (
         this.stageMode === 'embed' ||

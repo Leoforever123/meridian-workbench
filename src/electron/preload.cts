@@ -344,6 +344,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     stageMode: 'reader' | 'embed';
     activeTarget: 'media' | 'pdf' | null;
     occlusionCount: number;
+    navigationSeq?: number;
   }): Promise<StageStateSnapshotPayload> {
     return ipcRenderer.invoke('meridian:stage:syncGeometry', payload);
   },

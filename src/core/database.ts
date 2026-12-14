@@ -26,6 +26,7 @@ import {
 import { validateWhatsAppSidecarUrl } from '../bridges/whatsapp-sidecar.js';
 import {
   initializeDatabaseSchema,
+  normalizeOrRecoverThreadMessages,
   pickNewestNumericIsoTimestamp,
   verifyRuntimeAndSqliteCapabilities,
 } from './schema.js';
@@ -1058,21 +1059,26 @@ export class MeridianDatabase {
     this.maybeRunPeriodicMaintenance();
     const row = this.db
       .prepare(
-        'SELECT id, messages_json FROM copilot_threads WHERE context_kind = ? AND context_id = ?'
+        'SELECT id, messages_json, updated_at FROM copilot_threads WHERE context_kind = ? AND context_id = ?'
       )
-      .get(contextKind, contextId) as { id: string; messages_json: string } | undefined;
+      .get(contextKind, contextId) as
+      | { id: string; messages_json: string; updated_at: string }
+      | undefined;
     if (!row) return [];
 
-    const all = safeJsonParse<CopilotMessage[]>(row.messages_json, []);
+    const all = normalizeOrRecoverThreadMessages(
+      row.messages_json,
+      row.id,
+      row.updated_at
+    ) as unknown as CopilotMessage[];
     const fresh = filterNonExpiredCopilotMessages(all, maxAgeDays);
-    if (fresh.length !== all.length) {
-      if (fresh.length === 0) {
-        this.db.prepare('DELETE FROM copilot_threads WHERE id = ?').run(row.id);
-      } else {
-        this.db
-          .prepare('UPDATE copilot_threads SET messages_json = ? WHERE id = ?')
-          .run(JSON.stringify(fresh), row.id);
-      }
+    const serializedFresh = JSON.stringify(fresh);
+    if (fresh.length === 0 && (row.messages_json ?? '').trim() !== '' && (row.messages_json ?? '').trim() !== '[]') {
+      this.db.prepare('DELETE FROM copilot_threads WHERE id = ?').run(row.id);
+    } else if (fresh.length > 0 && serializedFresh !== row.messages_json) {
+      this.db
+        .prepare('UPDATE copilot_threads SET messages_json = ? WHERE id = ?')
+        .run(serializedFresh, row.id);
     }
     return fresh;
   }
@@ -1086,8 +1092,7 @@ export class MeridianDatabase {
   ): CopilotMessage[] {
     const current = this.getCopilotMessages(contextKind, contextId, maxAgeDays);
     const freshIncoming = filterNonExpiredCopilotMessages(newMessages, maxAgeDays);
-    const maxRetained = Math.max(200, current.length + freshIncoming.length);
-    const combined = [...current, ...freshIncoming].slice(-maxRetained);
+    const combined = [...current, ...freshIncoming];
     const id = deterministicId('thd', contextKind, contextId);
 
     if (combined.length === 0) {

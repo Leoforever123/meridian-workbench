@@ -212,17 +212,55 @@ export function pickNewestNumericIsoTimestamp(
   return Number.isFinite(bestMs) ? new Date(bestMs).toISOString() : fallbackIso;
 }
 
-function parseThreadMessagesLosslessly(
+export function normalizeOrRecoverThreadMessages(
   rawJson: string,
   threadId: string,
-  updatedAt: string
+  updatedAt?: string | null
 ): Array<Record<string, unknown>> {
+  const effectiveIso =
+    updatedAt && Number.isFinite(Date.parse(updatedAt)) ? updatedAt : new Date().toISOString();
   try {
     const parsed = JSON.parse(rawJson) as unknown;
     if (Array.isArray(parsed)) {
-      return parsed.filter((m): m is Record<string, unknown> =>
-        Boolean(m && typeof m === 'object' && !Array.isArray(m))
-      );
+      const normalized: Array<Record<string, unknown>> = [];
+      for (let idx = 0; idx < parsed.length; idx += 1) {
+        const entry = parsed[idx];
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+          const obj = entry as Record<string, unknown>;
+          const hasRole = obj.role === 'user' || obj.role === 'assistant';
+          const hasContent = typeof obj.content === 'string';
+          if (hasRole && hasContent) {
+            const validCreated =
+              typeof obj.createdAt === 'string' && Number.isFinite(Date.parse(obj.createdAt))
+                ? obj.createdAt
+                : effectiveIso;
+            const validId =
+              typeof obj.id === 'string' && obj.id.trim().length > 0
+                ? obj.id.trim()
+                : `mig_${threadId}_${idx}`;
+            normalized.push({
+              ...obj,
+              id: validId,
+              createdAt: validCreated,
+            });
+            continue;
+          }
+        }
+        if (entry !== null && entry !== undefined) {
+          const rawEntryText =
+            typeof entry === 'string' ? entry.trim() : JSON.stringify(entry);
+          if (rawEntryText) {
+            normalized.push({
+              id: `recovered_${threadId}_${idx}`,
+              role: 'assistant',
+              content: `[历史会话恢复记录 ${threadId}#${idx}]: ${rawEntryText}`,
+              provenance: 'local_extractive',
+              createdAt: effectiveIso,
+            });
+          }
+        }
+      }
+      return normalized;
     }
   } catch {
     // Preserve unparseable raw payload as a deterministic recovery envelope below (`P1-15`)
@@ -237,7 +275,7 @@ function parseThreadMessagesLosslessly(
       role: 'assistant',
       content: `[历史会话恢复记录 ${threadId}]: ${trimmed}`,
       provenance: 'local_extractive',
-      createdAt: updatedAt,
+      createdAt: effectiveIso,
     },
   ];
 }
@@ -261,36 +299,73 @@ function mergeCopilotThreadsOnDuplicateItem(
     .get(survivingItemId) as { id: string; messages_json: string; updated_at: string } | undefined;
 
   if (!newThread) {
+    // Normalize/recover sole legacy thread BEFORE rebinding so malformed payloads survive normal reads & appends (`P1-15` C)
+    const recoveredSole = normalizeOrRecoverThreadMessages(
+      oldThread.messages_json,
+      oldThread.id,
+      oldThread.updated_at
+    );
+    const soleUpdatedAt = pickNewestNumericIsoTimestamp([
+      oldThread.updated_at,
+      ...recoveredSole.map((m) => (typeof m.createdAt === 'string' ? m.createdAt : null)),
+    ]);
     const moveRes = db
-      .prepare('UPDATE copilot_threads SET context_id = ? WHERE id = ?')
-      .run(survivingItemId, oldThread.id);
+      .prepare(
+        'UPDATE copilot_threads SET context_id = ?, messages_json = ?, updated_at = ? WHERE id = ?'
+      )
+      .run(survivingItemId, JSON.stringify(recoveredSole), soleUpdatedAt, oldThread.id);
     if (Number(moveRes.changes) !== 1) {
       throw new Error(`Failed to rebind copilot thread ${oldThread.id} onto ${survivingItemId}`);
     }
     return;
   }
 
-  const oldMessages = parseThreadMessagesLosslessly(
+  const oldMessages = normalizeOrRecoverThreadMessages(
     oldThread.messages_json,
     oldThread.id,
     oldThread.updated_at
   );
-  const newMessages = parseThreadMessagesLosslessly(
+  const newMessages = normalizeOrRecoverThreadMessages(
     newThread.messages_json,
     newThread.id,
     newThread.updated_at
   );
 
   const mergedMessages: Array<Record<string, unknown>> = [];
-  const seenIds = new Set<string>();
+  const seenFullSignatures = new Set<string>();
+  const usedIds = new Set<string>();
+
   for (const m of [...oldMessages, ...newMessages]) {
-    const mid =
-      typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : JSON.stringify(m);
-    if (!seenIds.has(mid)) {
-      seenIds.add(mid);
-      mergedMessages.push(m);
+    const baseId =
+      typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : `mig_${mergedMessages.length}`;
+    const fullSig = JSON.stringify([
+      baseId,
+      m.role ?? '',
+      m.content ?? '',
+      m.createdAt ?? '',
+      m.provenance ?? '',
+      m.modelId ?? '',
+    ]);
+    if (seenFullSignatures.has(fullSig)) {
+      // Genuinely identical duplicate message across both threads
+      continue;
     }
+    seenFullSignatures.add(fullSig);
+
+    // If two DISTINCT messages happen to share the same millisecond-based `id`, preserve BOTH
+    // by assigning a deterministic conflict-free suffix (`P1-15` B).
+    let assignedId = baseId;
+    if (usedIds.has(assignedId)) {
+      let suffix = 2;
+      while (usedIds.has(`${baseId}__mig${suffix}`)) {
+        suffix += 1;
+      }
+      assignedId = `${baseId}__mig${suffix}`;
+    }
+    usedIds.add(assignedId);
+    mergedMessages.push({ ...m, id: assignedId });
   }
+
   mergedMessages.sort((x, y) => {
     const tx = Date.parse(String(x.createdAt ?? ''));
     const ty = Date.parse(String(y.createdAt ?? ''));
@@ -525,13 +600,57 @@ function mergeDuplicateItemRowsNonDestructively(
   const mergedRead = Math.max(leg.is_read, can.is_read);
   const mergedStar = Math.max(leg.is_starred, can.is_starred);
 
-  const useLegDigest =
-    rankProvenance(leg.ai_provenance, leg.ai_digest_md) >
-    rankProvenance(can.ai_provenance, can.ai_digest_md);
-  const mergedDigest = useLegDigest ? leg.ai_digest_md : can.ai_digest_md;
-  const mergedProv = useLegDigest ? leg.ai_provenance : can.ai_provenance;
-  const mergedModel = useLegDigest ? leg.ai_model_id : can.ai_model_id;
-  const mergedGrounding = useLegDigest ? leg.ai_grounding_json : can.ai_grounding_json;
+  const canProvRank = rankProvenance(can.ai_provenance, can.ai_digest_md);
+  const legProvRank = rankProvenance(leg.ai_provenance, leg.ai_digest_md);
+  const scoreDigestMetaCompleteness = (row: ReconcilableItemRow): number =>
+    (row.ai_grounding_json && row.ai_grounding_json.trim().length > 0 ? 2 : 0) +
+    (row.ai_model_id && row.ai_model_id.trim().length > 0 ? 1 : 0);
+
+  let mergedDigest: string | null;
+  let mergedProv: string;
+  let mergedModel: string | null;
+  let mergedGrounding: string | null;
+
+  if (legProvRank > canProvRank) {
+    mergedDigest = leg.ai_digest_md;
+    mergedProv = leg.ai_provenance;
+    mergedModel = leg.ai_model_id;
+    mergedGrounding = leg.ai_grounding_json;
+  } else if (canProvRank > legProvRank) {
+    mergedDigest = can.ai_digest_md;
+    mergedProv = can.ai_provenance;
+    mergedModel = can.ai_model_id;
+    mergedGrounding = can.ai_grounding_json;
+  } else if (canProvRank > 0) {
+    // Equal non-empty provenance (`P1-15` D): if digest text matches, merge complementary `ai_model_id` & `ai_grounding_json`;
+    // if digest text differs, select the bundle with more complete provenance metadata so digest + grounding remain coherent.
+    const sameDigestText =
+      (can.ai_digest_md ?? '').trim() === (leg.ai_digest_md ?? '').trim();
+    if (sameDigestText) {
+      mergedDigest = can.ai_digest_md;
+      mergedProv = can.ai_provenance;
+      mergedModel = pickNonEmpty(can.ai_model_id, leg.ai_model_id);
+      mergedGrounding = pickNonEmpty(can.ai_grounding_json, leg.ai_grounding_json);
+    } else if (scoreDigestMetaCompleteness(leg) > scoreDigestMetaCompleteness(can)) {
+      mergedDigest = leg.ai_digest_md;
+      mergedProv = leg.ai_provenance;
+      mergedModel = leg.ai_model_id;
+      mergedGrounding = leg.ai_grounding_json;
+    } else {
+      mergedDigest = can.ai_digest_md;
+      mergedProv = can.ai_provenance;
+      mergedModel =
+        can.ai_provenance === leg.ai_provenance
+          ? pickNonEmpty(can.ai_model_id, leg.ai_model_id)
+          : can.ai_model_id;
+      mergedGrounding = can.ai_grounding_json;
+    }
+  } else {
+    mergedDigest = can.ai_digest_md ?? leg.ai_digest_md ?? null;
+    mergedProv = can.ai_provenance;
+    mergedModel = pickNonEmpty(can.ai_model_id, leg.ai_model_id);
+    mergedGrounding = pickNonEmpty(can.ai_grounding_json, leg.ai_grounding_json);
+  }
 
   const updRes = db
     .prepare(
@@ -878,10 +997,45 @@ function reconcilePodcastRssSources(db: DatabaseSync): void {
   db.prepare("UPDATE items SET platform = 'podcast' WHERE platform = 'podcast_rss'").run();
 }
 
+function ensureAllAdditiveColumnsExist(db: DatabaseSync): void {
+  const tableExists = (name: string): boolean =>
+    Boolean(
+      db
+        .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(name)
+    );
+  if (tableExists('items')) {
+    ensureColumnExists(db, 'items', 'ai_model_id', 'TEXT');
+    ensureColumnExists(db, 'items', 'ai_grounding_json', 'TEXT');
+  }
+  if (tableExists('messages')) {
+    ensureColumnExists(db, 'messages', 'ai_model_id', 'TEXT');
+  }
+  if (tableExists('copilot_threads')) {
+    ensureColumnExists(
+      db,
+      'copilot_threads',
+      'model_id',
+      "TEXT NOT NULL DEFAULT 'deepseek-flash'"
+    );
+  }
+}
+
+function normalizeExistingCopilotThreadPayloads(db: DatabaseSync): void {
+  const threads = db
+    .prepare('SELECT id, messages_json, updated_at FROM copilot_threads')
+    .all() as Array<{ id: string; messages_json: string; updated_at: string }>;
+  for (const th of threads) {
+    const normalized = normalizeOrRecoverThreadMessages(th.messages_json, th.id, th.updated_at);
+    const nextJson = JSON.stringify(normalized);
+    if (nextJson !== th.messages_json) {
+      db.prepare('UPDATE copilot_threads SET messages_json = ? WHERE id = ?').run(nextJson, th.id);
+    }
+  }
+}
+
 function applyMigrationV5(db: DatabaseSync): void {
-  ensureColumnExists(db, 'items', 'ai_model_id', 'TEXT');
-  ensureColumnExists(db, 'items', 'ai_grounding_json', 'TEXT');
-  ensureColumnExists(db, 'messages', 'ai_model_id', 'TEXT');
+  ensureAllAdditiveColumnsExist(db);
   reconcilePodcastRssSources(db);
 }
 
@@ -897,6 +1051,8 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec('PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA_V1_SQL);
+  // Ensure additive v5+ columns exist BEFORE any v2–v4 reconciliation queries `items` or `copilot_threads` (`P1-15` A)
+  ensureAllAdditiveColumnsExist(db);
 
   const v1Applied = db
     .prepare('SELECT version FROM schema_migrations WHERE version = 1')
@@ -938,7 +1094,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  for (const migVersion of [6, 7, 8, 9]) {
+  for (const migVersion of [6, 7, 8, 9, 10]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;
@@ -946,6 +1102,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
       db.exec('BEGIN IMMEDIATE;');
       try {
         reconcilePodcastRssSources(db);
+        normalizeExistingCopilotThreadPayloads(db);
         db.prepare('INSERT INTO schema_migrations(version) VALUES (?)').run(migVersion);
         db.exec('COMMIT;');
       } catch (err) {

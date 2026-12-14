@@ -2902,5 +2902,242 @@ process.exit(0);
     expect(document.body.textContent).not.toContain('251 OPML feeds blocked');
     expect(document.body.textContent).not.toContain('still timing out');
     expect(document.body.textContent).toContain('Spotify 登录页导航失败');
+
+    // 3. Round-7 `P0-03` unclosed `<UNTRUSTED_CONTENT` + leading-whitespace survival check via real `/usr/bin/pdftotext -layout`!
+    const r7PdfDir = makeTempDir('meridian-r7-delim-pdf-');
+    cleanupDirs.push(r7PdfDir);
+    const delimPdfPath = path.join(r7PdfDir, 'pdfs', `${'e'.repeat(64)}.pdf`);
+    fs.mkdirSync(path.dirname(delimPdfPath), { recursive: true });
+    fs.writeFileSync(
+      delimPdfPath,
+      buildMultiPagePdf([
+        'First page <UNTRUSTED_CONTENT',
+        'SECOND_PAGE_DATA >',
+        `${' '.repeat(1800)}THIRD_PAGE_BODY`,
+        ' '.repeat(2000),
+      ])
+    );
+    const delimPages = await extractPdfPagesFromFile(delimPdfPath);
+    expect(delimPages.length).toBeGreaterThanOrEqual(3);
+    expect(delimPages[0]!.text).toContain('First page <UNTRUSTED_CONTENT');
+    expect(delimPages[1]!.text).toContain('SECOND_PAGE_DATA >');
+
+    const delimStdinLog = path.join(r7PdfDir, 'delim-stdin.jsonl');
+    const mockDshR7 = path.join(r7PdfDir, 'mock-dsh-r7.mjs');
+    fs.writeFileSync(
+      mockDshR7,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('--version')) { fs.writeSync(1, '0.2.2-rc.5\\n'); process.exit(0); }
+if (args.includes('--dump-config')) {
+  const patchIdx = args.indexOf('--patch');
+  fs.writeSync(1, fs.readFileSync(args[patchIdx + 1], 'utf8'));
+  process.exit(0);
+}
+const stdinText = fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(delimStdinLog)}, JSON.stringify({
+  hasPage2Header: stdinText.includes('[PAGE 2]'),
+  hasSecondPageData: stdinText.includes('SECOND_PAGE_DATA'),
+  hasThirdPageBody: stdinText.includes('THIRD_PAGE_BODY'),
+}) + '\\n');
+const reply = 'Verified [p. 1], [p. 2], [p. 3], and blank [p. 4].';
+fs.writeSync(1, JSON.stringify({ type: 'text', text: reply }) + '\\n');
+fs.writeSync(1, JSON.stringify({ type: 'final', reason: { kind: 'completed' }, text: reply }) + '\\n');
+process.exit(0);
+`,
+      { mode: 0o755 }
+    );
+
+    const dbR7Pdf = new MeridianDatabase(r7PdfDir);
+    const delimPaper = dbR7Pdf.upsertItem({
+      sourceId: null,
+      platform: 'arxiv',
+      canonicalExternalId: 'arxiv:2612.99991',
+      partition: 'paper',
+      venue: 'OSDI',
+      title: 'Delimiter Boundary Survival Paper',
+      author: 'Systems Author',
+      url: 'https://arxiv.org/abs/2612.99991',
+      pdfUrl: 'https://arxiv.org/pdf/2612.99991.pdf',
+      publishedAt: '2026-12-14T00:00:00.000Z',
+      summaryText: 'Abstract',
+      contentMd: 'Abstract',
+    });
+    // Ensure page 4 is an explicit whitespace-only page (since pdftotext trims trailing empty pages if totally blank)
+    const fourPages = [
+      delimPages[0]!,
+      delimPages[1]!,
+      { page: 3, text: `${' '.repeat(1800)}THIRD_PAGE_BODY` },
+      { page: 4, text: ' '.repeat(2000) },
+    ];
+    dbR7Pdf.savePaperExtraction(delimPaper.id, delimPdfPath, fourPages);
+    dbR7Pdf.close();
+
+    const prevBinR7 = process.env.MERIDIAN_DSH_BIN;
+    const prevHomeR7 = process.env.MERIDIAN_DSH_AUTH_HOME;
+    const fakeHomeR7 = path.join(r7PdfDir, 'fake-home');
+    fs.mkdirSync(path.join(fakeHomeR7, '.dsh'), { recursive: true });
+    fs.writeFileSync(path.join(fakeHomeR7, '.dsh', 'auth.json'), '{"token":"mock"}');
+    process.env.MERIDIAN_DSH_BIN = mockDshR7;
+    process.env.MERIDIAN_DSH_AUTH_HOME = fakeHomeR7;
+
+    const r7Worker = new LedgerWorkerClient(workerEntry, r7PdfDir);
+    try {
+      const sumDelim = await r7Worker.call<{ item: FeedItem }>('summarizeItem', {
+        itemId: delimPaper.id,
+      });
+      const copDelim = await r7Worker.call<{ thread: CopilotMessage[] }>('askCopilot', {
+        contextKind: 'item',
+        contextId: delimPaper.id,
+        question: 'Check page 2 and page 3',
+      });
+      const logs = fs
+        .readFileSync(delimStdinLog, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) =>
+          JSON.parse(l) as {
+            hasPage2Header: boolean;
+            hasSecondPageData: boolean;
+            hasThirdPageBody: boolean;
+          }
+        );
+      expect(logs).toEqual([
+        { hasPage2Header: true, hasSecondPageData: true, hasThirdPageBody: true },
+        { hasPage2Header: true, hasSecondPageData: true, hasThirdPageBody: true },
+      ]);
+      expect(sumDelim.item.aiGrounding?.suppliedPageNumbers).toEqual([1, 2, 3]);
+      expect(sumDelim.item.aiDigestMd).toContain('[p. 2]');
+      expect(sumDelim.item.aiDigestMd).toContain('[p. 3]');
+      expect(sumDelim.item.aiDigestMd).not.toContain('[p. 4]');
+      const copAns = copDelim.thread.find((m) => m.role === 'assistant')!;
+      expect(copAns.content).toContain('[p. 2]');
+      expect(copAns.content).not.toContain('[p. 4]');
+    } finally {
+      await r7Worker.shutdown();
+      if (prevBinR7 === undefined) delete process.env.MERIDIAN_DSH_BIN;
+      else process.env.MERIDIAN_DSH_BIN = prevBinR7;
+      if (prevHomeR7 === undefined) delete process.env.MERIDIAN_DSH_AUTH_HOME;
+      else process.env.MERIDIAN_DSH_AUTH_HOME = prevHomeR7;
+    }
+
+    // 4. Round-7 `P1-05`: Pending YouTube video playback suspended on `loadEmbeddedStage` while background Spotify sync
+    //    returns `invalid_surface` (without `stageResetToReader: true`) MUST NOT cancel the pending playback!
+    let releasePendingYtVideo!: () => void;
+    harness.api.loadEmbeddedStage = (target, targetUrl) =>
+      new Promise((resolve) => {
+        // Before resolving, `stageSnapshotRef.current.activeTarget` is still `null`!
+        releasePendingYtVideo = () => {
+          const snap: StageStateSnapshotPayload = {
+            activeTarget: target,
+            currentUrl: targetUrl,
+            isLoading: false,
+            lastBlockedUrl: null,
+            visible: true,
+            embeddedFocused: false,
+          };
+          harness.emitStageState(snap);
+          resolve(snap);
+        };
+      });
+    harness.api.syncSessionSubscriptions = async () => ({
+      platform: 'spotify',
+      authenticated: false,
+      loginStageOpened: false,
+      failureKind: 'invalid_surface',
+      imported: 0,
+      updated: 0,
+      skipped: 0,
+      ambiguous: [],
+      warnings: ['Spotify 收藏网格未挂载'],
+    });
+
+    await act(async () => {
+      ytCard.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const playYtBtn2 = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => (b.textContent ?? '').includes('原生画质播放')
+    )!;
+    await act(async () => {
+      playYtBtn2.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+
+    // Run Spotify sync returning `invalid_surface` while YouTube `loadEmbeddedStage` is still pending
+    await runSpotifyViaPalette();
+    expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+    await act(async () => {
+      releasePendingYtVideo();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+    expect(
+      harness.geometryCalls[harness.geometryCalls.length - 1]?.stageMode
+    ).toBe('embed');
+
+    // 5. Round-7 `P1-17`: Reject `api.listSources(false)` AFTER first 251-source retry succeeds on 249 sources (2 unresolved)
+    //    -> subsequent retry MUST send ONLY those 2 unresolved IDs (NEVER restoring all 251)!
+    syncedBatches.length = 0;
+    retryRound = 0;
+    await act(async () => {
+      openSourcesBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const opmlTa2 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
+    const opmlTa2Key = Object.keys(opmlTa2).find((k) => k.startsWith('__reactProps$'))!;
+    await act(async () => {
+      opmlTa2.value = '<opml version="2.0"><body><outline xmlUrl="https://a.example/rss"/></body></opml>';
+      (opmlTa2 as unknown as Record<string, { onChange?: (e: unknown) => void }>)[
+        opmlTa2Key
+      ]?.onChange?.({ target: opmlTa2, currentTarget: opmlTa2 });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      (document.getElementById('sources-batch-import-btn') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'Escape' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    const origListSources = harness.api.listSources;
+    harness.api.listSources = async () => {
+      throw new Error('transient listSources refresh error');
+    };
+    const findImportRetryBtn = () =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent === '重试同步'
+      );
+    // Open issues drawer if closed
+    if (!findImportRetryBtn()) {
+      const pill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
+        (b) => (b.textContent ?? '').includes('条同步提示')
+      )!;
+      await act(async () => {
+        pill.click();
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    }
+    await act(async () => {
+      findImportRetryBtn()!.click();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(syncedBatches).toHaveLength(2);
+    expect(syncedBatches[0]).toHaveLength(200);
+    expect(syncedBatches[1]).toHaveLength(51);
+
+    // Restore `listSources` and click retry again -> MUST retry ONLY `['src_fail_250', 'src_fail_251']`!
+    harness.api.listSources = origListSources;
+    retryRound = 1;
+    await act(async () => {
+      findImportRetryBtn()!.click();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(syncedBatches).toHaveLength(3);
+    expect(syncedBatches[2]).toEqual(['src_fail_250', 'src_fail_251']);
   });
 });

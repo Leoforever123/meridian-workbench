@@ -749,6 +749,7 @@ export const IpcSchemas = {
       stageMode: z.enum(['reader', 'embed']),
       activeTarget: z.enum(['media', 'pdf']).nullable(),
       occlusionCount: z.number().int().min(0).max(100),
+      navigationSeq: z.number().int().min(0).max(1_000_000_000).optional(),
     })
     .strict(),
   openExternal: z

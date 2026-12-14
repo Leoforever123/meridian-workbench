@@ -945,10 +945,62 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       mediaWc.loadHook = undefined;
       const ytRes = await ytPromise;
       expect(ytRes.loginStageOpened, `YouTube HTTP ${ytStatus} supersession`).toBe(false);
+      expect(ytRes.superseded, `YouTube HTTP ${ytStatus} superseded flag`).toBe(true);
+      expect(ytRes.warnings, `YouTube HTTP ${ytStatus} no false login-opened warning`).toEqual([]);
       expect(manager.getSnapshot().activeTarget).toBe('pdf');
       expect(manager.pdfView.getVisible()).toBe(true);
       expect(manager.mediaView.getVisible()).toBe(false);
     }
+
+    // 8g. `P1-04` Reader-to-reader partition switch: `syncGeometry({ stageMode: 'reader', navigationSeq })` advances Main's
+    //     `foregroundTargetEpoch` even when staying in reader mode, preventing a suspended Bilibili inspection from opening login!
+    manager.closeEmbeddedStage();
+    manager.syncGeometry({
+      rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
+      stageMode: 'reader',
+      activeTarget: null,
+      occlusionCount: 0,
+      navigationSeq: 10,
+    });
+    const epochBeforeSwitch = manager.getNavigationEpoch();
+    let readerBiliEntered!: () => void;
+    const waitReaderBili = new Promise<void>((r) => {
+      readerBiliEntered = r;
+    });
+    let releaseReaderBili!: () => void;
+    const readerBiliPromise = syncBilibiliFollowings(
+      {
+        mediaSession: {
+          fetch: async () => {
+            readerBiliEntered();
+            await new Promise<void>((r) => {
+              releaseReaderBili = r;
+            });
+            return new Response(JSON.stringify({ code: -101, data: null }), { status: 200 });
+          },
+        } as never,
+        safeLoadMediaURL: manager.safeLoadMediaURL.bind(manager),
+        getNavigationEpoch: manager.getNavigationEpoch.bind(manager),
+      },
+      { call: async () => ({}) as never }
+    );
+    await waitReaderBili;
+    // Reader-to-reader partition switch in React pushes `navigationSeq: 11` while staying in `stageMode: 'reader'`!
+    manager.syncGeometry({
+      rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
+      stageMode: 'reader',
+      activeTarget: null,
+      occlusionCount: 0,
+      navigationSeq: 11,
+    });
+    expect(manager.getNavigationEpoch()).toBe(epochBeforeSwitch + 1);
+    releaseReaderBili();
+    const readerBiliRes = await readerBiliPromise;
+    expect(readerBiliRes.loginStageOpened).toBe(false);
+    expect(readerBiliRes.superseded).toBe(true);
+    expect(readerBiliRes.warnings).toEqual([]);
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+    expect(manager.mediaView.getVisible()).toBe(false);
 
     // 9. `P1-13`: `safeLoadMediaURL` enforces bounded `timeoutMs` and resets to `null` when no PDF was active
     manager.closeEmbeddedStage();

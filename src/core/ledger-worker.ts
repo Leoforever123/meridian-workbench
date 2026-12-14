@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
@@ -541,7 +542,7 @@ async function dispatch(
         const history = db.getCopilotMessages(contextKind, contextId);
 
         const userMsg: CopilotMessage = {
-          id: `u_${Date.now()}`,
+          id: `u_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
           role: 'user',
           content: question,
           createdAt: new Date().toISOString(),
@@ -573,7 +574,7 @@ async function dispatch(
         }
 
         const assistantMsg: CopilotMessage = {
-          id: `a_${Date.now()}`,
+          id: `a_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
           role: 'assistant',
           content: res.answer,
           provenance: res.provenance,

@@ -431,10 +431,13 @@ export const App: React.FC = () => {
   const selectedItemIdLiveRef = React.useRef<string | null>(null);
   selectedItemIdLiveRef.current = selectedItem?.id ?? null;
 
-  React.useEffect(() => {
-    // Invalidate any pending reader-mode stage preparation (such as pending PDF extraction) on partition switch (`P1-04`)
+  // Synchronously advance `stageNavSeqRef` BEFORE `useLayoutEffect(pushStageGeometry)` whenever
+  // `activePartition` changes so reader-to-reader partition transitions immediately bump Main's epoch (`P1-04`).
+  const prevPartitionForNavRef = React.useRef<PartitionId>(activePartition);
+  if (prevPartitionForNavRef.current !== activePartition) {
+    prevPartitionForNavRef.current = activePartition;
     stageNavSeqRef.current += 1;
-  }, [activePartition]);
+  }
 
   React.useEffect(() => {
     setIsDigestCollapsed(false);
@@ -719,8 +722,9 @@ export const App: React.FC = () => {
     }
   }, [activePartition, api, selectedItem?.id, stageSession]);
 
-  // Sync `#stage-embed-slot` CSS coordinates -> Main DIP bounds + occlusion lock via callback ref (`P1-04`, `P1-05`, `P1-23`)
+  // Sync `#stage-embed-slot` CSS coordinates -> Main DIP bounds + occlusion lock + navigationSeq (`P1-04`, `P1-05`, `P1-23`)
   const pushStageGeometry = React.useCallback(() => {
+    const currentNavSeq = stageNavSeqRef.current;
     if (stageSession.mode !== 'embed' || activePartition === 'messages') {
       void api
         .syncStageGeometry({
@@ -728,8 +732,12 @@ export const App: React.FC = () => {
           stageMode: 'reader',
           activeTarget: null,
           occlusionCount,
+          navigationSeq: currentNavSeq,
         })
-        .then((snap) => setStageSnapshot(snap))
+        .then((snap) => {
+          stageSnapshotRef.current = snap;
+          setStageSnapshot(snap);
+        })
         .catch(() => undefined);
       return;
     }
@@ -741,8 +749,12 @@ export const App: React.FC = () => {
           stageMode: 'embed',
           activeTarget: stageSession.target,
           occlusionCount,
+          navigationSeq: currentNavSeq,
         })
-        .then((snap) => setStageSnapshot(snap))
+        .then((snap) => {
+          stageSnapshotRef.current = snap;
+          setStageSnapshot(snap);
+        })
         .catch(() => undefined);
       return;
     }
@@ -759,10 +771,22 @@ export const App: React.FC = () => {
         stageMode: 'embed',
         activeTarget: stageSession.target,
         occlusionCount,
+        navigationSeq: currentNavSeq,
       })
-      .then((snap) => setStageSnapshot(snap))
+      .then((snap) => {
+        stageSnapshotRef.current = snap;
+        setStageSnapshot(snap);
+      })
       .catch(() => undefined);
-  }, [activePartition, api, embedSlotEl, occlusionCount, stageSession]);
+  }, [
+    activePartition,
+    api,
+    embedSlotEl,
+    occlusionCount,
+    selectedItemId,
+    selectedMessageId,
+    stageSession,
+  ]);
 
   React.useLayoutEffect(() => {
     pushStageGeometry();
@@ -806,12 +830,30 @@ export const App: React.FC = () => {
   const handleSelectFeedItem = React.useCallback(
     async (item: FeedItem) => {
       // Unconditionally invalidate any pending async stage preparation (including reader-mode PDF extraction `P1-04`)
-      stageNavSeqRef.current += 1;
+      const nextNavSeq = ++stageNavSeqRef.current;
       selectedItemIdLiveRef.current = item.id;
       setSelectedItemId(item.id);
       if (stageSessionRef.current.mode === 'embed') {
         setStageSession({ mode: 'reader' });
-        void api.closeEmbeddedStage().then((snap) => setStageSnapshot(snap));
+        void api.closeEmbeddedStage().then((snap) => {
+          stageSnapshotRef.current = snap;
+          setStageSnapshot(snap);
+        });
+      } else {
+        // Propagate reader-to-reader item click immediately across IPC even when re-selecting the same item (`P1-04`)
+        void api
+          .syncStageGeometry({
+            rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
+            stageMode: 'reader',
+            activeTarget: null,
+            occlusionCount,
+            navigationSeq: nextNavSeq,
+          })
+          .then((snap) => {
+            stageSnapshotRef.current = snap;
+            setStageSnapshot(snap);
+          })
+          .catch(() => undefined);
       }
       if (!item.isRead) {
         try {
@@ -825,13 +867,22 @@ export const App: React.FC = () => {
         }
       }
     },
-    [api]
-  );
+      [api, occlusionCount]
+    );
 
   const handleSelectMessage = React.useCallback(
     async (msg: MessageRecord) => {
-      stageNavSeqRef.current += 1;
+      const nextNavSeq = ++stageNavSeqRef.current;
       setSelectedMessageId(msg.id);
+      void api
+        .syncStageGeometry({
+          rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
+          stageMode: 'reader',
+          activeTarget: null,
+          occlusionCount,
+          navigationSeq: nextNavSeq,
+        })
+        .catch(() => undefined);
       if (msg.isUnread) {
         try {
           const res = await api.markMessageRead(msg.id);
@@ -844,7 +895,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [api]
+    [api, occlusionCount]
   );
 
   const handleToggleStar = React.useCallback(
@@ -1155,16 +1206,36 @@ export const App: React.FC = () => {
         if (latestUnreadCounts) {
           setUnreadCounts(latestUnreadCounts);
         }
-        const srcList = await api.listSources(false);
-        setSources(srcList);
-        setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
+        // Commit the narrowed `unresolvedIds` set IMMEDIATELY after processing chunks (`P1-17`)
+        // so any subsequent UI list/items refresh failure can NEVER restore already-resolved source IDs!
         const unresolvedIds = [...new Set(remainingFailedIds)];
         updateSyncDiagnosticGroup(groupKey, allSyncErrors, {
           kind: 'syncSources',
           groupKey,
           sourceIds: unresolvedIds,
         });
-        await reloadItems();
+
+        try {
+          const srcList = await api.listSources(false);
+          setSources(srcList);
+          setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
+          await reloadItems();
+        } catch (refreshErr) {
+          const refreshMsg =
+            refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
+          if (unresolvedIds.length > 0) {
+            updateSyncDiagnosticGroup(groupKey, [...allSyncErrors, refreshMsg], {
+              kind: 'syncSources',
+              groupKey,
+              sourceIds: unresolvedIds,
+            });
+          }
+          showToast(
+            `订阅源已完成重试（成功 ${totalSyncedOk} 个），但刷新列表时发生异常: ${refreshMsg}`
+          );
+          return;
+        }
+
         showToast(
           totalSyncFailed > 0
             ? `定向重试完成：成功 ${totalSyncedOk} 个源，仍有 ${totalSyncFailed} 个源异常`
@@ -1191,9 +1262,6 @@ export const App: React.FC = () => {
       try {
         const res = await api.importOpmlOrCsv(format, content);
         setUnreadCounts(res.unreadCounts);
-        const nextSources = await api.listSources(false);
-        setSources(nextSources);
-        setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
         const failedIds = res.failedSourceIds ?? [];
         updateSyncDiagnosticGroup(
           groupKey,
@@ -1202,7 +1270,14 @@ export const App: React.FC = () => {
             ? { kind: 'syncSources', groupKey, sourceIds: failedIds }
             : { kind: 'importPayload', groupKey, format, content }
         );
-        await reloadItems();
+        try {
+          const nextSources = await api.listSources(false);
+          setSources(nextSources);
+          setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
+          await reloadItems();
+        } catch {
+          // Keep committed `failedIds` diagnostic target intact even if UI list refresh fails (`P1-17`)
+        }
         showToast(`批量导入重试完成：新增 ${res.imported} 个源，更新 ${res.updated} 个源`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1236,19 +1311,22 @@ export const App: React.FC = () => {
             report.loginStageOpened === true ||
             (report.loginStageOpened === undefined && report.failureKind === undefined);
           if (!shouldOpenLoginStage) {
-            // If an owned failed foreground login reset native media view ownership to `null`,
-            // reconcile React to `reader` while preserving any open PDF or newer stage (`P1-05`).
+            // Require an EXPLICIT owned foreground reset signal (`report.stageResetToReader === true`)
+            // before reconciling React to `reader`: a pending video load also has `activeTarget === null`
+            // before `loadURL` commits, so background `invalid_surface` checks MUST NOT cancel pending playback (`P1-05`).
             if (
+              report.stageResetToReader === true &&
               stageNavSeqRef.current === syncStartNavSeq &&
               stageSessionRef.current.mode === 'embed' &&
-              stageSessionRef.current.target === 'media' &&
-              (report.stageResetToReader === true ||
-                stageSnapshotRef.current.activeTarget === null)
+              stageSessionRef.current.target === 'media'
             ) {
               stageNavSeqRef.current += 1;
               setStageSession({ mode: 'reader' });
             }
-            // Provider error, blocked redirect, superseded login, or missing collection grid (`P1-05`, `P1-06`, `P1-12`):
+            if (report.superseded === true) {
+              return;
+            }
+            // Provider error, blocked redirect, or missing collection grid (`P1-05`, `P1-06`, `P1-12`):
             // NEVER switch stage geometry to `media` (which could expose an unrelated document or clobber an open PDF).
             updateSyncDiagnosticGroup(
               `session:${platform}`,
@@ -3061,13 +3139,20 @@ export const App: React.FC = () => {
           try {
             const res = await api.importOpmlOrCsv(format, content);
             setUnreadCounts(res.unreadCounts);
-            const nextSources = await api.listSources(false);
-            setSources(nextSources);
-            setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
+            let nextSources: SourceRecord[] | null = null;
+            try {
+              nextSources = await api.listSources(false);
+              setSources(nextSources);
+              setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
+            } catch {
+              // Preserve import result and `res.failedSourceIds` even if list refresh fails (`P1-17`)
+            }
             const failedIds =
               res.failedSourceIds && res.failedSourceIds.length > 0
                 ? res.failedSourceIds
-                : nextSources.filter((s) => Boolean(s.lastError)).map((s) => s.id);
+                : nextSources
+                  ? nextSources.filter((s) => Boolean(s.lastError)).map((s) => s.id)
+                  : [];
             updateSyncDiagnosticGroup(
               'import',
               res.syncErrors ?? [],
@@ -3075,7 +3160,11 @@ export const App: React.FC = () => {
                 ? { kind: 'syncSources', groupKey: 'import', sourceIds: failedIds }
                 : { kind: 'importPayload', groupKey: 'import', format, content }
             );
-            await reloadItems();
+            try {
+              await reloadItems();
+            } catch {
+              // Keep committed diagnostic target intact
+            }
             const admitted = res.imported + res.updated;
             if (admitted === 0) {
               showToast(`未导入有效订阅源（共跳过 ${res.skipped} 项），已为您保留输入内容`);
