@@ -1567,6 +1567,145 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(secondSameSnap.committed).toBe(true);
     mediaWc.loadHook = undefined;
 
+    // 15. Round 21 regressions (`P2-02` cross-provider pending YouTube/Spotify authentication context & `P2-03` delayed earlier-hop ERR_ABORTED after latest commit):
+    //     (a) Committed Spotify document -> pending YouTube navigation -> Google sign-in redirect MUST BE ALLOWED (`P2-02`)!
+    await manager.safeLoadMediaURL('https://open.spotify.com/collection/podcasts', {
+      timeoutMs: 2000,
+    });
+    expect(mediaWc.getURL()).toBe('https://open.spotify.com/collection/podcasts');
+    let resolveYtFromSpotify!: () => void;
+    mediaWc.loadHook = () =>
+      new Promise<void>((resolve) => {
+        resolveYtFromSpotify = () => {
+          mediaWc.currentUrl = 'https://accounts.google.com/ServiceLogin?service=youtube';
+          mediaWc.loading = false;
+          resolve();
+        };
+      });
+    const pendingYtAfterSpotify = manager.safeLoadMediaURL(
+      'https://www.youtube.com/feed/channels',
+      { timeoutMs: 5000 }
+    );
+    let spotifyToYtAuthPrevented = false;
+    mediaWc.emit(
+      'will-navigate',
+      {
+        preventDefault: () => {
+          spotifyToYtAuthPrevented = true;
+        },
+      },
+      'https://accounts.google.com/ServiceLogin?service=youtube'
+    );
+    expect(spotifyToYtAuthPrevented).toBe(false);
+    resolveYtFromSpotify();
+    expect((await pendingYtAfterSpotify).committed).toBe(true);
+    mediaWc.loadHook = undefined;
+
+    //     (b) Committed YouTube document -> pending Spotify navigation -> Google sign-in redirect MUST BE BLOCKED (`P2-02`)!
+    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
+      timeoutMs: 2000,
+    });
+    expect(mediaWc.getURL()).toBe('https://www.youtube.com/watch?v=AAAAAAAAAAA');
+    let resolveSpotifyFromYt!: () => void;
+    mediaWc.loadHook = () =>
+      new Promise<void>((resolve) => {
+        resolveSpotifyFromYt = () => {
+          mediaWc.currentUrl = 'https://open.spotify.com/collection/podcasts';
+          mediaWc.loading = false;
+          resolve();
+        };
+      });
+    const pendingSpotifyAfterYt = manager.safeLoadMediaURL(
+      'https://open.spotify.com/collection/podcasts',
+      { timeoutMs: 5000 }
+    );
+    let ytToSpotifyAuthPrevented = false;
+    mediaWc.emit(
+      'will-navigate',
+      {
+        preventDefault: () => {
+          ytToSpotifyAuthPrevented = true;
+        },
+      },
+      'https://accounts.google.com/ServiceLogin?service=youtube'
+    );
+    expect(ytToSpotifyAuthPrevented).toBe(true);
+    resolveSpotifyFromYt();
+    expect((await pendingSpotifyAfterYt).committed).toBe(true);
+    mediaWc.loadHook = undefined;
+
+    //     (c) Pending YouTube navigation redirects in-tab to Spotify, then attempts Google sign-in -> MUST BE BLOCKED (`P2-02`)!
+    let resolveCrossHop!: () => void;
+    mediaWc.loadHook = () =>
+      new Promise<void>((resolve) => {
+        resolveCrossHop = () => {
+          mediaWc.currentUrl = 'https://open.spotify.com/collection/podcasts';
+          mediaWc.loading = false;
+          resolve();
+        };
+      });
+    const pendingCrossHop = manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
+      timeoutMs: 5000,
+    });
+    mediaWc.emit(
+      'will-redirect',
+      { isMainFrame: true, preventDefault: () => {} },
+      'https://open.spotify.com/collection/podcasts',
+      false,
+      true
+    );
+    let postCrossHopGooglePrevented = false;
+    mediaWc.emit(
+      'will-navigate',
+      {
+        preventDefault: () => {
+          postCrossHopGooglePrevented = true;
+        },
+      },
+      'https://accounts.google.com/ServiceLogin?service=youtube'
+    );
+    expect(postCrossHopGooglePrevented).toBe(true);
+    resolveCrossHop();
+    await pendingCrossHop;
+    mediaWc.loadHook = undefined;
+
+    //     (d) Replacement C redirects to D, D commits (`did-navigate` to D), and then earlier hop C emits delayed `ERR_ABORTED`
+    //         -> MUST preserve D's valid commit and resolve (`committed: true`) (`P2-03`)!
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=STALEABRT01') {
+        const repC = 'https://www.youtube.com/watch?v=STALEABRT01&themeRefresh=1';
+        const hopD = 'https://www.youtube.com/watch?v=STALEABRT01&themeRefresh=1&app=desktop';
+        mediaWc.emit('will-frame-navigate', {
+          url: repC,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        setTimeout(() => {
+          mediaWc.emit('will-redirect', { isMainFrame: true }, hopD, false, true);
+          mediaWc.currentUrl = hopD;
+          mediaWc.emit('did-navigate', {}, hopD);
+          // Delayed abort arrives for earlier superseded hop C AFTER D has already committed!
+          mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', repC, true);
+          mediaWc.loading = false;
+          mediaWc.emit('did-finish-load');
+          mediaWc.emit('did-stop-loading');
+        }, 10);
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repC}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    const staleAbortSnap = await manager.safeLoadMediaURL(
+      'https://www.youtube.com/watch?v=STALEABRT01',
+      { timeoutMs: 2000 }
+    );
+    expect(staleAbortSnap.committed).toBe(true);
+    expect(staleAbortSnap.currentUrl).toBe(
+      'https://www.youtube.com/watch?v=STALEABRT01&themeRefresh=1&app=desktop'
+    );
+    mediaWc.loadHook = undefined;
+
     manager.destroy();
   }, 20_000);
 

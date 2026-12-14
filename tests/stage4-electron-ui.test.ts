@@ -9293,4 +9293,592 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it('Round 21 regressions: fail-closed /proc/self/fd binding & temp-inode cleanup ownership (P1-01), nested YouTube/Spotify header & anchor labels + O(1) inline heading state (P1-10-B/P1-11-B/P2-01), hidden-before-visible login controls + verified collection viewport & active scroller (P1-10/11-C/P2-05), and Bilibili exact-500 & HTTP-412 shortfall reporting (P2-04)', async () => {
+    const tmpRoot = makeTempDir('meridian-r21-regressions-');
+    try {
+      const {
+        removeDisposableVisualGateFixtureFileSync,
+        writeDisposableVisualGateFixtureFileSync,
+      } = await import('../src/shared/visual-gate-policy.js');
+
+      // 1. P1-01: Fail-closed `/proc/self/fd` descriptor binding + temporary-file `(dev, ino)` ownership in cleanup!
+      {
+        const durRoot = path.join(tmpRoot, 'durable-r21');
+        fs.mkdirSync(path.join(durRoot, 'ledger', 'pdfs'), { recursive: true });
+        const cleanDisp = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+        fs.writeFileSync(
+          path.join(cleanDisp, '.meridian-disposable-visual-gate'),
+          'disposable-visual-gate\n',
+          { mode: 0o600 }
+        );
+        const dispPdfs = path.join(cleanDisp, 'pdfs');
+        fs.mkdirSync(dispPdfs, { recursive: true });
+        const dispTarget = path.join(dispPdfs, 'fixture-r21.pdf');
+
+        // (a) When `/proc/self/fd/<fd>` cannot be resolved, writer & remover MUST fail closed instead of falling back to pathname mutation!
+        const origStatSync = fs.statSync.bind(fs);
+        const procBlockSpy = vi.spyOn(fs, 'statSync').mockImplementation(((
+          p: fs.PathLike,
+          opts?: fs.StatSyncOptions
+        ) => {
+          if (typeof p === 'string' && p.startsWith('/proc/self/fd/')) {
+            throw Object.assign(new Error('ENOENT: /proc/self/fd unavailable'), { code: 'ENOENT' });
+          }
+          return origStatSync(p, opts as never);
+        }) as typeof fs.statSync);
+        try {
+          expect(() =>
+            writeDisposableVisualGateFixtureFileSync({
+              targetPath: dispTarget,
+              content: Buffer.from('%PDF-1.4\nNO-PROC\n', 'utf8'),
+              disposableRootDir: cleanDisp,
+              durableRoots: [durRoot],
+            })
+          ).toThrow(/Failed to establish descriptor-bound directory handle/);
+          expect(fs.existsSync(dispTarget)).toBe(false);
+
+          expect(() =>
+            removeDisposableVisualGateFixtureFileSync({
+              targetPath: dispTarget,
+              disposableRootDir: cleanDisp,
+              durableRoots: [durRoot],
+            })
+          ).toThrow(/Failed to establish descriptor-bound directory handle/);
+        } finally {
+          procBlockSpy.mockRestore();
+        }
+
+        // (b) When `fstatSync(tmpFd)` fails, original target is preserved AND the created temporary file IS removed!
+        writeDisposableVisualGateFixtureFileSync({
+          targetPath: dispTarget,
+          content: Buffer.from('%PDF-1.4\nORIG-V1\n', 'utf8'),
+          disposableRootDir: cleanDisp,
+          durableRoots: [durRoot],
+        });
+        const origOpenSync = fs.openSync.bind(fs);
+        const origFstatSync = fs.fstatSync.bind(fs);
+        let capturedTmpFd = -1;
+        const openTmpSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+          p: fs.PathLike,
+          flags: fs.OpenMode,
+          mode?: fs.Mode
+        ) => {
+          const fd = origOpenSync(p, flags, mode);
+          if (
+            typeof p === 'string' &&
+            p.includes('.vg-tmp-') &&
+            typeof flags === 'number' &&
+            (flags & fs.constants.O_CREAT) !== 0
+          ) {
+            capturedTmpFd = fd;
+          }
+          return fd;
+        }) as typeof fs.openSync);
+        const fstatFailSpy = vi.spyOn(fs, 'fstatSync').mockImplementation(((
+          fd: number,
+          opts?: fs.StatSyncOptions
+        ) => {
+          if (fd === capturedTmpFd) {
+            capturedTmpFd = -1;
+            throw new Error('simulated fstatSync failure on tmpFd');
+          }
+          return origFstatSync(fd, opts as never);
+        }) as typeof fs.fstatSync);
+        try {
+          expect(() =>
+            writeDisposableVisualGateFixtureFileSync({
+              targetPath: dispTarget,
+              content: Buffer.from('%PDF-1.4\nNEW-V2\n', 'utf8'),
+              disposableRootDir: cleanDisp,
+              durableRoots: [durRoot],
+            })
+          ).toThrow(/simulated fstatSync failure on tmpFd/);
+        } finally {
+          fstatFailSpy.mockRestore();
+          openTmpSpy.mockRestore();
+        }
+        expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nORIG-V1\n');
+        expect(fs.readdirSync(dispPdfs).filter((n) => n.includes('.vg-tmp-'))).toEqual([]);
+
+        // (c) If the temporary filename is replaced by a DIFFERENT file before verification, the writer MUST throw AND its
+        //     cleanup MUST NOT delete the replacement file (`P1-01`)!
+        const origCloseSync = fs.closeSync.bind(fs);
+        let trackedTmpFdForSwap = -1;
+        let trackedTmpLeaf = '';
+        let replacementIno = -1;
+        const openSwapSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+          p: fs.PathLike,
+          flags: fs.OpenMode,
+          mode?: fs.Mode
+        ) => {
+          const fd = origOpenSync(p, flags, mode);
+          if (
+            typeof p === 'string' &&
+            p.includes('.vg-tmp-') &&
+            typeof flags === 'number' &&
+            (flags & fs.constants.O_CREAT) !== 0
+          ) {
+            trackedTmpFdForSwap = fd;
+            trackedTmpLeaf = path.basename(p);
+          }
+          return fd;
+        }) as typeof fs.openSync);
+        const closeSwapSpy = vi.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
+          origCloseSync(fd);
+          if (fd === trackedTmpFdForSwap) {
+            trackedTmpFdForSwap = -1;
+            const diskTmpPath = path.join(dispPdfs, trackedTmpLeaf);
+            fs.unlinkSync(diskTmpPath);
+            fs.writeFileSync(diskTmpPath, 'INNOCENT-REPLACEMENT-FILE\n', { mode: 0o600 });
+            replacementIno = fs.lstatSync(diskTmpPath).ino;
+          }
+        }) as typeof fs.closeSync);
+        try {
+          expect(() =>
+            writeDisposableVisualGateFixtureFileSync({
+              targetPath: dispTarget,
+              content: Buffer.from('%PDF-1.4\nSWAP-ATTEMPT\n', 'utf8'),
+              disposableRootDir: cleanDisp,
+              durableRoots: [durRoot],
+            })
+          ).toThrow(/Temporary fixture identity changed/);
+        } finally {
+          closeSwapSpy.mockRestore();
+          openSwapSpy.mockRestore();
+        }
+        const survivingReplacementPath = path.join(dispPdfs, trackedTmpLeaf);
+        expect(fs.existsSync(survivingReplacementPath)).toBe(true);
+        expect(fs.lstatSync(survivingReplacementPath).ino).toBe(replacementIno);
+        expect(fs.readFileSync(survivingReplacementPath, 'utf8')).toBe(
+          'INNOCENT-REPLACEMENT-FILE\n'
+        );
+        expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nORIG-V1\n');
+        fs.unlinkSync(survivingReplacementPath);
+      }
+
+      // 2. P1-10-B: YouTube nested labelled wrappers & `<yt-formatted-string>` inside/outside `<header>`
+      {
+        const ytNestedHdrHtml = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <section>
+                <header><div aria-label="Recommended"><h2>Channels</h2></div></header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9700000000000000000001"><span id="text">Nested Div Aria Promo</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <header><div title="Recommended"><h2>Channels</h2></div></header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9700000000000000000002"><span id="text">Nested Div Title Promo</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <header><yt-formatted-string><h2>Recommended</h2></yt-formatted-string></header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9700000000000000000003"><span id="text">YtFormattedString Promo</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <div aria-label="Recommended"><h2>Channels</h2></div>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9700000000000000000004"><span id="text">Direct Div Aria Promo</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <header><yt-formatted-string><h2>Subscriptions</h2></yt-formatted-string><button aria-label="Manage">Manage</button></header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9700000000000000000005"><span id="text">Genuine Subscribed</span></a>
+                  <div id="subscribe-button"><button aria-pressed="true">Subscribed</button></div>
+                </ytd-channel-renderer>
+              </section>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`;
+        let forwardedYtIds: string[] = [];
+        const ytRep = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async () => new Response(ytNestedHdrHtml, { status: 200 }),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://www.youtube.com/feed/channels',
+                executeJavaScript: async (script: string) => {
+                  const parsed = parseHTML(ytNestedHdrHtml);
+                  const r = new Function(
+                    'location',
+                    'document',
+                    'window',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+                    parsed.document,
+                    { ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) } }
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              forwardedYtIds = (
+                (payload as { entries: Array<{ channelId: string }> })?.entries ?? []
+              ).map((e) => e.channelId);
+              return {
+                platform: 'youtube',
+                authenticated: true,
+                imported: forwardedYtIds.length,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(forwardedYtIds).toEqual(['UC9700000000000000000005']);
+        expect(ytRep.warnings).toEqual([]);
+      }
+
+      // 3. P1-11-B & P2-01: Spotify `<header><a href="/browse" aria-label="Recommended"><h2>Podcasts</h2></a></header>`
+      //    (both sibling section and inline inside `showsGrid`) AND O(1) zero-copy consecutive inline heading state!
+      {
+        const spRunner = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const spNestedAnchorDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <section>
+              <header>
+                <a href="/browse" aria-label="Recommended">
+                  <h2>Podcasts</h2>
+                </a>
+              </header>
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR21HDRAPROM1">Nested Header Anchor Promo</a></article>
+              </div>
+            </section>
+            <section>
+              <div aria-label="Recommended"><h2>Podcasts</h2></div>
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR21DIVAPROM2">Nested Div Aria Promo</a></article>
+              </div>
+            </section>
+            <div data-testid="showsGrid">
+              <article><a href="/show/showR21SAVEDOK03">Genuine Saved Podcast</a></article>
+              <header>
+                <a href="/browse" aria-label="Recommended">
+                  <h2>Podcasts</h2>
+                </a>
+              </header>
+              <article><a href="/show/showR21INLNPRMO4">Inline Header Anchor Promo</a></article>
+            </div>
+          </main>
+        </body></html>`);
+        const spNestedRes = (await spRunner(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          spNestedAnchorDom.document
+        )) as { entries: Array<{ title: string }> };
+        expect(spNestedRes.entries.map((e) => e.title)).toEqual(['Genuine Saved Podcast']);
+
+        // P2-01: 400 consecutive distinct headings inside `showsGrid` -> O(1) incremental classification (`<< 1,500` total `.slice()` elements vs 79,800 quadratic)!
+        const consecutive400Headings = Array.from(
+          { length: 400 },
+          (_, i) => `<h2>Recommended Section ${i}</h2>`
+        ).join('');
+        const sp400InlineDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div data-testid="showsGrid">
+              <article><a href="/show/showR21CONSSAV01">Saved Before 400 Headings</a></article>
+              ${consecutive400Headings}
+              <article><a href="/show/showR21CONSPRM02">Excluded After 400 Headings</a></article>
+            </div>
+          </main>
+        </body></html>`);
+        let arraySliceElementsCopied = 0;
+        const origArraySlice = Array.prototype.slice;
+        const sliceSpy = vi
+          .spyOn(Array.prototype, 'slice')
+          .mockImplementation(function <T>(this: T[], start?: number, end?: number): T[] {
+            const res = origArraySlice.call(this, start, end);
+            arraySliceElementsCopied += res.length;
+            return res;
+          });
+        try {
+          const sp400Res = (await spRunner(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            sp400InlineDom.document
+          )) as { entries: Array<{ title: string }> };
+          expect(sp400Res.entries.map((e) => e.title)).toEqual(['Saved Before 400 Headings']);
+        } finally {
+          sliceSpy.mockRestore();
+        }
+        expect(arraySliceElementsCopied).toBeLessThan(2_000);
+      }
+
+      // 4. P1-10/11-C & P2-05: Hidden-followed-by-visible login controls (YouTube & Spotify),
+      //    collection viewport replaced inside surviving neutral wrapper, and active scroller selection past hidden historical `<main>`!
+      {
+        const ytRunner = new Function(
+          'location',
+          'document',
+          'window',
+          `return (${STATIC_YOUTUBE_CHANNELS_DOM_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const spRunner = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+
+        // (a) YouTube hidden sign-in link followed by visible sign-in link (with bootstrap `"LOGGED_IN":true` present!) -> `signedOut: true`, 0 entries!
+        const ytHiddenThenVisibleLoginDom = parseHTML(`<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <a href="https://accounts.google.com/ServiceLogin" hidden>Hidden Sign in</a>
+          <a href="https://accounts.google.com/ServiceLogin">Visible Sign in</a>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <h2>Subscriptions</h2>
+              <ytd-channel-renderer>
+                <a href="/channel/UC9800000000000000000001"><span id="text">Should Not Import</span></a>
+                <div id="subscribe-button"><button aria-pressed="true">Subscribed</button></div>
+              </ytd-channel-renderer>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`);
+        const ytLoginRes = (await ytRunner(
+          { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+          ytHiddenThenVisibleLoginDom.document,
+          {}
+        )) as { signedOut?: boolean; entries: unknown[] };
+        expect(ytLoginRes.signedOut).toBe(true);
+        expect(ytLoginRes.entries).toEqual([]);
+
+        // (b) Spotify hidden login button followed by visible login button -> `signedOut: true`, 0 entries!
+        const spHiddenThenVisibleLoginDom = parseHTML(`<!doctype html><html><body>
+          <button data-testid="login-button" hidden>Hidden Log in</button>
+          <button data-testid="login-button">Visible Log in</button>
+          <main>
+            <div data-testid="showsGrid">
+              <article><a href="/show/showR21LOGINSKIP">Should Not Import</a></article>
+            </div>
+          </main>
+        </body></html>`);
+        const spLoginRes = (await spRunner(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          spHiddenThenVisibleLoginDom.document
+        )) as { signedOut?: boolean; entries: unknown[] };
+        expect(spLoginRes.signedOut).toBe(true);
+        expect(spLoginRes.entries).toEqual([]);
+
+        // (c) Spotify collection viewport replaced by browse section inside surviving generic neutral wrapper -> 0 forwarded, 1 warning!
+        const spSurvivingWrapperDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="generic-app-shell">
+              <div id="sp-r21-col-vp" data-overlayscrollbars-viewport="true">
+                <div data-testid="showsGrid">
+                  <article><a href="/show/showR21STALESAV1">Stale Saved Before Viewport Loss</a></article>
+                </div>
+              </div>
+            </div>
+          </main>
+        </body></html>`);
+        let vpSt = 0;
+        Object.defineProperty(
+          spSurvivingWrapperDom.document.getElementById('sp-r21-col-vp')!,
+          'scrollTop',
+          {
+            configurable: true,
+            get: () => vpSt,
+            set: (v: number) => {
+              vpSt = v;
+              // `#generic-app-shell` survives, while `#sp-r21-col-vp` beneath it is replaced by a browse section!
+              spSurvivingWrapperDom.document.getElementById('generic-app-shell')!.innerHTML = `
+                <section aria-label="Browse">
+                  <div role="grid">
+                    <article><a href="/show/showR21BROWSEPR2">Browse Promo</a></article>
+                  </div>
+                </section>`;
+            },
+          }
+        );
+        let survivingWrapLedgerCalled = false;
+        const survivingWrapRep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    spSurvivingWrapperDom.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async () => {
+              survivingWrapLedgerCalled = true;
+              return {} as never;
+            },
+          }
+        );
+        expect(survivingWrapLedgerCalled).toBe(false);
+        expect(survivingWrapRep.imported).toBe(0);
+        expect(survivingWrapRep.warnings.length).toBeGreaterThanOrEqual(1);
+
+        // (d) P2-05: Hidden historical `<main>` & viewport before active collection -> active viewport is scrolled and BOTH shows are collected!
+        const spTwoMainsDom = parseHTML(`<!doctype html><html><body>
+          <div id="hidden-hist-vp" data-overlayscrollbars-viewport="true" hidden>
+            <main hidden>
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR21HISTOLD00">Old Hidden Show</a></article>
+              </div>
+            </main>
+          </div>
+          <div id="active-live-vp" data-overlayscrollbars-viewport="true">
+            <main id="active-live-main">
+              <div id="active-live-grid" data-testid="showsGrid">
+                <article><a href="/show/showR21ACTIVESH1">Active Show 1</a></article>
+              </div>
+            </main>
+          </div>
+        </body></html>`);
+        let activeVpSt = 0;
+        Object.defineProperty(
+          spTwoMainsDom.document.getElementById('active-live-vp')!,
+          'scrollTop',
+          {
+            configurable: true,
+            get: () => activeVpSt,
+            set: (v: number) => {
+              if (activeVpSt === 0) {
+                activeVpSt = v;
+                const secondCard = spTwoMainsDom.document.createElement('article');
+                secondCard.innerHTML = '<a href="/show/showR21ACTIVESH2">Active Show 2</a>';
+                spTwoMainsDom.document.getElementById('active-live-grid')!.appendChild(secondCard);
+              }
+            },
+          }
+        );
+        const spTwoMainsRes = (await spRunner(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          spTwoMainsDom.document
+        )) as { invalidDocument: boolean; entries: Array<{ title: string }> };
+        expect(spTwoMainsRes.invalidDocument).toBe(false);
+        expect(spTwoMainsRes.entries.map((e) => e.title)).toEqual([
+          'Active Show 1',
+          'Active Show 2',
+        ]);
+      }
+
+      // 5. P2-04: Bilibili exact `total: 500` (`0` warnings, `0` skipped) and `total: 530` + HTTP 412 on page 2 (`skipped: 480`, `1` warning)!
+      {
+        // (a) Exact `total: 500`, 10 pages x 50 unique entries -> `forwarded: 500`, `skipped: 0`, `warnings: []`!
+        let exact500Forwarded = 0;
+        const exact500Rep = await syncBilibiliFollowings(
+          {
+            mediaSession: {
+              fetch: async (reqUrl: string) => {
+                if (reqUrl.includes('/nav')) {
+                  return new Response(
+                    JSON.stringify({ code: 0, data: { isLogin: true, mid: 777777 } }),
+                    { status: 200 }
+                  );
+                }
+                const pn = Number(reqUrl.match(/[?&]pn=(\d+)/)?.[1] ?? '1');
+                const list = Array.from({ length: 50 }, (_, idx) => ({
+                  mid: pn * 1000 + idx,
+                  uname: `UP_EX500_${pn}_${idx}`,
+                }));
+                return new Response(
+                  JSON.stringify({ code: 0, data: { list, total: 500 } }),
+                  { status: 200 }
+                );
+              },
+            } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              exact500Forwarded = ((payload as { entries: unknown[] })?.entries ?? []).length;
+              return {
+                platform: 'bilibili',
+                authenticated: true,
+                imported: exact500Forwarded,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(exact500Forwarded).toBe(500);
+        expect(exact500Rep.skipped).toBe(0);
+        expect(exact500Rep.warnings).toEqual([]);
+
+        // (b) `total: 530` on page 1 (50 entries) followed by HTTP 412 on page 2 -> `forwarded: 50`, `skipped: 480`, `1` warning!
+        let err412Forwarded = 0;
+        const err412Rep = await syncBilibiliFollowings(
+          {
+            mediaSession: {
+              fetch: async (reqUrl: string) => {
+                if (reqUrl.includes('/nav')) {
+                  return new Response(
+                    JSON.stringify({ code: 0, data: { isLogin: true, mid: 777777 } }),
+                    { status: 200 }
+                  );
+                }
+                if (reqUrl.includes('pn=1')) {
+                  const list = Array.from({ length: 50 }, (_, idx) => ({
+                    mid: 1000 + idx,
+                    uname: `UP_P1_${idx}`,
+                  }));
+                  return new Response(
+                    JSON.stringify({ code: 0, data: { list, total: 530 } }),
+                    { status: 200 }
+                  );
+                }
+                return new Response('Precondition Failed', { status: 412 });
+              },
+            } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              err412Forwarded = ((payload as { entries: unknown[] })?.entries ?? []).length;
+              return {
+                platform: 'bilibili',
+                authenticated: true,
+                imported: err412Forwarded,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(err412Forwarded).toBe(50);
+        expect(err412Rep.skipped).toBe(480);
+        expect(err412Rep.warnings).toHaveLength(1);
+        expect(err412Rep.warnings[0]).toContain('412');
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

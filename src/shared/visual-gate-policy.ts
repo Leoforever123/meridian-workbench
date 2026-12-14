@@ -552,20 +552,27 @@ function openVerifiedFixtureParentDirectorySync(
       );
     }
 
-    let boundDirPrefix = curDir;
     const procFdDir = `/proc/self/fd/${parentDirFd}`;
+    let procStat: fs.Stats;
     try {
-      const procStat = fs.statSync(procFdDir);
-      if (
-        procStat.isDirectory() &&
-        procStat.dev === parentDirStat.dev &&
-        procStat.ino === parentDirStat.ino
-      ) {
-        boundDirPrefix = procFdDir;
-      }
-    } catch {
-      // Fallback to curDir on platforms without /proc/self/fd
+      procStat = fs.statSync(procFdDir);
+    } catch (procErr) {
+      throw new Error(
+        `Failed to establish descriptor-bound directory handle (${procFdDir}) during ${opLabel}: ${
+          procErr instanceof Error ? procErr.message : String(procErr)
+        }`
+      );
     }
+    if (
+      !procStat.isDirectory() ||
+      procStat.dev !== parentDirStat.dev ||
+      procStat.ino !== parentDirStat.ino
+    ) {
+      throw new Error(
+        `Descriptor-bound directory handle (${procFdDir}) mismatched parent identity during ${opLabel}: ${curDir}`
+      );
+    }
+    const boundDirPrefix = procFdDir;
 
     const assertChainIntact = () => {
       const liveFdStat = fs.fstatSync(parentDirFd);
@@ -576,6 +583,25 @@ function openVerifiedFixtureParentDirectorySync(
       ) {
         throw new Error(
           `Pinned parent directory descriptor changed identity during ${opLabel}: ${curDir}`
+        );
+      }
+      let liveProcStat: fs.Stats;
+      try {
+        liveProcStat = fs.statSync(procFdDir);
+      } catch (procErr) {
+        throw new Error(
+          `Descriptor-bound directory path (${procFdDir}) became unavailable during ${opLabel}: ${
+            procErr instanceof Error ? procErr.message : String(procErr)
+          }`
+        );
+      }
+      if (
+        !liveProcStat.isDirectory() ||
+        liveProcStat.dev !== parentDirStat.dev ||
+        liveProcStat.ino !== parentDirStat.ino
+      ) {
+        throw new Error(
+          `Descriptor-bound directory path (${procFdDir}) changed identity during ${opLabel}: ${curDir}`
         );
       }
       for (const item of expectedChainStats) {
@@ -712,18 +738,36 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
     const tmpFd = fs.openSync(boundTmpPath, exclFlags, options.mode ?? 0o600);
     let tmpFdOpen = true;
     let renamed = false;
+    let haveOrigTmpIdentity = false;
+    let origTmpDev = 0;
+    let origTmpIno = 0;
     try {
-      let expectedTmpDev = 0;
-      let expectedTmpIno = 0;
       try {
+        // Capture initial directory-entry identity immediately after O_CREAT | O_EXCL so failure cleanup
+        // knows the exact original (dev, ino) even if fstatSync(tmpFd) fails (`P1-01`)!
+        try {
+          const entrySt = fs.lstatSync(boundTmpPath);
+          if (!entrySt.isSymbolicLink() && entrySt.isFile()) {
+            haveOrigTmpIdentity = true;
+            origTmpDev = entrySt.dev;
+            origTmpIno = entrySt.ino;
+          }
+        } catch {
+          // Verified via fstatSync below
+        }
         const tmpStat = fs.fstatSync(tmpFd);
-        if (!tmpStat.isFile() || tmpStat.nlink !== 1) {
+        if (
+          !tmpStat.isFile() ||
+          tmpStat.nlink !== 1 ||
+          (haveOrigTmpIdentity && (tmpStat.dev !== origTmpDev || tmpStat.ino !== origTmpIno))
+        ) {
           throw new Error(
             `Refusing to write to non-regular or multiply-linked temp descriptor at ${displayFinalPath}`
           );
         }
-        expectedTmpDev = tmpStat.dev;
-        expectedTmpIno = tmpStat.ino;
+        haveOrigTmpIdentity = true;
+        origTmpDev = tmpStat.dev;
+        origTmpIno = tmpStat.ino;
         const buf =
           typeof options.content === 'string'
             ? Buffer.from(options.content, 'utf8')
@@ -742,11 +786,12 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
 
       const tmpVerifyStat = fs.lstatSync(boundTmpPath);
       if (
+        !haveOrigTmpIdentity ||
         tmpVerifyStat.isSymbolicLink() ||
         !tmpVerifyStat.isFile() ||
         tmpVerifyStat.nlink !== 1 ||
-        tmpVerifyStat.dev !== expectedTmpDev ||
-        tmpVerifyStat.ino !== expectedTmpIno
+        tmpVerifyStat.dev !== origTmpDev ||
+        tmpVerifyStat.ino !== origTmpIno
       ) {
         throw new Error(`Temporary fixture identity changed before atomic replacement: ${displayFinalPath}`);
       }
@@ -756,7 +801,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
       fs.renameSync(boundTmpPath, boundFinalPath);
       renamed = true;
     } finally {
-      if (!renamed) {
+      if (!renamed && haveOrigTmpIdentity) {
         try {
           const liveFdStat = fs.fstatSync(dirHandle.parentDirFd);
           if (
@@ -765,8 +810,32 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
             liveFdStat.ino === dirHandle.parentStat.ino
           ) {
             const leftover = fs.lstatSync(boundTmpPath);
-            if (!leftover.isSymbolicLink() && leftover.isFile() && leftover.nlink === 1) {
-              fs.unlinkSync(boundTmpPath);
+            // Refuse to delete if the temporary filename was replaced by a different file (`P1-01`)!
+            if (
+              !leftover.isSymbolicLink() &&
+              leftover.isFile() &&
+              leftover.nlink === 1 &&
+              leftover.dev === origTmpDev &&
+              leftover.ino === origTmpIno
+            ) {
+              const verifyCleanFd = fs.openSync(
+                boundTmpPath,
+                fs.constants.O_RDONLY | noFollowFlagDefault
+              );
+              let verifiedSameTmp = false;
+              try {
+                const cleanFdSt = fs.fstatSync(verifyCleanFd);
+                verifiedSameTmp =
+                  cleanFdSt.isFile() &&
+                  cleanFdSt.nlink === 1 &&
+                  cleanFdSt.dev === origTmpDev &&
+                  cleanFdSt.ino === origTmpIno;
+              } finally {
+                fs.closeSync(verifyCleanFd);
+              }
+              if (verifiedSameTmp) {
+                fs.unlinkSync(boundTmpPath);
+              }
             }
           }
         } catch {

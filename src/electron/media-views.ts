@@ -63,6 +63,7 @@ async function loadMediaWebContentsAllowingRedirects(
   normalizedUrl: string,
   options: {
     isAllowedMainFrameUrl: (targetUrl: string) => boolean;
+    onAllowedMainFrameHop?: (targetUrl: string) => void;
     isSuperseded: () => boolean;
     registerAbortCleanup?: (abortWait: () => void) => void;
   }
@@ -89,6 +90,7 @@ async function loadMediaWebContentsAllowingRedirects(
       committedLatestReplacement = false;
       committedMainFrameUrl = null;
       expectedLatestMainFrameTargetUrl = targetUrl;
+      options.onAllowedMainFrameHop?.(targetUrl);
     } else {
       blockedMainFrameFollowUp = true;
       committedLatestReplacement = false;
@@ -365,8 +367,25 @@ async function loadMediaWebContentsAllowingRedirects(
             return;
           }
           if (errorCode === -3 && !blockedMainFrameFollowUp) {
-            // Replacement or chained client-side redirect aborted: require a subsequent cross-document commit before resolving.
-            committedLatestReplacement = false;
+            // Correlate ERR_ABORTED with the active outstanding target before clearing commit evidence so a delayed
+            // abort notification from an already-superseded earlier redirect hop never discards a valid latest commit (`P2-03`)!
+            const appliesToLatestTarget =
+              !validatedURL ||
+              validatedURL === expectedLatestMainFrameTargetUrl ||
+              validatedURL === committedMainFrameUrl;
+            if (appliesToLatestTarget) {
+              committedLatestReplacement = false;
+              committedMainFrameUrl = null;
+            }
+            return;
+          }
+          if (
+            committedLatestReplacement &&
+            validatedURL &&
+            validatedURL !== expectedLatestMainFrameTargetUrl &&
+            validatedURL !== committedMainFrameUrl
+          ) {
+            // Ignore stale failure notification for an earlier redirect hop after the latest target has positively committed (`P2-03`)
             return;
           }
           cleanup();
@@ -630,10 +649,14 @@ export class MediaViewsManager {
     const currentUrl = this.mediaView.webContents.isDestroyed()
       ? ''
       : this.mediaView.webContents.getURL();
+    // When an active main-frame load attempt is in flight (`pendingMediaMainFrameUrl`), bind authentication
+    // eligibility strictly to that active attempt rather than the previously committed provider document (`P2-02`)!
     const effectiveOriginUrl =
-      currentUrl && currentUrl !== 'about:blank'
-        ? currentUrl
-        : (this.pendingMediaMainFrameUrl ?? '');
+      this.pendingMediaMainFrameUrl !== null
+        ? this.pendingMediaMainFrameUrl
+        : currentUrl && currentUrl !== 'about:blank'
+          ? currentUrl
+          : '';
     if (effectiveOriginUrl && isGoogleAuthFlowUrl(targetUrl)) {
       try {
         const curHost = new URL(effectiveOriginUrl).hostname.toLowerCase();
@@ -953,7 +976,16 @@ export class MediaViewsManager {
       normalized,
       {
         isAllowedMainFrameUrl: (u) =>
-          isAllowedMediaUrl(u, { allowGoogleAuth: allowAuth || this.googleAuthFlowActive }),
+          isAllowedMediaUrl(u, { allowGoogleAuth: allowAuth || this.googleAuthFlowActive }) ||
+          this.checkMediaNavigationAllowed(u, true),
+        onAllowedMainFrameHop: (hopUrl) => {
+          if (this.pendingMediaMainFrameSeq === seq) {
+            this.pendingMediaMainFrameUrl = hopUrl;
+            if (!isGoogleAuthFlowUrl(hopUrl)) {
+              this.googleAuthFlowActive = false;
+            }
+          }
+        },
         isSuperseded: () => this.destroyed || timedOutBySelf || this.navigationSeq !== seq,
         registerAbortCleanup: (fn) => {
           abortRedirectWait = fn;
