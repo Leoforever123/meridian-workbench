@@ -221,9 +221,19 @@ export type CitationTextPart =
  */
 export function splitVerifiedPageCitationText(
   plainText: string,
-  maxVerifiedPage: number
+  maxVerifiedPage: number,
+  allowedPages?: ReadonlySet<number> | readonly number[]
 ): CitationTextPart[] {
   if (!plainText || !Number.isInteger(maxVerifiedPage) || maxVerifiedPage <= 0) {
+    return [{ kind: 'text', value: plainText }];
+  }
+  const allowedSet =
+    allowedPages === undefined
+      ? null
+      : allowedPages instanceof Set
+        ? (allowedPages as ReadonlySet<number>)
+        : new Set(allowedPages);
+  if (allowedSet !== null && allowedSet.size === 0) {
     return [{ kind: 'text', value: plainText }];
   }
   const re = /\[p\.\s*(\d+)(?:\s*([–-])\s*(\d+))?\]/g;
@@ -242,6 +252,18 @@ export function splitVerifiedPageCitationText(
       p2 > maxVerifiedPage
     ) {
       continue;
+    }
+    if (allowedSet !== null) {
+      let allAllowed = true;
+      for (let p = p1; p <= p2; p += 1) {
+        if (!allowedSet.has(p)) {
+          allAllowed = false;
+          break;
+        }
+      }
+      if (!allAllowed) {
+        continue;
+      }
     }
     if (match.index > lastIdx) {
       parts.push({ kind: 'text', value: plainText.slice(lastIdx, match.index) });

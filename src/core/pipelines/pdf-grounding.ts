@@ -96,8 +96,21 @@ export async function downloadAndExtractPaperPdf(
  * Any out-of-bounds page citation (e.g. `[p. 99]` on a 12-page paper) is stripped so hallucinated
  * page numbers never reach the user.
  */
-export function validatePageCitations(markdown: string, maxPage: number): string {
+export function validatePageCitations(
+  markdown: string,
+  maxPage: number,
+  allowedPages?: ReadonlySet<number> | readonly number[]
+): string {
   if (maxPage <= 0) {
+    return markdown.replace(/\s*\[p\.\s*\d+(?:\s*[–-]\s*\d+)?\]/gi, '');
+  }
+  const allowedSet =
+    allowedPages === undefined
+      ? null
+      : allowedPages instanceof Set
+        ? (allowedPages as ReadonlySet<number>)
+        : new Set(allowedPages);
+  if (allowedSet !== null && allowedSet.size === 0) {
     return markdown.replace(/\s*\[p\.\s*\d+(?:\s*[–-]\s*\d+)?\]/gi, '');
   }
   return markdown.replace(/\[p\.\s*(\d+)(?:\s*[–-]\s*(\d+))?\]/gi, (full, p1Str, p2Str) => {
@@ -105,6 +118,13 @@ export function validatePageCitations(markdown: string, maxPage: number): string
     const p2 = p2Str ? Number(p2Str) : p1;
     if (!Number.isInteger(p1) || !Number.isInteger(p2) || p1 < 1 || p2 < p1 || p2 > maxPage) {
       return '';
+    }
+    if (allowedSet !== null) {
+      for (let p = p1; p <= p2; p += 1) {
+        if (!allowedSet.has(p)) {
+          return '';
+        }
+      }
     }
     return full;
   });

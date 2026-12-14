@@ -33,9 +33,16 @@ const SKIP_CITATION_NODE_TYPES = new Set([
  * skipped by `SKIP_CITATION_NODE_TYPES` and defanged by `safeMarkdownUrlTransform`, while raw HTML
  * `<meridian-page-ref>` tags are stripped by `skipHtml={true}`.
  */
-function createRemarkVerifiedCitationsPlugin(maxVerifiedPage: number) {
+function createRemarkVerifiedCitationsPlugin(
+  maxVerifiedPage: number,
+  allowedPages?: readonly number[]
+) {
   return () => (tree: MdastNodeLike) => {
     if (!Number.isInteger(maxVerifiedPage) || maxVerifiedPage <= 0) {
+      return;
+    }
+    const allowedSet = allowedPages !== undefined ? new Set(allowedPages) : undefined;
+    if (allowedSet !== undefined && allowedSet.size === 0) {
       return;
     }
     const visitContainer = (node: MdastNodeLike) => {
@@ -45,7 +52,7 @@ function createRemarkVerifiedCitationsPlugin(maxVerifiedPage: number) {
       const nextChildren: MdastNodeLike[] = [];
       for (const child of node.children) {
         if (child.type === 'text' && typeof child.value === 'string') {
-          const split = splitVerifiedPageCitationText(child.value, maxVerifiedPage);
+          const split = splitVerifiedPageCitationText(child.value, maxVerifiedPage, allowedSet);
           if (split.length === 1 && split[0]?.kind === 'text') {
             nextChildren.push(child);
           } else {
@@ -82,6 +89,8 @@ export interface MarkdownArticleProps {
   className?: string;
   /** Non-zero ONLY when PDF extraction & digest grounding are verified (`P1-22`) */
   verifiedPdfPageCount?: number;
+  /** Optional exact set of 1-based page numbers supplied to the generation model (`P0-03`) */
+  allowedPdfPages?: readonly number[];
   onJumpToPdfPage?: (page: number) => void;
   /** Privacy-first default: third-party remote images require explicit click-to-load unless opted in (`P2-04`) */
   allowRemoteImages?: boolean;
@@ -91,6 +100,7 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
   markdown,
   className,
   verifiedPdfPageCount = 0,
+  allowedPdfPages,
   onJumpToPdfPage,
   allowRemoteImages = false,
 }) => {
@@ -105,12 +115,24 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
       ? verifiedPdfPageCount
       : 0;
 
+  const allowedPagesKey = allowedPdfPages ? allowedPdfPages.join(',') : '__all__';
+  const allowedPagesSet = React.useMemo(
+    () => (allowedPdfPages !== undefined ? new Set(allowedPdfPages) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allowedPagesKey]
+  );
+
   const remarkPlugins = React.useMemo(
     () =>
       effectiveMaxPage > 0
-        ? [remarkGfm, remarkMath, createRemarkVerifiedCitationsPlugin(effectiveMaxPage)]
+        ? [
+            remarkGfm,
+            remarkMath,
+            createRemarkVerifiedCitationsPlugin(effectiveMaxPage, allowedPdfPages),
+          ]
         : [remarkGfm, remarkMath],
-    [effectiveMaxPage]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [effectiveMaxPage, allowedPagesKey]
   );
 
   const components = React.useMemo<Components>(
@@ -125,6 +147,7 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
             !Number.isInteger(pageNumber) ||
             pageNumber < 1 ||
             pageNumber > effectiveMaxPage ||
+            (allowedPagesSet !== null && !allowedPagesSet.has(pageNumber)) ||
             !label
           ) {
             return <span>{label}</span>;

@@ -25,6 +25,32 @@ import {
 
 export { hasForbiddenUrlChars, parseStrictHttpsDomainUrl, parseStrictPublicHttpsUrl };
 
+export const LINUX_TMPFS_MAGIC = 0x01021994;
+export const LINUX_RAMFS_MAGIC = 0x858458f6;
+
+/**
+ * Positively verifies via `statfs` that a candidate path is backed by kernel RAM (`tmpfs` or `ramfs`).
+ * Never permits disk-backed directories (such as `ext4`/`btrfs` `/tmp` or container bind mounts) (`P1-08`).
+ */
+export function resolveVerifiedRamTmpfsRoot(
+  candidateDir = '/dev/shm',
+  statfsFn: (p: string) => { type: number | bigint } = fs.statfsSync
+): string | null {
+  try {
+    if (!fs.existsSync(candidateDir)) {
+      return null;
+    }
+    const st = statfsFn(candidateDir);
+    const fsMagic = Number(st.type);
+    if (fsMagic === LINUX_TMPFS_MAGIC || fsMagic === LINUX_RAMFS_MAGIC) {
+      return candidateDir;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export interface HostAllowlistPolicy {
   readonly exact: ReadonlySet<string>;
   readonly wildcardSuffixes: readonly string[];

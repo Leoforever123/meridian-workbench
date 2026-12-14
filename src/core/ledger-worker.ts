@@ -322,13 +322,19 @@ async function dispatch(
             ? 'markdown_full'
             : 'abstract_only';
       const result = await summarizeFeedItemWithDsh(item, pages, settings, (ev) =>
-        emitProgress(requestId, ev)
+        emitProgress(requestId, { ...ev, scope: 'digest', targetId: itemId })
       );
       const modelId =
         result.provenance === 'dsh_live' ? settings.dshModel : 'local-extractive';
       const updated = db.saveItemDigest(itemId, result.digestMd, result.provenance, modelId, {
         fulltextStatus: effectiveStatus,
         pagesCount: effectiveStatus === 'pdf_extracted' ? pages.length : 0,
+        nonBlankPagesCount: effectiveStatus === 'pdf_extracted' ? result.nonBlankPagesCount : 0,
+        suppliedPagesCount:
+          effectiveStatus === 'pdf_extracted' ? result.suppliedPageNumbers.length : 0,
+        suppliedPageNumbers:
+          effectiveStatus === 'pdf_extracted' ? result.suppliedPageNumbers : [],
+        samplingMode: effectiveStatus === 'pdf_extracted' ? result.samplingMode : 'none',
         localPdfPath: effectiveStatus === 'pdf_extracted' ? item.localPdfPath : null,
         generatedAt: new Date().toISOString(),
       });
@@ -396,7 +402,8 @@ async function dispatch(
           settings: wbSettings,
           reasoningEffort: 'low',
           timeoutMs: 30_000,
-          onProgress: (ev) => emitProgress(requestId, ev),
+          onProgress: (ev) =>
+            emitProgress(requestId, { ...ev, scope: 'discovery', targetId: 'discovery' }),
         });
         if (filterRes.ok) {
           const arrMatch = filterRes.text.match(/\[[\s\S]*\]/);
@@ -524,7 +531,12 @@ async function dispatch(
           history,
           settings,
           signal: aborter.signal,
-          onProgress: (ev) => emitProgress(requestId, ev),
+          onProgress: (ev) =>
+            emitProgress(requestId, {
+              ...ev,
+              scope: 'copilot',
+              targetId: `${contextKind}:${contextId}`,
+            }),
         });
 
         // Never recreate purged Copilot threads if `purgeCopilotHistory` ran while analysis was in flight!

@@ -20,6 +20,8 @@ import {
 import { syncSingleSource } from '../src/core/pipelines/seeds.js';
 import {
   IpcSchemas,
+  LINUX_RAMFS_MAGIC,
+  LINUX_TMPFS_MAGIC,
   canDeliverOutboundEventToMainWindow,
   computeDipViewBounds,
   hasForbiddenUrlChars,
@@ -36,6 +38,7 @@ import {
   parseMeridianPdfUrl,
   prepareManualSourceAddition,
   resolveTrustedDevServerOrigin,
+  resolveVerifiedRamTmpfsRoot,
   serveMeridianPdfRequest,
   stripPdfRequestAuthHeaders,
   stripPdfResponseCookieHeaders,
@@ -1327,6 +1330,273 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       expect(upgradedDb.countVisibleLedgerItems()).toBe(505);
     } finally {
       upgradedDb.close();
+    }
+  });
+
+  it('verifies Round-4 unit & data-integrity regressions: statfs RAM verification, YouTube selected-tab scoping, Spotify positive saved-library container, oversized body cancel deadline, and SQLite v5->v7 migration preservation (P1-08, P1-10, P1-11, P1-13, P1-15)', async () => {
+    // 1. `P1-08`: `resolveVerifiedRamTmpfsRoot` positively verifies `TMPFS_MAGIC`/`RAMFS_MAGIC` and rejects disk filesystems
+    expect(
+      resolveVerifiedRamTmpfsRoot('/dev/shm', () => ({ type: LINUX_TMPFS_MAGIC }))
+    ).toBe('/dev/shm');
+    expect(
+      resolveVerifiedRamTmpfsRoot('/dev/shm', () => ({ type: LINUX_RAMFS_MAGIC }))
+    ).toBe('/dev/shm');
+    // `EXT4_SUPER_MAGIC` (`0xef53`) MUST be rejected (`null` -> pure in-memory OTR Electron partition fallback)
+    expect(resolveVerifiedRamTmpfsRoot('/dev/shm', () => ({ type: 0xef53 }))).toBeNull();
+    expect(
+      resolveVerifiedRamTmpfsRoot('/nonexistent-meridian-ram-path', () => ({
+        type: LINUX_TMPFS_MAGIC,
+      }))
+    ).toBeNull();
+
+    // 2. `P1-10`: Signed-in YouTube fixtures with unselected suggested tabs, guide entries, single channel profile header, or unscoped fragments
+    const unselectedAndGuideYtHtml = `
+      <script>
+        ytcfg.set({"LOGGED_IN":true});
+        var ytInitialData = {
+          "guide":{"guideRenderer":{"items":[{"channelRenderer":{"channelId":"UC1111111111111111111111","title":{"simpleText":"Guide Suggested"}}}]}},
+          "contents":{"twoColumnBrowseResultsRenderer":{"tabs":[
+            {"tabRenderer":{"selected":true,"endpoint":{"browseEndpoint":{"browseId":"FEchannels"}},"content":{"sectionListRenderer":{"contents":[
+              {"channelRenderer":{"channelId":"UC_x5XG1OV2P6uZZ5FSM9Ttw","title":{"simpleText":"Subscribed Channel"}}}
+            ]}}}},
+            {"tabRenderer":{"selected":false,"title":"Recommended","endpoint":{"browseEndpoint":{"browseId":"FEexplore"}},"content":{"sectionListRenderer":{"contents":[
+              {"channelRenderer":{"channelId":"UC2222222222222222222222","title":{"simpleText":"Unselected Tab Suggested"}}}
+            ]}}}}
+          ]}}
+        };
+      </script>
+    `;
+    const scopedYt = extractYouTubeChannelsFromHtml(unselectedAndGuideYtHtml);
+    expect(scopedYt.signedOut).toBe(false);
+    expect(scopedYt.entries).toEqual([
+      { channelId: 'UC_x5XG1OV2P6uZZ5FSM9Ttw', title: 'Subscribed Channel' },
+    ]);
+
+    const unscopedFragmentsHtml = `
+      <script>
+        ytcfg.set({"LOGGED_IN":true});
+        window.__OTHER_DATA__ = {"channelRenderer":{"channelId":"UC3333333333333333333333","title":{"simpleText":"Loose Fragment"}},"continuationCommand":{"token":"UNSCOPED_CONT"}};
+      </script>
+    `;
+    const unscopedParsed = extractYouTubeChannelsFromHtml(unscopedFragmentsHtml);
+    expect(unscopedParsed.entries).toEqual([]);
+    expect(unscopedParsed.continuationTokens).toEqual([]);
+
+    const foreignProfileYtHtml = `
+      <script>
+        ytcfg.set({"LOGGED_IN":true});
+        var ytInitialData = {
+          "header":{"c4TabbedHeaderRenderer":{"channelId":"UC4444444444444444444444"}},
+          "contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"selected":true,"content":{"sectionListRenderer":{"contents":[
+            {"channelRenderer":{"channelId":"UC5555555555555555555555","title":{"simpleText":"Featured Sister Channel"}}}
+          ]}}}}]}}
+        };
+      </script>
+    `;
+    expect(extractYouTubeChannelsFromHtml(foreignProfileYtHtml).entries).toEqual([]);
+
+    // 3. `P1-11`: Spotify `/collection/podcasts` requires positive saved-library identification and rejects "You might also like"
+    const runSpotifyReader = async (bodyHtml: string) => {
+      const dom = parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`);
+      const fn = new Function(
+        'location',
+        'document',
+        `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+      );
+      return (await fn(
+        { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+        dom.document
+      )) as {
+        signedOut: boolean;
+        invalidDocument: boolean;
+        entries: Array<{ showId: string; title: string; publisher: string }>;
+      };
+    };
+
+    const mightAlsoLikeHtml = `
+      <main>
+        <section>
+          <h2>Your shows</h2>
+          <div role="grid">
+            <div data-encore-id="card">
+              <a href="/show/1SavedShowId12345678">Subscribed Podcast</a>
+              <p>Subscribed Podcast</p>
+              <p>Trusted Publisher</p>
+            </div>
+          </div>
+        </section>
+        <section>
+          <h2>You might also like</h2>
+          <div role="grid">
+            <div data-encore-id="card">
+              <a href="/show/8MightAlsoLike876543">Unrelated Suggestion</a>
+              <p>Unrelated Suggestion</p>
+              <p>Promo Studio</p>
+            </div>
+          </div>
+        </section>
+        <section>
+          <h2>Unidentified Promo Shelf</h2>
+          <div role="grid">
+            <div data-encore-id="card">
+              <a href="/show/7UnknownShelf7654321">Unknown Shelf Show</a>
+            </div>
+          </div>
+        </section>
+      </main>
+    `;
+    const spotifyScoped = await runSpotifyReader(mightAlsoLikeHtml);
+    expect(spotifyScoped.invalidDocument).toBe(false);
+    expect(spotifyScoped.entries).toEqual([
+      {
+        showId: '1SavedShowId12345678',
+        title: 'Subscribed Podcast',
+        publisher: 'Trusted Publisher',
+      },
+    ]);
+
+    const onlyUnidentifiedShelfHtml = `
+      <main>
+        <section>
+          <h2>Curated For Weekend</h2>
+          <div role="grid">
+            <div data-encore-id="card">
+              <a href="/show/7UnknownShelf7654321">Unknown Shelf Show</a>
+            </div>
+          </div>
+        </section>
+      </main>
+    `;
+    const unidentifiedRes = await runSpotifyReader(onlyUnidentifiedShelfHtml);
+    expect(unidentifiedRes.invalidDocument).toBe(true);
+    expect(unidentifiedRes.entries).toEqual([]);
+
+    // 4. `P1-13`: Oversized response stream whose `cancel()` never resolves still settles strictly within deadline
+    const tCancelStart = Date.now();
+    await expect(
+      fetchSessionBoundedText(
+        {
+          fetch: async () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(new Uint8Array([65, 66]));
+                },
+                cancel() {
+                  return new Promise<void>(() => {
+                    // Intentionally hangs forever
+                  });
+                },
+              }),
+              { status: 200 }
+            ),
+        },
+        'https://www.youtube.com/feed/channels',
+        { maxBytes: 1, timeoutMs: 25 }
+      )
+    ).rejects.toThrow(/超出安全字节上限/);
+    expect(Date.now() - tCancelStart).toBeLessThan(200);
+
+    // 5. `P1-15`: Real SQLite v5 -> v7 upgrade preserves intentionally disabled newsletter AND reconciles colliding `podcast` / `podcast_rss` items
+    const v5Dir = makeTempDir('meridian-stage4-v5mig-');
+    cleanupDirs.push(v5Dir);
+    const v5Path = path.join(v5Dir, 'meridian.sqlite');
+    const rawV5 = new DatabaseSync(v5Path);
+    rawV5.exec(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+      INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4), (5);
+      CREATE TABLE sources (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        canonical_handle TEXT NOT NULL,
+        title TEXT NOT NULL,
+        feed_url TEXT,
+        site_url TEXT NOT NULL,
+        avatar_url TEXT,
+        subscribed INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_synced_at TEXT,
+        last_error TEXT,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE(platform, canonical_handle)
+      );
+      CREATE TABLE items (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+        platform TEXT NOT NULL,
+        canonical_external_id TEXT NOT NULL,
+        partition TEXT NOT NULL,
+        venue TEXT,
+        title TEXT NOT NULL,
+        author TEXT,
+        url TEXT NOT NULL,
+        media_url TEXT,
+        pdf_url TEXT,
+        local_pdf_path TEXT,
+        thumbnail_url TEXT,
+        published_at TEXT NOT NULL,
+        duration_sec INTEGER,
+        summary_text TEXT NOT NULL DEFAULT '',
+        content_md TEXT NOT NULL DEFAULT '',
+        fulltext_status TEXT NOT NULL DEFAULT 'abstract_only',
+        pages_json TEXT NOT NULL DEFAULT '[]',
+        transcript_kind TEXT NOT NULL DEFAULT 'none',
+        transcript_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        discovery_json TEXT,
+        ai_digest_md TEXT,
+        ai_provenance TEXT NOT NULL DEFAULT 'none',
+        ai_model_id TEXT,
+        ai_grounding_json TEXT,
+        is_read INTEGER NOT NULL DEFAULT 0,
+        is_starred INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE(platform, canonical_external_id)
+      );
+      CREATE TABLE copilot_threads (
+        id TEXT PRIMARY KEY,
+        context_kind TEXT NOT NULL,
+        context_id TEXT NOT NULL,
+        messages_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE(context_kind, context_id)
+      );
+      INSERT INTO sources (id, kind, platform, canonical_handle, title, feed_url, site_url, subscribed, enabled)
+      VALUES
+        ('src_disabled_nl', 'newsletter', 'rss', 'rss:https://disabled.example.com/feed.xml', 'Intentionally Paused Newsletter', 'https://disabled.example.com/feed.xml', 'https://disabled.example.com', 1, 0),
+        ('src_pod_can', 'podcast', 'podcast', 'rss:https://pod.example.com/feed.xml', 'Canonical Podcast', 'https://pod.example.com/feed.xml', 'https://pod.example.com', 1, 1);
+      INSERT INTO items (id, source_id, platform, canonical_external_id, partition, title, url, published_at, is_read, is_starred, ai_digest_md, ai_provenance)
+      VALUES
+        ('item_pod_can', 'src_pod_can', 'podcast', 'pod:rss:https://pod.example.com/feed.xml::ep-1', 'podcast', 'Episode 1 Canonical', 'https://pod.example.com/ep1', '2026-12-12T00:00:00.000Z', 0, 0, NULL, 'none'),
+        ('item_pod_leg', 'src_pod_can', 'podcast_rss', 'pod:rss:https://pod.example.com/feed.xml::ep-1', 'podcast', 'Episode 1 Legacy', 'https://pod.example.com/ep1', '2026-12-12T00:00:00.000Z', 1, 1, 'Preserved legacy digest', 'local_extractive');
+      INSERT INTO copilot_threads (id, context_kind, context_id, messages_json)
+      VALUES ('thr_leg_ep1', 'item', 'item_pod_leg', '[{"id":"m1","role":"assistant","content":"Saved thread","createdAt":"2026-12-12T00:00:00.000Z"}]');
+    `);
+    rawV5.close();
+
+    const upgradedV5 = new MeridianDatabase(v5Dir);
+    try {
+      const pausedNl = upgradedV5.listSources(true).find((s) => s.id === 'src_disabled_nl')!;
+      expect(pausedNl.subscribed).toBe(true);
+      expect(pausedNl.enabled).toBe(false);
+
+      const podItems = upgradedV5.listItems({ partition: 'podcast' });
+      expect(podItems).toHaveLength(1);
+      expect(podItems[0]!.id).toBe('item_pod_can');
+      expect(podItems[0]!.platform).toBe('podcast');
+      expect(podItems[0]!.isRead).toBe(true);
+      expect(podItems[0]!.isStarred).toBe(true);
+      expect(podItems[0]!.aiDigestMd).toBe('Preserved legacy digest');
+      expect(upgradedV5.getCopilotMessages('item', 'item_pod_can')).toHaveLength(1);
+    } finally {
+      upgradedV5.close();
     }
   });
 });

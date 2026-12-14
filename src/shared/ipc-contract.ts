@@ -39,6 +39,8 @@ export interface StageStateSnapshotPayload {
 export interface DshUiProgressPayload {
   phase: 'starting' | 'thinking' | 'text' | 'completed' | 'fallback';
   snippet?: string;
+  scope?: 'digest' | 'copilot' | 'discovery' | 'message';
+  targetId?: string;
 }
 
 export interface TelegramVaultStatusPayload {

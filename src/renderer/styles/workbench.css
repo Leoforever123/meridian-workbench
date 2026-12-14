@@ -1308,9 +1308,68 @@ textarea::placeholder {
 .modal-body {
   padding: 16px 18px;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.sources-add-form {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr) 150px auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.settings-two-col-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.settings-vault-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 180px auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.settings-sidecar-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+@media (max-width: 760px) {
+  .sources-add-form,
+  .settings-two-col-grid,
+  .settings-vault-grid,
+  .settings-sidecar-grid {
+    grid-template-columns: 1fr;
+    align-items: stretch;
+  }
+
+  .modal-body > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .modal-body .prov-pill {
+    white-space: normal;
+    flex-shrink: 1;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .modal-body .btn {
+    white-space: normal;
+    height: auto;
+    min-height: 28px;
+    padding-top: 5px;
+    padding-bottom: 5px;
+    max-width: 100%;
+  }
 }
 
 .form-field {
@@ -1474,6 +1533,18 @@ textarea::placeholder {
     min-height: 44px;
     padding: 8px 12px;
     gap: 8px;
+  }
+
+  .segmented-control {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .segmented-btn {
+    white-space: normal;
+    height: auto;
+    min-height: 26px;
+    padding: 4px 8px;
   }
 
   .modal-card {

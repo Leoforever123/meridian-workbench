@@ -29,79 +29,118 @@ const FOCUSABLE_SELECTOR =
 const MAX_IMPORT_FILE_BYTES = 4_800_000;
 const UTF8_ENCODER = new TextEncoder();
 
-// Tracks all open focus-trapped overlays so closing an underlying overlay NEVER steals focus from a higher open overlay (`P1-24`)
-const activeOverlayTokens = new Set<symbol>();
-let rootOverlaySessionTrigger: HTMLElement | null = null;
+interface OverlayFocusLayer {
+  token: symbol;
+  containerRef: React.RefObject<HTMLElement | null>;
+  trigger: HTMLElement | null;
+}
 
-/**
- * Stack-aware modal focus trap (`P1-24`):
- * Captures trigger element when `isOpen` becomes true, traps `Tab` / `Shift+Tab` ONLY while
- * `isTopmost` is true, and restores focus to the trigger ONLY when the last open overlay closes.
- */
+// Ordered focus-ownership stack (`P1-24`):
+// 1. Closing a non-topmost (lower) overlay NEVER steals focus from the topmost active overlay.
+// 2. Closing the topmost overlay while a parent overlay remains open restores the exact trigger inside
+//    that parent overlay (e.g., `#setting-dsh-model` inside Settings), without re-autofocusing the first input!
+// 3. Closing the last remaining overlay restores the original workbench trigger.
+const overlayFocusStack: OverlayFocusLayer[] = [];
+
+function focusFirstControlInContainer(container: HTMLElement | null): void {
+  if (!container) return;
+  if (document.activeElement && container.contains(document.activeElement)) {
+    return;
+  }
+  const preferredInput = container.querySelector<HTMLElement>(
+    'input:not([type="hidden"]):not([type="file"]):not(:disabled), select:not(:disabled), textarea:not(:disabled)'
+  );
+  const first = preferredInput ?? container.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+  first?.focus();
+}
+
 export function useDialogFocusTrap(
   isOpen: boolean,
   isTopmost: boolean,
   containerRef: React.RefObject<HTMLElement | null>,
   autoFocusFirst = true
 ): void {
-  const triggerRef = React.useRef<HTMLElement | null>(null);
   const tokenRef = React.useRef<symbol | null>(null);
   if (tokenRef.current === null) {
     tokenRef.current = Symbol('meridian-overlay-trap');
   }
+  const needsInitialAutoFocusRef = React.useRef(false);
 
   React.useEffect(() => {
     if (!isOpen) {
+      needsInitialAutoFocusRef.current = false;
       return;
     }
     const token = tokenRef.current!;
-    const currentFocused = document.activeElement as HTMLElement | null;
-    if (activeOverlayTokens.size === 0) {
-      rootOverlaySessionTrigger = currentFocused;
-    }
-    activeOverlayTokens.add(token);
-    triggerRef.current = currentFocused;
+    const capturedTrigger = document.activeElement as HTMLElement | null;
+    needsInitialAutoFocusRef.current = autoFocusFirst;
+    overlayFocusStack.push({
+      token,
+      containerRef,
+      trigger: capturedTrigger,
+    });
 
     return () => {
-      activeOverlayTokens.delete(token);
-      const saved = triggerRef.current;
-      triggerRef.current = null;
+      const idx = overlayFocusStack.findIndex((x) => x.token === token);
+      if (idx === -1) return;
+      const wasTopmost = idx === overlayFocusStack.length - 1;
+      const [removed] = overlayFocusStack.splice(idx, 1);
+      if (!removed) return;
+
+      // If the bottom-most layer closed beneath a higher layer, preserve its original workbench trigger on the new bottom layer
+      if (!wasTopmost && idx === 0 && overlayFocusStack.length > 0) {
+        const nextBottom = overlayFocusStack[0]!;
+        if (
+          removed.trigger &&
+          (!nextBottom.trigger || removed.containerRef.current?.contains(nextBottom.trigger))
+        ) {
+          nextBottom.trigger = removed.trigger;
+        }
+      }
+
       queueMicrotask(() => {
-        // Never steal focus from a remaining topmost overlay when a lower overlay closes (`P1-24`)
-        if (activeOverlayTokens.size > 0) {
+        if (!wasTopmost && overlayFocusStack.length > 0) {
+          // A lower overlay closed beneath a higher active overlay -> keep focus in the topmost overlay (`P1-24`)
           return;
         }
-        const rootTrigger = rootOverlaySessionTrigger;
-        rootOverlaySessionTrigger = null;
-        if (saved && typeof saved.focus === 'function' && document.contains(saved)) {
-          saved.focus();
-        } else if (
-          rootTrigger &&
-          typeof rootTrigger.focus === 'function' &&
-          document.contains(rootTrigger)
+        if (overlayFocusStack.length === 0) {
+          if (
+            removed.trigger &&
+            typeof removed.trigger.focus === 'function' &&
+            document.contains(removed.trigger)
+          ) {
+            removed.trigger.focus();
+          }
+          return;
+        }
+        // Topmost child overlay closed above a still-open parent overlay (`newTop`):
+        // restore `removed.trigger` directly if it belongs to `newTop` (e.g., `#setting-dsh-model` in Settings)!
+        const newTop = overlayFocusStack[overlayFocusStack.length - 1]!;
+        const parentEl = newTop.containerRef.current;
+        if (
+          removed.trigger &&
+          typeof removed.trigger.focus === 'function' &&
+          document.contains(removed.trigger) &&
+          parentEl?.contains(removed.trigger)
         ) {
-          rootTrigger.focus();
+          removed.trigger.focus();
+          return;
+        }
+        if (parentEl && (!document.activeElement || !parentEl.contains(document.activeElement))) {
+          focusFirstControlInContainer(parentEl);
         }
       });
     };
-  }, [isOpen]);
+  }, [autoFocusFirst, containerRef, isOpen]);
 
   React.useEffect(() => {
     if (!isOpen || !isTopmost) {
       return;
     }
-    if (autoFocusFirst) {
+    if (needsInitialAutoFocusRef.current) {
+      needsInitialAutoFocusRef.current = false;
       queueMicrotask(() => {
-        const container = containerRef.current;
-        if (!container) return;
-        if (document.activeElement && container.contains(document.activeElement)) {
-          return;
-        }
-        const preferredInput = container.querySelector<HTMLElement>(
-          'input:not([type="hidden"]):not([type="file"]):not(:disabled), select:not(:disabled), textarea:not(:disabled)'
-        );
-        const first = preferredInput ?? container.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-        first?.focus();
+        focusFirstControlInContainer(containerRef.current);
       });
     }
 
@@ -222,6 +261,18 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     });
   };
 
+  const handlePointerHover = (idx: number) => {
+    const focusIsInResultButtons =
+      document.activeElement !== null &&
+      document.activeElement !== inputRef.current &&
+      Boolean(cardRef.current?.contains(document.activeElement));
+    setActiveIdx(idx);
+    // Keep roving DOM focus synchronized on pointer hover when focus is inside result buttons so Enter never diverges (`P1-26`)
+    if (focusIsInResultButtons) {
+      itemBtnRefs.current.get(idx)?.focus();
+    }
+  };
+
   const executeIndex = (idx: number) => {
     if (idx < matchedCommands.length) {
       const cmd = matchedCommands[idx];
@@ -322,7 +373,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               }}
               type="button"
               className={`palette-item ${idx === clampedIdx ? 'active' : ''}`}
-              onMouseEnter={() => setActiveIdx(idx)}
+              onMouseEnter={() => handlePointerHover(idx)}
               onFocus={() => setActiveIdx(idx)}
               onClick={() => executeIndex(idx)}
             >
@@ -345,7 +396,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                 }}
                 type="button"
                 className={`palette-item ${idx === clampedIdx ? 'active' : ''}`}
-                onMouseEnter={() => setActiveIdx(idx)}
+                onMouseEnter={() => handlePointerHover(idx)}
                 onFocus={() => setActiveIdx(idx)}
                 onClick={() => executeIndex(idx)}
               >
@@ -630,12 +681,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                 setCustomTitle('');
               }
             }}
-            style={{
-              display: 'grid',
-              gridTemplateColumns: '120px 1fr 150px auto',
-              gap: '8px',
-              alignItems: 'end',
-            }}
+            className="sources-add-form"
           >
             <div className="form-field">
               <label className="form-label" htmlFor="add-src-kind">
@@ -701,7 +747,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
               <label className="form-label" htmlFor="opml-csv-textarea">
                 批量导入 OPML 或 YouTube Takeout <code>subscriptions.csv</code>
               </label>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <label className="form-label" htmlFor="import-format-select" style={{ whiteSpace: 'nowrap' }}>
                   格式
                 </label>
@@ -717,6 +763,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                   <option value="youtube_csv">YouTube Takeout CSV</option>
                 </select>
                 <button
+                  id="sources-file-picker-btn"
                   type="button"
                   className="btn btn-compact"
                   onClick={() => fileInputRef.current?.click()}
@@ -725,6 +772,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                   选择本地文件
                 </button>
                 <input
+                  id="sources-hidden-file-input"
                   ref={fileInputRef}
                   type="file"
                   hidden
@@ -743,6 +791,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
             />
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button
+                id="sources-batch-import-btn"
                 type="button"
                 className="btn btn-compact btn-primary"
                 disabled={!importContent.trim() || isBusy}
@@ -783,13 +832,14 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
+                    flexWrap: 'wrap',
                     gap: '8px',
                     padding: '7px 10px',
                     borderBottom: '1px solid var(--border-subtle)',
                     fontSize: '12.5px',
                   }}
                 >
-                  <div style={{ minWidth: 0 }}>
+                  <div style={{ minWidth: 0, wordBreak: 'break-word' }}>
                     <span className="platform-tag" style={{ marginRight: '6px' }}>
                       {src.platform}
                     </span>
@@ -917,7 +967,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <div className="modal-body">
           {/* Theme & DSH Model */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+          <div className="settings-two-col-grid">
             <div className="form-field">
               <label className="form-label" htmlFor="setting-theme">
                 阅读主题 (WCAG 2.1 AA 双主题校验)
@@ -962,6 +1012,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
+              flexWrap: 'wrap',
               gap: '10px',
               fontSize: '12px',
             }}
@@ -987,11 +1038,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <label className="form-label" htmlFor="setting-tg-channels">
               Telegram 公开频道列表 (无需登录即可拉取 <code>t.me/s/频道名</code>，逗号分隔)
             </label>
-            <div style={{ display: 'flex', gap: '8px' }}>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
               <input
                 id="setting-tg-channels"
                 type="text"
                 className="form-input"
+                style={{ flex: '1 1 160px' }}
                 value={channelsText}
                 onChange={(e) => setChannelsText(e.target.value)}
                 placeholder="telegram, durov"
@@ -1023,7 +1075,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               gap: '8px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
               <span style={{ fontSize: '12.5px', fontWeight: 700 }}>
                 <KeyRound size={13} style={{ verticalAlign: '-2px', marginRight: '5px' }} />
                 Telegram Bot API 密钥环保险箱 (Electron <code>safeStorage</code> · 0600 落盘)
@@ -1038,14 +1090,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )
               </span>
             </div>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '1fr 180px auto',
-                gap: '8px',
-                alignItems: 'end',
-              }}
-            >
+            <div className="settings-vault-grid">
               <div className="form-field">
                 <label className="form-label" htmlFor="tg-bot-token-input">
                   Telegram Bot Token
@@ -1114,7 +1159,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               gap: '8px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
               <label
                 style={{
                   display: 'inline-flex',
@@ -1127,10 +1172,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               >
                 <input
                   type="checkbox"
+                  style={{ flexShrink: 0, marginTop: '2px' }}
                   checked={sidecarEnabled}
                   onChange={(e) => setSidecarEnabled(e.target.checked)}
                 />
-                启用可选 WhatsApp 本地 <code>whatsmeow</code> Sidecar (严格限制 <code>127.0.0.1</code> + Bearer 鉴权)
+                <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                  启用可选 WhatsApp 本地 <code>whatsmeow</code> Sidecar (严格限制 <code>127.0.0.1</code> + Bearer 鉴权)
+                </span>
               </label>
             </div>
             <div
@@ -1138,14 +1186,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 fontSize: '11.5px',
                 color: 'var(--semantic-caution)',
                 display: 'flex',
-                alignItems: 'center',
+                alignItems: 'flex-start',
                 gap: '6px',
               }}
             >
-              <AlertTriangle size={13} />
-              风险提示：非官方多设备协议存在中度账号限制风险；默认建议仅使用免风险的 Linux D-Bus 桌面通知被动监听。
+              <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                风险提示：非官方多设备协议存在中度账号限制风险；默认建议仅使用免风险的 Linux D-Bus 桌面通知被动监听。
+              </span>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '8px', alignItems: 'end' }}>
+            <div className="settings-sidecar-grid">
               <div className="form-field">
                 <label className="form-label" htmlFor="wa-sidecar-url-input">
                   本地回环 Sidecar 端点 (仅允许 127.0.0.1)

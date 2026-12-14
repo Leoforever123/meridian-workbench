@@ -17,7 +17,7 @@ import type {
 } from '../shared/types.js';
 import {
   generateLocalCopilotAnswer,
-  generateLocalExtractiveItemDigest,
+  generateLocalExtractiveItemDigestWithMeta,
   generateLocalExtractiveMessageTriage,
 } from './local-extractive.js';
 import { validatePageCitations } from './pipelines/pdf-grounding.js';
@@ -894,6 +894,8 @@ export async function getDshRuntimeStatus(
 export interface DshProgressEvent {
   phase: 'starting' | 'thinking' | 'text' | 'completed' | 'fallback';
   detail?: string;
+  scope?: 'digest' | 'copilot' | 'discovery' | 'message';
+  targetId?: string;
 }
 
 export async function executeZeroToolDshPrompt(options: {
@@ -1083,16 +1085,24 @@ export async function summarizeFeedItemWithDsh(
   settings: WorkbenchSettings,
   onProgress?: (ev: DshProgressEvent) => void,
   spawnImpl?: SpawnProcessFn
-): Promise<{ digestMd: string; provenance: AiProvenance; fallbackReason?: string }> {
+): Promise<{
+  digestMd: string;
+  provenance: AiProvenance;
+  fallbackReason?: string;
+  suppliedPageNumbers: number[];
+  nonBlankPagesCount: number;
+  samplingMode: 'dsh_14p_1700c' | 'local_extractive_3p' | 'none';
+}> {
   let instruction: string;
   let contextBody: string;
   const nonBlankPages = pages.filter((p) => p.text.trim().length > 0);
   const isPdfGrounded = item.fulltextStatus === 'pdf_extracted' && nonBlankPages.length > 0;
+  const sampledDshPages = isPdfGrounded ? nonBlankPages.slice(0, 14) : [];
+  const dshSuppliedPageNumbers = sampledDshPages.map((p) => p.page);
 
   if (item.partition === 'paper') {
     if (isPdfGrounded) {
-      const pageBlocks = nonBlankPages
-        .slice(0, 14)
+      const pageBlocks = sampledDshPages
         .map((p) => `[PAGE ${p.page}]\n${p.text.slice(0, 1700)}`)
         .join('\n\n');
       instruction =
@@ -1138,19 +1148,30 @@ export async function summarizeFeedItemWithDsh(
   if (res.ok) {
     const cleaned =
       item.partition === 'paper'
-        ? validatePageCitations(res.text, isPdfGrounded ? pages.length : 0)
+        ? validatePageCitations(
+            res.text,
+            isPdfGrounded ? pages.length : 0,
+            dshSuppliedPageNumbers
+          )
         : res.text;
     return {
       digestMd: cleaned,
       provenance: 'dsh_live',
+      suppliedPageNumbers: item.partition === 'paper' ? dshSuppliedPageNumbers : [],
+      nonBlankPagesCount: item.partition === 'paper' ? nonBlankPages.length : 0,
+      samplingMode: item.partition === 'paper' && isPdfGrounded ? 'dsh_14p_1700c' : 'none',
     };
   }
 
   onProgress?.({ phase: 'fallback', detail: res.reason });
+  const localRes = generateLocalExtractiveItemDigestWithMeta(item, pages);
   return {
-    digestMd: generateLocalExtractiveItemDigest(item, pages),
+    digestMd: localRes.digestMd,
     provenance: 'local_extractive',
     fallbackReason: res.reason,
+    suppliedPageNumbers: localRes.suppliedPageNumbers,
+    nonBlankPagesCount: localRes.nonBlankPagesCount,
+    samplingMode: localRes.samplingMode,
   };
 }
 

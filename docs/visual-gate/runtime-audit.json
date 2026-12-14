@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-14T03:59:15.928Z",
+  "generatedAt": "2026-12-14T04:46:29.246Z",
   "electronVersion": "40.10.6",
   "chromeVersion": "144.0.7559.236",
   "nodeVersion": "24.15.0",
@@ -50,6 +50,52 @@
     "copilotDrawerStillMounted": false,
     "paletteStillOpen": true
   },
+  "focusRestorationAndObscurationMatrix": {
+    "paletteFocusAudit": {
+      "activeTag": "INPUT",
+      "activeId": "palette-search-field",
+      "outlineStyle": "solid",
+      "outlineWidth": "2px",
+      "outlineColor": "rgb(224, 122, 71)",
+      "notObscured": true
+    },
+    "paletteMixedInputAudit": {
+      "beforeHoverActiveId": "palette-opt-1",
+      "afterHoverActiveId": "palette-opt-3",
+      "opt3AriaSelected": "true"
+    },
+    "settingsDshModelBeforePalette": {
+      "activeId": "setting-dsh-model",
+      "notObscured": true
+    },
+    "settingsFocusAfterClosingNestedPalette": {
+      "activeId": "setting-dsh-model",
+      "notObscured": true
+    },
+    "scrolledSettingsInputFocusAudit": {
+      "activeId": "tg-bot-token-input",
+      "outlineWidth": "2px",
+      "notObscured": true
+    },
+    "railFocusAfterSettingsEscape": {
+      "activeId": "rail-open-settings-btn",
+      "notObscured": true
+    },
+    "sourcesInitialFocusAudit": {
+      "activeId": "add-src-url",
+      "outlineWidth": "2px",
+      "notObscured": true
+    },
+    "submitBtnFocusAudit": {
+      "activeId": "sources-batch-import-btn",
+      "disabled": false,
+      "notObscured": true
+    },
+    "railFocusAfterSourcesEscape": {
+      "activeId": "rail-open-sources-btn",
+      "notObscured": true
+    }
+  },
   "audioBarMetrics": {
     "mounted": true,
     "height": 56,
@@ -66,13 +112,16 @@
   "sourcesModalAuditDark": {
     "rendererBufferIsUndefined": true,
     "filePickerIsButton": true,
-    "fileInputTriggeredByButton": true,
-    "emptyImportRetainedInput": true,
-    "opmlImportClearedOnSuccess": true,
     "urlInputHasLabel": true,
     "opmlAreaHasLabel": true,
     "urlPlaceholderColor": "rgb(142, 150, 166)",
     "opmlPlaceholderColor": "rgb(142, 150, 166)",
+    "fileInputTriggeredByKeyboardEnter": true,
+    "fileInputTriggeredByKeyboardSpace": true,
+    "emptyImportRetainedInput": true,
+    "fileReadPopulatedTextarea": true,
+    "formatAutoSwitchedToOpml": true,
+    "opmlImportClearedOnKeyboardSubmit": true,
     "liveImportedOpmlPersisted": true
   },
   "paperVaultPlaceholderOpened": true,
@@ -714,26 +763,58 @@
     "docScrollWidth": 720,
     "docOverflow": false,
     "readerOverflow": false,
-    "topbarOverflow": false,
+    "toolbarFound": true,
+    "toolbarOverflow": false,
     "overflowCulprit": null
   },
   "zoom200DiscoveryState": {
     "innerWidthCssPx": 720,
     "docOverflow": false,
     "readerOverflow": false,
-    "streamOverflow": false
+    "streamOverflow": false,
+    "toolbarFound": true,
+    "toolbarOverflow": false
   },
-  "zoom200SourcesModalFits": true,
+  "zoom200SourcesModalAudit": {
+    "found": true,
+    "cardFitsViewport": true,
+    "bodyHasHorizontalOverflow": false,
+    "offendingControl": null,
+    "controlCount": 24
+  },
+  "zoom200SettingsModalAudit": {
+    "found": true,
+    "cardFitsViewport": true,
+    "bodyHasHorizontalOverflow": false,
+    "offendingControl": null,
+    "controlCount": 10
+  },
   "reflow320State": {
     "innerWidthCssPx": 320,
     "docScrollWidth": 320,
     "hasHorizontalOverflow": false,
-    "readerOverflow": false
+    "readerOverflow": false,
+    "toolbarFound": true,
+    "toolbarOverflow": false
+  },
+  "reflow320SourcesModalAudit": {
+    "found": true,
+    "cardFitsViewport": true,
+    "bodyHasHorizontalOverflow": false,
+    "offendingControl": null,
+    "controlCount": 24
+  },
+  "reflow320SettingsModalAudit": {
+    "found": true,
+    "cardFitsViewport": true,
+    "bodyHasHorizontalOverflow": false,
+    "offendingControl": null,
+    "controlCount": 10
   },
   "screenshots": [
     {
       "filename": "01-dark-1440-all-stream.png",
-      "bytes": 284028,
+      "bytes": 284079,
       "width": 1440,
       "height": 920
     },
@@ -745,19 +826,19 @@
     },
     {
       "filename": "03-dark-1440-podcast-audiobar.png",
-      "bytes": 334984,
+      "bytes": 334947,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "04-dark-1440-newsletter-gfm-katex.png",
-      "bytes": 316635,
+      "bytes": 316597,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "05-dark-1440-paper-grounded-digest.png",
-      "bytes": 337645,
+      "bytes": 338300,
       "width": 1440,
       "height": 920
     },
@@ -805,49 +886,61 @@
     },
     {
       "filename": "11-paper-1440-editorial-papers.png",
-      "bytes": 344239,
+      "bytes": 345627,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "12-paper-1440-settings-vault.png",
-      "bytes": 326569,
+      "bytes": 326030,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "13-paper-1280-compact-reader.png",
-      "bytes": 269900,
+      "bytes": 270613,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "14-dark-1280-copilot-drawer.png",
-      "bytes": 254416,
+      "bytes": 254380,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "15-paper-860-icon-rail-reflow.png",
-      "bytes": 181556,
+      "bytes": 182241,
       "width": 860,
       "height": 720
     },
     {
       "filename": "16-dark-1440-zoom-200pct.png",
-      "bytes": 220571,
+      "bytes": 222241,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "17-paper-1440-discovery-zoom-200pct.png",
-      "bytes": 199817,
+      "bytes": 201331,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "18-dark-320px-wcag-reflow.png",
-      "bytes": 75781,
+      "bytes": 77125,
+      "width": 640,
+      "height": 920
+    },
+    {
+      "filename": "19-dark-320px-sources-modal-reflow.png",
+      "bytes": 79616,
+      "width": 640,
+      "height": 920
+    },
+    {
+      "filename": "20-dark-320px-settings-modal-reflow.png",
+      "bytes": 104651,
       "width": 640,
       "height": 920
     }

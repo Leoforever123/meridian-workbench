@@ -1008,7 +1008,10 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       aiGrounding: {
         fulltextStatus: 'pdf_extracted',
         pagesCount: 18,
+        nonBlankPagesCount: 18,
         suppliedPagesCount: 14,
+        suppliedPageNumbers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        samplingMode: 'dsh_14p_1700c',
         localPdfPath: '/tmp/pdf-rev-a.pdf',
         generatedAt: '2026-12-13T10:00:00.000Z',
       },
@@ -1367,5 +1370,499 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     } finally {
       (globalThis as Record<string, unknown>).Buffer = savedBuffer;
     }
+  });
+
+  it('verifies Round-4 end-to-end regressions: worker->SQLite->React 20-page blank-page digest provenance, obsolete stage rejection race, invalid Spotify surface preservation, per-diagnostic Telegram/session retry & clearing, item-scoped DSH progress, nested #setting-dsh-model focus restoration, pointer+keyboard palette sync, and combined PDF failure feedback (P0-03, P1-04, P1-05, P1-17, P1-18, P1-24, P1-26, P2-03)', async () => {
+    const { win } = setupLinkedomGlobals(1440);
+
+    // 1. `P0-03`: Real `LedgerWorkerClient` + SQLite + mock `MERIDIAN_DSH_BIN` subprocess on a 20-page PDF with page 19 blank
+    const workerDataDir = makeTempDir('meridian-r4-worker-prov-');
+    cleanupDirs.push(workerDataDir);
+    const mockDshPath = path.join(workerDataDir, 'mock-dsh-bin.mjs');
+    const promptLogPath = path.join(workerDataDir, 'prompt-page-count.txt');
+    fs.writeFileSync(
+      mockDshPath,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  process.stdout.write('0.2.2-rc.5\\n');
+  process.exit(0);
+}
+if (args.includes('--dump-config')) {
+  const patchIdx = args.indexOf('--patch');
+  const patchFile = patchIdx >= 0 ? args[patchIdx + 1] : '';
+  process.stdout.write(fs.readFileSync(patchFile, 'utf8'));
+  process.exit(0);
+}
+const promptText = fs.readFileSync(0, 'utf8');
+const pageBlocks = (promptText.match(/\\[PAGE \\d+\\]/g) || []);
+fs.writeFileSync(${JSON.stringify(promptLogPath)}, JSON.stringify(pageBlocks));
+const reply = 'Core result [p. 1], unsupplied [p. 18], and blank [p. 19].';
+process.stdout.write(JSON.stringify({ type: 'text', text: reply }) + '\\n');
+process.stdout.write(JSON.stringify({ type: 'final', reason: { kind: 'completed' }, text: reply }) + '\\n');
+process.exit(0);
+`,
+      { mode: 0o755 }
+    );
+
+    const seedDb = new MeridianDatabase(workerDataDir);
+    const twentyPages = Array.from({ length: 20 }, (_, i) => ({
+      page: i + 1,
+      text: i + 1 === 19 ? '   \n  ' : `Page ${i + 1} empirical systems analysis and kernel latency measurements.`,
+    }));
+    const seededPaper = seedDb.upsertItem({
+      sourceId: null,
+      platform: 'arxiv',
+      canonicalExternalId: 'arxiv:2612.99999',
+      partition: 'paper',
+      venue: 'OSDI',
+      title: 'Twenty-Page Systems Paper With Blank Page 19',
+      author: 'Systems Lab',
+      url: 'https://arxiv.org/abs/2612.99999',
+      pdfUrl: 'https://arxiv.org/pdf/2612.99999.pdf',
+      publishedAt: '2026-12-13T00:00:00.000Z',
+      summaryText: 'Abstract text',
+      contentMd: 'Abstract text',
+    });
+    const fakePdfPath = path.join(workerDataDir, 'pdfs', `${'a'.repeat(64)}.pdf`);
+    fs.mkdirSync(path.dirname(fakePdfPath), { recursive: true });
+    fs.writeFileSync(fakePdfPath, '%PDF-1.7 test');
+    seedDb.savePaperExtraction(seededPaper.id, fakePdfPath, twentyPages);
+    seedDb.close();
+
+    const prevDshBin = process.env.MERIDIAN_DSH_BIN;
+    const prevAuthHome = process.env.MERIDIAN_DSH_AUTH_HOME;
+    // Create fake auth marker so `dsh_live` runs our mock script directly
+    const fakeAuthHome = path.join(workerDataDir, 'fake-home');
+    fs.mkdirSync(path.join(fakeAuthHome, '.dsh'), { recursive: true });
+    fs.writeFileSync(path.join(fakeAuthHome, '.dsh', 'auth.json'), '{"token":"mock"}');
+    process.env.MERIDIAN_DSH_BIN = mockDshPath;
+    process.env.MERIDIAN_DSH_AUTH_HOME = fakeAuthHome;
+
+    let dshPersistedPaper!: FeedItem;
+    let localPersistedPaper!: FeedItem;
+    const workerEntry = path.resolve(process.cwd(), 'dist-electron/core/ledger-worker.js');
+    const workerClient = new LedgerWorkerClient(workerEntry, workerDataDir);
+    try {
+      const sumRes = await workerClient.call<{ item: FeedItem; fallbackReason?: string }>(
+        'summarizeItem',
+        { itemId: seededPaper.id }
+      );
+      expect(sumRes.fallbackReason).toBeUndefined();
+      dshPersistedPaper = sumRes.item;
+
+      const sentBlocks = JSON.parse(fs.readFileSync(promptLogPath, 'utf8')) as string[];
+      expect(sentBlocks).toHaveLength(14);
+      expect(sentBlocks).not.toContain('[PAGE 18]');
+      expect(sentBlocks).not.toContain('[PAGE 19]');
+
+      expect(dshPersistedPaper.aiGrounding?.pagesCount).toBe(20);
+      expect(dshPersistedPaper.aiGrounding?.nonBlankPagesCount).toBe(19);
+      expect(dshPersistedPaper.aiGrounding?.suppliedPagesCount).toBe(14);
+      expect(dshPersistedPaper.aiGrounding?.suppliedPageNumbers).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+      ]);
+      expect(dshPersistedPaper.aiDigestMd).toContain('[p. 1]');
+      expect(dshPersistedPaper.aiDigestMd).not.toContain('[p. 18]');
+      expect(dshPersistedPaper.aiDigestMd).not.toContain('[p. 19]');
+    } finally {
+      await workerClient.shutdown();
+    }
+
+    // Verify `local_extractive` fallback through `LedgerWorkerClient` records 3 supplied non-blank pages (NOT 8 or 20!)
+    process.env.MERIDIAN_DSH_BIN = path.join(workerDataDir, 'missing-dsh');
+    const fallbackWorker = new LedgerWorkerClient(workerEntry, workerDataDir);
+    try {
+      const localRes = await fallbackWorker.call<{ item: FeedItem; fallbackReason?: string }>(
+        'summarizeItem',
+        { itemId: seededPaper.id }
+      );
+      expect(localRes.fallbackReason).toBeTruthy();
+      localPersistedPaper = localRes.item;
+      expect(localPersistedPaper.aiProvenance).toBe('local_extractive');
+      expect(localPersistedPaper.aiGrounding?.suppliedPagesCount).toBe(3);
+      expect(localPersistedPaper.aiGrounding?.suppliedPageNumbers).toEqual([1, 2, 3]);
+      expect(localPersistedPaper.aiGrounding?.samplingMode).toBe('local_extractive_3p');
+    } finally {
+      await fallbackWorker.shutdown();
+      if (prevDshBin === undefined) delete process.env.MERIDIAN_DSH_BIN;
+      else process.env.MERIDIAN_DSH_BIN = prevDshBin;
+      if (prevAuthHome === undefined) delete process.env.MERIDIAN_DSH_AUTH_HOME;
+      else process.env.MERIDIAN_DSH_AUTH_HOME = prevAuthHome;
+    }
+
+    // Now render `<App />` with `dshPersistedPaper` (EVEN injecting `[p. 18]` and `[p. 19]` into `aiDigestMd` to test AST citation defense-in-depth!),
+    // a legacy unknown-coverage paper, and a blank-PDF paper
+    const harness = createBaseMockBridge();
+    const paperWithCraftedCitations: FeedItem = {
+      ...dshPersistedPaper,
+      aiDigestMd: 'Verified [p. 1], unsupplied [p. 18], and blank [p. 19].',
+    };
+    const paperMissingHistoricalCoverage = makeSampleFeedItem({
+      id: 'paper_unknown_cov',
+      partition: 'paper',
+      title: 'Legacy Grounded Paper Without Supplied Page Count',
+      venue: 'NSDI',
+      fulltextStatus: 'pdf_extracted',
+      pagesCount: 20,
+      localPdfPath: fakePdfPath,
+      aiDigestMd: 'Historical citation [p. 1].',
+      aiProvenance: 'dsh_live',
+      aiModelId: 'deepseek-v4-pro',
+      aiGrounding: {
+        fulltextStatus: 'pdf_extracted',
+        pagesCount: 20,
+        localPdfPath: fakePdfPath,
+        generatedAt: '2026-12-10T00:00:00.000Z',
+      },
+    });
+    const paperBlankPdf = makeSampleFeedItem({
+      id: 'paper_blank_scan',
+      partition: 'paper',
+      title: 'Scanned Paper Without Extractable Text',
+      venue: 'OSDI',
+      fulltextStatus: 'abstract_only',
+      pagesCount: 0,
+      pdfUrl: 'https://arxiv.org/pdf/2612.88888.pdf',
+      localPdfPath: null,
+    });
+    const videoItemB = makeSampleFeedItem({
+      id: 'video_item_b',
+      partition: 'video',
+      platform: 'youtube',
+      title: 'Kernel Scheduling Deep Dive Video',
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    });
+
+    harness.itemsByPartition.all = [
+      paperWithCraftedCitations,
+      paperMissingHistoricalCoverage,
+      paperBlankPdf,
+      videoItemB,
+    ];
+    harness.itemsByPartition.paper = [
+      paperWithCraftedCitations,
+      paperMissingHistoricalCoverage,
+      paperBlankPdf,
+    ];
+    harness.itemsByPartition.video = [videoItemB];
+
+    let dshProgressListener: ((p: DshUiProgressPayload) => void) | null = null;
+    harness.api.onDshProgress = (cb) => {
+      dshProgressListener = cb;
+      return () => {
+        dshProgressListener = null;
+      };
+    };
+
+    const { App } = await import('../src/renderer/App.js');
+    (win as unknown as { meridian: MeridianBridgeApi }).meridian = harness.api;
+    const root = createRoot(document.getElementById('root')!);
+    mountedRoot = root;
+
+    await act(async () => {
+      root.render(<App />);
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    // Verify 20-page paper with 1 blank page shows `14/19` and ONLY `[p. 1]` is clickable (`[p. 18]` & `[p. 19]` are plain text!)
+    expect(document.body.textContent).toContain(
+      '有效文本页 19 页，送检 14/19 个非空页，单页采样上限 1,700 字符'
+    );
+    const jumpBtns = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.digest-callout .transcript-seek-btn')
+    );
+    expect(jumpBtns).toHaveLength(1);
+    expect(jumpBtns[0]!.textContent).toBe('[p. 1]');
+
+    // Select `paperMissingHistoricalCoverage`: NEVER substitutes `20/20`, freezes citation buttons (`0` clickable)
+    const legacyCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
+      (b) => (b.textContent ?? '').includes('Legacy Grounded Paper')
+    )!;
+    await act(async () => {
+      legacyCard.click();
+    });
+    expect(document.body.textContent).toContain('历史摘要未记录实际送检页覆盖范围，页码跳转已冻结');
+    expect(document.body.textContent).not.toContain('20/20');
+    expect(document.querySelectorAll('.digest-callout .transcript-seek-btn')).toHaveLength(0);
+
+    // 2. `P2-03`: Combined PDF extract (blank 0-page scan) + rejected `summarizeItem` preserves failure toast
+    harness.api.fetchAndExtractPaperPdf = async () => ({
+      item: { ...paperBlankPdf, localPdfPath: fakePdfPath, fulltextStatus: 'abstract_only', pagesCount: 0 },
+      sha256: 'a'.repeat(64),
+      pagesCount: 0,
+      meridianPdfUrl: `meridian-pdf://local/${'a'.repeat(64)}.pdf`,
+    });
+    harness.api.summarizeItem = async () => {
+      throw new Error('DSH 沙箱连接中断');
+    };
+    const blankCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
+      (b) => (b.textContent ?? '').includes('Scanned Paper Without Extractable Text')
+    )!;
+    await act(async () => {
+      blankCard.click();
+    });
+    const combinedBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      (b.textContent ?? '').includes('提取 PDF 并生成全文拆解')
+    )!;
+    await act(async () => {
+      combinedBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(document.querySelector('.toast-banner')?.textContent).toContain('摘要生成失败: DSH 沙箱连接中断');
+    expect(document.querySelector('.toast-banner')?.textContent).not.toContain(
+      '已基于公开摘要元数据生成提炼'
+    );
+
+    // 3. `P1-18`: In-flight DSH progress on Item A MUST NOT leak into Item B's reader when switching items
+    let releaseItemADigest!: () => void;
+    harness.api.summarizeItem = () =>
+      new Promise((resolve) => {
+        releaseItemADigest = () => resolve({ item: paperBlankPdf });
+      });
+    const runDigestBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => (b.textContent ?? '').includes('DSH 深度摘要')
+    )!;
+    await act(async () => {
+      runDigestBtn.click();
+    });
+    await act(async () => {
+      dshProgressListener?.({
+        phase: 'text',
+        snippet: 'SECRET_INFLIGHT_MARKER_FOR_BLANK_PAPER',
+        scope: 'digest',
+        targetId: paperBlankPdf.id,
+      });
+    });
+    expect(document.body.textContent).toContain('SECRET_INFLIGHT_MARKER_FOR_BLANK_PAPER');
+
+    const videoCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
+      (b) => (b.textContent ?? '').includes('Kernel Scheduling Deep Dive Video')
+    )!;
+    await act(async () => {
+      videoCard.click();
+    });
+    expect(document.body.textContent).not.toContain('SECRET_INFLIGHT_MARKER_FOR_BLANK_PAPER');
+    await act(async () => {
+      releaseItemADigest();
+    });
+
+    // 4. `P1-04` & `P1-05`: Obsolete `loadEmbeddedStage` rejection MUST NOT close newer embedded stage; invalid Spotify surface keeps PDF open
+    const firstCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
+      (b) => (b.textContent ?? '').includes('Twenty-Page Systems Paper')
+    )!;
+    await act(async () => {
+      firstCard.click();
+    });
+
+    let rejectNavA!: (err: Error) => void;
+    let loadStageCallCount = 0;
+    harness.api.loadEmbeddedStage = (_target, targetUrl) => {
+      loadStageCallCount += 1;
+      if (loadStageCallCount === 1) {
+        return new Promise((_resolve, reject) => {
+          rejectNavA = reject;
+        });
+      }
+      return Promise.resolve({
+        activeTarget: 'pdf',
+        currentUrl: targetUrl,
+        isLoading: false,
+        lastBlockedUrl: null,
+        visible: true,
+        embeddedFocused: false,
+      });
+    };
+
+    const embedTabBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      (b.textContent ?? '').includes('内嵌无痕原版 PDF')
+    )!;
+    const readerTabBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      (b.textContent ?? '').includes('学术导读与页级拆解')
+    )!;
+
+    // Start Nav A (suspended), return to reader, start Nav B (resolves), then reject Nav A with `ERR_ABORTED`
+    await act(async () => {
+      embedTabBtn.click();
+    });
+    await act(async () => {
+      readerTabBtn.click();
+    });
+    await act(async () => {
+      embedTabBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+
+    await act(async () => {
+      rejectNavA(new Error('ERR_ABORTED'));
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    // Newer PDF embed stage MUST still be mounted!
+    expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+    expect(
+      harness.geometryCalls[harness.geometryCalls.length - 1]?.stageMode
+    ).toBe('embed');
+
+    // `P1-05`: Run Spotify session sync returning `invalid_surface` (`loginStageOpened: false`) while PDF is open
+    let spotifySyncCount = 0;
+    harness.api.syncSessionSubscriptions = async () => {
+      spotifySyncCount += 1;
+      if (spotifySyncCount === 1) {
+        return {
+          platform: 'spotify',
+          authenticated: false,
+          loginStageOpened: false,
+          failureKind: 'invalid_surface',
+          imported: 0,
+          updated: 0,
+          skipped: 0,
+          ambiguous: [],
+          warnings: ['Spotify 播客收藏网格尚未挂载'],
+        };
+      }
+      return {
+        platform: 'spotify',
+        authenticated: true,
+        imported: 1,
+        updated: 0,
+        skipped: 0,
+        ambiguous: [],
+        warnings: [],
+      };
+    };
+
+    // Trigger `sync-spotify` command via Command Palette while PDF is open
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    const syncSpotifyOpt = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.palette-item')
+    ).find((b) => (b.textContent ?? '').includes('同步 Spotify 播客'))!;
+    await act(async () => {
+      syncSpotifyOpt.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    // PDF stage MUST still own `#stage-embed-slot` (`meridian-pdf-ephemeral`, NOT `persist:meridian-media`)!
+    expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+    expect(document.body.textContent).toContain('meridian-pdf-ephemeral');
+    expect(document.body.textContent).toContain('1 条同步提示');
+
+    // 5. `P1-17`: Retry Spotify warning -> clean retry clears diagnostic banner; then Telegram error routes `重试同步` to `syncTelegramNow`
+    const issuesPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
+      (b) => (b.textContent ?? '').includes('条同步提示')
+    )!;
+    await act(async () => {
+      issuesPill.click();
+    });
+    const retryDiagBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent === '重试同步'
+    )!;
+    await act(async () => {
+      retryDiagBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(spotifySyncCount).toBe(2);
+    expect(document.body.textContent).not.toContain('条同步提示');
+
+    let tgSyncCalls = 0;
+    let generalSyncCalls = 0;
+    harness.api.syncAllSources = async () => {
+      generalSyncCalls += 1;
+      return {
+        report: { seededSources: 0, syncedSources: 1, totalItems: 4, upsertedItems: 0, errors: [] },
+        unreadCounts: { all: 4, video: 1, podcast: 0, newsletter: 0, paper: 3, discovery: 0, messages: 0 },
+      };
+    };
+    harness.api.syncTelegramNow = async () => {
+      tgSyncCalls += 1;
+      return {
+        syncedChannels: 1,
+        ingestedMessages: 0,
+        errors: tgSyncCalls === 1 ? ['Telegram 频道连接超时'] : [],
+      };
+    };
+
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: '7' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const tgSyncBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      (b.textContent ?? '').includes('同步 Telegram')
+    )!;
+    await act(async () => {
+      tgSyncBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(tgSyncCalls).toBe(1);
+    expect(document.body.textContent).toContain('1 条同步提示');
+
+    const tgIssuesPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
+      (b) => (b.textContent ?? '').includes('条同步提示')
+    )!;
+    await act(async () => {
+      tgIssuesPill.click();
+    });
+    const tgRetryBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent === '重试同步'
+    )!;
+    await act(async () => {
+      tgRetryBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(tgSyncCalls).toBe(2);
+    expect(generalSyncCalls).toBe(0);
+    expect(document.body.textContent).not.toContain('条同步提示');
+
+    // 6. `P1-24` & `P1-26`: Open Settings -> focus `#setting-dsh-model` -> open Command Palette (`Ctrl+K`) -> mixed pointer hover on `#palette-opt-3` syncs DOM focus -> Escape restores `#setting-dsh-model`!
+    const settingsBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      (b.textContent ?? '').includes('设置与密钥保险箱')
+    )!;
+    await act(async () => {
+      settingsBtn.focus();
+      settingsBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const dshModelSelect = document.getElementById('setting-dsh-model') as HTMLSelectElement;
+    expect(dshModelSelect).toBeTruthy();
+    dshModelSelect.focus();
+    expect(document.activeElement?.id).toBe('setting-dsh-model');
+
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.activeElement?.id).toBe('palette-search-field');
+
+    // Focus `#palette-opt-1`, then move pointer onto `#palette-opt-3` -> DOM focus and `aria-selected` MUST stay synchronized (`P1-26`)
+    const opt1 = document.getElementById('palette-opt-1') as HTMLButtonElement;
+    const opt3 = document.getElementById('palette-opt-3') as HTMLButtonElement;
+    await act(async () => {
+      opt1.focus();
+    });
+    expect(document.activeElement?.id).toBe('palette-opt-1');
+    await act(async () => {
+      const propsKey = Object.keys(opt3).find((k) => k.startsWith('__reactProps$'));
+      const onMouseEnter = propsKey
+        ? (opt3 as unknown as Record<string, { onMouseEnter?: () => void }>)[propsKey]?.onMouseEnter
+        : undefined;
+      if (onMouseEnter) {
+        onMouseEnter();
+      } else {
+        opt3.dispatchEvent(new Event('mouseover', { bubbles: true }));
+      }
+      await Promise.resolve();
+    });
+    expect(document.activeElement?.id).toBe('palette-opt-3');
+    expect(opt3.getAttribute('aria-selected')).toBe('true');
+
+    // Press Escape to close Command Palette above Settings -> focus MUST return to `#setting-dsh-model` (NOT `#setting-theme`)!
+    await act(async () => {
+      dispatchDomKeyDown(opt3, { key: 'Escape' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.activeElement?.id).toBe('setting-dsh-model');
   });
 });

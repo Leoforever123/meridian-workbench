@@ -711,11 +711,15 @@ export class MeridianDatabase {
           : provenance === 'dsh_live'
             ? this.getWorkbenchSettings().dshModel
             : null;
-    const nonBlankPagesCount =
+    const nonBlankPages =
       current?.fulltextStatus === 'pdf_extracted'
-        ? this.getItemPages(itemId).filter((p) => p.text.trim().length > 0).length
-        : 0;
-    const suppliedCap = provenance === 'dsh_live' ? 14 : 8;
+        ? this.getItemPages(itemId).filter((p) => p.text.trim().length > 0)
+        : [];
+    // Match actual sampling caps (`dsh_live` <= 14 non-blank pages, `local_extractive` <= 3 non-blank pages) (`P0-03`)
+    const suppliedCap = provenance === 'dsh_live' ? 14 : 3;
+    const defaultSuppliedPageNumbers = nonBlankPages
+      .slice(0, suppliedCap)
+      .map((p) => p.page);
     const resolvedGrounding: ItemDigestGrounding | null =
       grounding !== undefined
         ? grounding
@@ -723,10 +727,20 @@ export class MeridianDatabase {
           ? {
               fulltextStatus: current.fulltextStatus,
               pagesCount: current.pagesCount,
+              nonBlankPagesCount:
+                current.fulltextStatus === 'pdf_extracted' ? nonBlankPages.length : 0,
               suppliedPagesCount:
                 current.fulltextStatus === 'pdf_extracted'
-                  ? Math.min(nonBlankPagesCount, suppliedCap)
+                  ? defaultSuppliedPageNumbers.length
                   : 0,
+              suppliedPageNumbers:
+                current.fulltextStatus === 'pdf_extracted' ? defaultSuppliedPageNumbers : [],
+              samplingMode:
+                current.fulltextStatus === 'pdf_extracted' && nonBlankPages.length > 0
+                  ? provenance === 'dsh_live'
+                    ? 'dsh_14p_1700c'
+                    : 'local_extractive_3p'
+                  : 'none',
               localPdfPath: current.localPdfPath,
               generatedAt: new Date().toISOString(),
             }

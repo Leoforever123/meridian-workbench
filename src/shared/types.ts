@@ -85,7 +85,10 @@ export interface DiscoveryMeta {
 export interface ItemDigestGrounding {
   fulltextStatus: FulltextStatus;
   pagesCount: number;
+  nonBlankPagesCount?: number;
   suppliedPagesCount?: number;
+  suppliedPageNumbers?: number[];
+  samplingMode?: 'dsh_14p_1700c' | 'local_extractive_3p' | 'none';
   localPdfPath: string | null;
   generatedAt: string;
 }
@@ -202,6 +205,8 @@ export interface AmbiguousPodcastCandidate {
 export interface SessionSyncReport {
   platform: 'bilibili' | 'youtube' | 'spotify' | 'manual';
   authenticated: boolean;
+  loginStageOpened?: boolean;
+  failureKind?: 'unauthenticated' | 'invalid_surface' | 'blocked';
   imported: number;
   updated: number;
   skipped: number;

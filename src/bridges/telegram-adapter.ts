@@ -27,6 +27,7 @@ export interface ParsedTelegramChannelMessage {
     views: string | null;
     chatId?: string;
     botId?: string | null;
+    telegramUpdateId?: number | null;
   };
 }
 
@@ -619,6 +620,10 @@ export async function pollTelegramBotUpdates(
         views: null,
         chatId: creds.allowedChatId,
         botId,
+        telegramUpdateId:
+          typeof upd.update_id === 'number' && Number.isSafeInteger(upd.update_id)
+            ? upd.update_id
+            : null,
       },
     });
   }

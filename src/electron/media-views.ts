@@ -11,6 +11,8 @@ import {
 import type { GlobalShortcutAction, StageStateSnapshotPayload } from '../shared/ipc-contract.js';
 import {
   type CssSlotRect,
+  LINUX_RAMFS_MAGIC,
+  LINUX_TMPFS_MAGIC,
   computeDipViewBounds,
   isAcceptableRemotePdfDocumentResponse,
   isAllowedMediaPermission,
@@ -20,9 +22,12 @@ import {
   isGoogleAuthFlowUrl,
   matchGlobalWorkbenchShortcut,
   normalizeMediaStageUrl,
+  resolveVerifiedRamTmpfsRoot,
   stripPdfRequestAuthHeaders,
   stripPdfResponseCookieHeaders,
 } from './security-policy.js';
+
+export { LINUX_RAMFS_MAGIC, LINUX_TMPFS_MAGIC, resolveVerifiedRamTmpfsRoot };
 
 const EPHEMERAL_PDF_DIR_PREFIX = 'meridian-pdf-ephemeral-';
 
@@ -65,6 +70,7 @@ export class MediaViewsManager {
   readonly pdfView: WebContentsView;
 
   private activeTarget: 'media' | 'pdf' | null = null;
+  private desiredGeometryTarget: 'media' | 'pdf' | null = null;
   private stageMode: 'reader' | 'embed' = 'reader';
   private occlusionCount = 0;
   private navigationSeq = 0;
@@ -88,13 +94,13 @@ export class MediaViewsManager {
     private readonly onStateChanged: (snapshot: StageStateSnapshot) => void
   ) {
     this.mediaSession = session.fromPartition(MEDIA_PARTITION);
-    if (typeof session.fromPath === 'function') {
-      // Strictly prefer Linux `/dev/shm` RAM tmpfs regardless of `MERIDIAN_TMP_DIR` so ephemeral PDF
-      // session bytes never hit persistent disk, with crash-safe dead-PID reaping & exit cleanup.
-      const ramTmpRoot = fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir();
-      reapOrphanedEphemeralPdfDirs(ramTmpRoot);
+    const verifiedRamRoot =
+      typeof session.fromPath === 'function' ? resolveVerifiedRamTmpfsRoot('/dev/shm') : null;
+    if (verifiedRamRoot && typeof session.fromPath === 'function') {
+      // Verified kernel RAM `tmpfs`/`ramfs` (`/dev/shm`): zero persistent disk writes + dead-PID reaping & exit cleanup.
+      reapOrphanedEphemeralPdfDirs(verifiedRamRoot);
       const ephDir = fs.mkdtempSync(
-        path.join(ramTmpRoot, `${EPHEMERAL_PDF_DIR_PREFIX}${process.pid}-`)
+        path.join(verifiedRamRoot, `${EPHEMERAL_PDF_DIR_PREFIX}${process.pid}-`)
       );
       fs.chmodSync(ephDir, 0o700);
       this.ephemeralPdfSessionDir = ephDir;
@@ -108,9 +114,10 @@ export class MediaViewsManager {
       process.once('exit', this.onProcessExitCleanup);
       this.pdfSession = session.fromPath(ephDir, { cache: false });
     } else {
+      // Guaranteed pure in-memory OTR Electron session fallback (NEVER falls back to disk `os.tmpdir()` `P1-08`)
       this.ephemeralPdfSessionDir = null;
       this.onProcessExitCleanup = null;
-      this.pdfSession = session.fromPartition(PDF_EPHEMERAL_PARTITION);
+      this.pdfSession = session.fromPartition(PDF_EPHEMERAL_PARTITION, { cache: false });
     }
 
     this.configureMediaSessionSecurity();
@@ -290,15 +297,28 @@ export class MediaViewsManager {
       event.preventDefault();
     });
 
-    wc.on('will-navigate', (event, targetUrl) => {
-      if (!this.checkMediaNavigationAllowed(targetUrl)) {
+    wc.on('will-navigate', (event, targetUrl, _isInPlace?: boolean, isMainFrameArg?: boolean) => {
+      const resolvedMainFrame =
+        typeof isMainFrameArg === 'boolean'
+          ? isMainFrameArg
+          : typeof (event as { isMainFrame?: unknown })?.isMainFrame === 'boolean'
+            ? Boolean((event as { isMainFrame?: boolean }).isMainFrame)
+            : true;
+      if (!this.checkMediaNavigationAllowed(targetUrl, resolvedMainFrame)) {
         event.preventDefault();
         this.recordBlockedNavigation(targetUrl);
       }
     });
 
-    wc.on('will-redirect', (event, targetUrl) => {
-      if (!this.checkMediaNavigationAllowed(targetUrl)) {
+    wc.on('will-redirect', (event, targetUrl, _isInPlace?: boolean, isMainFrameArg?: boolean) => {
+      // Fail closed (`false`) when `isMainFrame` is absent or false so subframe redirects can NEVER activate `googleAuthFlowActive` (`P1-01`)
+      const resolvedMainFrame =
+        typeof isMainFrameArg === 'boolean'
+          ? isMainFrameArg
+          : typeof (event as { isMainFrame?: unknown })?.isMainFrame === 'boolean'
+            ? Boolean((event as { isMainFrame?: boolean }).isMainFrame)
+            : false;
+      if (!this.checkMediaNavigationAllowed(targetUrl, resolvedMainFrame)) {
         event.preventDefault();
         this.recordBlockedNavigation(targetUrl);
       }
@@ -458,7 +478,7 @@ export class MediaViewsManager {
 
   async safeLoadMediaURL(
     rawUrl: string,
-    options: { allowGoogleAuth?: boolean } = {}
+    options: { allowGoogleAuth?: boolean; timeoutMs?: number } = {}
   ): Promise<StageStateSnapshot> {
     const normalized = normalizeMediaStageUrl(rawUrl);
     const allowAuth = Boolean(options.allowGoogleAuth);
@@ -470,12 +490,46 @@ export class MediaViewsManager {
     this.googleAuthFlowActive = allowAuth && isGoogleAuthFlowUrl(normalized);
     this.lastBlockedUrl = null;
     this.activeTarget = 'media';
+    this.desiredGeometryTarget = 'media';
     this.stageMode = 'embed';
     this.pdfFocused = false;
     this.recomputeAndApplyBounds();
     this.emitSnapshot();
 
-    await this.mediaView.webContents.loadURL(normalized);
+    const loadPromise = this.mediaView.webContents.loadURL(normalized);
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          loadPromise,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              // Cancel & clean up foreground load ONLY if this operation still owns `navigationSeq` (`P1-13`)
+              if (!this.destroyed && this.navigationSeq === seq) {
+                this.navigationSeq += 1;
+                this.googleAuthFlowActive = false;
+                this.stageMode = 'reader';
+                this.activeTarget = null;
+                this.desiredGeometryTarget = null;
+                if (
+                  !this.mediaView.webContents.isDestroyed() &&
+                  this.mediaView.webContents.isLoading()
+                ) {
+                  this.mediaView.webContents.stop();
+                }
+                this.recomputeAndApplyBounds();
+                this.emitSnapshot();
+              }
+              reject(new Error(`媒体视图导航超时 (${options.timeoutMs}ms): ${normalized}`));
+            }, options.timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } else {
+      await loadPromise;
+    }
 
     if (
       this.destroyed ||
@@ -507,6 +561,7 @@ export class MediaViewsManager {
     this.googleAuthFlowActive = false;
     this.lastBlockedUrl = null;
     this.activeTarget = 'pdf';
+    this.desiredGeometryTarget = 'pdf';
     this.stageMode = 'embed';
     this.mediaFocused = false;
     this.recomputeAndApplyBounds();
@@ -573,6 +628,9 @@ export class MediaViewsManager {
     bgView.setVisible(false);
     bgView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
     bgView.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    bgView.webContents.on('will-attach-webview', (ev) => {
+      ev.preventDefault();
+    });
     bgView.webContents.on('will-navigate', (ev, navUrl) => {
       if (!isAllowedMediaUrl(navUrl, { allowGoogleAuth: false })) {
         ev.preventDefault();
@@ -581,6 +639,14 @@ export class MediaViewsManager {
     bgView.webContents.on('will-redirect', (ev, navUrl) => {
       if (!isAllowedMediaUrl(navUrl, { allowGoogleAuth: false })) {
         ev.preventDefault();
+      }
+    });
+    bgView.webContents.on('will-frame-navigate', (details) => {
+      if (!details.isMainFrame && details.url === 'about:blank') {
+        return;
+      }
+      if (!isAllowedMediaUrl(details.url, { allowGoogleAuth: false })) {
+        details.preventDefault();
       }
     });
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -626,14 +692,16 @@ export class MediaViewsManager {
       this.navigationSeq += 1;
       this.googleAuthFlowActive = false;
       this.activeTarget = null;
+      this.desiredGeometryTarget = null;
       if (!this.mediaView.webContents.isDestroyed() && this.mediaView.webContents.isLoading()) {
         this.mediaView.webContents.stop();
       }
       if (!this.pdfView.webContents.isDestroyed() && this.pdfView.webContents.isLoading()) {
         this.pdfView.webContents.stop();
       }
-    } else if (payload.activeTarget && this.activeTarget && payload.activeTarget !== this.activeTarget) {
-      this.activeTarget = payload.activeTarget;
+    } else {
+      // Never transfer `this.activeTarget` via geometry alone (`P1-05` — only `safeLoadMediaURL` / `safeLoadPdfURL` own targets!)
+      this.desiredGeometryTarget = payload.activeTarget;
     }
     this.stageMode = payload.stageMode;
     this.occlusionCount = payload.occlusionCount;
@@ -656,6 +724,7 @@ export class MediaViewsManager {
     this.googleAuthFlowActive = false;
     this.stageMode = 'reader';
     this.activeTarget = null;
+    this.desiredGeometryTarget = null;
     this.mediaFocused = false;
     this.pdfFocused = false;
     if (!this.mediaView.webContents.isDestroyed() && this.mediaView.webContents.isLoading()) {
@@ -689,13 +758,16 @@ export class MediaViewsManager {
       { width: contentBounds.width, height: contentBounds.height }
     );
 
-    if (this.activeTarget === 'media' && dip.visible) {
+    const targetMatchesDesired =
+      this.desiredGeometryTarget === null || this.desiredGeometryTarget === this.activeTarget;
+
+    if (this.activeTarget === 'media' && targetMatchesDesired && dip.visible) {
       this.pdfFocused = false;
       this.pdfView.setVisible(false);
       this.pdfView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
       this.mediaView.setBounds(dip.bounds);
       this.mediaView.setVisible(true);
-    } else if (this.activeTarget === 'pdf' && dip.visible) {
+    } else if (this.activeTarget === 'pdf' && targetMatchesDesired && dip.visible) {
       this.mediaFocused = false;
       this.mediaView.setVisible(false);
       this.mediaView.setBounds({ x: 0, y: 0, width: 0, height: 0 });

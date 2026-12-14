@@ -589,13 +589,14 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   }
   const pdfVisibleAfterSources = mediaViews.getSnapshot().visible;
 
-  // Open Settings Modal -> open nested Command Palette on top -> close Palette -> Settings still occludes -> close Settings -> restores!
+  // Open Settings Modal (focusing trigger first for Gap 6 restoration check) -> focus `#setting-dsh-model` -> open nested Command Palette on top -> test mixed pointer+keyboard sync (`P1-26`) -> Escape restores `#setting-dsh-model` (`P1-24`) -> scroll to `#tg-bot-token-input` (`SC 2.4.11`) -> Escape restores `#rail-open-settings-btn`!
   await win.webContents.executeJavaScript(`
     (() => {
-      const btn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
-        (b.textContent || '').includes('设置与密钥保险箱')
-      );
-      if (btn) btn.click();
+      const btn = document.getElementById('rail-open-settings-btn');
+      if (btn) {
+        btn.focus();
+        btn.click();
+      }
     })()
   `);
   for (let i = 0; i < 25; i += 1) {
@@ -616,18 +617,82 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     ]
   );
 
+  // Focus `#setting-dsh-model` inside Settings BEFORE opening Command Palette (`P1-24`, Gap 6)
+  const settingsDshModelBeforePalette = await win.webContents.executeJavaScript(`
+    (() => {
+      const sel = document.getElementById('setting-dsh-model');
+      if (!sel) return null;
+      sel.focus();
+      const r = sel.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return {
+        activeId: document.activeElement?.id ?? null,
+        notObscured: hit === sel || Boolean(sel.contains(hit)),
+      };
+    })()
+  `);
+
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'k', modifiers: ['control'] });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'k', modifiers: ['control'] });
   await sleep(160);
   const pdfVisibleDuringNestedSettingsAndPalette = mediaViews.getSnapshot().visible;
 
-  // First Escape closes ONLY Command Palette; Settings remains open so PDF MUST remain hidden!
+  // Test mixed keyboard focus + pointer hover sync inside Command Palette (`P1-26`)
+  const paletteMixedInputAudit = await win.webContents.executeJavaScript(`
+    (async () => {
+      const opt1 = document.getElementById('palette-opt-1');
+      const opt3 = document.getElementById('palette-opt-3');
+      if (!opt1 || !opt3) return null;
+      opt1.focus();
+      const beforeHoverActiveId = document.activeElement?.id ?? null;
+      opt3.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      opt3.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        beforeHoverActiveId,
+        afterHoverActiveId: document.activeElement?.id ?? null,
+        opt3AriaSelected: opt3.getAttribute('aria-selected'),
+      };
+    })()
+  `);
+
+  // First Escape closes ONLY Command Palette; Settings remains open (PDF stays hidden) AND focus MUST return to `#setting-dsh-model`!
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(180);
   const pdfVisibleAfterClosingTopPaletteOnly = mediaViews.getSnapshot().visible;
+  const settingsFocusAfterClosingNestedPalette = await win.webContents.executeJavaScript(`
+    (() => {
+      const active = document.activeElement;
+      if (!active) return null;
+      const r = active.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return {
+        activeId: active.id || null,
+        notObscured: hit === active || Boolean(active.contains(hit)),
+      };
+    })()
+  `);
 
-  // Second Escape closes Settings Modal -> PDF stage MUST restore visibility!
+  // Scroll inside Settings to `#tg-bot-token-input`, focus it, and verify SC 2.4.11 `elementFromPoint` non-obscuration (`Gap 6`)
+  const scrolledSettingsInputFocusAudit = await win.webContents.executeJavaScript(`
+    (() => {
+      const inp = document.getElementById('tg-bot-token-input');
+      if (!inp) return null;
+      inp.scrollIntoView({ block: 'center' });
+      inp.focus();
+      const r = inp.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      const st = getComputedStyle(inp);
+      return {
+        activeId: document.activeElement?.id ?? null,
+        outlineWidth: st.outlineWidth,
+        notObscured: hit === inp || Boolean(inp.contains(hit)),
+      };
+    })()
+  `);
+
+  // Second Escape closes Settings Modal -> PDF stage restores visibility AND focus returns to `#rail-open-settings-btn`!
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   for (let i = 0; i < 25; i += 1) {
@@ -635,6 +700,18 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     await sleep(60);
   }
   const pdfVisibleAfterClosingNestedSettings = mediaViews.getSnapshot().visible;
+  const railFocusAfterSettingsEscape = await win.webContents.executeJavaScript(`
+    (() => {
+      const active = document.activeElement;
+      if (!active) return null;
+      const r = active.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return {
+        activeId: active.id || null,
+        notObscured: hit === active || Boolean(active.contains(hit)),
+      };
+    })()
+  `);
 
   // Also test 1280px compact Copilot Drawer occlusion + nested overlay focus ownership (`P1-24`) over active PDF stage!
   win.setContentSize(1280, 860);
@@ -685,14 +762,15 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   await clickNavKey('通信桥接');
   screenshots.push(await capturePng(win, outDir, '09-dark-1440-messages-bridge.png'));
 
-  // Sources & Import Modal: audit placeholder + SC 1.4.11 border contrast, keyboard file picker activation,
-  // and execute REAL end-to-end bulk import inside the sandboxed Electron 40 renderer (`P0-R2-01`, `P2-05`)!
+  // Sources & Import Modal: focus rail trigger (`Gap 6`), audit placeholder + SC 1.4.11 border contrast,
+  // verify real keyboard `Enter`/`Space` file-picker activation + real CDP `DOM.setFileInputFiles` file selection + keyboard submission (`Gap 3`)!
   await win.webContents.executeJavaScript(`
     (() => {
-      const addBtn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
-        (b.textContent || '').includes('订阅接入与同步')
-      );
-      if (addBtn) addBtn.click();
+      const addBtn = document.getElementById('rail-open-sources-btn');
+      if (addBtn) {
+        addBtn.focus();
+        addBtn.click();
+      }
     })()
   `);
   await sleep(260);
@@ -712,40 +790,117 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     ]
   );
 
-  // Capture clean empty-placeholder screenshot first (`10-dark-1440-sources-modal-a11y.png`)
-  await win.webContents.executeJavaScript(`
+  // Capture clean empty-placeholder screenshot first (`10-dark-1440-sources-modal-a11y.png`) and audit focus non-obscuration (`Gap 6`)
+  const sourcesInitialFocusAudit = await win.webContents.executeJavaScript(`
     (() => {
       const urlInput = document.querySelector('#add-src-url');
-      if (urlInput) urlInput.focus();
+      if (!urlInput) return null;
+      urlInput.focus();
+      const r = urlInput.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      const st = getComputedStyle(urlInput);
+      return {
+        activeId: document.activeElement?.id ?? null,
+        outlineWidth: st.outlineWidth,
+        notObscured: hit === urlInput || Boolean(urlInput.contains(hit)),
+      };
     })()
   `);
   screenshots.push(await capturePng(win, outDir, '10-dark-1440-sources-modal-a11y.png'));
 
-  // Now run the live sandboxed bulk-import & keyboard file-picker workflow (`typeof window.Buffer === 'undefined'`)!
-  const sourcesModalAuditDark = await win.webContents.executeJavaScript(`
-    (async () => {
-      const sleepJs = (ms) => new Promise((r) => setTimeout(r, ms));
-      const modal = document.querySelector('[aria-label="订阅源同步与导入管理"]');
-      const fileBtn = Array.from(modal?.querySelectorAll('button') || []).find((b) =>
-        (b.textContent || '').includes('选择本地文件')
-      );
-      const hiddenFileInput = modal?.querySelector('input[type="file"]');
-      let fileInputTriggeredByButton = false;
-      if (hiddenFileInput && fileBtn) {
-        const intercept = (ev) => {
-          fileInputTriggeredByButton = true;
+  // Helper sending real Chromium CDP browser key press (`Enter` / `Space`) so Blink executes native `<button>` activation (`Gap 3`)
+  const dispatchNativeCdpKeyPress = async (kind: 'Enter' | 'Space') => {
+    let attachedTemp = false;
+    try {
+      if (!win.webContents.debugger.isAttached()) {
+        win.webContents.debugger.attach('1.3');
+        attachedTemp = true;
+      }
+      if (kind === 'Enter') {
+        await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+          text: '\r',
+          unmodifiedText: '\r',
+        });
+        await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+        });
+      } else {
+        await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key: ' ',
+          code: 'Space',
+          windowsVirtualKeyCode: 32,
+          nativeVirtualKeyCode: 32,
+          text: ' ',
+          unmodifiedText: ' ',
+        });
+        await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: ' ',
+          code: 'Space',
+          windowsVirtualKeyCode: 32,
+          nativeVirtualKeyCode: 32,
+        });
+      }
+    } finally {
+      if (attachedTemp && win.webContents.debugger.isAttached()) {
+        win.webContents.debugger.detach();
+      }
+    }
+  };
+
+  // Gap 3 Step A: Focus `#sources-file-picker-btn` and send REAL native Chromium `Enter` and `Space` keyboard input events!
+  await win.webContents.executeJavaScript(`
+    (() => {
+      window.__meridianFilePickerKeyboardHits = 0;
+      const hiddenInput = document.getElementById('sources-hidden-file-input');
+      const fileBtn = document.getElementById('sources-file-picker-btn');
+      if (hiddenInput && fileBtn) {
+        const onIntercept = (ev) => {
+          window.__meridianFilePickerKeyboardHits = (window.__meridianFilePickerKeyboardHits || 0) + 1;
           ev.preventDefault();
         };
-        hiddenFileInput.addEventListener('click', intercept, { once: true });
+        window.__meridianFileIntercept = onIntercept;
+        hiddenInput.addEventListener('click', onIntercept);
+        fileBtn.scrollIntoView({ block: 'nearest' });
         fileBtn.focus();
-        fileBtn.click();
       }
+    })()
+  `);
+  win.webContents.focus();
+  await dispatchNativeCdpKeyPress('Enter');
+  await sleep(90);
+  const hitsAfterKeyboardEnter = (await win.webContents.executeJavaScript(
+    'Number(window.__meridianFilePickerKeyboardHits || 0)'
+  )) as number;
+  await dispatchNativeCdpKeyPress('Space');
+  await sleep(90);
+  const hitsAfterKeyboardSpace = (await win.webContents.executeJavaScript(`
+    (() => {
+      const hiddenInput = document.getElementById('sources-hidden-file-input');
+      if (hiddenInput && window.__meridianFileIntercept) {
+        hiddenInput.removeEventListener('click', window.__meridianFileIntercept);
+      }
+      return Number(window.__meridianFilePickerKeyboardHits || 0);
+    })()
+  `)) as number;
 
-      const urlInput = document.querySelector('#add-src-url');
-      if (urlInput) urlInput.focus();
+  // Gap 3 Step B1: Verify bad CSV input retention (`P2-05`)
+  const badCsvRetentionAudit = await win.webContents.executeJavaScript(`
+    (async () => {
+      const sleepJs = (ms) => new Promise((r) => setTimeout(r, ms));
       const opmlArea = document.querySelector('#opml-csv-textarea');
       const fmtSelect = document.querySelector('#import-format-select');
-
+      const submitBtn = document.getElementById('sources-batch-import-btn');
       const setReactControlValue = (el, val) => {
         const proto = Object.getPrototypeOf(el);
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -754,42 +909,116 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
       };
-
-      // 1. Submit unusable CSV -> input MUST be retained (P2-05)
       setReactControlValue(fmtSelect, 'youtube_csv');
       await sleepJs(40);
       const badCsv = 'Channel Id,Channel Url,Channel Title\\ninvalid_id,http://bad,Invalid';
       setReactControlValue(opmlArea, badCsv);
       await sleepJs(60);
-      const submitBtn = Array.from(modal?.querySelectorAll('button') || []).find((b) =>
-        (b.textContent || '').includes('执行批量导入')
-      );
       submitBtn.click();
       for (let i = 0; i < 40; i++) {
         await sleepJs(80);
         if (!submitBtn.disabled) break;
       }
-      const emptyImportRetainedInput = opmlArea.value === badCsv;
-
-      // 2. Submit valid OPML XML -> MUST succeed in sandboxed renderer (typeof Buffer === 'undefined') and clear textarea (P0-R2-01)
-      setReactControlValue(fmtSelect, 'opml');
+      const retained = opmlArea.value === badCsv;
+      setReactControlValue(opmlArea, '');
       await sleepJs(40);
-      const validOpml = '<opml version="2.0"><body><outline text="Julia Evans Systems Blog" title="Julia Evans Systems Blog" type="rss" xmlUrl="https://jvns.ca/atom.xml" htmlUrl="https://jvns.ca" /></body></opml>';
-      setReactControlValue(opmlArea, validOpml);
-      await sleepJs(60);
-      submitBtn.click();
-      for (let i = 0; i < 100; i++) {
-        await sleepJs(100);
-        if (opmlArea.value === '') break;
-      }
-      const opmlImportClearedOnSuccess = opmlArea.value === '';
+      return retained;
+    })()
+  `);
 
+  // Gap 3 Step B2: Write a REAL `.opml` file on disk and select it via Chromium CDP `DOM.setFileInputFiles` on `#sources-hidden-file-input`,
+  // exercising `handleFilePick` (`await file.text()`), auto-format switch (`youtube_csv` -> `opml`), textarea population,
+  // and native keyboard `Return` activation on `#sources-batch-import-btn`!
+  const realOpmlDiskPath = path.join(pdfCacheDir, 'keyboard-selected-subscriptions.opml');
+  const realOpmlXml =
+    '<opml version="2.0"><body><outline text="Julia Evans Systems Blog" title="Julia Evans Systems Blog" type="rss" xmlUrl="https://jvns.ca/atom.xml" htmlUrl="https://jvns.ca" /></body></opml>';
+  fs.writeFileSync(realOpmlDiskPath, realOpmlXml, 'utf8');
+
+  let hostDbgAttachedHere = false;
+  try {
+    if (!win.webContents.debugger.isAttached()) {
+      win.webContents.debugger.attach('1.3');
+      hostDbgAttachedHere = true;
+    }
+    const docRoot = (await win.webContents.debugger.sendCommand('DOM.getDocument', {
+      depth: 1,
+    })) as { root: { nodeId: number } };
+    const qRes = (await win.webContents.debugger.sendCommand('DOM.querySelector', {
+      nodeId: docRoot.root.nodeId,
+      selector: '#sources-hidden-file-input',
+    })) as { nodeId: number };
+    await win.webContents.debugger.sendCommand('DOM.setFileInputFiles', {
+      nodeId: qRes.nodeId,
+      files: [realOpmlDiskPath],
+    });
+  } finally {
+    if (hostDbgAttachedHere && win.webContents.debugger.isAttached()) {
+      win.webContents.debugger.detach();
+    }
+  }
+
+  // Wait for `handleFilePick` (`await file.text()`) to populate `#opml-csv-textarea` and switch `#import-format-select` to `opml`
+  let fileReadPopulatedTextarea = false;
+  let formatAutoSwitchedToOpml = false;
+  for (let i = 0; i < 40; i += 1) {
+    const check = (await win.webContents.executeJavaScript(`
+      (() => {
+        const ta = document.getElementById('opml-csv-textarea');
+        const sel = document.getElementById('import-format-select');
+        return {
+          val: ta ? ta.value : '',
+          fmt: sel ? sel.value : '',
+        };
+      })()
+    `)) as { val: string; fmt: string };
+    if (check.val.includes('https://jvns.ca/atom.xml')) {
+      fileReadPopulatedTextarea = true;
+      formatAutoSwitchedToOpml = check.fmt === 'opml';
+      break;
+    }
+    await sleep(60);
+  }
+  fs.rmSync(realOpmlDiskPath, { force: true });
+
+  // Focus `#sources-batch-import-btn` (verifying SC 2.4.11 non-obscuration) and submit via REAL native Electron `Return` key!
+  const submitBtnFocusAudit = await win.webContents.executeJavaScript(`
+    (() => {
+      const btn = document.getElementById('sources-batch-import-btn');
+      if (!btn) return null;
+      btn.scrollIntoView({ block: 'nearest' });
+      btn.focus();
+      const r = btn.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return {
+        activeId: document.activeElement?.id ?? null,
+        disabled: btn.disabled,
+        notObscured: hit === btn || Boolean(btn.contains(hit)),
+      };
+    })()
+  `);
+  win.webContents.focus();
+  await dispatchNativeCdpKeyPress('Enter');
+
+  let opmlImportClearedOnKeyboardSubmit = false;
+  for (let i = 0; i < 100; i += 1) {
+    const curVal = (await win.webContents.executeJavaScript(
+      `document.getElementById('opml-csv-textarea')?.value ?? 'missing'`
+    )) as string;
+    if (curVal === '') {
+      opmlImportClearedOnKeyboardSubmit = true;
+      break;
+    }
+    await sleep(100);
+  }
+
+  const sourcesModalAuditDark = await win.webContents.executeJavaScript(`
+    (() => {
+      const fileBtn = document.getElementById('sources-file-picker-btn');
+      const urlInput = document.querySelector('#add-src-url');
+      const opmlArea = document.querySelector('#opml-csv-textarea');
       return {
         rendererBufferIsUndefined: typeof window.Buffer === 'undefined',
         filePickerIsButton: fileBtn?.tagName === 'BUTTON',
-        fileInputTriggeredByButton,
-        emptyImportRetainedInput,
-        opmlImportClearedOnSuccess,
         urlInputHasLabel: Boolean(document.querySelector('label[for="add-src-url"]')),
         opmlAreaHasLabel: Boolean(document.querySelector('label[for="opml-csv-textarea"]')),
         urlPlaceholderColor: urlInput ? getComputedStyle(urlInput, '::placeholder').color : null,
@@ -804,10 +1033,22 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     (s) => s.feedUrl === 'https://jvns.ca/atom.xml'
   );
 
-  // Close Sources modal via Escape
+  // Close Sources modal via native Escape and verify focus restores strictly to `#rail-open-sources-btn` (`Gap 6`)
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(220);
+  const railFocusAfterSourcesEscape = await win.webContents.executeJavaScript(`
+    (() => {
+      const active = document.activeElement;
+      if (!active) return null;
+      const r = active.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return {
+        activeId: active.id || null,
+        notObscured: hit === active || Boolean(active.contains(hit)),
+      };
+    })()
+  `);
 
   // Let transient bulk-import toast auto-dismiss cleanly before Archival Paper captures
   await sleep(3100);
@@ -905,6 +1146,62 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   `);
   screenshots.push(await capturePng(win, outDir, '15-paper-860-icon-rail-reflow.png'));
 
+  // Helper measuring outer modal bounds AND internal control horizontal fit (`Gap 4`)
+  const measureModalInternalFit = async (dialogAriaLabel: string) => {
+    return (await win.webContents.executeJavaScript(`
+      (() => {
+        const dialog = document.querySelector(${JSON.stringify(`[aria-label="${dialogAriaLabel}"]`)});
+        const body = dialog?.querySelector('.modal-body');
+        if (!dialog || !body) {
+          return {
+            found: false,
+            cardFitsViewport: false,
+            bodyHasHorizontalOverflow: true,
+            offendingControl: 'missing-dialog',
+            controlCount: 0,
+          };
+        }
+        const cardRect = dialog.getBoundingClientRect();
+        const bodyRect = body.getBoundingClientRect();
+        const cardFitsViewport = cardRect.left >= -1 && cardRect.right <= window.innerWidth + 1;
+        const bodyHasHorizontalOverflow = body.scrollWidth > body.clientWidth + 2;
+        let offendingControl = null;
+        const controls = Array.from(
+          body.querySelectorAll('input:not([type="file"]):not([type="checkbox"]), select, textarea, button')
+        );
+        for (const ctrl of controls) {
+          const r = ctrl.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          if (r.left < bodyRect.left - 2 || r.right > bodyRect.right + 2) {
+            offendingControl =
+              ctrl.tagName +
+              (ctrl.id ? '#' + ctrl.id : '') +
+              ':left=' +
+              Math.round(r.left) +
+              ',right=' +
+              Math.round(r.right) +
+              ',bodyRight=' +
+              Math.round(bodyRect.right);
+            break;
+          }
+        }
+        return {
+          found: true,
+          cardFitsViewport,
+          bodyHasHorizontalOverflow,
+          offendingControl,
+          controlCount: controls.length,
+        };
+      })()
+    `)) as {
+      found: boolean;
+      cardFitsViewport: boolean;
+      bodyHasHorizontalOverflow: boolean;
+      offendingControl: string | null;
+      controlCount: number;
+    };
+  };
+
   // 200% Text/UI Zoom (`WCAG 1.4.4 Resize Text`) inside 1440x920 physical frame (= 720x460 CSS px!)
   win.setContentSize(1440, 920);
   await setTheme('dark');
@@ -913,7 +1210,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const zoom200State = await win.webContents.executeJavaScript(`
     (() => {
       const r = document.querySelector('.reader-scroll');
-      const topbar = document.querySelector('.stage-topbar');
+      const toolbar = document.querySelector('.stage-toolbar');
       let culprit = null;
       if (r && r.scrollWidth > r.clientWidth + 2) {
         for (const el of r.querySelectorAll('*')) {
@@ -930,7 +1227,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
         docScrollWidth: document.documentElement.scrollWidth,
         docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
         readerOverflow: r ? r.scrollWidth > r.clientWidth + 2 : false,
-        topbarOverflow: topbar ? topbar.scrollWidth > topbar.clientWidth + 2 : false,
+        toolbarFound: Boolean(toolbar),
+        toolbarOverflow: toolbar ? toolbar.scrollWidth > toolbar.clientWidth + 2 : true,
         overflowCulprit: culprit,
       };
     })()
@@ -951,34 +1249,30 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     (() => {
       const r = document.querySelector('.reader-scroll');
       const stream = document.querySelector('.stream-column');
+      const toolbar = document.querySelector('.stage-toolbar');
       return {
         innerWidthCssPx: window.innerWidth,
         docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
         readerOverflow: r ? r.scrollWidth > r.clientWidth + 2 : false,
         streamOverflow: stream ? stream.scrollWidth > stream.clientWidth + 2 : false,
+        toolbarFound: Boolean(toolbar),
+        toolbarOverflow: toolbar ? toolbar.scrollWidth > toolbar.clientWidth + 2 : true,
       };
     })()
   `);
   screenshots.push(await capturePng(win, outDir, '17-paper-1440-discovery-zoom-200pct.png'));
 
-  // Check modal forms fit inside 200% zoom viewport without horizontal clipping
-  await win.webContents.executeJavaScript(`
-    (() => {
-      const btn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
-        (b.textContent || '').includes('订阅接入与同步')
-      );
-      if (btn) btn.click();
-    })()
-  `);
+  // Check BOTH SourcesImportModal AND SettingsModal internal control bounds at 200% zoom (`Gap 4`)
+  await win.webContents.executeJavaScript(`document.getElementById('rail-open-sources-btn')?.click()`);
   await sleep(200);
-  const zoom200SourcesModalFits = await win.webContents.executeJavaScript(`
-    (() => {
-      const card = document.querySelector('.modal-card');
-      if (!card) return false;
-      const r = card.getBoundingClientRect();
-      return r.left >= 0 && r.right <= window.innerWidth + 1;
-    })()
-  `);
+  const zoom200SourcesModalAudit = await measureModalInternalFit('订阅源同步与导入管理');
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  await sleep(160);
+
+  await win.webContents.executeJavaScript(`document.getElementById('rail-open-settings-btn')?.click()`);
+  await sleep(200);
+  const zoom200SettingsModalAudit = await measureModalInternalFit('工作台与隐私安全设置');
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(160);
@@ -991,15 +1285,35 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const reflow320State = await win.webContents.executeJavaScript(`
     (() => {
       const r = document.querySelector('.reader-scroll');
+      const toolbar = document.querySelector('.stage-toolbar');
       return {
         innerWidthCssPx: window.innerWidth,
         docScrollWidth: document.documentElement.scrollWidth,
         hasHorizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
         readerOverflow: r ? r.scrollWidth > r.clientWidth + 2 : false,
+        toolbarFound: Boolean(toolbar),
+        toolbarOverflow: toolbar ? toolbar.scrollWidth > toolbar.clientWidth + 2 : true,
       };
     })()
   `);
   screenshots.push(await capturePng(win, outDir, '18-dark-320px-wcag-reflow.png'));
+
+  // Open SourcesImportModal AND SettingsModal at 320px CSS width to verify single-column form stacking (`Gap 4`)
+  await win.webContents.executeJavaScript(`document.getElementById('rail-open-sources-btn')?.click()`);
+  await sleep(220);
+  const reflow320SourcesModalAudit = await measureModalInternalFit('订阅源同步与导入管理');
+  screenshots.push(await capturePng(win, outDir, '19-dark-320px-sources-modal-reflow.png'));
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  await sleep(160);
+
+  await win.webContents.executeJavaScript(`document.getElementById('rail-open-settings-btn')?.click()`);
+  await sleep(220);
+  const reflow320SettingsModalAudit = await measureModalInternalFit('工作台与隐私安全设置');
+  screenshots.push(await capturePng(win, outDir, '20-dark-320px-settings-modal-reflow.png'));
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  await sleep(160);
 
   win.webContents.setZoomFactor(1.0);
   win.setContentSize(1440, 920);
@@ -1048,10 +1362,27 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       },
     },
     nested1280FocusAfterLowerClose,
+    focusRestorationAndObscurationMatrix: {
+      paletteFocusAudit,
+      paletteMixedInputAudit,
+      settingsDshModelBeforePalette,
+      settingsFocusAfterClosingNestedPalette,
+      scrolledSettingsInputFocusAudit,
+      railFocusAfterSettingsEscape,
+      sourcesInitialFocusAudit,
+      submitBtnFocusAudit,
+      railFocusAfterSourcesEscape,
+    },
     audioBarMetrics,
     paletteFocusAudit,
     sourcesModalAuditDark: {
       ...sourcesModalAuditDark,
+      fileInputTriggeredByKeyboardEnter: hitsAfterKeyboardEnter >= 1,
+      fileInputTriggeredByKeyboardSpace: hitsAfterKeyboardSpace >= 2,
+      emptyImportRetainedInput: Boolean(badCsvRetentionAudit),
+      fileReadPopulatedTextarea,
+      formatAutoSwitchedToOpml,
+      opmlImportClearedOnKeyboardSubmit,
       liveImportedOpmlPersisted,
     },
     paperVaultPlaceholderOpened: Boolean(paperVaultPlaceholderAudit),
@@ -1065,8 +1396,11 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     constrained860State,
     zoom200State,
     zoom200DiscoveryState,
-    zoom200SourcesModalFits,
+    zoom200SourcesModalAudit,
+    zoom200SettingsModalAudit,
     reflow320State,
+    reflow320SourcesModalAudit,
+    reflow320SettingsModalAudit,
     screenshots,
   };
 
@@ -1158,23 +1492,78 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   if (
     zoom200State.docOverflow ||
     zoom200State.readerOverflow ||
+    !zoom200State.toolbarFound ||
+    zoom200State.toolbarOverflow ||
     zoom200DiscoveryState.docOverflow ||
     zoom200DiscoveryState.readerOverflow ||
     zoom200DiscoveryState.streamOverflow ||
-    !zoom200SourcesModalFits
+    !zoom200DiscoveryState.toolbarFound ||
+    zoom200DiscoveryState.toolbarOverflow ||
+    !zoom200SourcesModalAudit.found ||
+    !zoom200SourcesModalAudit.cardFitsViewport ||
+    zoom200SourcesModalAudit.bodyHasHorizontalOverflow ||
+    zoom200SourcesModalAudit.offendingControl !== null ||
+    !zoom200SettingsModalAudit.found ||
+    !zoom200SettingsModalAudit.cardFitsViewport ||
+    zoom200SettingsModalAudit.bodyHasHorizontalOverflow ||
+    zoom200SettingsModalAudit.offendingControl !== null
   ) {
     throw new Error(
-      `WCAG 1.4.4 200% zoom failure: reader=${JSON.stringify(zoom200State)}, discovery=${JSON.stringify(zoom200DiscoveryState)}, modalFits=${zoom200SourcesModalFits}`
+      `WCAG 1.4.4 200% zoom failure: reader=${JSON.stringify(zoom200State)}, discovery=${JSON.stringify(
+        zoom200DiscoveryState
+      )}, sourcesModal=${JSON.stringify(zoom200SourcesModalAudit)}, settingsModal=${JSON.stringify(
+        zoom200SettingsModalAudit
+      )}`
     );
   }
-  if (reflow320State.hasHorizontalOverflow || reflow320State.readerOverflow) {
+  if (
+    reflow320State.hasHorizontalOverflow ||
+    reflow320State.readerOverflow ||
+    !reflow320State.toolbarFound ||
+    reflow320State.toolbarOverflow ||
+    !reflow320SourcesModalAudit.found ||
+    !reflow320SourcesModalAudit.cardFitsViewport ||
+    reflow320SourcesModalAudit.bodyHasHorizontalOverflow ||
+    reflow320SourcesModalAudit.offendingControl !== null ||
+    !reflow320SettingsModalAudit.found ||
+    !reflow320SettingsModalAudit.cardFitsViewport ||
+    reflow320SettingsModalAudit.bodyHasHorizontalOverflow ||
+    reflow320SettingsModalAudit.offendingControl !== null
+  ) {
     throw new Error(
-      `WCAG 1.4.10 320px single-column reflow failure: ${JSON.stringify(reflow320State)}`
+      `WCAG 1.4.10 320px single-column reflow failure: page=${JSON.stringify(
+        reflow320State
+      )}, sourcesModal=${JSON.stringify(reflow320SourcesModalAudit)}, settingsModal=${JSON.stringify(
+        reflow320SettingsModalAudit
+      )}`
     );
   }
-  if (!paletteFocusAudit || paletteFocusAudit.outlineWidth !== '2px' || !paletteFocusAudit.notObscured) {
+  if (
+    !paletteFocusAudit ||
+    paletteFocusAudit.outlineWidth !== '2px' ||
+    !paletteFocusAudit.notObscured ||
+    !paletteMixedInputAudit ||
+    paletteMixedInputAudit.beforeHoverActiveId !== 'palette-opt-1' ||
+    paletteMixedInputAudit.afterHoverActiveId !== 'palette-opt-3' ||
+    paletteMixedInputAudit.opt3AriaSelected !== 'true' ||
+    !settingsDshModelBeforePalette?.notObscured ||
+    settingsFocusAfterClosingNestedPalette?.activeId !== 'setting-dsh-model' ||
+    !settingsFocusAfterClosingNestedPalette?.notObscured ||
+    scrolledSettingsInputFocusAudit?.activeId !== 'tg-bot-token-input' ||
+    !scrolledSettingsInputFocusAudit?.notObscured ||
+    railFocusAfterSettingsEscape?.activeId !== 'rail-open-settings-btn' ||
+    !railFocusAfterSettingsEscape?.notObscured ||
+    sourcesInitialFocusAudit?.activeId !== 'add-src-url' ||
+    !sourcesInitialFocusAudit?.notObscured ||
+    submitBtnFocusAudit?.activeId !== 'sources-batch-import-btn' ||
+    !submitBtnFocusAudit?.notObscured ||
+    railFocusAfterSourcesEscape?.activeId !== 'rail-open-sources-btn' ||
+    !railFocusAfterSourcesEscape?.notObscured
+  ) {
     throw new Error(
-      `WCAG 2.4.7 / 2.4.11 Focus Visible / Not Obscured failure on #palette-search-field: ${JSON.stringify(paletteFocusAudit)}`
+      `WCAG 2.4.7 / 2.4.11 Focus Visible, Restoration & Non-Obscuration failure: ${JSON.stringify(
+        report.focusRestorationAndObscurationMatrix
+      )}`
     );
   }
   if (pdfChildBuf.length < 8500) {
@@ -1183,13 +1572,18 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   if (
     !sourcesModalAuditDark.rendererBufferIsUndefined ||
     !sourcesModalAuditDark.filePickerIsButton ||
-    !sourcesModalAuditDark.fileInputTriggeredByButton ||
-    !sourcesModalAuditDark.emptyImportRetainedInput ||
-    !sourcesModalAuditDark.opmlImportClearedOnSuccess ||
+    hitsAfterKeyboardEnter < 1 ||
+    hitsAfterKeyboardSpace < 2 ||
+    !badCsvRetentionAudit ||
+    !fileReadPopulatedTextarea ||
+    !formatAutoSwitchedToOpml ||
+    !opmlImportClearedOnKeyboardSubmit ||
     !liveImportedOpmlPersisted
   ) {
     throw new Error(
-      `Live sandboxed Sources & Bulk Import gate failure: ${JSON.stringify(report.sourcesModalAuditDark)}`
+      `Live sandboxed Sources & Keyboard File-Picker Bulk Import gate failure: ${JSON.stringify(
+        report.sourcesModalAuditDark
+      )}`
     );
   }
 

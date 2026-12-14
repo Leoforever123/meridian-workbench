@@ -432,6 +432,7 @@ function reconcileLegacySourcesAndItems(db: DatabaseSync): void {
       | undefined;
 
     if (duplicate && duplicate.id !== row.id) {
+      db.exec("INSERT INTO items_fts(items_fts) VALUES ('rebuild');");
       const mergedRead = Math.max(row.is_read, duplicate.is_read);
       const mergedStar = Math.max(row.is_starred, duplicate.is_starred);
       const mergedDigest = duplicate.ai_digest_md ?? row.ai_digest_md;
@@ -540,6 +541,93 @@ function reconcilePodcastRssSources(db: DatabaseSync): void {
       db.prepare("UPDATE sources SET platform = 'podcast' WHERE id = ?").run(leg.id);
     }
   }
+
+  // Reconcile item-level `(platform, canonical_external_id)` collisions BEFORE normalizing `podcast_rss` -> `podcast` (`P1-15`)
+  const collidingPodcastItems = db
+    .prepare(
+      `SELECT
+         leg.id AS leg_id,
+         leg.is_read AS leg_read,
+         leg.is_starred AS leg_star,
+         leg.ai_digest_md AS leg_digest,
+         leg.ai_provenance AS leg_prov,
+         leg.ai_model_id AS leg_model,
+         leg.ai_grounding_json AS leg_grounding,
+         can.id AS can_id,
+         can.is_read AS can_read,
+         can.is_starred AS can_star,
+         can.ai_digest_md AS can_digest
+       FROM items leg
+       JOIN items can
+         ON can.platform = 'podcast'
+        AND can.canonical_external_id = leg.canonical_external_id
+       WHERE leg.platform = 'podcast_rss'`
+    )
+    .all() as Array<{
+    leg_id: string;
+    leg_read: number;
+    leg_star: number;
+    leg_digest: string | null;
+    leg_prov: string;
+    leg_model: string | null;
+    leg_grounding: string | null;
+    can_id: string;
+    can_read: number;
+    can_star: number;
+    can_digest: string | null;
+  }>;
+
+  if (collidingPodcastItems.length > 0) {
+    // Ensure external-content FTS5 index is synchronized before firing `AFTER DELETE ON items` trigger (`P1-15`)
+    db.exec("INSERT INTO items_fts(items_fts) VALUES ('rebuild');");
+  }
+
+  for (const col of collidingPodcastItems) {
+    const mergedRead = Math.max(col.leg_read, col.can_read);
+    const mergedStar = Math.max(col.leg_star, col.can_star);
+    if (!col.can_digest && col.leg_digest) {
+      db.prepare(
+        `UPDATE items
+         SET is_read = ?,
+             is_starred = ?,
+             ai_digest_md = ?,
+             ai_provenance = ?,
+             ai_model_id = ?,
+             ai_grounding_json = ?
+         WHERE id = ?`
+      ).run(
+        mergedRead,
+        mergedStar,
+        col.leg_digest,
+        col.leg_prov,
+        col.leg_model,
+        col.leg_grounding,
+        col.can_id
+      );
+    } else {
+      db.prepare('UPDATE items SET is_read = ?, is_starred = ? WHERE id = ?').run(
+        mergedRead,
+        mergedStar,
+        col.can_id
+      );
+    }
+
+    const canThread = db
+      .prepare("SELECT id FROM copilot_threads WHERE context_kind = 'item' AND context_id = ?")
+      .get(col.can_id) as { id: string } | undefined;
+    if (!canThread) {
+      db.prepare(
+        "UPDATE copilot_threads SET context_id = ? WHERE context_kind = 'item' AND context_id = ?"
+      ).run(col.can_id, col.leg_id);
+    } else {
+      db.prepare(
+        "DELETE FROM copilot_threads WHERE context_kind = 'item' AND context_id = ?"
+      ).run(col.leg_id);
+    }
+
+    db.prepare('DELETE FROM items WHERE id = ?').run(col.leg_id);
+  }
+
   db.prepare("UPDATE items SET platform = 'podcast' WHERE platform = 'podcast_rss'").run();
 }
 
@@ -609,10 +697,24 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
   if (!v6Applied) {
     db.exec('BEGIN IMMEDIATE;');
     try {
+      // Strictly reconcile `podcast_rss` -> `podcast` collisions ONLY; never re-enable unrelated disabled sources (`P1-15`)
       reconcilePodcastRssSources(db);
-      // Heal any v5-reconciled subscribed source whose `enabled` flag was left 0
-      db.exec('UPDATE sources SET enabled = 1 WHERE subscribed = 1 AND enabled = 0;');
       db.prepare('INSERT INTO schema_migrations(version) VALUES (6)').run();
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  const v7Applied = db
+    .prepare('SELECT version FROM schema_migrations WHERE version = 7')
+    .get() as { version: number } | undefined;
+  if (!v7Applied) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      reconcilePodcastRssSources(db);
+      db.prepare('INSERT INTO schema_migrations(version) VALUES (7)').run();
       db.exec('COMMIT;');
     } catch (err) {
       db.exec('ROLLBACK;');

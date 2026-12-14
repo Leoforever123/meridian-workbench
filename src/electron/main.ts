@@ -202,6 +202,8 @@ function registerAllIpcHandlers(): void {
     sendToMainWindow('meridian:event:dshProgress', {
       phase: ev.phase,
       snippet: ev.detail?.slice(0, 180),
+      scope: ev.scope,
+      targetId: ev.targetId,
     });
   };
 
@@ -410,28 +412,63 @@ function registerAllIpcHandlers(): void {
           telegramBotFetchOptsOverride
         );
         if (telegramVaultGeneration === startGen) {
-          telegramBotOffsetsByIdentity.set(identityKey, botPoll.nextOffset);
+          let batchCompletedWithoutAbort = true;
           for (const msg of botPoll.messages) {
-            if (telegramVaultGeneration !== startGen) break;
+            if (telegramVaultGeneration !== startGen) {
+              batchCompletedWithoutAbort = false;
+              break;
+            }
             const saved = await ledger.call<{
               record: MessageRecord;
               inserted: boolean;
               unreadCounts?: Record<PartitionId, number>;
             }>('ingestMessage', { message: msg });
             // Re-check vault generation AFTER awaited ledger write (`P1-31`):
-            // if credentials were cleared or replaced mid-write, roll back and never publish stale push events!
+            // if credentials were cleared or replaced mid-write, roll back and never advance offset or publish stale push events!
             if (telegramVaultGeneration !== startGen) {
+              batchCompletedWithoutAbort = false;
               if (saved.inserted) {
-                await ledger
-                  .call('deleteMessage', { messageId: saved.record.id })
-                  .catch(() => undefined);
+                let rolledBack = false;
+                let lastRollbackErr: unknown = null;
+                for (let attempt = 0; attempt < 2 && !rolledBack; attempt += 1) {
+                  try {
+                    await ledger.call('deleteMessage', { messageId: saved.record.id });
+                    rolledBack = true;
+                  } catch (rbErr) {
+                    lastRollbackErr = rbErr;
+                  }
+                }
+                if (!rolledBack) {
+                  errors.push(
+                    `Telegram 凭据变更回滚失败 (${saved.record.id}): ${
+                      lastRollbackErr instanceof Error
+                        ? lastRollbackErr.message
+                        : String(lastRollbackErr)
+                    }`
+                  );
+                }
               }
               break;
+            }
+
+            // Advance offset ONLY AFTER durable ledger persistence (`P1-31` Bug A)
+            const msgUpdId =
+              typeof msg.meta?.telegramUpdateId === 'number' &&
+              Number.isSafeInteger(msg.meta.telegramUpdateId)
+                ? msg.meta.telegramUpdateId
+                : null;
+            if (msgUpdId !== null) {
+              const prevOff = telegramBotOffsetsByIdentity.get(identityKey) ?? currentOffset;
+              telegramBotOffsetsByIdentity.set(identityKey, Math.max(prevOff, msgUpdId + 1));
             }
             if (saved.inserted) {
               botIngested += 1;
               sendToMainWindow('meridian:event:incomingMessage', saved);
             }
+          }
+          if (batchCompletedWithoutAbort && telegramVaultGeneration === startGen) {
+            const prevOff = telegramBotOffsetsByIdentity.get(identityKey) ?? currentOffset;
+            telegramBotOffsetsByIdentity.set(identityKey, Math.max(prevOff, botPoll.nextOffset));
           }
         }
       } catch (err) {

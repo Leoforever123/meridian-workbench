@@ -111,7 +111,11 @@ export async function fetchSessionBoundedText(
       if (value) {
         totalBytes += value.byteLength;
         if (totalBytes > maxBytes) {
-          await readerRef.cancel().catch(() => undefined);
+          // Never await a hanging stream `.cancel()` past the safety deadline (`P1-13`)
+          const doomedReader = readerRef;
+          readerRef = null;
+          aborter.abort();
+          void Promise.race([doomedReader.cancel(), sleepMs(50)]).catch(() => undefined);
           throw new Error(`响应流超出安全字节上限 (>${maxBytes} bytes)`);
         }
         chunks.push(value);
@@ -264,16 +268,56 @@ function collectChannelsAndContinuationsFromRendererTree(
   }
 
   const record = node as Record<string, unknown>;
-  // Never descend into left-rail guide recommendations or sign-in promo sidebars
+  // Never descend into left-rail guide recommendations, watch sidebars, unselected tabs, or suggested shelves (`P1-10`)
   for (const [key, value] of Object.entries(record)) {
     if (
       key === 'guideRenderer' ||
       key === 'miniGuideRenderer' ||
       key === 'topbar' ||
       key === 'masthead' ||
-      key === 'compactPromotedItemRenderer'
+      key === 'compactPromotedItemRenderer' ||
+      key === 'secondaryResults' ||
+      key === 'twoColumnWatchNextResults' ||
+      key === 'watchNextSecondaryResultsRenderer'
     ) {
       continue;
+    }
+
+    if (key === 'tabRenderer' && value && typeof value === 'object') {
+      const tabObj = value as {
+        selected?: unknown;
+        endpoint?: { browseEndpoint?: { browseId?: unknown } };
+      };
+      if (tabObj.selected === false) {
+        continue;
+      }
+      const browseId = tabObj.endpoint?.browseEndpoint?.browseId;
+      if (
+        typeof browseId === 'string' &&
+        browseId !== 'FEchannels' &&
+        browseId !== 'FEsubscriptions'
+      ) {
+        continue;
+      }
+    }
+
+    if (
+      (key === 'shelfRenderer' || key === 'itemSectionRenderer') &&
+      value &&
+      typeof value === 'object'
+    ) {
+      const sectionPreview = JSON.stringify(
+        (value as { title?: unknown; header?: unknown }).title ??
+          (value as { header?: unknown }).header ??
+          ''
+      );
+      if (
+        /recommend|suggested|featured|discover|also\s+like|为你推荐|推荐频道|热门/i.test(
+          sectionPreview
+        )
+      ) {
+        continue;
+      }
     }
 
     if (
@@ -322,20 +366,77 @@ export function extractYouTubeChannelsFromBrowseJson(
 
   if (payload && typeof payload === 'object') {
     const root = payload as Record<string, unknown>;
+    const headerObj =
+      root.header && typeof root.header === 'object'
+        ? (root.header as Record<string, unknown>)
+        : undefined;
+    // Never harvest a single channel profile page (`c4TabbedHeaderRenderer.channelId`) as the user's subscriptions list (`P1-10`)
+    const c4Header = headerObj?.c4TabbedHeaderRenderer as { channelId?: unknown } | undefined;
+    if (typeof c4Header?.channelId === 'string' && c4Header.channelId.startsWith('UC')) {
+      return { entries: [], continuationTokens: [] };
+    }
+
     const contentsObj =
       root.contents && typeof root.contents === 'object'
         ? (root.contents as Record<string, unknown>)
         : undefined;
-    // Strictly scope to subscriptions browse results or continuation payloads; never harvest watch/home recommendations (`P1-10`)
-    const scopedRoot =
-      contentsObj?.twoColumnBrowseResultsRenderer ??
-      contentsObj?.singleColumnBrowseResultsRenderer ??
-      contentsObj?.sectionListRenderer ??
-      root.onResponseReceivedActions ??
-      root.onResponseReceivedEndpoints ??
-      root.continuationContents;
-    if (scopedRoot) {
-      collectChannelsAndContinuationsFromRendererTree(scopedRoot, seen, continuations, 0);
+    const browseRenderer = contentsObj?.twoColumnBrowseResultsRenderer as
+      | { tabs?: Array<Record<string, unknown>> }
+      | undefined;
+
+    if (browseRenderer && Array.isArray(browseRenderer.tabs)) {
+      const tabs = browseRenderer.tabs;
+      const eligibleTabs = tabs.filter((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const tr = entry.tabRenderer as Record<string, unknown> | undefined;
+        if (!tr || typeof tr !== 'object') {
+          return (
+            tabs.length === 1 &&
+            !('tabRenderer' in entry) &&
+            ('sectionListRenderer' in entry || 'richGridRenderer' in entry)
+          );
+        }
+        const isSelected =
+          tr.selected === true || (tabs.length === 1 && tr.selected === undefined);
+        if (!isSelected) return false;
+        const tabTitle = typeof tr.title === 'string' ? tr.title : '';
+        if (
+          tabTitle &&
+          /recommend|suggested|featured|discover|explore|trending|为你推荐|推荐|热门/i.test(
+            tabTitle
+          )
+        ) {
+          return false;
+        }
+        const browseId = (
+          tr.endpoint as { browseEndpoint?: { browseId?: unknown } } | undefined
+        )?.browseEndpoint?.browseId;
+        if (
+          typeof browseId === 'string' &&
+          browseId !== 'FEchannels' &&
+          browseId !== 'FEsubscriptions'
+        ) {
+          return false;
+        }
+        return true;
+      });
+      for (const tab of eligibleTabs) {
+        collectChannelsAndContinuationsFromRendererTree(tab, seen, continuations, 0);
+      }
+    } else {
+      // Strictly accept continuation payloads ONLY; never harvest unscoped pages (`P1-10`)
+      const continuationRoot =
+        root.onResponseReceivedActions ??
+        root.onResponseReceivedEndpoints ??
+        root.continuationContents;
+      if (continuationRoot) {
+        collectChannelsAndContinuationsFromRendererTree(
+          continuationRoot,
+          seen,
+          continuations,
+          0
+        );
+      }
     }
   }
 
@@ -373,7 +474,7 @@ export function extractYouTubeChannelsFromHtml(html: string): ParsedYouTubeSubsc
     /"INNERTUBE_CLIENT_VERSION"\s*:\s*"([0-9A-Za-z._-]{4,40})"/
   );
 
-  // Extract `ytInitialData` JSON object in O(n)
+  // Extract `ytInitialData` JSON object in O(n). Never fall back to unscoped HTML regex scraping (`P1-10`).
   const initMarker = html.match(/(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*\{/);
   if (initMarker && initMarker.index !== undefined) {
     const braceIdx = initMarker.index + initMarker[0].length - 1;
@@ -390,54 +491,15 @@ export function extractYouTubeChannelsFromHtml(html: string): ParsedYouTubeSubsc
           innertubeClientVersion: clientVerMatch?.[1] ?? null,
         };
       } catch {
-        // fall back to renderer-scoped extraction below
+        // Malformed ytInitialData: return empty entries rather than unscoped scraping
       }
     }
   }
 
-  if (!/ytInitialData/.test(html)) {
-    return {
-      signedOut: true,
-      entries: [],
-      continuationTokens: [],
-      innertubeApiKey: null,
-      innertubeClientVersion: null,
-    };
-  }
-
-  const seen = new Map<string, string>();
-  const continuations = new Set<string>();
-  const markerRe = /"(?:gridChannelRenderer|channelRenderer|channelListItemRenderer)"\s*:\s*\{/g;
-  let match: RegExpExecArray | null;
-  while ((match = markerRe.exec(html)) !== null) {
-    const braceStart = match.index + match[0].length - 1;
-    const rawJson = extractBalancedJsonObject(html, braceStart, 24_000);
-    if (!rawJson) continue;
-    try {
-      const obj = JSON.parse(rawJson) as Record<string, unknown>;
-      collectChannelsAndContinuationsFromRendererTree(
-        { channelRenderer: obj },
-        seen,
-        continuations,
-        0
-      );
-    } catch {
-      // ignore malformed fragment
-    }
-  }
-
-  const contRe = /"continuationCommand"\s*:\s*\{\s*"token"\s*:\s*"([^"\\]{8,512})"/g;
-  let cm: RegExpExecArray | null;
-  while ((cm = contRe.exec(html)) !== null) {
-    if (cm[1] && continuations.size < 16) {
-      continuations.add(cm[1]);
-    }
-  }
-
   return {
-    signedOut: false,
-    entries: [...seen.entries()].map(([channelId, title]) => ({ channelId, title })),
-    continuationTokens: [...continuations],
+    signedOut: !/ytInitialData/.test(html),
+    entries: [],
+    continuationTokens: [],
     innertubeApiKey: apiKeyMatch?.[1] ?? null,
     innertubeClientVersion: clientVerMatch?.[1] ?? null,
   };
@@ -462,12 +524,24 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   if (loginLink) {
     return { signedOut: true, invalidDocument: false, entries: [] };
   }
+  const POSITIVE_SAVED_LIBRARY_RE =
+    /^(your\\s+(shows|podcasts|library|episodes)|podcasts|shows|saved\\s+(shows|podcasts)|library|你的播客|你的节目|播客|已收藏|我的播客|收藏的播客)$/i;
+  const POSITIVE_LIBRARY_TESTIDS = new Set([
+    'podcasts-grid',
+    'shows-grid',
+    'library-grid',
+    'collection-podcasts-grid',
+    'rootlist',
+  ]);
+  const NEGATIVE_RECOMMEND_RE =
+    /recommend|featured|popular|trending|suggested|discover|browse|now-playing|also\\s+like|might\\s+like|similar|more\\s+like|editors?\\s*'?\\s*picks?|fresh\\s+finds|推荐|热门|为你|猜你喜欢|你可能也喜欢|相似|精选/i;
+
   const isUnrelatedRecommendationNode = (node) => {
     let cur = node;
     while (cur && cur !== document.body) {
       const tid = (cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '';
       const aria = (cur.getAttribute && (cur.getAttribute('aria-label') || '')) || '';
-      if (/recommend|featured|popular|trending|suggested|browse|now-playing|推荐|热门|为你/i.test(tid + ' ' + aria)) {
+      if (NEGATIVE_RECOMMEND_RE.test(tid + ' ' + aria)) {
         return true;
       }
       if (cur.tagName === 'ASIDE' || cur.tagName === 'NAV' || cur.tagName === 'FOOTER') {
@@ -476,7 +550,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       if (cur.tagName === 'SECTION') {
         const heading = cur.querySelector('h1, h2, h3');
         const hText = heading ? (heading.textContent || '').trim() : '';
-        if (/recommend|featured|popular|trending|suggested|discover|推荐|热门|为你/i.test(hText)) {
+        if (NEGATIVE_RECOMMEND_RE.test(hText)) {
           return true;
         }
       }
@@ -484,11 +558,43 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     }
     return false;
   };
+
+  const isPositivelyIdentifiedSavedLibraryContainer = (el) => {
+    let cur = el;
+    let sawEnclosingSectionWithHeading = false;
+    while (cur && cur !== document.body) {
+      const tid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim().toLowerCase();
+      const aria = ((cur.getAttribute && (cur.getAttribute('aria-label') || '')) || '').trim();
+      if (POSITIVE_LIBRARY_TESTIDS.has(tid) || (aria && POSITIVE_SAVED_LIBRARY_RE.test(aria))) {
+        return true;
+      }
+      if (cur.tagName === 'SECTION') {
+        const heading = cur.querySelector('h1, h2, h3');
+        const hText = heading ? (heading.textContent || '').trim() : '';
+        if (hText) {
+          sawEnclosingSectionWithHeading = true;
+          return POSITIVE_SAVED_LIBRARY_RE.test(hText);
+        }
+      }
+      cur = cur.parentElement;
+    }
+    if (!sawEnclosingSectionWithHeading) {
+      const mainH1 = document.querySelector('main h1');
+      const mainH1Text = mainH1 ? (mainH1.textContent || '').trim() : '';
+      if (mainH1Text && POSITIVE_SAVED_LIBRARY_RE.test(mainH1Text)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const collectionContainers = Array.from(
     document.querySelectorAll(
-      'main [data-testid="grid-container"], main [data-testid="rootlist"], main [role="grid"], main [data-testid="infinite-scroll-list"]'
+      'main [data-testid="grid-container"], main [data-testid="rootlist"], main [role="grid"], main [data-testid="infinite-scroll-list"], main [data-testid="podcasts-grid"], main [data-testid="shows-grid"]'
     )
-  ).filter((el) => !isUnrelatedRecommendationNode(el));
+  ).filter(
+    (el) => !isUnrelatedRecommendationNode(el) && isPositivelyIdentifiedSavedLibraryContainer(el)
+  );
   if (collectionContainers.length === 0) {
     return { signedOut: false, invalidDocument: true, entries: [] };
   }
@@ -556,9 +662,20 @@ const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     return { signedOut: false, entries: [] };
   }
   const found = new Map();
+  const RECOMMEND_RE = /recommend|suggested|featured|discover|also\\s+like|为你推荐|推荐|热门/i;
   const harvest = () => {
     const renderers = Array.from(mainContainer.querySelectorAll('ytd-channel-renderer, ytd-grid-channel-renderer'));
     for (const node of renderers) {
+      if (node.closest && node.closest('ytd-guide-renderer, ytd-mini-guide-renderer, [hidden], [aria-hidden="true"]')) {
+        continue;
+      }
+      const shelf = node.closest ? node.closest('ytd-shelf-renderer, ytd-item-section-renderer') : null;
+      if (shelf) {
+        const shelfHeading = shelf.querySelector('#title, h2, [id="title-text"]');
+        if (shelfHeading && RECOMMEND_RE.test((shelfHeading.textContent || '').trim())) {
+          continue;
+        }
+      }
       const link = node.querySelector && node.querySelector('a[href*="/channel/UC"]');
       const href = link ? link.getAttribute('href') || '' : '';
       const m = href.match(/\\/channel\\/(UC[a-zA-Z0-9_-]{20,28})/);
@@ -631,13 +748,17 @@ export async function syncBilibiliFollowings(
 
   if (navEnv.code === -101 || navData?.isLogin !== true || !/^\d+$/.test(midStr)) {
     await withBoundedDeadline(
-      mediaViews.safeLoadMediaURL('https://passport.bilibili.com/login'),
-      SESSION_DOM_TIMEOUT_MS,
+      mediaViews.safeLoadMediaURL('https://passport.bilibili.com/login', {
+        timeoutMs: SESSION_DOM_TIMEOUT_MS,
+      }),
+      SESSION_DOM_TIMEOUT_MS + 500,
       '打开 Bilibili 登录视图'
     );
     return {
       platform: 'bilibili',
       authenticated: false,
+      loginStageOpened: true,
+      failureKind: 'unauthenticated',
       imported: 0,
       updated: 0,
       skipped: 0,
@@ -753,14 +874,18 @@ export async function syncYouTubeSubscriptions(
     await withBoundedDeadline(
       mediaViews.safeLoadMediaURL(
         targetAuthUrl,
-        targetAuthUrl === loc ? { allowGoogleAuth } : {}
+        targetAuthUrl === loc
+          ? { allowGoogleAuth, timeoutMs: SESSION_DOM_TIMEOUT_MS }
+          : { timeoutMs: SESSION_DOM_TIMEOUT_MS }
       ),
-      SESSION_DOM_TIMEOUT_MS,
+      SESSION_DOM_TIMEOUT_MS + 500,
       '打开 YouTube 登录重定向视图'
     );
     return {
       platform: 'youtube',
       authenticated: false,
+      loginStageOpened: true,
+      failureKind: 'unauthenticated',
       imported: 0,
       updated: 0,
       skipped: 0,
@@ -777,13 +902,15 @@ export async function syncYouTubeSubscriptions(
   }
   if (htmlRes.status === 401 || htmlRes.status === 403) {
     await withBoundedDeadline(
-      mediaViews.safeLoadMediaURL(feedChannelsUrl),
-      SESSION_DOM_TIMEOUT_MS,
+      mediaViews.safeLoadMediaURL(feedChannelsUrl, { timeoutMs: SESSION_DOM_TIMEOUT_MS }),
+      SESSION_DOM_TIMEOUT_MS + 500,
       '打开 YouTube 未授权登录视图'
     );
     return {
       platform: 'youtube',
       authenticated: false,
+      loginStageOpened: true,
+      failureKind: 'unauthenticated',
       imported: 0,
       updated: 0,
       skipped: 0,
@@ -842,13 +969,15 @@ export async function syncYouTubeSubscriptions(
 
   if (parsed.signedOut) {
     await withBoundedDeadline(
-      mediaViews.safeLoadMediaURL(feedChannelsUrl),
-      SESSION_DOM_TIMEOUT_MS,
+      mediaViews.safeLoadMediaURL(feedChannelsUrl, { timeoutMs: SESSION_DOM_TIMEOUT_MS }),
+      SESSION_DOM_TIMEOUT_MS + 500,
       '打开 YouTube 登录引导视图'
     );
     return {
       platform: 'youtube',
       authenticated: false,
+      loginStageOpened: true,
+      failureKind: 'unauthenticated',
       imported: 0,
       updated: 0,
       skipped: 0,
@@ -1050,6 +1179,8 @@ export async function syncSpotifySavedPodcasts(
     return {
       platform: 'spotify',
       authenticated: false,
+      loginStageOpened: false,
+      failureKind: 'blocked',
       imported: 0,
       updated: 0,
       skipped: 0,
@@ -1061,14 +1192,16 @@ export async function syncSpotifySavedPodcasts(
   if (inspectRes.outcome === 'login_redirect') {
     if (usedBackgroundView) {
       await withBoundedDeadline(
-        mediaViews.safeLoadMediaURL(collectionUrl),
-        SESSION_DOM_TIMEOUT_MS,
+        mediaViews.safeLoadMediaURL(collectionUrl, { timeoutMs: SESSION_DOM_TIMEOUT_MS }),
+        SESSION_DOM_TIMEOUT_MS + 500,
         '打开 Spotify 登录视图'
       );
     }
     return {
       platform: 'spotify',
       authenticated: false,
+      loginStageOpened: true,
+      failureKind: 'unauthenticated',
       imported: 0,
       updated: 0,
       skipped: 0,
@@ -1080,16 +1213,12 @@ export async function syncSpotifySavedPodcasts(
   }
 
   if (inspectRes.outcome === 'wrong_surface') {
-    if (usedBackgroundView) {
-      await withBoundedDeadline(
-        mediaViews.safeLoadMediaURL(collectionUrl),
-        SESSION_DOM_TIMEOUT_MS,
-        '打开 Spotify 播客收藏页'
-      );
-    }
+    // Do NOT clobber an unrelated foreground stage (such as an open PDF) when collection surface failed to mount (`P1-05`)
     return {
       platform: 'spotify',
       authenticated: false,
+      loginStageOpened: false,
+      failureKind: 'invalid_surface',
       imported: 0,
       updated: 0,
       skipped: 0,
@@ -1101,22 +1230,40 @@ export async function syncSpotifySavedPodcasts(
   }
 
   if (inspectRes.outcome === 'signed_out_or_invalid') {
-    if (usedBackgroundView && inspectRes.signedOut) {
-      await withBoundedDeadline(
-        mediaViews.safeLoadMediaURL(collectionUrl),
-        SESSION_DOM_TIMEOUT_MS,
-        '打开 Spotify 登录引导页'
-      );
+    if (inspectRes.signedOut) {
+      if (usedBackgroundView) {
+        await withBoundedDeadline(
+          mediaViews.safeLoadMediaURL(collectionUrl, { timeoutMs: SESSION_DOM_TIMEOUT_MS }),
+          SESSION_DOM_TIMEOUT_MS + 500,
+          '打开 Spotify 登录引导页'
+        );
+      }
+      return {
+        platform: 'spotify',
+        authenticated: false,
+        loginStageOpened: true,
+        failureKind: 'unauthenticated',
+        imported: 0,
+        updated: 0,
+        skipped: 0,
+        ambiguous: [],
+        warnings: [
+          '检测到 Spotify 当前处于未登录状态。已在右侧内嵌媒体视图打开 Spotify，完成登录后再次点击同步即可解析播客公开 RSS。',
+        ],
+      };
     }
+    // Missing/unmounted collection grid while NOT positively signed out: preserve current stage without exposing stale media (`P1-05`)
     return {
       platform: 'spotify',
       authenticated: false,
+      loginStageOpened: false,
+      failureKind: 'invalid_surface',
       imported: 0,
       updated: 0,
       skipped: 0,
       ambiguous: [],
       warnings: [
-        '检测到 Spotify 当前处于未登录状态或播客收藏网格未挂载。请在右侧内嵌媒体视图完成登录后再次点击同步，或直接通过 OPML / RSS URL 添加播客。',
+        'Spotify 播客收藏网格尚未挂载或暂无已收藏播客节目，请确认账号已收藏播客后重试，或直接通过 OPML / RSS URL 添加播客。',
       ],
     };
   }

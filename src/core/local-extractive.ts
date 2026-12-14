@@ -22,33 +22,43 @@ function pickTopSentences(text: string, maxSentences = 4): string[] {
   return parts.slice(0, maxSentences);
 }
 
-export function generateLocalExtractiveItemDigest(
+export interface LocalExtractiveDigestResult {
+  digestMd: string;
+  suppliedPageNumbers: number[];
+  nonBlankPagesCount: number;
+  samplingMode: 'local_extractive_3p' | 'none';
+}
+
+export function generateLocalExtractiveItemDigestWithMeta(
   item: FeedItem,
   pages: PaperPage[] = []
-): string {
+): LocalExtractiveDigestResult {
   if (item.partition === 'paper') {
+    const nonBlankPages = pages.filter((p) => p.text.trim().length > 0);
     const isPdfGrounded =
-      item.fulltextStatus === 'pdf_extracted' &&
-      pages.some((p) => p.text.trim().length > 0);
-    const sanitizedSource = isPdfGrounded
-      ? `${item.summaryText}\n${item.contentMd}`
-      : validatePageCitations(`${item.summaryText}\n${item.contentMd}`, 0);
+      item.fulltextStatus === 'pdf_extracted' && nonBlankPages.length > 0;
+    const sampledPages = isPdfGrounded ? nonBlankPages.slice(0, 3) : [];
+    const suppliedPageNumbers: number[] = [];
+    const snippetLines: string[] = [];
+
+    if (isPdfGrounded) {
+      for (const p of sampledPages) {
+        const firstLine = pickTopSentences(p.text, 1)[0] ?? p.text.slice(0, 160).trim();
+        if (firstLine) {
+          suppliedPageNumbers.push(p.page);
+          snippetLines.push(`- **页级摘录 [p. ${p.page}]**：${firstLine}`);
+        }
+      }
+    }
+
+    // Strip any unverified `[p. N]` literals from raw summary/content before bulleting so unsupplied pages cannot leak
+    const sanitizedSource = validatePageCitations(`${item.summaryText}\n${item.contentMd}`, 0);
     const bullets = pickTopSentences(sanitizedSource, 5);
 
     const groundingNote = isPdfGrounded
-      ? `本地全文页级抽取（共 ${pages.length} 页 PDF）`
+      ? `本地全文页级抽取（共 ${pages.length} 页 PDF，有效文本 ${nonBlankPages.length} 页，摘录前 ${suppliedPageNumbers.length} 个非空页）`
       : '仅基于元数据摘要预览（下载 PDF 后可生成页级引用拆解）';
-    const pageSnippets = isPdfGrounded
-      ? pages
-          .filter((p) => p.text.trim().length > 0)
-          .slice(0, 3)
-          .map((p) => {
-            const firstLine = pickTopSentences(p.text, 1)[0] ?? p.text.slice(0, 160).trim();
-            return firstLine ? `- **页级摘录 [p. ${p.page}]**：${firstLine}` : null;
-          })
-          .filter(Boolean)
-          .join('\n')
-      : '';
+    const pageSnippets = snippetLines.join('\n');
 
     const rawOut = [
       `#### 论文结构化速览（本地抽取 · ${groundingNote}）`,
@@ -59,7 +69,16 @@ export function generateLocalExtractiveItemDigest(
       .filter(Boolean)
       .join('\n');
 
-    return validatePageCitations(rawOut, isPdfGrounded ? pages.length : 0);
+    return {
+      digestMd: validatePageCitations(
+        rawOut,
+        isPdfGrounded ? pages.length : 0,
+        suppliedPageNumbers
+      ),
+      suppliedPageNumbers,
+      nonBlankPagesCount: nonBlankPages.length,
+      samplingMode: isPdfGrounded ? 'local_extractive_3p' : 'none',
+    };
   }
 
   if (item.partition === 'podcast') {
@@ -75,21 +94,38 @@ export function generateLocalExtractiveItemDigest(
         })
       : pickTopSentences(`${item.summaryText}\n${item.contentMd}`, 4).map((b) => `- ${b}`);
 
-    return [
-      `#### 播客导读提要（本地抽取 · ${provenanceNote}）`,
-      `- **节目**：${item.author ?? item.sourceTitle ?? 'Podcast'}`,
-      ...timedBullets,
-    ].join('\n');
+    return {
+      digestMd: [
+        `#### 播客导读提要（本地抽取 · ${provenanceNote}）`,
+        `- **节目**：${item.author ?? item.sourceTitle ?? 'Podcast'}`,
+        ...timedBullets,
+      ].join('\n'),
+      suppliedPageNumbers: [],
+      nonBlankPagesCount: 0,
+      samplingMode: 'none',
+    };
   }
 
   const bullets = pickTopSentences(`${item.summaryText}\n${item.contentMd}`, 4);
-  return [
-    '#### 核心内容提要（本地无云端抽取）',
-    ...bullets.map((b) => `- ${b}`),
-    bullets.length === 0 ? `- ${item.title}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  return {
+    digestMd: [
+      '#### 核心内容提要（本地无云端抽取）',
+      ...bullets.map((b) => `- ${b}`),
+      bullets.length === 0 ? `- ${item.title}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    suppliedPageNumbers: [],
+    nonBlankPagesCount: 0,
+    samplingMode: 'none',
+  };
+}
+
+export function generateLocalExtractiveItemDigest(
+  item: FeedItem,
+  pages: PaperPage[] = []
+): string {
+  return generateLocalExtractiveItemDigestWithMeta(item, pages).digestMd;
 }
 
 export function generateLocalExtractiveMessageTriage(msg: MessageRecord): {

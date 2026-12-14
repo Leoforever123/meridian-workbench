@@ -643,6 +643,124 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     );
     expect(preventedAfterAuthExit).toBe(true);
 
+    // 7. `P1-01`: Subframe `will-redirect` from YouTube to `accounts.google.com` MUST be blocked and MUST NOT activate `googleAuthFlowActive`
+    let subframeRedirectPrevented = false;
+    mediaWc.emit(
+      'will-redirect',
+      {
+        preventDefault: () => {
+          subframeRedirectPrevented = true;
+        },
+      },
+      'https://accounts.google.com/ServiceLogin',
+      false,
+      false
+    );
+    expect(subframeRedirectPrevented).toBe(true);
+
+    let omittedFrameRedirectPrevented = false;
+    mediaWc.emit(
+      'will-redirect',
+      {
+        preventDefault: () => {
+          omittedFrameRedirectPrevented = true;
+        },
+      },
+      'https://accounts.google.com/ServiceLogin'
+    );
+    expect(omittedFrameRedirectPrevented).toBe(true);
+
+    // Verify `googleAuthFlowActive` stayed false!
+    let followUpGoogleNavPrevented = false;
+    mediaWc.emit(
+      'will-navigate',
+      {
+        preventDefault: () => {
+          followUpGoogleNavPrevented = true;
+        },
+      },
+      'https://accounts.google.com/signin/v2/identifier',
+      false,
+      false
+    );
+    expect(followUpGoogleNavPrevented).toBe(true);
+
+    // Also verify temporary background view registers `will-frame-navigate` & `will-attach-webview` (`P1-01`)
+    await manager.withBackgroundMediaDocument(
+      'https://open.spotify.com/collection/podcasts',
+      async (bgWc) => {
+        expect(bgWc.listenerCount('will-frame-navigate')).toBeGreaterThan(0);
+        expect(bgWc.listenerCount('will-attach-webview')).toBeGreaterThan(0);
+        let bgSubframeBlocked = false;
+        bgWc.emit('will-frame-navigate', {
+          url: 'https://evil.example/frame',
+          isMainFrame: false,
+          preventDefault: () => {
+            bgSubframeBlocked = true;
+          },
+        });
+        expect(bgSubframeBlocked).toBe(true);
+      }
+    );
+
+    // 8. `P1-05` / `P1-06`: Invalid Spotify surface preserves active PDF stage, and geometry alone NEVER exposes previous media document
+    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    await manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf`);
+    manager.syncGeometry({
+      rect: { x: 520, y: 120, width: 560, height: 700, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'pdf',
+      occlusionCount: 0,
+    });
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+    expect(manager.pdfView.getVisible()).toBe(true);
+    expect(manager.mediaView.getVisible()).toBe(false);
+
+    const invalidSpotifyReport = await syncSpotifySavedPodcasts(
+      {
+        mediaView: manager.mediaView,
+        safeLoadMediaURL: manager.safeLoadMediaURL.bind(manager),
+        withBackgroundMediaDocument: async (_url, fn) =>
+          fn({
+            getURL: () => 'https://open.spotify.com/collection/podcasts',
+            executeJavaScript: async () => ({
+              signedOut: false,
+              invalidDocument: true,
+              entries: [],
+            }),
+          } as never),
+      },
+      { call: async () => ({}) as never }
+    );
+    expect(invalidSpotifyReport.authenticated).toBe(false);
+    expect(invalidSpotifyReport.loginStageOpened).toBe(false);
+    expect(invalidSpotifyReport.failureKind).toBe('invalid_surface');
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+    expect(manager.pdfView.getVisible()).toBe(true);
+    expect(manager.mediaView.getVisible()).toBe(false);
+
+    // Even if mismatched `activeTarget: 'media'` geometry is sent without calling `safeLoadMediaURL`, previous YouTube document MUST remain hidden!
+    manager.syncGeometry({
+      rect: { x: 520, y: 120, width: 560, height: 700, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'media',
+      occlusionCount: 0,
+    });
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+    expect(manager.mediaView.getVisible()).toBe(false);
+
+    // 9. `P1-13`: `safeLoadMediaURL` enforces bounded `timeoutMs` and respects `navigationSeq` ownership
+    mediaWc.loadHook = () =>
+      new Promise<void>(() => {
+        // Hung navigation
+      });
+    await expect(
+      manager.safeLoadMediaURL('https://www.bilibili.com/video/BV1xx411c7mD', { timeoutMs: 25 })
+    ).rejects.toThrow(/导航超时/);
+    expect(mediaWc.isLoading()).toBe(false);
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+    mediaWc.loadHook = undefined;
+
     manager.destroy();
   });
 
@@ -741,6 +859,9 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
           return storedMessages.get(String(params.messageId)) ?? null;
         }
         if (method === 'deleteMessage') {
+          if (deleteMessageHook) {
+            await deleteMessageHook(String(params.messageId));
+          }
           const mid = String(params.messageId);
           deletedMessageIds.push(mid);
           const existed = storedMessages.delete(mid);
@@ -778,6 +899,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
 
     const deletedMessageIds: string[] = [];
     let ingestMessageHook: ((rec: MessageRecord) => Promise<void>) | null = null;
+    let deleteMessageHook: ((messageId: string) => Promise<void>) | null = null;
     storedMessages.set('msg_botB_missing_botid', {
       id: 'msg_botB_missing_botid',
       platform: 'telegram',
@@ -1023,6 +1145,90 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       (e) => e.channel === 'meridian:event:incomingMessage'
     ).length;
     expect(eventsAfterStalePoll).toBe(eventsBeforeStalePoll);
+
+    // 8. `P1-31` Bug A: Transient `ingestMessage` failure MUST NOT advance Telegram offset!
+    recordedTelegramPaths.length = 0;
+    await saveVaultHandler(trustedEvent, {
+      credentials: {
+        mode: 'bot',
+        botToken: '333333333:CCHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
+        allowedChatId: '3003',
+      },
+    });
+    // Make Bot C (`333333333`) return an update for `chat.id = 3003` (`update_id = 88`) by intercepting `ingestMessage`
+    // Wait: let's re-use `bot222222222` (`allowedChatId: '2002'`) with a rotated token so `requestImpl` returns `update_id: 7, chat.id: 2002`!
+    await clearVaultHandler(trustedEvent, {});
+    await saveVaultHandler(trustedEvent, {
+      credentials: {
+        mode: 'bot',
+        botToken: '222222223:DDHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
+        allowedChatId: '2002',
+      },
+    });
+    recordedTelegramPaths.length = 0;
+    ingestMessageHook = async (rec) => {
+      storedMessages.delete(rec.id);
+      throw new Error('simulated SQLite write fault');
+    };
+    const failedWriteSync = (await syncTgHandler(trustedEvent, {})) as {
+      ingestedMessages: number;
+      errors: string[];
+    };
+    expect(failedWriteSync.ingestedMessages).toBe(0);
+    expect(failedWriteSync.errors.some((e) => e.includes('simulated SQLite write fault'))).toBe(
+      true
+    );
+    expect(recordedTelegramPaths[0]).toContain('offset=0');
+
+    // Subsequent poll after transient write failure MUST still request `offset=0` (NOT `offset=8`)!
+    ingestMessageHook = null;
+    const recoveredSync = (await syncTgHandler(trustedEvent, {})) as {
+      ingestedMessages: number;
+      errors: string[];
+    };
+    expect(recordedTelegramPaths[1]).toContain('offset=0');
+    expect(recoveredSync.ingestedMessages).toBe(1);
+    expect(recoveredSync.errors).toEqual([]);
+
+    // 9. `P1-31` Bug B: Failed `deleteMessage` rollback on mid-write credential clear MUST surface an explicit error!
+    await saveVaultHandler(trustedEvent, {
+      credentials: {
+        mode: 'bot',
+        botToken: '222222224:EEHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
+        allowedChatId: '2002',
+      },
+    });
+    let enteredFaultRollback!: () => void;
+    const faultRollbackEntered = new Promise<void>((r) => {
+      enteredFaultRollback = r;
+    });
+    let releaseFaultRollback!: () => void;
+    ingestMessageHook = () => {
+      enteredFaultRollback();
+      return new Promise<void>((resolve) => {
+        releaseFaultRollback = resolve;
+      });
+    };
+    deleteMessageHook = async () => {
+      throw new Error('simulated deleteMessage fault');
+    };
+    const rollbackFaultPromise = syncTgHandler(trustedEvent, {}) as Promise<{
+      ingestedMessages: number;
+      errors: string[];
+    }>;
+    await faultRollbackEntered;
+    await clearVaultHandler(trustedEvent, {});
+    releaseFaultRollback();
+    const rollbackFaultRes = await rollbackFaultPromise;
+    ingestMessageHook = null;
+    deleteMessageHook = null;
+
+    expect(rollbackFaultRes.ingestedMessages).toBe(0);
+    expect(
+      rollbackFaultRes.errors.some(
+        (e) => e.includes('回滚失败') && e.includes('simulated deleteMessage fault')
+      )
+    ).toBe(true);
 
     await mainMod.shutdownGracefully();
     mainMod.resetMainStateForTesting();
