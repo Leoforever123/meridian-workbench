@@ -454,6 +454,7 @@ export class DbusBinaryWireParser {
     if (hintsEnd > bodyLimit) throw new Error('Truncated Notify hints payload');
 
     const hints: Record<string, string | number | boolean> = {};
+    const seenSecurityHintKeys = new Set<string>();
     let hPos = hintsStart;
     while (hPos < hintsEnd) {
       hPos = alignUp(hPos, 8);
@@ -465,25 +466,21 @@ export class DbusBinaryWireParser {
         throw new Error(`Invalid hint variant signature: ${vSigRes.value}`);
       }
       const vValRes = decodeOrSkipDbusValue(frame, vSigRes.nextPos, vInnerSig, le, hintsEnd);
-      if (keyRes.value === 'x-kde-origin-name') {
-        if (
-          vInnerSig === 's' &&
-          typeof vValRes.primitive === 'string' &&
-          isValidOriginHintString(vValRes.primitive)
-        ) {
-          hints[keyRes.value] = vValRes.primitive;
-        } else {
+      if (keyRes.value === 'x-kde-origin-name' || keyRes.value === 'desktop-entry') {
+        if (seenSecurityHintKeys.has(keyRes.value)) {
+          // Duplicate security-sensitive dictionary keys are prohibited; permanently poison for this frame!
           hints[keyRes.value] = '__invalid_hint_variant__';
-        }
-      } else if (keyRes.value === 'desktop-entry') {
-        if (
-          vInnerSig === 's' &&
-          typeof vValRes.primitive === 'string' &&
-          isCleanSingleLineIdentifier(vValRes.primitive)
-        ) {
-          hints[keyRes.value] = vValRes.primitive;
         } else {
-          hints[keyRes.value] = '__invalid_hint_variant__';
+          seenSecurityHintKeys.add(keyRes.value);
+          const isValidDirectString =
+            vInnerSig === 's' &&
+            typeof vValRes.primitive === 'string' &&
+            (keyRes.value === 'x-kde-origin-name'
+              ? isValidOriginHintString(vValRes.primitive)
+              : isCleanSingleLineIdentifier(vValRes.primitive));
+          hints[keyRes.value] = isValidDirectString
+            ? (vValRes.primitive as string)
+            : '__invalid_hint_variant__';
         }
       } else if (vValRes.primitive !== undefined) {
         hints[keyRes.value] = vValRes.primitive;
@@ -533,6 +530,11 @@ export function marshalDbusNotifyWireFrame(input: {
   stringHints?: Record<string, string>;
   rawByteHint?: { key: string; bytes: Buffer };
   nestedStringVariantHint?: { key: string; value: string };
+  extraHintEntries?: Array<
+    | { key: string; kind: 's'; value: string }
+    | { key: string; kind: 'ay'; bytes: Buffer }
+    | { key: string; kind: 'vs'; value: string }
+  >;
   expireTimeout?: number;
 }): Buffer {
   const le = (input.endian ?? 'l') === 'l';
@@ -619,6 +621,22 @@ export function marshalDbusNotifyWireFrame(input: {
     writeSig('s');
     writeStr(input.nestedStringVariantHint.value);
   }
+  for (const entry of input.extraHintEntries ?? []) {
+    padTo(8);
+    writeStr(entry.key);
+    if (entry.kind === 's') {
+      writeSig('s');
+      writeStr(entry.value);
+    } else if (entry.kind === 'ay') {
+      writeSig('ay');
+      writeU32(entry.bytes.length);
+      pushBuf(entry.bytes);
+    } else {
+      writeSig('v');
+      writeSig('s');
+      writeStr(entry.value);
+    }
+  }
   const hintsByteLen = len - hintsStart;
   if (le) chunks[hintsLenIdx]!.writeUInt32LE(hintsByteLen, 0);
   else chunks[hintsLenIdx]!.writeUInt32BE(hintsByteLen, 0);
@@ -698,6 +716,7 @@ export class DbusTextNotifyParser {
     serial: number;
   } | null = null;
   private frameLines: string[] = [];
+  private currentFramePoisoned = false;
 
   constructor(private readonly onNotification: (notif: ParsedDbusNotification) => void) {}
 
@@ -737,9 +756,22 @@ export class DbusTextNotifyParser {
     this.tryFinalizeFrameOnBoundary();
   }
 
+  private matchTopLevelHeader(line: string): RegExpMatchArray | null {
+    if (line.startsWith(' ') || line.startsWith('\t')) return null;
+    // Strip embedded NUL ONLY for structural boundary recognition so NUL-corrupted headers still demarcate frame boundaries!
+    const boundaryProbe = line.includes('\u0000') ? line.replace(/\u0000/g, '') : line;
+    return boundaryProbe.match(TEXT_HEADER_RE);
+  }
+
+  private resetCurrentFrame(): void {
+    this.currentHeader = null;
+    this.frameLines = [];
+    this.currentFramePoisoned = false;
+  }
+
   private processLine(line: string): void {
     if (!this.currentHeader) {
-      const m = line.match(TEXT_HEADER_RE);
+      const m = this.matchTopLevelHeader(line);
       if (
         m &&
         m[1] === 'method call' &&
@@ -753,12 +785,21 @@ export class DbusTextNotifyParser {
           serial: Number(m[5]),
         };
         this.frameLines = [];
+        this.currentFramePoisoned = line.includes('\u0000');
       }
       return;
     }
 
-    // Genuine top-level D-Bus message header begins -> finalize previous complete frame and start new message
-    if (TEXT_HEADER_RE.test(line)) {
+    // Genuine top-level D-Bus message header begins -> finalize or discard previous frame and start new message!
+    const nextHdrMatch = this.matchTopLevelHeader(line);
+    if (nextHdrMatch) {
+      if (this.currentFramePoisoned) {
+        // Poisoned frames (e.g. embedded NUL in header, replaces_id, or expire_timeout) cannot parse cleanly,
+        // so discard immediately on the next top-level header boundary without losing the following frame!
+        this.resetCurrentFrame();
+        this.processLine(line);
+        return;
+      }
       const parsed = this.parseNotifyFrameLines(this.frameLines);
       if (parsed) {
         this.emitParsedAndReset(parsed);
@@ -767,15 +808,21 @@ export class DbusTextNotifyParser {
       }
     }
 
+    if (line.includes('\u0000')) {
+      this.currentFramePoisoned = true;
+    }
     this.frameLines.push(line);
   }
 
   private tryFinalizeFrameOnBoundary(): void {
     if (!this.currentHeader) return;
+    if (this.currentFramePoisoned) {
+      this.resetCurrentFrame();
+      return;
+    }
     const parsed = this.parseNotifyFrameLines(this.frameLines);
     if (!parsed) {
-      this.currentHeader = null;
-      this.frameLines = [];
+      this.resetCurrentFrame();
       return;
     }
     this.emitParsedAndReset(parsed);
@@ -794,12 +841,12 @@ export class DbusTextNotifyParser {
   }): void {
     if (!this.currentHeader) return;
     const hdr = this.currentHeader;
-    this.currentHeader = null;
-    this.frameLines = [];
+    const wasPoisoned = this.currentFramePoisoned;
+    this.resetCurrentFrame();
 
-    // Per D-Bus Specification, embedded NUL (`\u0000`) is prohibited in D-Bus strings: drop the malformed frame
+    // Per D-Bus Specification, embedded NUL (`\u0000`) is prohibited in D-Bus frames: drop the malformed frame
     // while keeping stream synchronization intact for all subsequent frames!
-    if (parsed.hasEmbeddedNul) return;
+    if (wasPoisoned || parsed.hasEmbeddedNul) return;
 
     this.onNotification({
       serial: hdr.serial,
@@ -917,6 +964,7 @@ export class DbusTextNotifyParser {
     }
 
     const hints: Record<string, string | number | boolean> = {};
+    const seenSecurityHintKeys = new Set<string>();
     for (let i = hintsOpenIdx + 1; i < hintsCloseIdx - 1; i++) {
       if (lines[i] === '      dict entry(') {
         const km = lines[i + 1]?.match(/^         string "(.*)"$/);
@@ -926,6 +974,12 @@ export class DbusTextNotifyParser {
           const isSecuritySensitiveKey =
             key === 'x-kde-origin-name' || key === 'desktop-entry';
           if (isSecuritySensitiveKey) {
+            if (seenSecurityHintKeys.has(key)) {
+              // Duplicate security-sensitive dictionary keys permanently poison the key for the remainder of the frame!
+              hints[key] = '__invalid_hint_variant__';
+              continue;
+            }
+            seenSecurityHintKeys.add(key);
             hints[key] = '__invalid_hint_variant__';
           }
           if (vm) {

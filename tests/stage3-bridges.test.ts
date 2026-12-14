@@ -2872,6 +2872,281 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       }
     }
 
+    // H2-A: Text-frame embedded NUL (`\u0000`) in sender header, destination header, member header,
+    // `replaces_id`, `actions`, `hints`, or `expire_timeout` MUST drop the malformed frame AND preserve
+    // every following valid frame under BOTH whole-stream and 1-byte fragmentation!
+    for (const chunkMode of ['whole', '1byte'] as const) {
+      const h2aDb = new MeridianDatabase(r5Dir, `h2a-nul-${chunkMode}.sqlite`);
+      try {
+        h2aDb.saveWorkbenchSettings({
+          telegramPublicChannels: [],
+          whatsappSidecarEnabled: false,
+        });
+        const proc = Object.assign(new EventEmitter(), {
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          kill: () => true,
+        });
+        const mgr = new BridgeManager({
+          dataDir: r5Dir,
+          env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+          dbusOptions: {
+            wireMode: 'text',
+            spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+          },
+          ledger: {
+            getWorkbenchSettings: async () => h2aDb.getWorkbenchSettings(),
+            ingestMessage: async (m) => h2aDb.upsertMessage(m),
+          },
+        });
+        await mgr.start();
+
+        const validTgFrame = (seq: number) =>
+          [
+            `method call time=1797199700.${seq} sender=:1.800 -> destination=:1.8 serial=${300 + seq} path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify`,
+            '   string "Telegram Desktop"',
+            '   uint32 0',
+            '   string ""',
+            '   string "Lab"',
+            `   string "Survived-${seq}"`,
+            '   array [',
+            '   ]',
+            '   array [',
+            '   ]',
+            '   int32 -1',
+            '',
+          ].join('\n');
+
+        const nulTextFixtures = [
+          // 1. NUL in sender header
+          [
+            'method call time=1797199700.1 sender=:1.727\u0000 -> destination=:1.8 serial=201 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+            '   string "WeChat"',
+            '   uint32 0',
+            '   string ""',
+            '   string "SenderHdrNul"',
+            '   string "Bad-1"',
+            '   array [',
+            '   ]',
+            '   array [',
+            '   ]',
+            '   int32 -1',
+            '',
+          ].join('\n') + validTgFrame(1),
+          // 2. NUL in destination header
+          [
+            'method call time=1797199700.2 sender=:1.727 -> destination=:1.8\u0000 serial=202 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+            '   string "WeChat"',
+            '   uint32 0',
+            '   string ""',
+            '   string "DestHdrNul"',
+            '   string "Bad-2"',
+            '   array [',
+            '   ]',
+            '   array [',
+            '   ]',
+            '   int32 -1',
+            '',
+          ].join('\n') + validTgFrame(2),
+          // 3. NUL in expire_timeout line (`int32 -1\u0000`)
+          [
+            'method call time=1797199700.3 sender=:1.727 -> destination=:1.8 serial=203 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+            '   string "WeChat"',
+            '   uint32 0',
+            '   string ""',
+            '   string "TimeoutNul"',
+            '   string "Bad-3"',
+            '   array [',
+            '   ]',
+            '   array [',
+            '   ]',
+            '   int32 -1\u0000',
+            '',
+          ].join('\n') + validTgFrame(3),
+          // 4. NUL in replaces_id line (`uint32 0\u0000`)
+          [
+            'method call time=1797199700.4 sender=:1.727 -> destination=:1.8 serial=204 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+            '   string "WeChat"',
+            '   uint32 0\u0000',
+            '   string ""',
+            '   string "ReplacesNul"',
+            '   string "Bad-4"',
+            '   array [',
+            '   ]',
+            '   array [',
+            '   ]',
+            '   int32 -1',
+            '',
+          ].join('\n') + validTgFrame(4),
+          // 5. NUL in member header token
+          [
+            'method call time=1797199700.5 sender=:1.727 -> destination=:1.8 serial=205 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify\u0000',
+            '   string "WeChat"',
+            '   uint32 0',
+            '   string ""',
+            '   string "MemberHdrNul"',
+            '   string "Bad-5"',
+            '   array [',
+            '   ]',
+            '   array [',
+            '   ]',
+            '   int32 -1',
+            '',
+          ].join('\n') + validTgFrame(5),
+        ].join('');
+
+        const payloadBytes = Buffer.from(nulTextFixtures, 'utf8');
+        if (chunkMode === 'whole') {
+          proc.stdout.write(payloadBytes);
+        } else {
+          for (let bi = 0; bi < payloadBytes.length; bi++) {
+            proc.stdout.write(payloadBytes.subarray(bi, bi + 1));
+          }
+        }
+
+        await mgr.stop();
+        expect(h2aDb.listMessages('wechat')).toEqual([]);
+        expect(
+          h2aDb
+            .listMessages('telegram')
+            .map((m) => m.body)
+            .sort()
+        ).toEqual(['Survived-1', 'Survived-2', 'Survived-3', 'Survived-4', 'Survived-5']);
+      } finally {
+        h2aDb.close();
+      }
+    }
+
+    // H2-B: Order-independent rejection of repeated `desktop-entry` and `x-kde-origin-name` dictionary entries
+    // (`malformed -> valid`, `valid -> malformed`, and `untrusted_valid -> trusted_valid`) across LE, BE, and Text -> SQLite!
+    for (const mode of ['binary-l', 'binary-B', 'text'] as const) {
+      const h2bDb = new MeridianDatabase(r5Dir, `h2b-dup-${mode}.sqlite`);
+      try {
+        h2bDb.saveWorkbenchSettings({
+          telegramPublicChannels: [],
+          whatsappSidecarEnabled: false,
+        });
+        const proc = Object.assign(new EventEmitter(), {
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          kill: () => true,
+        });
+        const mgr = new BridgeManager({
+          dataDir: r5Dir,
+          env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+          dbusOptions: {
+            wireMode: mode === 'text' ? 'text' : 'binary',
+            spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+          },
+          ledger: {
+            getWorkbenchSettings: async () => h2bDb.getWorkbenchSettings(),
+            ingestMessage: async (m) => h2bDb.upsertMessage(m),
+          },
+        });
+        await mgr.start();
+
+        const dupCases: Array<
+          Array<
+            | { key: string; kind: 's'; value: string }
+            | { key: string; kind: 'ay'; bytes: Buffer }
+          >
+        > = [
+          // 1. Malformed desktop-entry (whitespace) followed by valid desktop-entry + valid origin
+          [
+            { key: 'desktop-entry', kind: 's', value: ' ' },
+            { key: 'desktop-entry', kind: 's', value: 'chromium' },
+            { key: 'x-kde-origin-name', kind: 's', value: 'https://web.whatsapp.com' },
+          ],
+          // 2. Byte-array desktop-entry followed by valid desktop-entry + valid origin
+          [
+            { key: 'desktop-entry', kind: 'ay', bytes: Buffer.from([1]) },
+            { key: 'desktop-entry', kind: 's', value: 'chromium' },
+            { key: 'x-kde-origin-name', kind: 's', value: 'https://web.whatsapp.com' },
+          ],
+          // 3. Valid desktop-entry followed by malformed desktop-entry + valid origin
+          [
+            { key: 'desktop-entry', kind: 's', value: 'chromium' },
+            { key: 'desktop-entry', kind: 's', value: 'chromium ' },
+            { key: 'x-kde-origin-name', kind: 's', value: 'https://web.whatsapp.com' },
+          ],
+          // 4. Malformed origin followed by valid WhatsApp origin
+          [
+            { key: 'x-kde-origin-name', kind: 's', value: ' https://web.whatsapp.com' },
+            { key: 'x-kde-origin-name', kind: 's', value: 'https://web.whatsapp.com' },
+          ],
+          // 5. Untrusted valid origin followed by valid WhatsApp origin
+          [
+            { key: 'x-kde-origin-name', kind: 's', value: 'https://evil.example' },
+            { key: 'x-kde-origin-name', kind: 's', value: 'https://web.whatsapp.com' },
+          ],
+          // 6. Valid WhatsApp origin followed by malformed origin
+          [
+            { key: 'x-kde-origin-name', kind: 's', value: 'https://web.whatsapp.com' },
+            { key: 'x-kde-origin-name', kind: 'ay', bytes: Buffer.from([0]) },
+          ],
+        ];
+
+        let dupSerial = 400;
+        for (const entries of dupCases) {
+          dupSerial += 1;
+          if (mode === 'text') {
+            const textDicts = entries
+              .map((ent) =>
+                ent.kind === 's'
+                  ? [
+                      '      dict entry(',
+                      `         string "${ent.key}"`,
+                      `         variant             string "${ent.value}"`,
+                      '      )',
+                    ].join('\n')
+                  : [
+                      '      dict entry(',
+                      `         string "${ent.key}"`,
+                      '         variant             array [',
+                      `            byte ${ent.bytes[0] ?? 0}`,
+                      '         ]',
+                      '      )',
+                    ].join('\n')
+              )
+              .join('\n');
+            proc.stdout.write(
+              [
+                `method call time=1797199800.${dupSerial} sender=:1.727 -> destination=:1.8 serial=${dupSerial} path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify`,
+                '   string "Chromium"',
+                '   uint32 0',
+                '   string ""',
+                '   string "DupHintTest"',
+                `   string "Dup-${dupSerial}"`,
+                '   array [',
+                '   ]',
+                '   array [',
+                textDicts,
+                '   ]',
+                '   int32 -1',
+                '',
+              ].join('\n')
+            );
+          } else {
+            proc.stdout.write(
+              marshalDbusNotifyWireFrame({
+                endian: mode === 'binary-l' ? 'l' : 'B',
+                serial: dupSerial,
+                appName: 'Chromium',
+                summary: 'DupHintTest',
+                body: `Dup-${dupSerial}`,
+                extraHintEntries: entries,
+              })
+            );
+          }
+        }
+
+        await mgr.stop();
+        expect(h2bDb.listMessages('whatsapp')).toEqual([]);
+      } finally {
+        h2bDb.close();
+      }
+    }
+
     // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries asserted BEFORE `b.stop()`
     //    with `autoDestroy: false` so `stdout.end()` and `stdout.destroy()` are independently mutation-tested!
     const dHead = [
