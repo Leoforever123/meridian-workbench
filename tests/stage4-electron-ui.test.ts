@@ -14168,6 +14168,157 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         const rMid2Col650 = await runProdVirtualR29([200, 650, 150, 150], 2, false);
         expect(rMid2Col650.titles).toEqual(['Row0', 'Row1', 'Row4', 'Row5', 'Row6', 'Row7']);
         expect(rMid2Col650.warnings.length).toBe(1);
+
+        // Coordinate-bearing multi-column cards with inner anchor vertical offset (`anchor: 12`) & CSS row gap/padding (`gap: 16, pad: 30`)!
+        const runCoordVirtualR30 = async (
+          heights: number[],
+          opts: { cols?: number; wrapRow?: boolean; gap?: number; pad?: number; anchorSkew?: number } = {}
+        ) => {
+          const cols = opts.cols ?? 2;
+          const gap = opts.gap ?? 0;
+          const pad = opts.pad ?? 0;
+          const anchorSkew = opts.anchorSkew ?? 0;
+          const vh = 600;
+          const total = heights.reduce((a, b) => a + b, pad) + gap * Math.max(0, heights.length - 1);
+          let top = 0;
+          const vDom = parseHTML(`<!doctype html><html><body>
+            <main>
+              <div id="v30-vp" data-overlayscrollbars-viewport="true">
+                <div id="v30-grid" data-testid="showsGrid"></div>
+              </div>
+            </main>
+          </body></html>`);
+          const vpEl = vDom.document.getElementById('v30-vp')!;
+          (vpEl as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+            top: 0,
+            bottom: vh,
+            height: vh,
+            left: 0,
+            width: 800,
+          });
+          const render = () => {
+            const g = vDom.document.getElementById('v30-grid')!;
+            let y = pad;
+            const vis: number[] = [];
+            const ys: number[] = [];
+            for (let i = 0; i < heights.length; i++) {
+              ys.push(y - top);
+              if (y >= top && y + heights[i]! <= top + vh) vis.push(i);
+              y += heights[i]! + gap;
+            }
+            g.innerHTML = vis
+              .map((rIdx) => {
+                const list = Array.from({ length: cols }, (_, cIdx) => {
+                  const idNum = rIdx * cols + cIdx;
+                  return `<article><a href="/show/showR30V${String(idNum).padStart(6, '0')}">Row${idNum}</a></article>`;
+                }).join('');
+                return opts.wrapRow ? `<div role="row">${list}</div>` : list;
+              })
+              .join('');
+            Array.from(g.querySelectorAll('article')).forEach((el, k) => {
+              const rIdx = vis[Math.floor(k / cols)]!;
+              const cIdx = k % cols;
+              (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+                top: ys[rIdx]!,
+                bottom: ys[rIdx]! + heights[rIdx]!,
+                height: heights[rIdx]!,
+                left: cIdx * 200,
+                width: 200,
+              });
+              if (anchorSkew && el.firstElementChild) {
+                (
+                  el.firstElementChild as unknown as { getBoundingClientRect: () => unknown }
+                ).getBoundingClientRect = () => ({
+                  top: ys[rIdx]! + 10 + anchorSkew * cIdx,
+                  height: 20,
+                });
+              }
+            });
+            if (opts.wrapRow) {
+              Array.from(g.querySelectorAll('[role="row"]')).forEach((el, k) => {
+                const rIdx = vis[k]!;
+                (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+                  top: ys[rIdx]!,
+                  bottom: ys[rIdx]! + heights[rIdx]!,
+                  height: heights[rIdx]!,
+                  left: 0,
+                  width: 400,
+                });
+              });
+            }
+          };
+          render();
+          Object.defineProperties(vpEl, {
+            clientHeight: { configurable: true, get: () => vh },
+            scrollHeight: { configurable: true, get: () => total },
+            scrollTop: {
+              configurable: true,
+              get: () => top,
+              set: (v: number) => {
+                const clamped = Math.min(Math.max(0, total - vh), Math.max(0, v));
+                if (clamped !== top) {
+                  top = clamped;
+                  render();
+                }
+              },
+            },
+          });
+          let importedTitles: string[] = [];
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({ committed: true }) as never,
+              withBackgroundMediaDocument: async (_url, cb) =>
+                cb({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (code: string) => {
+                    const runner = new Function(
+                      'location',
+                      'document',
+                      `return (${code.trim().replace(/;$/, '')});`
+                    );
+                    return runner(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      vDom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async (_op: string, param: unknown) => {
+                importedTitles = (
+                  (param as { entries: Array<{ title: string }> })?.entries ?? []
+                ).map((e) => e.title);
+                return {
+                  platform: 'spotify',
+                  authenticated: true,
+                  imported: importedTitles.length,
+                  updated: 0,
+                  skipped: 0,
+                  ambiguous: [],
+                  warnings: [],
+                } as never;
+              },
+            }
+          );
+          return { titles: importedTitles, warnings: rep.warnings };
+        };
+
+        const rSkewAnchor = await runCoordVirtualR30([150, 150, 350, 300], {
+          cols: 2,
+          anchorSkew: 12,
+        });
+        expect(rSkewAnchor.titles).toEqual(Array.from({ length: 8 }, (_, i) => `Row${i}`));
+        expect(rSkewAnchor.warnings).toEqual([]);
+
+        const rPaddedGapped = await runCoordVirtualR30([150, 150, 150, 150, 550], {
+          cols: 2,
+          wrapRow: true,
+          gap: 16,
+          pad: 30,
+        });
+        expect(rPaddedGapped.titles).toEqual(Array.from({ length: 10 }, (_, i) => `Row${i}`));
+        expect(rPaddedGapped.warnings).toEqual([]);
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

@@ -3231,6 +3231,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   const maxKnownMinEndYByScroller = new Map();
   const lastNonEmptyWindowByScroller = new Map();
   const latestGeomByScroller = new Map();
+  const inspectedRangesByScroller = new Map();
+  const exactDocBoundsByScroller = new Map();
+  const emptyBoundaryFlagsByScroller = new Map();
   const unverifiedCoverageScrollers = new Set();
 
   const resetTopDownScrollerCoverageState = (scroller) => {
@@ -3239,6 +3242,20 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     minEndByGroupKeyByScroller.delete(scroller);
     maxKnownMinEndYByScroller.delete(scroller);
     latestGeomByScroller.delete(scroller);
+    inspectedRangesByScroller.delete(scroller);
+    exactDocBoundsByScroller.delete(scroller);
+    emptyBoundaryFlagsByScroller.delete(scroller);
+  };
+
+  const isDocIntervalCoveredByInspectedRanges = (ranges, y0, y1) => {
+    if (y1 <= y0 + 1) return true;
+    if (!ranges || ranges.length === 0) return false;
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges[i][0] <= y0 + 1 && y1 - 1 <= ranges[i][1]) {
+        return true;
+      }
+    }
+    return false;
   };
 
   const getEffectiveMinColsForScroller = (scroller) => {
@@ -3315,8 +3332,6 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
               }
               if (h >= bestH && h > 0) {
                 bestH = h;
-              }
-              if (rectTop !== null && bestTop === null) {
                 bestTop = rectTop;
               }
             }
@@ -3336,15 +3351,6 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         }
       }
     }
-    cardEntries.sort((a, b) => {
-      if (a.cardEl === b.cardEl || !a.cardEl || !b.cardEl || typeof a.cardEl.compareDocumentPosition !== 'function') {
-        return 0;
-      }
-      const pos = a.cardEl.compareDocumentPosition(b.cardEl);
-      if (pos & 4) return -1;
-      if (pos & 2) return 1;
-      return 0;
-    });
     return { liveAnchorCount, liveShowIds, currentMaxH, cardEntries };
   };
 
@@ -3397,9 +3403,25 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           }
         }
 
+        let inspectedRanges = inspectedRangesByScroller.get(sc);
+        if (!inspectedRanges) {
+          inspectedRanges = [];
+          inspectedRangesByScroller.set(sc, inspectedRanges);
+        }
+        if (ch > 0) {
+          inspectedRanges.push([st, st + ch]);
+        }
+
         if (snap.liveAnchorCount === 0) {
-          if (sh > ch && sh > 0 && (st === 0 || st + ch >= sh - 1 || persistentMaxH === 0)) {
-            unverifiedCoverageScrollers.add(sc);
+          if (sh > ch && sh > 0) {
+            if (persistentMaxH === 0) {
+              unverifiedCoverageScrollers.add(sc);
+            } else if (st === 0 || st + ch >= sh - 1) {
+              const flags = emptyBoundaryFlagsByScroller.get(sc) || { topEmpty: false, bottomEmpty: false };
+              if (st === 0) flags.topEmpty = true;
+              if (st + ch >= sh - 1) flags.bottomEmpty = true;
+              emptyBoundaryFlagsByScroller.set(sc, flags);
+            }
           }
           latestGeomByScroller.set(sc, {
             liveAnchorCount: 0,
@@ -3426,30 +3448,30 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         const allMeasured =
           snap.cardEntries.length > 0 && snap.cardEntries.every((c) => c.h > 0);
         const hasExplicitRowWrappers = snap.cardEntries.some((c) => Boolean(c.explicitRowEl));
-        let hasDistinctRectTops = false;
-        let minRectTop = Infinity;
-        let maxRectBottom = -Infinity;
-        if (allMeasured && snap.cardEntries.every((c) => c.top !== null)) {
-          let maxRectTop = -Infinity;
-          for (let ci = 0; ci < snap.cardEntries.length; ci++) {
-            const ct = snap.cardEntries[ci].top;
-            const cb = ct + snap.cardEntries[ci].h;
-            if (ct < minRectTop) minRectTop = ct;
-            if (ct > maxRectTop) maxRectTop = ct;
-            if (cb > maxRectBottom) maxRectBottom = cb;
-          }
-          if (maxRectTop - minRectTop > 2) {
-            hasDistinctRectTops = true;
+        const hasFiniteRectTops =
+          allMeasured && snap.cardEntries.every((c) => c.top !== null);
+        let scrollerRectTop = 0;
+        if (hasFiniteRectTops && typeof sc.getBoundingClientRect === 'function') {
+          try {
+            const sr = sc.getBoundingClientRect();
+            if (sr && typeof sr.top === 'number' && Number.isFinite(sr.top)) {
+              scrollerRectTop = sr.top;
+            }
+          } catch {
+            // ignore synthetic scroller rect failure
           }
         }
 
         let minSpan = 0;
         let maxSpan = 0;
         let exactRows = false;
+        let hasExactDocBounds = false;
+        let winDocStart = 0;
+        let winDocEnd = 0;
         let recordedRuns = [];
         const candidateEndsSet = new Set();
 
-        if (allMeasured && (hasExplicitRowWrappers || hasDistinctRectTops)) {
+        if (allMeasured && (hasExplicitRowWrappers || hasFiniteRectTops)) {
           exactRows = true;
           const rowGroups = [];
           if (hasExplicitRowWrappers) {
@@ -3459,53 +3481,94 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
               const keyEl = ce.explicitRowEl || ce.cardEl;
               let grp = byEl.get(keyEl);
               if (!grp) {
-                grp = { h: 0, sids: [] };
+                grp = { top: ce.top, h: 0, sids: [] };
                 byEl.set(keyEl, grp);
                 rowGroups.push(grp);
               }
-              if (ce.h > grp.h) grp.h = ce.h;
+              if (ce.h > grp.h) {
+                grp.h = ce.h;
+                if (ce.top !== null) grp.top = ce.top;
+              }
               grp.sids.push(ce.sid);
             }
           } else {
+            // O(1) per-card 3px vertical bucket map so 1,280+ row grids group in O(N) linear time (P2-01/P2-05)!
+            const buckets = new Map();
             for (let ci = 0; ci < snap.cardEntries.length; ci++) {
               const ce = snap.cardEntries[ci];
+              const bKey = Math.floor(ce.top / 3);
               let matched = null;
-              for (let gi = 0; gi < rowGroups.length; gi++) {
-                if (Math.abs(rowGroups[gi].top - ce.top) <= 2) {
-                  matched = rowGroups[gi];
-                  break;
+              for (let bk = bKey - 1; bk <= bKey + 1 && !matched; bk++) {
+                const list = buckets.get(bk);
+                if (!list) continue;
+                for (let li = 0; li < list.length; li++) {
+                  if (Math.abs(list[li].top - ce.top) <= 2) {
+                    matched = list[li];
+                    break;
+                  }
                 }
               }
               if (!matched) {
                 matched = { top: ce.top, h: ce.h, sids: [ce.sid] };
                 rowGroups.push(matched);
+                let list = buckets.get(bKey);
+                if (!list) {
+                  list = [];
+                  buckets.set(bKey, list);
+                }
+                list.push(matched);
               } else {
                 if (ce.h > matched.h) matched.h = ce.h;
                 matched.sids.push(ce.sid);
               }
             }
           }
-          let exactSum = 0;
-          let runningEnd = st;
-          for (let gi = 0; gi < rowGroups.length; gi++) {
-            const grp = rowGroups[gi];
-            exactSum += grp.h;
-            const gk = grp.sids.slice().sort().join('|');
-            const isBrandNew = grp.sids.every((s) => !seenBefore.has(s));
-            const prevEnd = minEndMap.get(gk) || 0;
-            const baseStart =
-              gi === 0 ? (isBrandNew ? Math.max(st, maxKnownMinEndY) : st) : runningEnd;
-            runningEnd = Math.max(prevEnd, baseStart + grp.h);
-            minEndMap.set(gk, runningEnd);
-            if (runningEnd > maxKnownMinEndY) maxKnownMinEndY = runningEnd;
-            candidateEndsSet.add(runningEnd);
+
+          if (hasFiniteRectTops && rowGroups.every((g) => g.top !== null)) {
+            hasExactDocBounds = true;
+            winDocStart = Infinity;
+            winDocEnd = -Infinity;
+            for (let gi = 0; gi < rowGroups.length; gi++) {
+              const grp = rowGroups[gi];
+              const ds = st + (grp.top - scrollerRectTop);
+              const de = ds + grp.h;
+              if (ds < winDocStart) winDocStart = ds;
+              if (de > winDocEnd) winDocEnd = de;
+              const gk = grp.sids.slice().sort().join('|');
+              const prevEnd = minEndMap.get(gk) || 0;
+              const bestEnd = Math.max(prevEnd, de);
+              minEndMap.set(gk, bestEnd);
+              if (bestEnd > maxKnownMinEndY) maxKnownMinEndY = bestEnd;
+              candidateEndsSet.add(bestEnd);
+            }
+            const prevBounds = exactDocBoundsByScroller.get(sc);
+            exactDocBoundsByScroller.set(sc, {
+              minStart: prevBounds ? Math.min(prevBounds.minStart, winDocStart) : winDocStart,
+              maxEnd: prevBounds ? Math.max(prevBounds.maxEnd, winDocEnd) : winDocEnd,
+            });
+            minSpan = Math.max(1, winDocEnd - st);
+            maxSpan = Math.max(minSpan, winDocEnd - st);
+            candidateEndsSet.add(winDocEnd);
+          } else {
+            let exactSum = 0;
+            let runningEnd = st;
+            for (let gi = 0; gi < rowGroups.length; gi++) {
+              const grp = rowGroups[gi];
+              exactSum += grp.h;
+              const gk = grp.sids.slice().sort().join('|');
+              const isBrandNew = grp.sids.every((s) => !seenBefore.has(s));
+              const prevEnd = minEndMap.get(gk) || 0;
+              const baseStart =
+                gi === 0 ? (isBrandNew ? Math.max(st, maxKnownMinEndY) : st) : runningEnd;
+              runningEnd = Math.max(prevEnd, baseStart + grp.h);
+              minEndMap.set(gk, runningEnd);
+              if (runningEnd > maxKnownMinEndY) maxKnownMinEndY = runningEnd;
+              candidateEndsSet.add(runningEnd);
+            }
+            minSpan = exactSum;
+            maxSpan = exactSum;
+            candidateEndsSet.add(st + exactSum);
           }
-          minSpan = exactSum;
-          maxSpan =
-            hasDistinctRectTops && maxRectBottom > minRectTop
-              ? Math.max(exactSum, Math.ceil(maxRectBottom - minRectTop) + 32)
-              : exactSum;
-          candidateEndsSet.add(st + exactSum);
         } else if (allMeasured) {
           let sumCardH = 0;
           for (let ci = 0; ci < snap.cardEntries.length; ci++) {
@@ -3586,9 +3649,17 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             }
           }
           if (!sharedAny) {
-            const prevUpper = prevWin.top + prevWin.maxSpan;
-            if (persistentMaxH === 0 || !allMeasured || (prevUpper > 0 && st > prevUpper + 1)) {
+            if (persistentMaxH === 0 || !allMeasured) {
               unverifiedCoverageScrollers.add(sc);
+            } else if (prevWin.hasExactDocBounds && hasExactDocBounds) {
+              if (!isDocIntervalCoveredByInspectedRanges(inspectedRanges, prevWin.winDocEnd, winDocStart)) {
+                unverifiedCoverageScrollers.add(sc);
+              }
+            } else {
+              const prevUpper = prevWin.top + prevWin.maxSpan;
+              if (prevUpper > 0 && st > prevUpper + 1) {
+                unverifiedCoverageScrollers.add(sc);
+              }
             }
           }
         }
@@ -3600,6 +3671,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         lastNonEmptyWindowByScroller.set(sc, {
           top: st,
           exactRows,
+          hasExactDocBounds,
+          winDocStart,
+          winDocEnd,
           runs: recordedRuns,
           minSpan,
           maxSpan,
@@ -3674,6 +3748,21 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       const minTop = minObservedTopByScroller.has(sc) ? minObservedTopByScroller.get(sc) : st;
       if ((sh > ch && sh > 0 && st + ch < sh - 1) || minTop > 0) {
         return true;
+      }
+      const bFlags = emptyBoundaryFlagsByScroller.get(sc);
+      if (bFlags && sh > ch && sh > 0) {
+        const docBounds = exactDocBoundsByScroller.get(sc);
+        const ranges = inspectedRangesByScroller.get(sc);
+        if (bFlags.topEmpty) {
+          if (!docBounds || !isDocIntervalCoveredByInspectedRanges(ranges, 0, docBounds.minStart)) {
+            return true;
+          }
+        }
+        if (bFlags.bottomEmpty) {
+          if (!docBounds || !isDocIntervalCoveredByInspectedRanges(ranges, docBounds.maxEnd, sh)) {
+            return true;
+          }
+        }
       }
     }
     return false;

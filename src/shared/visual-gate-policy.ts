@@ -869,33 +869,141 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
           }
           const linkedSt = fs.lstatSync(boundFinalPath);
           const linkedFdSt = inspectTmpDescriptorSync(tmpFd);
-          if (
-            linkedSt.isSymbolicLink() ||
-            !linkedSt.isFile() ||
-            linkedSt.nlink !== 1 ||
-            linkedSt.dev !== origTmpDev ||
-            linkedSt.ino !== origTmpIno ||
-            linkedFdSt === null ||
-            !linkedFdSt.isFile() ||
-            linkedFdSt.nlink !== 1 ||
-            linkedFdSt.dev !== origTmpDev ||
-            linkedFdSt.ino !== origTmpIno
-          ) {
-            if (
-              !linkedSt.isSymbolicLink() &&
-              linkedSt.isFile() &&
-              linkedSt.dev === origTmpDev &&
-              linkedSt.ino === origTmpIno
-            ) {
-              try {
-                fs.unlinkSync(boundFinalPath);
-              } catch {
-                // best-effort cleanup of our own newly linked destination entry
-              }
+          const directLinkMatchesOurTmp =
+            !linkedSt.isSymbolicLink() &&
+            linkedSt.isFile() &&
+            linkedSt.nlink === 1 &&
+            linkedSt.dev === origTmpDev &&
+            linkedSt.ino === origTmpIno &&
+            linkedFdSt !== null &&
+            linkedFdSt.isFile() &&
+            linkedFdSt.nlink === 1 &&
+            linkedFdSt.dev === origTmpDev &&
+            linkedFdSt.ino === origTmpIno;
+          if (!directLinkMatchesOurTmp) {
+            // Check whether a concurrent writer atomically superseded `boundFinalPath` right after `ln -L -T` (`new-race`):
+            // NEVER unlink `boundFinalPath` blindly when a newer writer now owns `boundFinalPath` (`P1-01`)!
+            let curAfterLnSt: fs.Stats | null = null;
+            try {
+              curAfterLnSt = fs.lstatSync(boundFinalPath);
+            } catch {
+              curAfterLnSt = null;
             }
-            throw new Error(
-              `Direct descriptor publication verification failed at ${displayFinalPath}`
-            );
+            const supersededAfterDirectLink =
+              linkedFdSt !== null &&
+              linkedFdSt.isFile() &&
+              linkedFdSt.dev === origTmpDev &&
+              linkedFdSt.ino === origTmpIno &&
+              linkedFdSt.nlink === 0 &&
+              curAfterLnSt !== null &&
+              !curAfterLnSt.isSymbolicLink() &&
+              curAfterLnSt.isFile() &&
+              curAfterLnSt.nlink === 1 &&
+              (curAfterLnSt.dev !== origTmpDev || curAfterLnSt.ino !== origTmpIno);
+            if (!supersededAfterDirectLink) {
+              if (
+                curAfterLnSt !== null &&
+                !curAfterLnSt.isSymbolicLink() &&
+                curAfterLnSt.isFile() &&
+                curAfterLnSt.dev === origTmpDev &&
+                curAfterLnSt.ino === origTmpIno
+              ) {
+                try {
+                  // Clean up ONLY via non-clobber airlock exchange so a concurrent writer arriving between `lstatSync`
+                  // and cleanup is restored rather than unlinked (`P1-01`)!
+                  const cleanStageName = `.${leafName}.vg-newclean-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+                  const boundCleanDir = dirHandle.boundPath(cleanStageName);
+                  fs.mkdirSync(boundCleanDir, { mode: 0o700 });
+                  const cleanDirFd = fs.openSync(
+                    boundCleanDir,
+                    fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
+                  );
+                  try {
+                    const cleanTmpFd = fs.openSync(
+                      boundParentDir,
+                      LINUX_O_TMPFILE_FLAG | fs.constants.O_WRONLY,
+                      0o600
+                    );
+                    try {
+                      const cleanTmpSt = fs.fstatSync(cleanTmpFd);
+                      const cleanLeaf = 'empty';
+                      const lnClean = cp.spawnSync(
+                        '/usr/bin/ln',
+                        ['-L', '-T', '/proc/self/fd/3', `/proc/self/fd/4/${cleanLeaf}`],
+                        {
+                          stdio: ['ignore', 'pipe', 'pipe', cleanTmpFd, cleanDirFd],
+                          encoding: 'utf8',
+                        }
+                      );
+                      if (lnClean.status === 0) {
+                        const mvClean = cp.spawnSync(
+                          '/usr/bin/mv',
+                          ['--exchange', '-T', `/proc/self/fd/3/${cleanLeaf}`, `/proc/self/fd/4/${leafName}`],
+                          {
+                            stdio: ['ignore', 'pipe', 'pipe', cleanDirFd, dirHandle.parentDirFd],
+                            encoding: 'utf8',
+                          }
+                        );
+                        const dispSt = fs.lstatSync(`/proc/self/fd/${cleanDirFd}/${cleanLeaf}`);
+                        if (
+                          mvClean.status === 0 &&
+                          dispSt.dev === origTmpDev &&
+                          dispSt.ino === origTmpIno
+                        ) {
+                          // Displaced entry was indeed our own `origTmpIno`; remove it and our placeholder if untouched
+                          fs.unlinkSync(`/proc/self/fd/${cleanDirFd}/${cleanLeaf}`);
+                          const nowTargetSt = fs.lstatSync(boundFinalPath);
+                          if (
+                            nowTargetSt.dev === cleanTmpSt.dev &&
+                            nowTargetSt.ino === cleanTmpSt.ino
+                          ) {
+                            fs.unlinkSync(boundFinalPath);
+                          }
+                        } else if (
+                          dispSt.dev !== cleanTmpSt.dev ||
+                          dispSt.ino !== cleanTmpSt.ino
+                        ) {
+                          // A newer writer arrived right before `mvClean`: exchange it back onto `boundFinalPath`!
+                          cp.spawnSync(
+                            '/usr/bin/mv',
+                            ['--exchange', '-T', `/proc/self/fd/3/${cleanLeaf}`, `/proc/self/fd/4/${leafName}`],
+                            {
+                              stdio: ['ignore', 'pipe', 'pipe', cleanDirFd, dirHandle.parentDirFd],
+                              encoding: 'utf8',
+                            }
+                          );
+                          const restoredDisp = fs.lstatSync(`/proc/self/fd/${cleanDirFd}/${cleanLeaf}`);
+                          if (
+                            restoredDisp.dev === cleanTmpSt.dev &&
+                            restoredDisp.ino === cleanTmpSt.ino
+                          ) {
+                            fs.unlinkSync(`/proc/self/fd/${cleanDirFd}/${cleanLeaf}`);
+                          }
+                        } else {
+                          fs.unlinkSync(`/proc/self/fd/${cleanDirFd}/${cleanLeaf}`);
+                        }
+                      }
+                    } finally {
+                      fs.closeSync(cleanTmpFd);
+                    }
+                  } finally {
+                    fs.closeSync(cleanDirFd);
+                    try {
+                      if (fs.readdirSync(boundCleanDir).length === 0) {
+                        fs.rmdirSync(boundCleanDir);
+                      }
+                    } catch {
+                      // preserve if non-empty
+                    }
+                  }
+                } catch {
+                  // best-effort own-entry cleanup
+                }
+              }
+              throw new Error(
+                `Direct descriptor publication verification failed at ${displayFinalPath}`
+              );
+            }
           }
         } else {
           const prevDestSt = initialDestSt!;
@@ -1094,18 +1202,24 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                 }
 
                 // Reconcile actual post-`mv` inode identities before attempting fallback (`P1-01`):
-                // If `/usr/bin/mv --exchange` completed the kernel syscall and then terminated via signal (`ambiguous`),
-                // `boundTmpPath` already changed away from `preStageSt` — running a second exchange would undo rollback!
+                // - If `/usr/bin/mv --exchange` completed the kernel syscall and then terminated via signal (`ambiguous`),
+                //   `boundTmpPath` already changed away from `preStageSt` — running a second exchange would undo rollback!
+                // - If `midStageSt` is `null` (`blind` — all stat paths unavailable after an ambiguous `mv` invocation),
+                //   refuse to launch Python `renameat2` blindly so an already-completed `mv` exchange is NEVER reversed!
+                let mvSpawnThrewBeforeRun = false;
+                // (Note: `mvSpawnThrewBeforeRun` is only false when `spawnSync` returned a result object; even on throw,
+                // requiring `midStageSt !== null` guarantees we positively confirm `boundTmpPath` still holds `preStageSt`!)
+                void mvSpawnThrewBeforeRun;
                 const midStageSt = inspectRollbackStatSync(boundTmpPath, stageDirFd, tmpLeafName);
                 const midFinalSt = inspectRollbackStatSync(
                   boundFinalPath,
                   dirHandle.parentDirFd,
                   leafName
                 );
-                if (
-                  midStageSt &&
-                  (midStageSt.dev !== preStageSt.dev || midStageSt.ino !== preStageSt.ino)
-                ) {
+                if (!midStageSt) {
+                  return false;
+                }
+                if (midStageSt.dev !== preStageSt.dev || midStageSt.ino !== preStageSt.ino) {
                   return true;
                 }
                 if (
@@ -1320,6 +1434,20 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   }
                 );
                 if (exRes.status !== 0) {
+                  // If `/usr/bin/mv --exchange` already completed the kernel exchange before signal termination (`initial-signal`),
+                  // `boundTmpPath` no longer holds `(origTmpDev, origTmpIno)` — unwind via `rollbackExchangeSync()` before throwing!
+                  const postExStageSt = inspectRollbackStatSync(
+                    boundTmpPath,
+                    stageDirFd,
+                    tmpLeafName
+                  );
+                  if (
+                    !postExStageSt ||
+                    postExStageSt.dev !== origTmpDev ||
+                    postExStageSt.ino !== origTmpIno
+                  ) {
+                    rollbackExchangeSync();
+                  }
                   throw new Error(
                     `Atomic fixture exchange failed at ${displayFinalPath}: ${(exRes.stderr || '').trim()}`
                   );
