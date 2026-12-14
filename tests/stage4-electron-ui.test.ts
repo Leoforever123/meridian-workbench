@@ -14132,7 +14132,8 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         const rNewDouble = runDirectOrInitialCase('new-double');
         expect(rNewDouble.threw).toBe(true);
         expect(rNewDouble.targetBody).toBe('writer2');
-        expect(rNewDouble.nlinks.writer1).toBe(0);
+        // Independent concurrent `writer1` displaced into quarantine when superseded by `writer2` MUST be preserved (`nlink === 1`), never deleted (`P1-01`)!
+        expect(rNewDouble.nlinks.writer1).toBe(1);
         expect(rNewDouble.nlinks.writer2).toBe(1);
 
         const rNewCleanSig = runDirectOrInitialCase('new-clean-signal');
@@ -14476,17 +14477,20 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             '    if os.path.exists(p+fn): return',
             '    time.sleep(0.001)',
             '  raise TimeoutError(fn)',
+            'def send_atomic(fn,val):',
+            '  with open(p+fn+".tmp","w") as wf: wf.write(val)',
+            '  os.rename(p+fn+".tmp",p+fn)',
             'fd=os.open(inner,os.O_DIRECTORY|os.O_PATH)',
-            'open(p+"/held","w").write(oct(os.fstat(fd).st_mode&511))',
+            'send_atomic("/held",oct(os.fstat(fd).st_mode&511))',
             'wait_for("/slot")',
             'slot=open(p+"/slot").read()',
             'f=open(p+"/other","w")',
             'f.write("concurrent")',
             'f.flush()',
             'os.rename(p+"/other",slot,dst_dir_fd=fd)',
-            'open(p+"/placed","w").close()',
+            'send_atomic("/placed","ok")',
             'wait_for("/done")',
-            'open(p+"/links","w").write(str(os.fstat(f.fileno()).st_nlink))',
+            'send_atomic("/links",str(os.fstat(f.fileno()).st_nlink))',
           ].join('\n');
 
           for (const opKind of ['new', 'existing', 'remove'] as const) {
@@ -14537,12 +14541,14 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               if (bin.endsWith('/unlink')) {
                 outerModeDuringUnlink = fs.statSync(outerDir).mode & 0o777;
                 const slotName = path.basename(String(args?.[args.length - 1] ?? ''));
-                fs.writeFileSync(arena + '/slot', slotName);
+                fs.writeFileSync(arena + '/slot.tmp', slotName);
+                fs.renameSync(arena + '/slot.tmp', arena + '/slot');
                 waitFile('/placed');
               }
               const res = origSpawnSync(bin, args as never, opts as never);
               if (bin.endsWith('/unlink')) {
-                fs.writeFileSync(arena + '/done', '');
+                fs.writeFileSync(arena + '/done.tmp', 'ok');
+                fs.renameSync(arena + '/done.tmp', arena + '/done');
                 childLinks = waitFile('/links');
               }
               if (opKind === 'new' && bin.endsWith('/ln')) {
@@ -15050,6 +15056,140 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               durableRoots: [path.join(remFailArena, 'dur')],
             });
             expect(nextVerify.ok, nextVerify.reason).toBe(true);
+          }
+
+          // In-process `doubleWrite` (`new`) and `holdReplacement` (`new`, `existing`, `remove`):
+          // concurrent quarantine writer MUST retain `nlink === 1`, teardown modes MUST be `['700/0']`, and `verifyCanonicalDisposableVisualGateDir` MUST pass!
+          for (const [dwOp, dwKind] of [
+            ['new', 'doubleWrite'],
+            ['new', 'holdReplacement'],
+            ['existing', 'holdReplacement'],
+            ['remove', 'holdReplacement'],
+          ] as const) {
+            const dwArena = fs.mkdtempSync(path.join(tmpRoot, `r35-${dwOp}-${dwKind}-`));
+            const disp = fs.mkdtempSync(path.join(dwArena, 'meridian-visual-gate-ledger-'));
+            fs.writeFileSync(
+              path.join(disp, '.meridian-disposable-visual-gate'),
+              'disposable-visual-gate\n',
+              { mode: 0o600 }
+            );
+            const target = path.join(disp, 'sample.pdf');
+            if (dwOp !== 'new') {
+              fs.writeFileSync(target, 'previous', { mode: 0o600 });
+            }
+            let foreignFd = -1;
+            let containerDir = '';
+            const teardownModes: string[] = [];
+            const origFchmodDw = fs.fchmodSync.bind(fs);
+            const fcDw = vi.spyOn(fs, 'fchmodSync').mockImplementation(((
+              fd: number,
+              mode: fs.Mode
+            ) => {
+              const real = fs.readlinkSync(`/proc/self/fd/${fd}`);
+              origFchmodDw(fd, mode);
+              if (
+                mode === 0o700 &&
+                real.startsWith(`${disp}/`) &&
+                /vg-(airlock|qair|newclean)-/.test(real) &&
+                path.dirname(real) === disp
+              ) {
+                const inner = `${real}/${dwOp === 'existing' ? 'stage' : 'q'}`;
+                if (fs.existsSync(inner)) {
+                  teardownModes.push(
+                    `${(fs.statSync(real).mode & 0o777).toString(8)}/${(
+                      fs.statSync(inner).mode & 0o777
+                    ).toString(8)}`
+                  );
+                }
+              }
+            }) as typeof fs.fchmodSync);
+            const spDw = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+              bin: string,
+              args?: readonly string[],
+              options?: unknown
+            ) => {
+              const argArr = Array.from(args ?? []).map(String);
+              const stdio = (options as { stdio?: unknown[] } | undefined)?.stdio;
+              const srcFd = stdio?.[3] as number | undefined;
+              const dstFd = stdio?.[4] as number | undefined;
+              const leaf = path.basename(argArr[argArr.length - 1] ?? '');
+              if (
+                bin === '/usr/bin/mv' &&
+                argArr.includes('-n') &&
+                (argArr[argArr.length - 2] ?? '').endsWith('/sample.pdf') &&
+                typeof dstFd === 'number'
+              ) {
+                containerDir = `/proc/self/fd/${dstFd}`;
+                const slot = `${containerDir}/${leaf}`;
+                const r = origSpawnSync(bin, args as never, options as never);
+                if (dwKind === 'doubleWrite') {
+                  fs.writeFileSync(target, 'latest');
+                  const other = path.join(dwArena, 'other');
+                  fs.writeFileSync(other, 'foreign');
+                  fs.renameSync(other, slot);
+                  foreignFd = fs.openSync(slot, 'r');
+                }
+                return r;
+              }
+              if (
+                bin === '/usr/bin/mv' &&
+                argArr.includes('-n') &&
+                typeof srcFd === 'number' &&
+                typeof dstFd === 'number' &&
+                /\/\.vg-vsub-/.test(fs.readlinkSync(`/proc/self/fd/${dstFd}`))
+              ) {
+                containerDir = `/proc/self/fd/${srcFd}`;
+              }
+              if (bin === '/usr/bin/unlink' && dwKind === 'holdReplacement' && containerDir) {
+                const f = `${containerDir}/${leaf}`;
+                fs.writeFileSync(f, 'foreign');
+                foreignFd = fs.openSync(f, 'r');
+              }
+              const r = origSpawnSync(bin, args as never, options as never);
+              if (dwOp === 'new' && bin === '/usr/bin/ln' && r.status === 0) {
+                throw new Error('after ln');
+              }
+              return r;
+            }) as typeof cp.spawnSync);
+
+            try {
+              if (dwOp === 'remove') {
+                removeDisposableVisualGateFixtureFileSync({
+                  targetPath: target,
+                  disposableRootDir: disp,
+                  durableRoots: [path.join(dwArena, 'dur')],
+                });
+              } else if (dwOp === 'existing') {
+                writeDisposableVisualGateFixtureFileSync({
+                  targetPath: target,
+                  content: 'ours',
+                  disposableRootDir: disp,
+                  durableRoots: [path.join(dwArena, 'dur')],
+                });
+              } else {
+                expect(() =>
+                  writeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    content: 'ours',
+                    disposableRootDir: disp,
+                    durableRoots: [path.join(dwArena, 'dur')],
+                  })
+                ).toThrow('after ln');
+              }
+            } finally {
+              spDw.mockRestore();
+              fcDw.mockRestore();
+            }
+
+            expect(foreignFd, `${dwOp}:${dwKind}`).toBeGreaterThanOrEqual(0);
+            expect(fs.fstatSync(foreignFd).nlink, `${dwOp}:${dwKind}`).toBe(1);
+            fs.closeSync(foreignFd);
+            expect(teardownModes, `${dwOp}:${dwKind}`).toEqual(['700/0']);
+            const vRes = verifyCanonicalDisposableVisualGateDir({
+              candidateDir: disp,
+              durableRoots: [path.join(dwArena, 'dur')],
+            });
+            expect(vRes.ok, `${dwOp}:${dwKind} ${vRes.reason ?? ''}`).toBe(true);
           }
         }
       }

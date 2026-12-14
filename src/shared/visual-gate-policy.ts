@@ -799,7 +799,8 @@ function moveNoClobberBetweenDirsSync(
 
 function evacuateNonEmptyInnerBeforeSealSync(
   parentDirFd: number,
-  innerDirFd: number
+  innerDirFd: number,
+  leafName: string
 ): { emptyAfterEvac: boolean; rescueLeaf: string | null } {
   let entries: string[];
   try {
@@ -810,7 +811,7 @@ function evacuateNonEmptyInnerBeforeSealSync(
   if (entries.length === 0) {
     return { emptyAfterEvac: true, rescueLeaf: null };
   }
-  const rescueLeaf = `.vg-pres-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  const rescueLeaf = `.${boundedAirlockPrefix(leafName)}.vg-preserved-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
   const boundRescue = `/proc/self/fd/${parentDirFd}/${rescueLeaf}`;
   let rescueFd = -1;
   try {
@@ -821,6 +822,10 @@ function evacuateNonEmptyInnerBeforeSealSync(
     );
     for (const name of entries) {
       moveNoClobberBetweenDirsSync(innerDirFd, name, rescueFd, name);
+      if (inspectRollbackStatSync(`/proc/self/fd/${innerDirFd}/${name}`, innerDirFd, name) !== null) {
+        const altName = `${name}.${crypto.randomBytes(6).toString('hex')}`;
+        moveNoClobberBetweenDirsSync(innerDirFd, name, rescueFd, altName);
+      }
     }
   } catch {
     // ignore partial evacuation failure; remaining check below stays conservative
@@ -835,22 +840,24 @@ function evacuateNonEmptyInnerBeforeSealSync(
     }
   }
   try {
-    const remaining = fs.readdirSync(`/proc/self/fd/${innerDirFd}`).length;
-    if (remaining === 0) {
-      return { emptyAfterEvac: true, rescueLeaf };
-    }
-  } catch {
-    // fall through
-  }
-  try {
     if (fs.readdirSync(boundRescue).length === 0) {
       fs.rmdirSync(boundRescue);
-      return { emptyAfterEvac: false, rescueLeaf: null };
+      return {
+        emptyAfterEvac: fs.readdirSync(`/proc/self/fd/${innerDirFd}`).length === 0,
+        rescueLeaf: null,
+      };
     }
   } catch {
     // ignore
   }
-  return { emptyAfterEvac: false, rescueLeaf };
+  try {
+    return {
+      emptyAfterEvac: fs.readdirSync(`/proc/self/fd/${innerDirFd}`).length === 0,
+      rescueLeaf,
+    };
+  } catch {
+    return { emptyAfterEvac: false, rescueLeaf };
+  }
 }
 
 function finalizeRescuePlacementSync(
@@ -1113,8 +1120,6 @@ function unlinkEntryViaSealedVaultSync(options: {
 }): boolean {
   const {
     containerDirFd,
-    containerDev,
-    containerIno,
     entryLeaf,
     isAllowedInode,
     isOuterSealedSync,
@@ -1126,8 +1131,7 @@ function unlinkEntryViaSealedVaultSync(options: {
     preSt.isSymbolicLink() ||
     !preSt.isFile() ||
     !isAllowedInode(preSt.dev, preSt.ino) ||
-    !isOuterSealedSync() ||
-    !hasExclusiveDirectoryDescriptorSync(containerDirFd, containerDev, containerIno)
+    !isOuterSealedSync()
   ) {
     return false;
   }
@@ -1135,6 +1139,13 @@ function unlinkEntryViaSealedVaultSync(options: {
   if (!vault) {
     return false;
   }
+  const returnEntryFromVaultSync = (): void => {
+    moveNoClobberBetweenDirsSync(vault.vaultFd, entryLeaf, containerDirFd, entryLeaf);
+    if (inspectRollbackStatSync(`/proc/self/fd/${vault.vaultFd}/${entryLeaf}`, vault.vaultFd, entryLeaf) !== null) {
+      const altLeaf = `${entryLeaf}.ret-${crypto.randomBytes(6).toString('hex')}`;
+      moveNoClobberBetweenDirsSync(vault.vaultFd, entryLeaf, containerDirFd, altLeaf);
+    }
+  };
   try {
     const vaultEntryPath = `/proc/self/fd/${vault.vaultFd}/${entryLeaf}`;
     moveNoClobberBetweenDirsSync(containerDirFd, entryLeaf, vault.vaultFd, entryLeaf);
@@ -1153,12 +1164,12 @@ function unlinkEntryViaSealedVaultSync(options: {
         vault.vaultDirSt.ino
       )
     ) {
-      moveNoClobberBetweenDirsSync(vault.vaultFd, entryLeaf, containerDirFd, entryLeaf);
+      returnEntryFromVaultSync();
       return false;
     }
     const unlinked = vault.unlinkSlotInVaultSync(entryLeaf, isAllowedInode, isOuterSealedSync);
     if (!unlinked) {
-      moveNoClobberBetweenDirsSync(vault.vaultFd, entryLeaf, containerDirFd, entryLeaf);
+      returnEntryFromVaultSync();
     }
     return unlinked;
   } finally {
@@ -1531,140 +1542,97 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     }
                   };
 
-                  // Allocate the two-level sealed sub-vault FIRST (`outer` `0o000` -> `q` -> `gate` `0o000` -> `vsub`)
-                  // and move `parentDirFd/leafName` DIRECTLY into `vault.vaultFd`! Any process holding a previously
-                  // acquired `O_PATH` handle on `q` cannot place independent entries into `vsub` (`P1-01`)!
-                  const vault = openSealedSubVaultSync(cleanDirFd);
-                  if (!vault) {
-                    return;
-                  }
-                  try {
-                    for (let slotAttempt = 0; slotAttempt < 8; slotAttempt++) {
-                      const liveSrcBeforeMove = inspectRollbackStatSync(
-                        boundFinalPath,
-                        dirHandle.parentDirFd,
-                        leafName
-                      );
-                      if (!liveSrcBeforeMove) {
-                        return;
-                      }
-                      if (
-                        liveSrcBeforeMove.isSymbolicLink() ||
-                        !liveSrcBeforeMove.isFile() ||
-                        liveSrcBeforeMove.dev !== origTmpDev ||
-                        liveSrcBeforeMove.ino !== origTmpIno
-                      ) {
-                        return;
-                      }
-
-                      let slotLeaf =
-                        slotAttempt === 0
-                          ? '.quarantine-slot'
-                          : `.quarantine-slot-${crypto.randomBytes(8).toString('hex')}`;
-                      if (
-                        inspectRollbackStatSync(
-                          `/proc/self/fd/${vault.vaultFd}/${slotLeaf}`,
-                          vault.vaultFd,
-                          slotLeaf
-                        ) !== null
-                      ) {
-                        slotLeaf = `.quarantine-slot-${crypto.randomBytes(8).toString('hex')}`;
-                      }
-                      const boundSlotPath = `/proc/self/fd/${vault.vaultFd}/${slotLeaf}`;
-                      moveNoClobberBetweenDirsSync(
-                        dirHandle.parentDirFd,
-                        leafName,
-                        vault.vaultFd,
-                        slotLeaf
-                      );
-                      const slotSt = inspectRollbackStatSync(
-                        boundSlotPath,
-                        vault.vaultFd,
-                        slotLeaf
-                      );
-                      const postSrcSt = inspectRollbackStatSync(
-                        boundFinalPath,
-                        dirHandle.parentDirFd,
-                        leafName
-                      );
-                      // Reconcile BOTH `postSrcSt` and `slotSt` (`P1-01`): if `boundFinalPath` STILL holds `(origTmpDev, origTmpIno)`,
-                      // a late distinct-inode or same-inode (hardlink) collision prevented `leafName` from moving — preserve `slotLeaf`
-                      // and retry with a fresh collision-free slot!
-                      if (
-                        postSrcSt &&
-                        postSrcSt.dev === origTmpDev &&
-                        postSrcSt.ino === origTmpIno
-                      ) {
-                        continue;
-                      }
-                      if (!slotSt) {
-                        return;
-                      }
-                      if (slotSt.dev === origTmpDev && slotSt.ino === origTmpIno) {
-                        vault.unlinkSlotInVaultSync(
-                          slotLeaf,
-                          (d, i) => d === origTmpDev && i === origTmpIno,
-                          isCleanAirlockUntouchedSync
-                        );
-                        return;
-                      }
-                      // `slotSt` inside our sealed `vault.vaultFd` was displaced from `boundFinalPath` (`W_1`):
-                      // restore `W_1` back onto `parentDirFd/leafName` with `RENAME_NOREPLACE`!
-                      moveNoClobberBetweenDirsSync(
-                        vault.vaultFd,
-                        slotLeaf,
-                        dirHandle.parentDirFd,
-                        leafName
-                      );
-                      const stillInVault = inspectRollbackStatSync(
-                        boundSlotPath,
-                        vault.vaultFd,
-                        slotLeaf
-                      );
-                      if (!stillInVault) {
-                        return;
-                      }
-                      const nowFinal = inspectRollbackStatSync(
-                        boundFinalPath,
-                        dirHandle.parentDirFd,
-                        leafName
-                      );
-                      // Only retire `stillInVault` when `cleanDirFd` AND `vault.vaultFd` both have exclusive descriptor
-                      // ownership and an even-newer `W_2` now occupies `boundFinalPath` (`new-double`)!
-                      if (
-                        hasExclusiveDirectoryDescriptorSync(
-                          cleanDirFd,
-                          cleanFdSt.dev,
-                          cleanFdSt.ino
-                        ) &&
-                        hasExclusiveDirectoryDescriptorSync(
-                          vault.vaultFd,
-                          vault.vaultDirSt.dev,
-                          vault.vaultDirSt.ino
-                        ) &&
-                        nowFinal &&
-                        !nowFinal.isSymbolicLink() &&
-                        nowFinal.isFile() &&
-                        (nowFinal.dev !== origTmpDev || nowFinal.ino !== origTmpIno) &&
-                        (nowFinal.dev !== stillInVault.dev || nowFinal.ino !== stillInVault.ino)
-                      ) {
-                        vault.unlinkSlotInVaultSync(
-                          slotLeaf,
-                          (d, i) => d === stillInVault.dev && i === stillInVault.ino,
-                          isCleanAirlockUntouchedSync
-                        );
-                      }
+                  for (let slotAttempt = 0; slotAttempt < 8; slotAttempt++) {
+                    const liveSrcBeforeMove = inspectRollbackStatSync(
+                      boundFinalPath,
+                      dirHandle.parentDirFd,
+                      leafName
+                    );
+                    if (!liveSrcBeforeMove) {
                       return;
                     }
-                  } finally {
-                    vault.closeVaultSync();
+                    if (
+                      liveSrcBeforeMove.isSymbolicLink() ||
+                      !liveSrcBeforeMove.isFile() ||
+                      liveSrcBeforeMove.dev !== origTmpDev ||
+                      liveSrcBeforeMove.ino !== origTmpIno
+                    ) {
+                      return;
+                    }
+
+                    let slotLeaf =
+                      slotAttempt === 0
+                        ? '.quarantine-slot'
+                        : `.quarantine-slot-${crypto.randomBytes(8).toString('hex')}`;
+                    if (
+                      inspectRollbackStatSync(
+                        `/proc/self/fd/${cleanDirFd}/${slotLeaf}`,
+                        cleanDirFd,
+                        slotLeaf
+                      ) !== null
+                    ) {
+                      slotLeaf = `.quarantine-slot-${crypto.randomBytes(8).toString('hex')}`;
+                    }
+                    const boundSlotPath = `/proc/self/fd/${cleanDirFd}/${slotLeaf}`;
+                    moveNoClobberBetweenDirsSync(
+                      dirHandle.parentDirFd,
+                      leafName,
+                      cleanDirFd,
+                      slotLeaf
+                    );
+                    const slotSt = inspectRollbackStatSync(
+                      boundSlotPath,
+                      cleanDirFd,
+                      slotLeaf
+                    );
+                    const postSrcSt = inspectRollbackStatSync(
+                      boundFinalPath,
+                      dirHandle.parentDirFd,
+                      leafName
+                    );
+                    // Reconcile BOTH `postSrcSt` and `slotSt` (`P1-01`): if `boundFinalPath` STILL holds `(origTmpDev, origTmpIno)`,
+                    // a late distinct-inode or same-inode (hardlink) collision prevented `leafName` from moving — preserve `slotLeaf`
+                    // and retry with a fresh collision-free slot!
+                    if (
+                      postSrcSt &&
+                      postSrcSt.dev === origTmpDev &&
+                      postSrcSt.ino === origTmpIno
+                    ) {
+                      continue;
+                    }
+                    if (!slotSt) {
+                      return;
+                    }
+                    if (slotSt.dev === origTmpDev && slotSt.ino === origTmpIno) {
+                      // Strictly establish retirement eligibility from independently verified ownership (`(origTmpDev, origTmpIno)`),
+                      // moving into a fresh two-level sealed sub-vault before unlinking (`P1-01`)!
+                      unlinkEntryViaSealedVaultSync({
+                        containerDirFd: cleanDirFd,
+                        containerDev: cleanFdSt.dev,
+                        containerIno: cleanFdSt.ino,
+                        entryLeaf: slotLeaf,
+                        isAllowedInode: (d, i) => d === origTmpDev && i === origTmpIno,
+                        isOuterSealedSync: isCleanAirlockUntouchedSync,
+                      });
+                      return;
+                    }
+                    // `slotSt` is NOT owned by this invocation: attempt non-clobber restoration back to `boundFinalPath`,
+                    // and preserve `slotLeaf` intact (`st_nlink >= 1`) whenever `boundFinalPath` is already occupied by a newer writer!
+                    moveNoClobberBetweenDirsSync(
+                      cleanDirFd,
+                      slotLeaf,
+                      dirHandle.parentDirFd,
+                      leafName
+                    );
+                    return;
                   }
                   return;
                 } finally {
                   try {
                     const evac = evacuateNonEmptyInnerBeforeSealSync(
                       dirHandle.parentDirFd,
-                      cleanDirFd
+                      cleanDirFd,
+                      leafName
                     );
                     cleanInnerEmptyAtExit = evac.emptyAfterEvac;
                     cleanRescueLeaf = evac.rescueLeaf;
@@ -2355,7 +2323,8 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
               try {
                 const evac = evacuateNonEmptyInnerBeforeSealSync(
                   dirHandle.parentDirFd,
-                  stageDirFd
+                  stageDirFd,
+                  leafName
                 );
                 stageEmptyAtExit = evac.emptyAfterEvac;
                 stageRescueLeaf = evac.rescueLeaf;
@@ -2617,6 +2586,16 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
             }
           }
           try {
+            const qFdSt = fs.fstatSync(qDirFd);
+            if (
+              !qFdSt.isDirectory() ||
+              qFdSt.nlink !== 2 ||
+              (qFdSt.mode & 0o777) !== 0o700 ||
+              qFdSt.dev !== qInnerZeroSt.dev ||
+              qFdSt.ino !== qInnerZeroSt.ino
+            ) {
+              throw new Error(`Invalid quarantine directory descriptor at ${displayFinalPath}`);
+            }
             const qLockedCtimeNs = fs.fstatSync(qAirFd, { bigint: true }).ctimeNs;
             const isQAirlockSealedSync = (): boolean => {
               try {
@@ -2630,97 +2609,112 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               }
             };
 
-            const vault = openSealedSubVaultSync(qDirFd);
-            if (!vault) {
-              throw new Error(
-                `Failed to establish exclusive quarantine vault at ${displayFinalPath}`
-              );
-            }
-            try {
-              let movedTargetToVault = false;
-              for (let slotAttempt = 0; slotAttempt < 8; slotAttempt++) {
-                let qSlotName =
-                  slotAttempt === 0
-                    ? '.vg-qslot'
-                    : `.vg-qslot-${crypto.randomBytes(8).toString('hex')}`;
-                if (
-                  inspectRollbackStatSync(
-                    `/proc/self/fd/${vault.vaultFd}/${qSlotName}`,
-                    vault.vaultFd,
-                    qSlotName
-                  ) !== null
-                ) {
-                  qSlotName = `.vg-qslot-${crypto.randomBytes(8).toString('hex')}`;
-                }
-                const boundQSlot = `/proc/self/fd/${vault.vaultFd}/${qSlotName}`;
-                moveNoClobberBetweenDirsSync(
-                  dirHandle.parentDirFd,
-                  leafName,
-                  vault.vaultFd,
+            let movedTargetToQuarantine = false;
+            for (let slotAttempt = 0; slotAttempt < 8; slotAttempt++) {
+              let qSlotName =
+                slotAttempt === 0
+                  ? '.vg-qslot'
+                  : `.vg-qslot-${crypto.randomBytes(8).toString('hex')}`;
+              if (
+                inspectRollbackStatSync(
+                  `/proc/self/fd/${qDirFd}/${qSlotName}`,
+                  qDirFd,
                   qSlotName
-                );
-                const qSt = inspectRollbackStatSync(boundQSlot, vault.vaultFd, qSlotName);
-                const postTargetSt = inspectRollbackStatSync(
-                  boundFinalPath,
-                  dirHandle.parentDirFd,
-                  leafName
-                );
-                // Reconcile BOTH `postTargetSt` and `qSt`: if `boundFinalPath` STILL holds `(st.dev, st.ino)`,
-                // a late distinct-inode or same-inode (hardlink) collision prevented `leafName` from moving!
-                if (postTargetSt && postTargetSt.dev === st.dev && postTargetSt.ino === st.ino) {
-                  continue;
+                ) !== null
+              ) {
+                qSlotName = `.vg-qslot-${crypto.randomBytes(8).toString('hex')}`;
+              }
+              const boundQSlot = `/proc/self/fd/${qDirFd}/${qSlotName}`;
+              moveNoClobberBetweenDirsSync(
+                dirHandle.parentDirFd,
+                leafName,
+                qDirFd,
+                qSlotName
+              );
+              const qSt = inspectRollbackStatSync(boundQSlot, qDirFd, qSlotName);
+              const postTargetSt = inspectRollbackStatSync(
+                boundFinalPath,
+                dirHandle.parentDirFd,
+                leafName
+              );
+              // Reconcile BOTH `postTargetSt` and `qSt`: if `boundFinalPath` STILL holds `(st.dev, st.ino)`,
+              // a late distinct-inode or same-inode (hardlink) collision prevented `leafName` from moving!
+              if (postTargetSt && postTargetSt.dev === st.dev && postTargetSt.ino === st.ino) {
+                continue;
+              }
+              if (!qSt) {
+                if (!postTargetSt) {
+                  return;
                 }
-                if (!qSt) {
-                  if (!postTargetSt) {
-                    return;
+                continue;
+              }
+              if (
+                !qSt.isSymbolicLink() &&
+                qSt.isFile() &&
+                qSt.dev === st.dev &&
+                qSt.ino === st.ino
+              ) {
+                movedTargetToQuarantine = true;
+                const unlinkedOk = unlinkEntryViaSealedVaultSync({
+                  containerDirFd: qDirFd,
+                  containerDev: qFdSt.dev,
+                  containerIno: qFdSt.ino,
+                  entryLeaf: qSlotName,
+                  isAllowedInode: (d, i) => d === st.dev && i === st.ino,
+                  isOuterSealedSync: isQAirlockSealedSync,
+                });
+                if (!unlinkedOk) {
+                  let targetStillLinked = true;
+                  try {
+                    targetStillLinked = fs.fstatSync(fd).nlink > 0;
+                  } catch {
+                    targetStillLinked = true;
                   }
-                  continue;
-                }
-                if (
-                  !qSt.isSymbolicLink() &&
-                  qSt.isFile() &&
-                  qSt.dev === st.dev &&
-                  qSt.ino === st.ino
-                ) {
-                  movedTargetToVault = true;
-                  const unlinkedOk = vault.unlinkSlotInVaultSync(
-                    qSlotName,
-                    (d, i) => d === st.dev && i === st.ino,
-                    isQAirlockSealedSync
-                  );
-                  if (!unlinkedOk) {
-                    // Restore target back to `boundFinalPath` so `vault`, `q`, and `boundQAirlock` empty cleanly
+                  if (targetStillLinked) {
+                    // Restore our target back to `boundFinalPath` so `q` and `boundQAirlock` empty cleanly
                     // (preserving subsequent `verifyCanonicalDisposableVisualGateDir` checks) and propagate failure!
-                    moveNoClobberBetweenDirsSync(
-                      vault.vaultFd,
-                      qSlotName,
-                      dirHandle.parentDirFd,
-                      leafName
-                    );
+                    for (const qEntry of fs.readdirSync(`/proc/self/fd/${qDirFd}`)) {
+                      const qEntSt = inspectRollbackStatSync(
+                        `/proc/self/fd/${qDirFd}/${qEntry}`,
+                        qDirFd,
+                        qEntry
+                      );
+                      if (qEntSt && qEntSt.dev === st.dev && qEntSt.ino === st.ino) {
+                        moveNoClobberBetweenDirsSync(
+                          qDirFd,
+                          qEntry,
+                          dirHandle.parentDirFd,
+                          leafName
+                        );
+                        break;
+                      }
+                    }
                     throw new Error(`Quarantine unlink failed at ${displayFinalPath}`);
                   }
-                  break;
                 }
-                // Concurrent writer replaced `boundFinalPath` right before our move: restore it intact!
-                moveNoClobberBetweenDirsSync(
-                  vault.vaultFd,
-                  qSlotName,
-                  dirHandle.parentDirFd,
-                  leafName
-                );
-                throw new Error(
-                  `Fixture target changed identity before unlink at ${displayFinalPath}`
-                );
+                break;
               }
-              if (!movedTargetToVault) {
-                throw new Error(`Failed to quarantine fixture target at ${displayFinalPath}`);
-              }
-            } finally {
-              vault.closeVaultSync();
+              // Concurrent writer replaced `boundFinalPath` right before our move: restore it intact!
+              moveNoClobberBetweenDirsSync(
+                qDirFd,
+                qSlotName,
+                dirHandle.parentDirFd,
+                leafName
+              );
+              throw new Error(
+                `Fixture target changed identity before unlink at ${displayFinalPath}`
+              );
+            }
+            if (!movedTargetToQuarantine) {
+              throw new Error(`Failed to quarantine fixture target at ${displayFinalPath}`);
             }
           } finally {
             try {
-              const evac = evacuateNonEmptyInnerBeforeSealSync(dirHandle.parentDirFd, qDirFd);
+              const evac = evacuateNonEmptyInnerBeforeSealSync(
+                dirHandle.parentDirFd,
+                qDirFd,
+                leafName
+              );
               qEmptyAtExit = evac.emptyAfterEvac;
               qRescueLeaf = evac.rescueLeaf;
               if (qEmptyAtExit) {
