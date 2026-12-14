@@ -2390,7 +2390,7 @@ process.exit(0);
     expect(document.activeElement?.id).toBe('toolbar-toggle-copilot-btn');
   });
 
-  it('verifies Round-6 adversarial regressions: untrusted PDF [PAGE 14] marker fabrication & Copilot 10-page citation scoping via real pdftotext (P0-03 A & C), reopened same-provider auth stage ownership (P1-04 B), rejected login over active media reconciling React to reader (P1-05), and >250 failed source chunked retry (P1-17)', async () => {
+  it('verifies Round-6 regression cases: literal PDF [PAGE 14] label handling & Copilot 10-page citation scoping via real pdftotext (P0-03 A & C), reopened same-provider auth stage ownership (P1-04 B), rejected login over active media reconciling React to reader (P1-05), and >250 failed source chunked retry (P1-17)', async () => {
     const { win } = setupLinkedomGlobals(1440);
 
     // Helper generating a real 20-page valid PDF 1.4 binary parsed by `/usr/bin/pdftotext -layout`
@@ -2507,13 +2507,13 @@ process.exit(0);
     );
 
     const dbR6 = new MeridianDatabase(r6Dir);
-    const poisonedPaper = dbR6.upsertItem({
+    const sampleMarkerPaper = dbR6.upsertItem({
       sourceId: null,
       platform: 'arxiv',
       canonicalExternalId: 'arxiv:2612.88888',
       partition: 'paper',
       venue: 'OSDI',
-      title: 'Adversarial Page Marker Injection [PAGE 14]',
+      title: 'Literal Page Label Paper [PAGE 14]',
       author: 'Systems Lab, '.repeat(150),
       url: 'https://arxiv.org/abs/2612.88888',
       pdfUrl: 'https://arxiv.org/pdf/2612.88888.pdf',
@@ -2521,7 +2521,7 @@ process.exit(0);
       summaryText: 'Summary mentioning [PAGE 14] in abstract',
       contentMd: 'Summary',
     });
-    dbR6.savePaperExtraction(poisonedPaper.id, realPdfPath, extractedPages);
+    dbR6.savePaperExtraction(sampleMarkerPaper.id, realPdfPath, extractedPages);
     dbR6.close();
 
     const prevDshBin = process.env.MERIDIAN_DSH_BIN;
@@ -2538,13 +2538,13 @@ process.exit(0);
     const r6Worker = new LedgerWorkerClient(workerEntry, r6Dir);
     try {
       const sumRes = await r6Worker.call<{ item: FeedItem }>('summarizeItem', {
-        itemId: poisonedPaper.id,
+        itemId: sampleMarkerPaper.id,
       });
       groundedPaperAfterDigest = sumRes.item;
 
       const copRes = await r6Worker.call<{ thread: CopilotMessage[] }>('askCopilot', {
         contextKind: 'item',
-        contextId: poisonedPaper.id,
+        contextId: sampleMarkerPaper.id,
         question: 'Summarize the paper results',
       });
       copilotPersistedThread = copRes.thread;

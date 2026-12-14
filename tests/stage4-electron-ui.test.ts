@@ -1901,7 +1901,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       }
     }
 
-    // 8. Round-6 `P1-10` & `P1-11` adversarial YouTube & Spotify ownership checks:
+    // 8. Round-6 `P1-10` & `P1-11` YouTube & Spotify container ownership checks:
     // (a) Signed-in initial YouTube JSON containing ONLY unowned `onResponseReceivedActions` (`targetId: "recommended-channels"`) -> rejected!
     const ytInitialUnownedActionHtml = `
       <script>
