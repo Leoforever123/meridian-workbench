@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-14T06:40:19.754Z",
+  "generatedAt": "2026-12-14T07:05:36.550Z",
   "electronVersion": "40.10.6",
   "chromeVersion": "144.0.7559.236",
   "nodeVersion": "24.15.0",
@@ -774,11 +774,20 @@
   },
   "zoom200DiscoveryState": {
     "innerWidthCssPx": 720,
+    "innerHeightCssPx": 460,
     "docOverflow": false,
     "readerOverflow": false,
     "streamOverflow": false,
     "toolbarFound": true,
-    "toolbarOverflow": false
+    "toolbarOverflow": false,
+    "tunerInsideScrollableList": true,
+    "streamListClientHeight": 311,
+    "streamListScrollHeight": 3450,
+    "sliderCount": 3,
+    "resultCount": 21,
+    "allTunerControlsReachable": true,
+    "firstResultReachable": true,
+    "offendingDiscoveryControl": null
   },
   "zoom200SourcesModalAudit": {
     "found": true,
@@ -819,37 +828,37 @@
   "screenshots": [
     {
       "filename": "01-dark-1440-all-stream.png",
-      "bytes": 284005,
+      "bytes": 283892,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "02-dark-1440-videos-partition.png",
-      "bytes": 276836,
+      "bytes": 276782,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "03-dark-1440-podcast-audiobar.png",
-      "bytes": 334932,
+      "bytes": 334952,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "04-dark-1440-newsletter-gfm-katex.png",
-      "bytes": 316622,
+      "bytes": 316360,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "05-dark-1440-paper-grounded-digest.png",
-      "bytes": 336992,
+      "bytes": 336949,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "06-dark-1440-paper-pdfium-stage.png",
-      "bytes": 241266,
+      "bytes": 241224,
       "width": 1440,
       "height": 920
     },
@@ -861,79 +870,85 @@
     },
     {
       "filename": "06c-dark-1440-composed-pdfium-stage.png",
-      "bytes": 254486,
+      "bytes": 254448,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "07-dark-1440-command-palette-occlusion.png",
-      "bytes": 243950,
+      "bytes": 243662,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "08-dark-1440-discovery-simplex.png",
-      "bytes": 256572,
+      "bytes": 253942,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "09-dark-1440-messages-bridge.png",
-      "bytes": 332302,
+      "bytes": 332358,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "10-dark-1440-sources-modal-a11y.png",
-      "bytes": 288709,
+      "bytes": 288734,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "11-paper-1440-editorial-papers.png",
-      "bytes": 344334,
+      "bytes": 346978,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "12-paper-1440-settings-vault.png",
-      "bytes": 322982,
+      "bytes": 322957,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "13-paper-1280-compact-reader.png",
-      "bytes": 270608,
+      "bytes": 270601,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "14-dark-1280-copilot-drawer.png",
-      "bytes": 254385,
+      "bytes": 254370,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "15-paper-860-icon-rail-reflow.png",
-      "bytes": 182373,
+      "bytes": 182344,
       "width": 860,
       "height": 720
     },
     {
       "filename": "16-dark-1440-zoom-200pct.png",
-      "bytes": 222345,
+      "bytes": 222207,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "17-paper-1440-discovery-zoom-200pct.png",
-      "bytes": 201331,
+      "bytes": 194408,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "17b-paper-1440-discovery-zoom-200pct-scrolled.png",
+      "bytes": 206694,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "18-dark-320px-wcag-reflow.png",
-      "bytes": 77125,
+      "bytes": 77134,
       "width": 640,
       "height": 920
     },

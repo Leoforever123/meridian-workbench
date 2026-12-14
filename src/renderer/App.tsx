@@ -233,6 +233,8 @@ export const App: React.FC = () => {
   // Sync freshness & per-operation generation-guarded diagnostic ledger (`P1-17`)
   const [lastSyncedAt, setLastSyncedAt] = React.useState<string | null>(null);
   const [syncDiagnosticGroups, setSyncDiagnosticGroups] = React.useState<SyncDiagnosticGroup[]>([]);
+  const syncDiagnosticGroupsRef = React.useRef<SyncDiagnosticGroup[]>([]);
+  syncDiagnosticGroupsRef.current = syncDiagnosticGroups;
   const [showIssuesDetail, setShowIssuesDetail] = React.useState(false);
   const diagnosticGroupGenRef = React.useRef<Record<string, number>>({});
 
@@ -484,12 +486,16 @@ export const App: React.FC = () => {
   );
 
   // Synchronously advance `stageNavSeqRef` BEFORE `useLayoutEffect(pushStageGeometry)` whenever
-  // the effective reader partition, effective `selectedItem?.id`, or effective `selectedMessage?.id`
-  // changes (including filter-driven and reload-driven transitions) so Main's epoch advances (`P1-04`).
+  // the effective reader partition, active filter state (`messagePlatformFilter`, `unreadOnly`, `starredOnly`,
+  // `paperVenueFilter`, `includeFilteredDiscovery`), or effective selected entity changes (`P1-04`).
   const effectiveReaderEntityKey =
     activePartition === 'messages'
-      ? `messages:${selectedMessage?.id ?? ''}`
-      : `${activePartition}:${selectedItem?.id ?? ''}`;
+      ? `messages:${messagePlatformFilter}:${selectedMessage?.id ?? ''}`
+      : `${activePartition}:${unreadOnly}:${starredOnly}:${
+          activePartition === 'paper' ? paperVenueFilter : ''
+        }:${activePartition === 'discovery' ? includeFilteredDiscovery : ''}:${
+          selectedItem?.id ?? ''
+        }`;
   const prevEffectiveReaderEntityKeyRef = React.useRef<string>(effectiveReaderEntityKey);
   if (prevEffectiveReaderEntityKeyRef.current !== effectiveReaderEntityKey) {
     prevEffectiveReaderEntityKeyRef.current = effectiveReaderEntityKey;
@@ -1160,63 +1166,81 @@ export const App: React.FC = () => {
     }
   }, [api, handleCloseEmbeddedStage, handleOpenEmbeddedStage, selectedItem, stageSession.mode]);
 
-  const handleSyncAllSources = React.useCallback(async () => {
-    if (activeSyncOpsCountRef.current > 0) return;
-    const opGen = advanceDiagnosticGroupGen('syncAll');
-    beginSyncActivity();
-    showToast('正在同步订阅源与学术会议流…');
-    try {
-      const res = await api.syncAllSources();
-      if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
-        return;
-      }
-      setUnreadCounts(res.unreadCounts);
-      for (const g of syncDiagnosticGroups) {
-        if (g.key === 'import' || g.key.startsWith('addSource:')) {
-          advanceDiagnosticGroupGen(g.key);
-        }
-      }
-      setSyncDiagnosticGroups((prev) =>
-        prev.filter((g) => g.key !== 'import' && !g.key.startsWith('addSource:'))
-      );
-      updateSyncDiagnosticGroup('syncAll', res.report.errors, { kind: 'syncAll' }, opGen);
+  const handleSyncAllSources = React.useCallback(
+    async (options?: { allowConcurrentBatch?: boolean }) => {
+      if (!options?.allowConcurrentBatch && activeSyncOpsCountRef.current > 0) return;
+      const opGen = advanceDiagnosticGroupGen('syncAll');
+      beginSyncActivity();
+      showToast('正在同步订阅源与学术会议流…');
       try {
-        const srcList = await api.listSources(false);
+        const res = await api.syncAllSources();
         if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
           return;
         }
-        setSources(srcList);
-        setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
-        await reloadItems();
-      } catch {
-        // Keep committed `syncAll` diagnostic state intact
+        setUnreadCounts(res.unreadCounts);
+        // Only clear admitted source-sync diagnostics (`retryTarget.kind === 'syncSources'`);
+        // preserve failed `importPayload` diagnostics whose sources were never admitted (`P1-17`).
+        for (const g of syncDiagnosticGroupsRef.current) {
+          if (
+            (g.key === 'import' || g.key.startsWith('addSource:')) &&
+            g.retryTarget.kind === 'syncSources'
+          ) {
+            advanceDiagnosticGroupGen(g.key);
+          }
+        }
+        setSyncDiagnosticGroups((prev) =>
+          prev.filter(
+            (g) =>
+              !(
+                (g.key === 'import' || g.key.startsWith('addSource:')) &&
+                g.retryTarget.kind === 'syncSources'
+              )
+          )
+        );
+        updateSyncDiagnosticGroup('syncAll', res.report.errors, { kind: 'syncAll' }, opGen);
+        try {
+          const srcList = await api.listSources(false);
+          if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
+            return;
+          }
+          setSources(srcList);
+          setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
+          await reloadItems();
+        } catch {
+          // Keep committed `syncAll` diagnostic state intact
+        }
+        if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
+          return;
+        }
+        const errNote =
+          res.report.errors.length > 0
+            ? `（${res.report.errors.length} 个源返回异常，可点击状态栏查看）`
+            : '';
+        showToast(
+          `同步完成：成功刷新 ${res.report.syncedSources} 个订阅源，更新 ${res.report.upsertedItems} 条内容 (账本共 ${res.report.totalItems} 条)${errNote}`
+        );
+      } catch (err) {
+        if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        updateSyncDiagnosticGroup('syncAll', [msg], { kind: 'syncAll' }, opGen);
+        showToast(`同步失败: ${msg}`);
+      } finally {
+        endSyncActivity();
       }
-      const errNote =
-        res.report.errors.length > 0 ? `（${res.report.errors.length} 个源返回异常，可点击状态栏查看）` : '';
-      showToast(
-        `同步完成：成功刷新 ${res.report.syncedSources} 个订阅源，更新 ${res.report.upsertedItems} 条内容 (账本共 ${res.report.totalItems} 条)${errNote}`
-      );
-    } catch (err) {
-      if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
-        return;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      updateSyncDiagnosticGroup('syncAll', [msg], { kind: 'syncAll' }, opGen);
-      showToast(`同步失败: ${msg}`);
-    } finally {
-      endSyncActivity();
-    }
-  }, [
-    advanceDiagnosticGroupGen,
-    api,
-    beginSyncActivity,
-    endSyncActivity,
-    isDiagnosticGroupCurrent,
-    reloadItems,
-    showToast,
-    syncDiagnosticGroups,
-    updateSyncDiagnosticGroup,
-  ]);
+    },
+    [
+      advanceDiagnosticGroupGen,
+      api,
+      beginSyncActivity,
+      endSyncActivity,
+      isDiagnosticGroupCurrent,
+      reloadItems,
+      showToast,
+      updateSyncDiagnosticGroup,
+    ]
+  );
 
   const handleSyncTelegram = React.useCallback(async () => {
     const opGen = advanceDiagnosticGroupGen('telegram');
@@ -1637,12 +1661,16 @@ export const App: React.FC = () => {
   );
 
   const handleRetryActiveDiagnostics = React.useCallback(() => {
-    if (syncDiagnosticGroups.length === 0) {
-      void handleSyncAllSources();
+    if (activeSyncOpsCountRef.current > 0) {
+      return;
+    }
+    const snapshotGroups = syncDiagnosticGroupsRef.current;
+    if (snapshotGroups.length === 0) {
+      void handleSyncAllSources({ allowConcurrentBatch: true });
       return;
     }
     const executed = new Set<string>();
-    for (const group of syncDiagnosticGroups) {
+    for (const group of snapshotGroups) {
       const t = group.retryTarget;
       const sig =
         t.kind === 'sessionSync'
@@ -1663,7 +1691,7 @@ export const App: React.FC = () => {
       } else if (t.kind === 'importPayload') {
         void handleRetryImportPayload(t.groupKey, t.format, t.content);
       } else {
-        void handleSyncAllSources();
+        void handleSyncAllSources({ allowConcurrentBatch: true });
       }
     }
   }, [
@@ -1672,7 +1700,6 @@ export const App: React.FC = () => {
     handleSyncAllSources,
     handleSyncSpecificSources,
     handleSyncTelegram,
-    syncDiagnosticGroups,
   ]);
 
   const handleSaveWorkbenchSettings = React.useCallback(
@@ -2317,50 +2344,50 @@ export const App: React.FC = () => {
           )}
         </header>
 
-        {activePartition === 'discovery' && (
-          <DiscoveryTuner
-            settings={discoverySettings}
-            includeFiltered={includeFilteredDiscovery}
-            isRefreshing={isRefreshingDiscovery}
-            onUpdateSettings={(patch) => {
-              const optimistic = { ...discoverySettings, ...patch };
-              setDiscoverySettings(optimistic);
-              void api.saveDiscoverySettings(patch).then((saved) => setDiscoverySettings(saved));
-            }}
-            onToggleIncludeFiltered={(next) => setIncludeFilteredDiscovery(next)}
-            onRefresh={() => {
-              const reqSeq = ++discoveryReqSeqRef.current;
-              setIsRefreshingDiscovery(true);
-              void api
-                .refreshDiscovery({
-                  settings: discoverySettings,
-                  includeFilteredDiscovery,
-                })
-                .then((res) => {
-                  setDiscoverySettings(res.settings);
-                  setUnreadCounts(res.unreadCounts);
-                  if (
-                    reqSeq === discoveryReqSeqRef.current &&
-                    activePartitionRef.current === 'discovery'
-                  ) {
-                    setItems(res.items);
-                    setSelectedItemId(res.items[0]?.id ?? null);
-                  }
-                  showToast(`自主推荐已按单纯形权重重排（共 ${res.items.length} 条候选）`);
-                })
-                .catch((err) =>
-                  showToast(`推荐刷新异常: ${err instanceof Error ? err.message : String(err)}`)
-                )
-                .finally(() => {
-                  if (reqSeq === discoveryReqSeqRef.current) {
-                    setIsRefreshingDiscovery(false);
-                  }
-                });
-            }}
-          />
-        )}
-
         <div className="stream-list">
+          {activePartition === 'discovery' && (
+            <DiscoveryTuner
+              settings={discoverySettings}
+              includeFiltered={includeFilteredDiscovery}
+              isRefreshing={isRefreshingDiscovery}
+              onUpdateSettings={(patch) => {
+                const optimistic = { ...discoverySettings, ...patch };
+                setDiscoverySettings(optimistic);
+                void api.saveDiscoverySettings(patch).then((saved) => setDiscoverySettings(saved));
+              }}
+              onToggleIncludeFiltered={(next) => setIncludeFilteredDiscovery(next)}
+              onRefresh={() => {
+                const reqSeq = ++discoveryReqSeqRef.current;
+                setIsRefreshingDiscovery(true);
+                void api
+                  .refreshDiscovery({
+                    settings: discoverySettings,
+                    includeFilteredDiscovery,
+                  })
+                  .then((res) => {
+                    setDiscoverySettings(res.settings);
+                    setUnreadCounts(res.unreadCounts);
+                    if (
+                      reqSeq === discoveryReqSeqRef.current &&
+                      activePartitionRef.current === 'discovery'
+                    ) {
+                      setItems(res.items);
+                      setSelectedItemId(res.items[0]?.id ?? null);
+                    }
+                    showToast(`自主推荐已按单纯形权重重排（共 ${res.items.length} 条候选）`);
+                  })
+                  .catch((err) =>
+                    showToast(`推荐刷新异常: ${err instanceof Error ? err.message : String(err)}`)
+                  )
+                  .finally(() => {
+                    if (reqSeq === discoveryReqSeqRef.current) {
+                      setIsRefreshingDiscovery(false);
+                    }
+                  });
+              }}
+            />
+          )}
+
           {booting ? (
             <div style={{ padding: '24px 16px', color: 'var(--ink-tertiary)', fontSize: '13px' }}>
               正在校验 SQLite WAL + FTS5 账本并同步初始源…

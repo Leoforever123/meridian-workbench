@@ -2861,5 +2861,388 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       </main>
     `);
     expect(spArticleWithIndependentHeading.entries.map((e) => e.title)).toEqual(['Saved']);
+
+    // 12. Round-9 `P1-15` A & B, `P1-10` A–C, and `P1-11` closure checks:
+    // (a) `P1-15-A` & `P1-15-B`:
+    //     - Single-message JSON object created today inside a 50-day-old thread row -> RETAINED across v11 -> v12 migration & reopen!
+    //     - Single-message JSON object created 50 days ago inside today's thread row -> EXPIRED & REMOVED!
+    //     - Legacy `[A('x'), B('x')]` + Canonical `[B('x'), C('x')]` (equal timestamps) -> deduplicates to `A, B, C` (no duplicate `B`)!
+    //     - Legacy `[A('x'), D('x')]` + Canonical `[E('x__mig2')]` -> reserves `'x__mig2'` so all 3 distinct turns `A, D, E` survive!
+    const r9MigDir = makeTempDir('meridian-r9-mig-');
+    cleanupDirs.push(r9MigDir);
+    const r9Raw = new DatabaseSync(path.join(r9MigDir, 'meridian.sqlite'));
+    const r9NowIso = new Date().toISOString();
+    const r9FiftyDaysAgoIso = new Date(Date.now() - 50 * 86_400_000).toISOString();
+    const r9EqualTs = new Date(Date.now() - 60_000).toISOString();
+
+    r9Raw.exec(`
+      CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT '${r9NowIso}');
+      INSERT INTO schema_migrations(version) VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11);
+      CREATE TABLE sources (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        canonical_handle TEXT NOT NULL,
+        title TEXT NOT NULL,
+        feed_url TEXT,
+        site_url TEXT NOT NULL,
+        avatar_url TEXT,
+        subscribed INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_synced_at TEXT,
+        last_error TEXT,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT '${r9NowIso}',
+        UNIQUE(platform, canonical_handle)
+      );
+      CREATE TABLE items (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+        platform TEXT NOT NULL,
+        canonical_external_id TEXT NOT NULL,
+        partition TEXT NOT NULL,
+        venue TEXT,
+        title TEXT NOT NULL,
+        author TEXT,
+        url TEXT NOT NULL,
+        media_url TEXT,
+        pdf_url TEXT,
+        local_pdf_path TEXT,
+        thumbnail_url TEXT,
+        published_at TEXT NOT NULL,
+        duration_sec INTEGER,
+        summary_text TEXT NOT NULL DEFAULT '',
+        content_md TEXT NOT NULL DEFAULT '',
+        fulltext_status TEXT NOT NULL DEFAULT 'abstract_only',
+        pages_json TEXT NOT NULL DEFAULT '[]',
+        transcript_kind TEXT NOT NULL DEFAULT 'none',
+        transcript_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        discovery_json TEXT,
+        ai_digest_md TEXT,
+        ai_provenance TEXT NOT NULL DEFAULT 'none',
+        ai_model_id TEXT,
+        ai_grounding_json TEXT,
+        is_read INTEGER NOT NULL DEFAULT 0,
+        is_starred INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT '${r9NowIso}',
+        UNIQUE(platform, canonical_external_id)
+      );
+      CREATE TABLE copilot_threads (
+        id TEXT PRIMARY KEY,
+        context_kind TEXT NOT NULL,
+        context_id TEXT NOT NULL,
+        model_id TEXT NOT NULL DEFAULT 'deepseek-flash',
+        messages_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL DEFAULT '${r9NowIso}',
+        UNIQUE(context_kind, context_id)
+      );
+    `);
+
+    const r9FeedUrl = 'https://pods.example.org/r9/feed.xml';
+    const r9CanonHandle = `rss:${r9FeedUrl}`;
+    const r9SrcId = 'src_r9_canon';
+    r9Raw
+      .prepare(
+        `INSERT INTO sources(id, kind, platform, canonical_handle, title, feed_url, site_url)
+         VALUES (?, 'podcast', 'podcast', ?, 'R9 Pod Canon', ?, 'https://pods.example.org')`
+      )
+      .run(r9SrcId, r9CanonHandle, r9FeedUrl);
+
+    // Pair 1 (`ep-abc`): Legacy (`platform='podcast_rss'`) `[A('x'), B('x')]` + Canonical (`platform='podcast'`) `[B('x'), C('x')]`
+    const ep1CanonExt = `pod:${r9CanonHandle}::ep-abc`;
+    const ep1CanonId = 'can_r9_ep1';
+    r9Raw
+      .prepare(
+        `INSERT INTO items(id, source_id, platform, canonical_external_id, partition, title, url, published_at)
+         VALUES ('itm_r9_ep1_leg', ?, 'podcast_rss', ?, 'podcast', 'Ep 1 Leg', 'https://pods.example.org/1', ?),
+                (?, ?, 'podcast', ?, 'podcast', 'Ep 1 Canon', 'https://pods.example.org/1', ?)`
+      )
+      .run(r9SrcId, ep1CanonExt, r9NowIso, ep1CanonId, r9SrcId, ep1CanonExt, r9NowIso);
+
+    r9Raw
+      .prepare(
+        `INSERT INTO copilot_threads(id, context_kind, context_id, messages_json, updated_at)
+         VALUES ('thd_ep1_leg', 'item', 'itm_r9_ep1_leg', ?, ?),
+                ('thd_ep1_can', 'item', ?, ?, ?)`
+      )
+      .run(
+        JSON.stringify([
+          { id: 'x', role: 'user', content: 'Turn A', createdAt: r9EqualTs },
+          { id: 'x', role: 'assistant', content: 'Turn B', createdAt: r9EqualTs },
+        ]),
+        r9EqualTs,
+        ep1CanonId,
+        JSON.stringify([
+          { id: 'x', role: 'assistant', content: 'Turn B', createdAt: r9EqualTs },
+          { id: 'x', role: 'user', content: 'Turn C', createdAt: r9EqualTs },
+        ]),
+        r9EqualTs
+      );
+
+    // Pair 2 (`ep-reserve`): Legacy `[A('x'), D('x')]` + Canonical `[E('x__mig2')]`
+    const ep2CanonExt = `pod:${r9CanonHandle}::ep-reserve`;
+    const ep2CanonId = 'can_r9_ep2';
+    r9Raw
+      .prepare(
+        `INSERT INTO items(id, source_id, platform, canonical_external_id, partition, title, url, published_at)
+         VALUES ('itm_r9_ep2_leg', ?, 'podcast_rss', ?, 'podcast', 'Ep 2 Leg', 'https://pods.example.org/2', ?),
+                (?, ?, 'podcast', ?, 'podcast', 'Ep 2 Canon', 'https://pods.example.org/2', ?)`
+      )
+      .run(r9SrcId, ep2CanonExt, r9NowIso, ep2CanonId, r9SrcId, ep2CanonExt, r9NowIso);
+
+    r9Raw
+      .prepare(
+        `INSERT INTO copilot_threads(id, context_kind, context_id, messages_json, updated_at)
+         VALUES ('thd_ep2_leg', 'item', 'itm_r9_ep2_leg', ?, ?),
+                ('thd_ep2_can', 'item', ?, ?, ?)`
+      )
+      .run(
+        JSON.stringify([
+          { id: 'x', role: 'user', content: 'Turn A', createdAt: r9EqualTs },
+          { id: 'x', role: 'assistant', content: 'Turn D', createdAt: r9EqualTs },
+        ]),
+        r9EqualTs,
+        ep2CanonId,
+        JSON.stringify([{ id: 'x__mig2', role: 'user', content: 'Turn E', createdAt: r9EqualTs }]),
+        r9EqualTs
+      );
+
+    // Single-message JSON objects testing per-message retention (`P1-15-A`):
+    r9Raw
+      .prepare(
+        `INSERT INTO copilot_threads(id, context_kind, context_id, messages_json, updated_at)
+         VALUES ('thd_single_fresh_msg_old_row', 'item', 'itm_fresh_single', ?, ?),
+                ('thd_single_old_msg_fresh_row', 'item', 'itm_expired_single', ?, ?),
+                ('thd_wrapped_collection', 'item', 'itm_wrapped_coll', ?, ?)`
+      )
+      .run(
+        JSON.stringify({ id: 's1', role: 'user', content: 'Fresh today turn', createdAt: r9NowIso }),
+        r9FiftyDaysAgoIso,
+        JSON.stringify({
+          id: 's2',
+          role: 'user',
+          content: '50-day expired turn',
+          createdAt: r9FiftyDaysAgoIso,
+        }),
+        r9NowIso,
+        JSON.stringify({
+          messages: [
+            { id: 'w1', role: 'user', content: 'Wrapped fresh turn', createdAt: r9NowIso },
+            { id: 'w2', role: 'assistant', content: 'Wrapped expired turn', createdAt: r9FiftyDaysAgoIso },
+          ],
+        }),
+        r9FiftyDaysAgoIso
+      );
+    r9Raw.close();
+
+    // Open & migrate v11 -> v12, close, and reopen to verify durable persistence!
+    const r9Db1 = new MeridianDatabase(r9MigDir);
+    r9Db1.close();
+    const r9Db2 = new MeridianDatabase(r9MigDir);
+    try {
+      const ep1Msgs = r9Db2.getCopilotMessages('item', ep1CanonId);
+      expect(ep1Msgs.map((m) => m.content)).toEqual(['Turn A', 'Turn B', 'Turn C']);
+      expect(new Set(ep1Msgs.map((m) => m.id)).size).toBe(3);
+
+      const ep2Msgs = r9Db2.getCopilotMessages('item', ep2CanonId);
+      expect(ep2Msgs.map((m) => m.content)).toEqual(['Turn A', 'Turn D', 'Turn E']);
+      expect(ep2Msgs.find((m) => m.content === 'Turn E')?.id).toBe('x__mig2');
+      expect(new Set(ep2Msgs.map((m) => m.id)).size).toBe(3);
+
+      const singleFreshMsgs = r9Db2.getCopilotMessages('item', 'itm_fresh_single');
+      expect(singleFreshMsgs.map((m) => m.content)).toEqual(['Fresh today turn']);
+      const singleExpiredMsgs = r9Db2.getCopilotMessages('item', 'itm_expired_single');
+      expect(singleExpiredMsgs).toEqual([]);
+      const wrappedMsgs = r9Db2.getCopilotMessages('item', 'itm_wrapped_coll');
+      expect(wrappedMsgs.map((m) => m.content)).toEqual(['Wrapped fresh turn']);
+    } finally {
+      r9Db2.close();
+    }
+
+    // (b) `P1-10` YouTube Round-9 A, B, C:
+    // A: Contradictory DOM `target-id="channels-sub-list" section-identifier="recommended-channels"` -> rejected!
+    const ytDomContradictoryAttrs = await runYouTubeDomReader(`
+      <ytd-browse page-subtype="channels">
+        <ytd-item-section-renderer>
+          <ytd-channel-renderer target-id="channels-sub-list" section-identifier="recommended-channels">
+            <a href="/channel/UC3333333333333333333333"><span id="text">Unrelated Attr Channel</span></a>
+          </ytd-channel-renderer>
+        </ytd-item-section-renderer>
+      </ytd-browse>
+    `);
+    expect(ytDomContradictoryAttrs.entries).toEqual([]);
+
+    // B: Continuation action carrying matching `targetId`, `title: "Subscriptions"`, and contradictory `header: "Recommended"` -> rejected!
+    expect(
+      extractYouTubeChannelsFromBrowseJson(
+        {
+          onResponseReceivedActions: [
+            {
+              appendContinuationItemsAction: {
+                targetId: 'channels-sub-list',
+                title: { simpleText: 'Subscriptions' },
+                header: { simpleText: 'Recommended' },
+                continuationItems: [
+                  {
+                    channelRenderer: {
+                      channelId: 'UC4545454545454545454545',
+                      title: { simpleText: 'Contradictory Action Header Channel' },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        { mode: 'owned_continuation', expectedTargetId: 'channels-sub-list' }
+      ).entries
+    ).toEqual([]);
+
+    // C: Signed-in `ytInitialData` marking `UC7878787878787878787878` as `subscribed: false` (0 JSON entries),
+    //    followed by DOM fallback rendering that same channel without `[subscribed="false"]` -> MUST NOT import!
+    const ytUnsubHtml = `<html><head><script>ytcfg.set({"LOGGED_IN":true});</script></head><body><script>var ytInitialData = ${JSON.stringify(
+      {
+        contents: {
+          twoColumnBrowseResultsRenderer: {
+            tabs: [
+              {
+                tabRenderer: {
+                  selected: true,
+                  endpoint: { browseEndpoint: { browseId: 'FEchannels' } },
+                  content: {
+                    sectionListRenderer: {
+                      contents: [
+                        {
+                          itemSectionRenderer: {
+                            contents: [
+                              {
+                                channelRenderer: {
+                                  channelId: 'UC7878787878787878787878',
+                                  title: { simpleText: 'Unsubscribed In JSON' },
+                                  subscribed: false,
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      }
+    )};</script></body></html>`;
+    let r9ImportedYtEntries: Array<{ channelId: string; title: string }> = [];
+    await syncYouTubeSubscriptions(
+      {
+        mediaSession: {
+          fetch: async () => new Response(ytUnsubHtml, { status: 200 }),
+        } as never,
+        mediaView: { webContents: {} } as never,
+        safeLoadMediaURL: async () => ({}) as never,
+        withBackgroundMediaDocument: async (_url, fn) =>
+          fn({
+            getURL: () => 'https://www.youtube.com/feed/channels',
+            executeJavaScript: async () => ({
+              signedOut: false,
+              entries: [{ channelId: 'UC7878787878787878787878', title: 'Unsubscribed In JSON' }],
+            }),
+          } as never),
+      },
+      {
+        call: async (_method, payload) => {
+          r9ImportedYtEntries = (payload as { entries: Array<{ channelId: string; title: string }> }).entries;
+          return {
+            platform: 'youtube',
+            authenticated: true,
+            imported: r9ImportedYtEntries.length,
+            updated: 0,
+            skipped: 0,
+            ambiguous: [],
+            warnings: [],
+          } as never;
+        },
+      }
+    );
+    expect(r9ImportedYtEntries).toEqual([]);
+
+    // (c) `P1-11` Spotify Round-9 enclosing contradictory regions, wrapper-separated headings, `role="heading"`, and `<h5>`:
+    const spEnclosingNewReleasesSection = await runSpotifyReader(`
+      <main>
+        <section aria-label="New releases">
+          <div data-testid="shows-grid">
+            <a href="/show/abc123456789">Unrelated</a>
+          </div>
+        </section>
+      </main>
+    `);
+    expect(spEnclosingNewReleasesSection.invalidDocument).toBe(true);
+    expect(spEnclosingNewReleasesSection.entries).toEqual([]);
+
+    const spWrapperSeparatedHeading = await runSpotifyReader(`
+      <main>
+        <section>
+          <h2>New releases</h2>
+          <div class="intermediate-wrapper">
+            <div data-testid="shows-grid">
+              <a href="/show/abc123456789">Unrelated</a>
+            </div>
+          </div>
+        </section>
+      </main>
+    `);
+    expect(spWrapperSeparatedHeading.invalidDocument).toBe(true);
+    expect(spWrapperSeparatedHeading.entries).toEqual([]);
+
+    const spAriaRoleHeading = await runSpotifyReader(`
+      <main>
+        <div role="heading" aria-level="2">Recommended</div>
+        <div data-testid="shows-grid">
+          <a href="/show/abc123456789">Unrelated</a>
+        </div>
+      </main>
+    `);
+    expect(spAriaRoleHeading.invalidDocument).toBe(true);
+    expect(spAriaRoleHeading.entries).toEqual([]);
+
+    const spInlineH5Recommended = await runSpotifyReader(`
+      <main>
+        <div data-testid="collection-podcasts-grid">
+          <a href="/show/zzzzzzzzzzzz">Saved</a>
+          <h5>Recommended</h5>
+          <a href="/show/abc123456789">Unrelated</a>
+        </div>
+      </main>
+    `);
+    expect(spInlineH5Recommended.entries.map((e) => e.title)).toEqual(['Saved']);
+
+    // (d) WCAG 2.2 SC 1.4.4 Discovery 200% zoom combined vertical scrollability recorded in `runtime-audit.json`:
+    const recordedVisualAudit = JSON.parse(
+      fs.readFileSync(
+        path.resolve(process.cwd(), 'docs/visual-gate/runtime-audit.json'),
+        'utf8'
+      )
+    ) as {
+      zoom200DiscoveryState?: {
+        tunerInsideScrollableList?: boolean;
+        sliderCount?: number;
+        resultCount?: number;
+        allTunerControlsReachable?: boolean;
+        firstResultReachable?: boolean;
+        offendingDiscoveryControl?: unknown;
+      };
+    };
+    expect(recordedVisualAudit.zoom200DiscoveryState?.tunerInsideScrollableList).toBe(true);
+    expect(recordedVisualAudit.zoom200DiscoveryState?.sliderCount).toBe(3);
+    expect(recordedVisualAudit.zoom200DiscoveryState?.resultCount).toBeGreaterThanOrEqual(1);
+    expect(recordedVisualAudit.zoom200DiscoveryState?.allTunerControlsReachable).toBe(true);
+    expect(recordedVisualAudit.zoom200DiscoveryState?.firstResultReachable).toBe(true);
+    expect(recordedVisualAudit.zoom200DiscoveryState?.offendingDiscoveryControl).toBeNull();
   });
 });

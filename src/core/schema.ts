@@ -215,15 +215,15 @@ export function pickNewestNumericIsoTimestamp(
 function assignConflictFreeMessageIds(
   entries: Array<Record<string, unknown>>
 ): Array<Record<string, unknown>> {
-  const out: Array<Record<string, unknown>> = [];
+  // Step 1: Deduplicate across all entries using their ORIGINAL un-suffixed ID + full content/metadata tuple (`P1-15-B`)
+  const deduped: Array<{ msg: Record<string, unknown>; origId: string }> = [];
   const seenFullSignatures = new Set<string>();
-  const usedIds = new Set<string>();
 
   for (const m of entries) {
-    const baseId =
-      typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : `mig_${out.length}`;
+    const origId =
+      typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : `mig_${deduped.length}`;
     const fullSig = JSON.stringify([
-      baseId,
+      origId,
       m.role ?? '',
       m.content ?? '',
       m.createdAt ?? '',
@@ -234,78 +234,134 @@ function assignConflictFreeMessageIds(
       continue;
     }
     seenFullSignatures.add(fullSig);
+    deduped.push({ msg: m, origId });
+  }
 
-    let assignedId = baseId;
+  // Step 2: Reserve every original ID present in the deduplicated set so generated `__migN` suffixes
+  // NEVER collide with an existing original ID (e.g. `x__mig2`) from either thread (`P1-15-B`).
+  const reservedOriginalIds = new Set(deduped.map((d) => d.origId));
+  const usedIds = new Set<string>();
+  const out: Array<Record<string, unknown>> = [];
+
+  for (const { msg, origId } of deduped) {
+    let assignedId = origId;
     if (usedIds.has(assignedId)) {
       let suffix = 2;
-      while (usedIds.has(`${baseId}__mig${suffix}`)) {
+      while (
+        usedIds.has(`${origId}__mig${suffix}`) ||
+        reservedOriginalIds.has(`${origId}__mig${suffix}`)
+      ) {
         suffix += 1;
       }
-      assignedId = `${baseId}__mig${suffix}`;
+      assignedId = `${origId}__mig${suffix}`;
     }
     usedIds.add(assignedId);
-    out.push({ ...m, id: assignedId });
+    out.push({ ...msg, id: assignedId });
   }
   return out;
 }
 
-export function normalizeOrRecoverThreadMessages(
+function extractValidRecordTimestamp(obj: Record<string, unknown>, fallbackIso: string): string {
+  for (const field of ['createdAt', 'created_at', 'timestamp', 'updatedAt', 'updated_at']) {
+    const val = obj[field];
+    if (typeof val === 'string' && Number.isFinite(Date.parse(val))) {
+      return val;
+    }
+  }
+  return fallbackIso;
+}
+
+function isRecoverableCopilotMessageObject(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const obj = val as Record<string, unknown>;
+  const hasValidRole = obj.role === 'user' || obj.role === 'assistant';
+  const hasTextBody = typeof obj.content === 'string' || typeof obj.text === 'string';
+  return hasValidRole && hasTextBody;
+}
+
+function extractRawEntriesFromParsedThreadPayload(parsed: unknown): {
+  entries: unknown[];
+  isCollection: boolean;
+} {
+  if (Array.isArray(parsed)) {
+    return { entries: parsed, isCollection: true };
+  }
+  if (parsed && typeof parsed === 'object') {
+    if (isRecoverableCopilotMessageObject(parsed)) {
+      return { entries: [parsed], isCollection: false };
+    }
+    const obj = parsed as Record<string, unknown>;
+    for (const collectionKey of ['messages', 'turns', 'history', 'items', 'entries']) {
+      if (Array.isArray(obj[collectionKey])) {
+        return { entries: obj[collectionKey] as unknown[], isCollection: true };
+      }
+    }
+    const vals = Object.values(obj);
+    if (vals.length > 0 && vals.every((v) => isRecoverableCopilotMessageObject(v))) {
+      return { entries: vals, isCollection: true };
+    }
+    return { entries: [obj], isCollection: false };
+  }
+  return { entries: [parsed], isCollection: false };
+}
+
+function normalizeOrRecoverThreadMessagesRaw(
   rawJson: string,
   threadId: string,
   updatedAt?: string | null
 ): Array<Record<string, unknown>> {
   const effectiveIso =
     updatedAt && Number.isFinite(Date.parse(updatedAt)) ? updatedAt : new Date().toISOString();
-  try {
-    const parsed = JSON.parse(rawJson) as unknown;
-    if (Array.isArray(parsed)) {
-      const normalized: Array<Record<string, unknown>> = [];
-      for (let idx = 0; idx < parsed.length; idx += 1) {
-        const entry = parsed[idx];
-        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-          const obj = entry as Record<string, unknown>;
-          const hasRole = obj.role === 'user' || obj.role === 'assistant';
-          const hasContent = typeof obj.content === 'string';
-          if (hasRole && hasContent) {
-            const validCreated =
-              typeof obj.createdAt === 'string' && Number.isFinite(Date.parse(obj.createdAt))
-                ? obj.createdAt
-                : effectiveIso;
-            const validId =
-              typeof obj.id === 'string' && obj.id.trim().length > 0
-                ? obj.id.trim()
-                : `mig_${threadId}_${idx}`;
-            normalized.push({
-              ...obj,
-              id: validId,
-              createdAt: validCreated,
-            });
-            continue;
-          }
-        }
-        if (entry !== null && entry !== undefined) {
-          const rawEntryText =
-            typeof entry === 'string' ? entry.trim() : JSON.stringify(entry);
-          if (rawEntryText) {
-            normalized.push({
-              id: `recovered_${threadId}_${idx}`,
-              role: 'assistant',
-              content: `[历史会话恢复记录 ${threadId}#${idx}]: ${rawEntryText}`,
-              provenance: 'local_extractive',
-              createdAt: effectiveIso,
-            });
-          }
-        }
-      }
-      // Enforce unique React bubble IDs even inside a single/sole thread (`P1-15-C`)
-      return assignConflictFreeMessageIds(normalized);
-    }
-  } catch {
-    // Preserve unparseable raw payload as a deterministic recovery envelope below (`P1-15`)
-  }
   const trimmed = (rawJson ?? '').trim();
   if (!trimmed || trimmed === '[]') {
     return [];
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    const { entries, isCollection } = extractRawEntriesFromParsedThreadPayload(parsed);
+    const normalized: Array<Record<string, unknown>> = [];
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const entry = entries[idx];
+      if (isRecoverableCopilotMessageObject(entry)) {
+        const validCreated = extractValidRecordTimestamp(entry, effectiveIso);
+        const validContent =
+          typeof entry.content === 'string' ? entry.content : String(entry.text ?? '');
+        const validId =
+          typeof entry.id === 'string' && entry.id.trim().length > 0
+            ? entry.id.trim()
+            : isCollection
+              ? `mig_${threadId}_${idx}`
+              : `mig_${threadId}`;
+        normalized.push({
+          ...entry,
+          id: validId,
+          content: validContent,
+          createdAt: validCreated,
+        });
+        continue;
+      }
+      if (entry !== null && entry !== undefined) {
+        const entryIso =
+          typeof entry === 'object' && !Array.isArray(entry)
+            ? extractValidRecordTimestamp(entry as Record<string, unknown>, effectiveIso)
+            : effectiveIso;
+        const rawEntryText = typeof entry === 'string' ? entry.trim() : JSON.stringify(entry);
+        if (rawEntryText) {
+          normalized.push({
+            id: isCollection ? `recovered_${threadId}_${idx}` : `recovered_${threadId}`,
+            role: 'assistant',
+            content: isCollection
+              ? `[历史会话恢复记录 ${threadId}#${idx}]: ${rawEntryText}`
+              : `[历史会话恢复记录 ${threadId}]: ${rawEntryText}`,
+            provenance: 'local_extractive',
+            createdAt: entryIso,
+          });
+        }
+      }
+    }
+    return normalized;
+  } catch {
+    // Preserve unparseable raw payload as a deterministic recovery envelope below (`P1-15`)
   }
   return [
     {
@@ -316,6 +372,16 @@ export function normalizeOrRecoverThreadMessages(
       createdAt: effectiveIso,
     },
   ];
+}
+
+export function normalizeOrRecoverThreadMessages(
+  rawJson: string,
+  threadId: string,
+  updatedAt?: string | null
+): Array<Record<string, unknown>> {
+  return assignConflictFreeMessageIds(
+    normalizeOrRecoverThreadMessagesRaw(rawJson, threadId, updatedAt)
+  );
 }
 
 function mergeCopilotThreadsOnDuplicateItem(
@@ -358,20 +424,20 @@ function mergeCopilotThreadsOnDuplicateItem(
     return;
   }
 
-  const oldMessages = normalizeOrRecoverThreadMessages(
+  // Preserve original un-suffixed message IDs across BOTH threads before sorting and deduplicating (`P1-15-B`)
+  const oldRawMessages = normalizeOrRecoverThreadMessagesRaw(
     oldThread.messages_json,
     oldThread.id,
     oldThread.updated_at
   );
-  const newMessages = normalizeOrRecoverThreadMessages(
+  const newRawMessages = normalizeOrRecoverThreadMessagesRaw(
     newThread.messages_json,
     newThread.id,
     newThread.updated_at
   );
 
-  const mergedMessages = assignConflictFreeMessageIds([...oldMessages, ...newMessages]);
-
-  mergedMessages.sort((x, y) => {
+  const combinedChronological = [...oldRawMessages, ...newRawMessages];
+  combinedChronological.sort((x, y) => {
     const tx = Date.parse(String(x.createdAt ?? ''));
     const ty = Date.parse(String(y.createdAt ?? ''));
     if (Number.isFinite(tx) && Number.isFinite(ty) && tx !== ty) {
@@ -379,6 +445,8 @@ function mergeCopilotThreadsOnDuplicateItem(
     }
     return String(x.createdAt ?? '').localeCompare(String(y.createdAt ?? ''));
   });
+
+  const mergedMessages = assignConflictFreeMessageIds(combinedChronological);
 
   const newestUpdatedAt = pickNewestNumericIsoTimestamp([
     oldThread.updated_at,
@@ -1098,7 +1166,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  for (const migVersion of [6, 7, 8, 9, 10, 11]) {
+  for (const migVersion of [6, 7, 8, 9, 10, 11, 12]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;

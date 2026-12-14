@@ -1272,18 +1272,104 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     (() => {
       const r = document.querySelector('.reader-scroll');
       const stream = document.querySelector('.stream-column');
+      const streamList = document.querySelector('.stream-list');
+      const tuner = document.querySelector('.tuner-panel');
       const toolbar = document.querySelector('.stage-toolbar');
+
+      let allTunerControlsReachable = false;
+      let firstResultReachable = false;
+      let sliderCount = 0;
+      let resultCount = 0;
+      let offendingDiscoveryControl = null;
+
+      if (streamList && tuner && streamList.contains(tuner)) {
+        const sliders = Array.from(tuner.querySelectorAll('input[type="range"].tuner-slider'));
+        const controls = Array.from(
+          tuner.querySelectorAll('button, input, select, textarea')
+        );
+        const cards = Array.from(streamList.querySelectorAll('.stream-card'));
+        sliderCount = sliders.length;
+        resultCount = cards.length;
+
+        const verifyScrollableIntoStreamList = (el, label) => {
+          el.scrollIntoView({ block: 'nearest' });
+          const lr = streamList.getBoundingClientRect();
+          const er = el.getBoundingClientRect();
+          const withinVertical =
+            er.top >= lr.top - 2 &&
+            er.bottom <= lr.bottom + 2 &&
+            er.bottom <= window.innerHeight + 2 &&
+            er.top >= -2 &&
+            er.height >= 12;
+          const withinHorizontal =
+            er.left >= lr.left - 2 && er.right <= lr.right + 2 && er.width >= 12;
+          if (!withinVertical || !withinHorizontal) {
+            offendingDiscoveryControl = {
+              label,
+              top: Math.round(er.top),
+              bottom: Math.round(er.bottom),
+              listTop: Math.round(lr.top),
+              listBottom: Math.round(lr.bottom),
+              viewportHeight: window.innerHeight,
+            };
+            return false;
+          }
+          return true;
+        };
+
+        if (sliderCount === 3 && controls.length >= 6) {
+          allTunerControlsReachable = controls.every((ctrl, idx) =>
+            verifyScrollableIntoStreamList(
+              ctrl,
+              ctrl.getAttribute('aria-label') || (ctrl.textContent || '').trim() || ('tuner-ctrl-' + idx)
+            )
+          );
+        }
+        if (cards.length >= 1) {
+          firstResultReachable = verifyScrollableIntoStreamList(cards[0], 'first-discovery-result');
+        }
+        streamList.scrollTop = 0;
+      }
+
       return {
         innerWidthCssPx: window.innerWidth,
+        innerHeightCssPx: window.innerHeight,
         docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
         readerOverflow: r ? r.scrollWidth > r.clientWidth + 2 : false,
         streamOverflow: stream ? stream.scrollWidth > stream.clientWidth + 2 : false,
         toolbarFound: Boolean(toolbar),
         toolbarOverflow: toolbar ? toolbar.scrollWidth > toolbar.clientWidth + 2 : true,
+        tunerInsideScrollableList: Boolean(streamList && tuner && streamList.contains(tuner)),
+        streamListClientHeight: streamList ? Math.round(streamList.clientHeight) : 0,
+        streamListScrollHeight: streamList ? Math.round(streamList.scrollHeight) : 0,
+        sliderCount,
+        resultCount,
+        allTunerControlsReachable,
+        firstResultReachable,
+        offendingDiscoveryControl,
       };
     })()
   `);
   screenshots.push(await capturePng(win, outDir, '17-paper-1440-discovery-zoom-200pct.png'));
+  await win.webContents.executeJavaScript(`
+    (() => {
+      const streamList = document.querySelector('.stream-list');
+      const firstCard = streamList ? streamList.querySelector('.stream-card') : null;
+      if (firstCard) {
+        firstCard.scrollIntoView({ block: 'end' });
+      }
+    })()
+  `);
+  await sleep(120);
+  screenshots.push(
+    await capturePng(win, outDir, '17b-paper-1440-discovery-zoom-200pct-scrolled.png')
+  );
+  await win.webContents.executeJavaScript(`
+    (() => {
+      const streamList = document.querySelector('.stream-list');
+      if (streamList) streamList.scrollTop = 0;
+    })()
+  `);
 
   // Check BOTH SourcesImportModal AND SettingsModal internal control bounds at 200% zoom (`Gap 4`)
   await win.webContents.executeJavaScript(`document.getElementById('rail-open-sources-btn')?.click()`);
@@ -1523,6 +1609,10 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     zoom200DiscoveryState.streamOverflow ||
     !zoom200DiscoveryState.toolbarFound ||
     zoom200DiscoveryState.toolbarOverflow ||
+    !zoom200DiscoveryState.tunerInsideScrollableList ||
+    !zoom200DiscoveryState.allTunerControlsReachable ||
+    !zoom200DiscoveryState.firstResultReachable ||
+    zoom200DiscoveryState.offendingDiscoveryControl !== null ||
     !zoom200SourcesModalAudit.found ||
     !zoom200SourcesModalAudit.cardFitsViewport ||
     zoom200SourcesModalAudit.bodyHasHorizontalOverflow ||

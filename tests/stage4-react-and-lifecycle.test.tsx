@@ -3535,6 +3535,57 @@ process.exit(0);
     });
     const navSeqBeforeMsgFilter =
       harness.geometryCalls[harness.geometryCalls.length - 1]?.navigationSeq ?? 0;
+
+    // 1) All messages -> WeChat (`msg_wx_1` RETAINED as `selectedMessage`) during deferred Bilibili auth:
+    //    MUST advance `navigationSeq` AND prevent delayed Bilibili login takeover (`P1-04` Round 9)!
+    let resolveSameMsgDeferredBili!: () => void;
+    harness.api.syncSessionSubscriptions = () =>
+      new Promise((resolve) => {
+        resolveSameMsgDeferredBili = () =>
+          resolve({
+            platform: 'bilibili',
+            authenticated: false,
+            loginStageOpened: true,
+            failureKind: 'unauthenticated',
+            imported: 0,
+            updated: 0,
+            skipped: 0,
+            ambiguous: [],
+            warnings: ['Please sign in Bilibili'],
+          });
+      });
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const biliPaletteOpt2 = Array.from(document.querySelectorAll<HTMLElement>('.palette-item')).find(
+      (el) => (el.textContent ?? '').includes('B 站')
+    )!;
+    await act(async () => {
+      biliPaletteOpt2.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    const wxFilterPill = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.filter-pill')
+    ).find((b) => (b.textContent ?? '').trim() === 'WeChat')!;
+    await act(async () => {
+      wxFilterPill.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    const navSeqAfterSameMsgFilter =
+      harness.geometryCalls[harness.geometryCalls.length - 1]?.navigationSeq ?? 0;
+    expect(navSeqAfterSameMsgFilter).toBeGreaterThan(navSeqBeforeMsgFilter);
+
+    await act(async () => {
+      resolveSameMsgDeferredBili();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    // User MUST still be on `通信桥接` (`messages`), NOT hijacked into video embed stage!
+    expect(document.getElementById('stage-embed-slot')).toBeNull();
+    expect(document.querySelector('.stream-heading')?.textContent).toContain('通信桥接');
+
+    // 2) WeChat -> Telegram filter change also advances `navigationSeq`!
     const tgFilterPill = Array.from(
       document.querySelectorAll<HTMLButtonElement>('.filter-pill')
     ).find((b) => (b.textContent ?? '').includes('Telegram'))!;
@@ -3544,6 +3595,109 @@ process.exit(0);
     });
     const navSeqAfterMsgFilter =
       harness.geometryCalls[harness.geometryCalls.length - 1]?.navigationSeq ?? 0;
-    expect(navSeqAfterMsgFilter).toBeGreaterThan(navSeqBeforeMsgFilter);
+    expect(navSeqAfterMsgFilter).toBeGreaterThan(navSeqAfterSameMsgFilter);
+
+    // 8. Round-9 `P1-17`:
+    //    (a) Mixed diagnostic batch retry (`Spotify session failure` + `syncAll feed failure`):
+    //        clicking `重试同步` twice MUST execute BOTH `syncSessionSubscriptions('spotify')` AND `syncAllSources()` on EACH click!
+    //    (b) Unresolved `importPayload` diagnostic MUST survive a clean `syncAllSources()` until the failed import itself succeeds!
+    let syncAllInvocations = 0;
+    let spotifyInvocations = 0;
+    harness.api.syncAllSources = async () => {
+      syncAllInvocations += 1;
+      return {
+        report: {
+          seededSources: 0,
+          syncedSources: 5,
+          totalItems: 20,
+          upsertedItems: 2,
+          errors: syncAllInvocations <= 2 ? ['Feed sync transient HTTP 503'] : [],
+        },
+        unreadCounts: {
+          all: 2,
+          video: 1,
+          podcast: 0,
+          newsletter: 0,
+          paper: 1,
+          discovery: 0,
+          messages: 2,
+        },
+      };
+    };
+    harness.api.syncSessionSubscriptions = async (plat) => {
+      if (plat === 'spotify') spotifyInvocations += 1;
+      return {
+        platform: plat,
+        authenticated: false,
+        loginStageOpened: false,
+        failureKind: 'invalid_surface',
+        imported: 0,
+        updated: 0,
+        skipped: 0,
+        ambiguous: [],
+        warnings: ['Spotify grid still loading'],
+      };
+    };
+
+    // Produce feed sync failure + Spotify session failure + unresolved `importPayload` failure:
+    await act(async () => {
+      railSyncBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(syncAllInvocations).toBe(1);
+
+    await runSpotifyViaPalette();
+    expect(spotifyInvocations).toBe(1);
+
+    harness.api.importOpmlOrCsv = async () => {
+      throw new Error('Malformed remote OPML payload');
+    };
+    await act(async () => {
+      openSourcesBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const opmlTa4 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
+    const opmlTa4Key = Object.keys(opmlTa4).find((k) => k.startsWith('__reactProps$'))!;
+    await act(async () => {
+      opmlTa4.value = '<opml version="2.0"><body><outline xmlUrl="https://unadmitted.example/rss"/></body></opml>';
+      (opmlTa4 as unknown as Record<string, { onChange?: (e: unknown) => void }>)[
+        opmlTa4Key
+      ]?.onChange?.({ target: opmlTa4, currentTarget: opmlTa4 });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      (document.getElementById('sources-batch-import-btn') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 20));
+      dispatchDomKeyDown(win, { key: 'Escape' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    if (!findImportRetryBtn()) {
+      const pill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
+        (b) => (b.textContent ?? '').includes('条同步提示')
+      )!;
+      await act(async () => {
+        pill.click();
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    }
+
+    // Retry Invocation #1: MUST run Spotify + feed sync (AND importPayload retry)!
+    await act(async () => {
+      findImportRetryBtn()!.click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(spotifyInvocations).toBe(2);
+    expect(syncAllInvocations).toBe(2);
+
+    // Retry Invocation #2 (this time `syncAllSources` returns `errors: []`, while `importPayload` still fails):
+    // BOTH Spotify AND `syncAllSources` run, AND unresolved `Malformed remote OPML payload` MUST STILL BE PRESERVED!
+    await act(async () => {
+      findImportRetryBtn()!.click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(spotifyInvocations).toBe(3);
+    expect(syncAllInvocations).toBe(3);
+    expect(document.body.textContent).toContain('Malformed remote OPML payload');
   });
 });

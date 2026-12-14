@@ -417,6 +417,8 @@ textarea::placeholder {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  min-height: 0;
+  overflow: hidden;
   background: var(--bg-canvas);
   border-right: 1px solid var(--border-subtle);
   min-width: 0;
@@ -507,7 +509,8 @@ textarea::placeholder {
 }
 
 .stream-list {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
 }
 
@@ -960,6 +963,7 @@ textarea::placeholder {
 
 /* ─── Algorithm Sovereignty Discovery Instrument ─────────────────────────── */
 .tuner-panel {
+  flex-shrink: 0;
   padding: 12px 14px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface-1);
@@ -1005,7 +1009,7 @@ textarea::placeholder {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
+  padding: 2px 4px 2px 8px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-strong);
   background: var(--bg-canvas);
@@ -1014,12 +1018,19 @@ textarea::placeholder {
 }
 
 .topic-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
   border: none;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--ink-tertiary);
   cursor: pointer;
-  padding: 0 2px;
-  font-size: 12px;
+  padding: 0 4px;
+  font-size: 13px;
+  line-height: 1;
 }
 
 /* ─── Podcast Transcript Cues & Persistent 56px Bottom Player ────────────── */
