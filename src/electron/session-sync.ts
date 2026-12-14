@@ -1183,20 +1183,26 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   const isPositiveLibraryLabel = (lbl) => Boolean(lbl && getSpotifyLabelInfo(lbl).isPosLabel);
   const isNonLibraryLabel = (lbl) => Boolean(lbl && getSpotifyLabelInfo(lbl).isNonLibLabel);
 
+  let spHiddenOrInertCache = new WeakMap();
+  const isOwnSpotifyNodeHiddenOrInert = (el) => {
+    if (!el || el === document.documentElement) return false;
+    return Boolean(
+      (el.hasAttribute && (el.hasAttribute('hidden') || el.hasAttribute('inert'))) ||
+        (el.getAttribute && el.getAttribute('aria-hidden') === 'true') ||
+        (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) ||
+        (el.getAttribute && INLINE_HIDDEN_STYLE_RE.test(el.getAttribute('style') || ''))
+    );
+  };
+  // O(1) amortized top-down/parent-memoized visibility check (P2-01: <= 1 hasAttribute('inert') read per element per harvest!)
   const isSpotifyElementHiddenOrInert = (el) => {
-    let cur = el;
-    while (cur && cur !== document.documentElement) {
-      if (
-        (cur.hasAttribute && (cur.hasAttribute('hidden') || cur.hasAttribute('inert'))) ||
-        (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true') ||
-        (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) ||
-        (cur.getAttribute && INLINE_HIDDEN_STYLE_RE.test(cur.getAttribute('style') || ''))
-      ) {
-        return true;
-      }
-      cur = cur.parentElement;
-    }
-    return false;
+    if (!el || el === document.documentElement || el.nodeType !== 1) return false;
+    const hit = spHiddenOrInertCache.get(el);
+    if (hit !== undefined) return hit;
+    const res =
+      isOwnSpotifyNodeHiddenOrInert(el) ||
+      Boolean(el.parentElement && isSpotifyElementHiddenOrInert(el.parentElement));
+    spHiddenOrInertCache.set(el, res);
+    return res;
   };
 
   let pinnedCollectionMain = null;
@@ -1246,6 +1252,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   let spAccessibleLabelsCache = new WeakMap();
   let spHeadingTextsCache = new WeakMap();
   let spHeadingMetaCache = new WeakMap();
+  let spWrapperSubtreeCache = new WeakMap();
   let spWrapperHeadingClassCache = new WeakMap();
   let spLeadingHeadingsCache = new WeakMap();
   let spSingleCardCache = new WeakMap();
@@ -1439,82 +1446,116 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   // Aggregates heading text and intermediate wrapper accessible/title labels (including nested
   // <header><a aria-label="Recommended"><h2>Podcasts</h2></a></header> and labelled wrapper divs)
   // across the complete card-free heading subtree in O(1) memoized space per element (P1-11-B, P2-01)!
+  // Memoizes intermediate subtree heading & wrapper-testid/label results for EVERY visited node in O(N) total time
+  // per harvest while stopping at grids, single-show cards, and closed semantic section boundaries (P1-11-B, P2-01)!
+  const evalSpotifyHeadingSubtreeNode = (node) => {
+    const emptyRes = { foundTarget: false, cls: SP_H_NONE };
+    if (!node || node.nodeType !== 1) return emptyRes;
+    const cached = spWrapperSubtreeCache.get(node);
+    if (cached !== undefined) return cached;
+    if (
+      isSpotifyElementHiddenOrInert(node) ||
+      isGridLikeNode(node) ||
+      isSingleShowCardNode(node)
+    ) {
+      spWrapperSubtreeCache.set(node, emptyRes);
+      return emptyRes;
+    }
+    const nTag = node.tagName;
+    const nRole = ((node.getAttribute && node.getAttribute('role')) || '').trim().toLowerCase();
+    if (
+      nTag === 'BUTTON' ||
+      nTag === 'INPUT' ||
+      nTag === 'SELECT' ||
+      nTag === 'TEXTAREA' ||
+      nRole === 'button' ||
+      isDisallowedLandmarkNode(node) ||
+      isSectionBoundaryTag(node) ||
+      nRole === 'region'
+    ) {
+      spWrapperSubtreeCache.set(node, emptyRes);
+      return emptyRes;
+    }
+
+    const selfIsHeading = isRegionHeadingElement(node);
+    const selfIsSectionHeader = nTag === 'HEADER' && !isDisallowedLandmarkNode(node);
+    const ownTid = ((node.getAttribute && node.getAttribute('data-testid')) || '').trim();
+    const selfHasNegTid = isNegativeTestId(ownTid);
+
+    let combinedCls = selfHasNegTid ? SP_H_NONLIB : SP_H_NONE;
+    let anyTargetInChildren = false;
+
+    const rawChildren = node.children;
+    if (rawChildren) {
+      const chArr = Array.from(rawChildren);
+      for (let i = 0; i < chArr.length; i++) {
+        const childRes = evalSpotifyHeadingSubtreeNode(chArr[i]);
+        if (childRes.foundTarget) {
+          anyTargetInChildren = true;
+          combinedCls = mergeSpHeadingClass(combinedCls, childRes.cls);
+        }
+      }
+    }
+
+    if (!selfIsHeading && !selfIsSectionHeader && !anyTargetInChildren) {
+      spWrapperSubtreeCache.set(node, emptyRes);
+      return emptyRes;
+    }
+
+    if (selfIsHeading) {
+      combinedCls = mergeSpHeadingClass(
+        combinedCls,
+        classifyLabelsIntoSpHeadingClass(extractHeadingTexts(node))
+      );
+    } else {
+      combinedCls = mergeSpHeadingClass(
+        combinedCls,
+        classifyLabelsIntoSpHeadingClass(extractElementAccessibleLabels(node))
+      );
+    }
+    const ownTitle = ((node.getAttribute && node.getAttribute('title')) || '').trim();
+    if (ownTitle) {
+      combinedCls = mergeSpHeadingClass(
+        combinedCls,
+        isNonLibraryLabel(ownTitle) ? SP_H_NONLIB : SP_H_POS
+      );
+    }
+    if (isPositiveLibraryTestId(ownTid) && !selfHasNegTid) {
+      combinedCls = mergeSpHeadingClass(combinedCls, SP_H_POS);
+    }
+    const res = { foundTarget: true, cls: combinedCls };
+    spWrapperSubtreeCache.set(node, res);
+    return res;
+  };
+
   const classifyWrapperOrRegionHeading = (el) => {
     if (!el) return SP_H_NONE;
     const hit = spWrapperHeadingClassCache.get(el);
     if (hit !== undefined) return hit;
-    if (containsGridOrShowLink(el) || isSpotifyElementHiddenOrInert(el)) {
+    if (
+      (el.tagName !== 'HEADER' && containsGridOrShowLink(el)) ||
+      (el.tagName === 'HEADER' && queryAllGridLikeDescendants(el).length > 0) ||
+      isSpotifyElementHiddenOrInert(el)
+    ) {
       spWrapperHeadingClassCache.set(el, SP_H_NONE);
       return SP_H_NONE;
     }
-
-    const walkSubtree = (node) => {
-      if (!node || node.nodeType !== 1 || isSpotifyElementHiddenOrInert(node)) {
-        return { foundTarget: false, cls: SP_H_NONE };
-      }
-      if (node !== el && isDisallowedLandmarkNode(node)) {
-        return { foundTarget: false, cls: SP_H_NONE };
-      }
-      const nTag = node.tagName;
-      const nRole = ((node.getAttribute && node.getAttribute('role')) || '').trim().toLowerCase();
-      if (node !== el && (isSectionBoundaryTag(node) || nRole === 'region')) {
-        return { foundTarget: false, cls: SP_H_NONE };
-      }
-      if (
-        nTag === 'BUTTON' ||
-        nTag === 'INPUT' ||
-        nTag === 'SELECT' ||
-        nTag === 'TEXTAREA' ||
-        nRole === 'button'
-      ) {
-        return { foundTarget: false, cls: SP_H_NONE };
-      }
-
-      const selfIsHeading = isRegionHeadingElement(node);
-      const selfIsSectionHeader = nTag === 'HEADER' && !isDisallowedLandmarkNode(node);
-      let combinedCls = SP_H_NONE;
-      let anyTargetInChildren = false;
-
-      const rawChildren = node.children;
-      if (rawChildren) {
-        const chArr = Array.from(rawChildren);
-        for (let i = 0; i < chArr.length; i++) {
-          const childRes = walkSubtree(chArr[i]);
-          if (childRes.foundTarget) {
-            anyTargetInChildren = true;
-            combinedCls = mergeSpHeadingClass(combinedCls, childRes.cls);
-          }
-        }
-      }
-
-      if (!selfIsHeading && !selfIsSectionHeader && !anyTargetInChildren) {
-        return { foundTarget: false, cls: SP_H_NONE };
-      }
-
-      if (selfIsHeading) {
-        combinedCls = mergeSpHeadingClass(
-          combinedCls,
-          classifyLabelsIntoSpHeadingClass(extractHeadingTexts(node))
-        );
-      } else {
-        combinedCls = mergeSpHeadingClass(
-          combinedCls,
-          classifyLabelsIntoSpHeadingClass(extractElementAccessibleLabels(node))
-        );
-      }
-      const ownTitle = ((node.getAttribute && node.getAttribute('title')) || '').trim();
-      if (ownTitle) {
-        combinedCls = mergeSpHeadingClass(
-          combinedCls,
-          isNonLibraryLabel(ownTitle) ? SP_H_NONLIB : SP_H_POS
-        );
-      }
-      return { foundTarget: true, cls: combinedCls };
-    };
-
-    const res = walkSubtree(el).cls;
+    const res = evalSpotifyHeadingSubtreeNode(el).cls;
     spWrapperHeadingClassCache.set(el, res);
     return res;
+  };
+
+  const classifyInlineOrLeadingHeadingNode = (el) => {
+    if (
+      !el ||
+      isSpotifyElementHiddenOrInert(el) ||
+      isGridLikeNode(el) ||
+      isSingleShowCardNode(el) ||
+      queryAllGridLikeDescendants(el).length > 0
+    ) {
+      return SP_H_NONE;
+    }
+    return evalSpotifyHeadingSubtreeNode(el).cls;
   };
 
   const isSingleShowCardNode = (el) => {
@@ -1687,7 +1728,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       if (
         !isGridLikeNode(child) &&
         !isExplicitSectionOrRegion &&
-        !containsGridOrShowLink(child)
+        (child.tagName === 'HEADER'
+          ? queryAllGridLikeDescendants(child).length === 0
+          : !containsGridOrShowLink(child))
       ) {
         const hdrCls = classifyWrapperOrRegionHeading(child);
         if (hdrCls.hasAny) {
@@ -1794,7 +1837,19 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       for (let i = 0; i < childrenArr.length; i++) {
         const sib = childrenArr[i];
         childHeadingMap.set(sib, activeInline);
-        const hCls = classifyWrapperOrRegionHeading(sib);
+        const tag = sib.tagName;
+        const sibRole = ((sib.getAttribute && sib.getAttribute('role')) || '').trim().toLowerCase();
+        if (
+          tag === 'SECTION' ||
+          sibRole === 'region' ||
+          isGridLikeNode(sib) ||
+          queryAllGridLikeDescendants(sib).length > 0
+        ) {
+          activeInline = SP_H_NONE;
+          lastWasInlineHeading = false;
+          continue;
+        }
+        const hCls = classifyInlineOrLeadingHeadingNode(sib);
         if (hCls.hasAny) {
           activeInline = lastWasInlineHeading
             ? mergeSpHeadingClass(activeInline, hCls)
@@ -1802,19 +1857,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           lastWasInlineHeading = true;
           continue;
         }
-        const tag = sib.tagName;
         if (tag === 'A' || isSingleShowCardNode(sib)) {
           lastWasInlineHeading = false;
           continue;
         }
-        if (
-          tag === 'SECTION' ||
-          isGridLikeNode(sib) ||
-          queryAllGridLikeDescendants(sib).length > 0
-        ) {
-          activeInline = SP_H_NONE;
-          lastWasInlineHeading = false;
-        } else if (lastWasInlineHeading) {
+        if (lastWasInlineHeading) {
           lastWasInlineHeading = false;
         }
       }
@@ -1835,10 +1882,13 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     }
     let outCls = SP_H_NONE;
     for (const child of Array.from(rawContainerChildren)) {
-      const childCls = classifyWrapperOrRegionHeading(child);
+      const childCls = classifyInlineOrLeadingHeadingNode(child);
       if (childCls.hasAny) {
         outCls = mergeSpHeadingClass(outCls, childCls);
-        continue;
+        if (!containsGridOrShowLink(child)) {
+          continue;
+        }
+        break;
       }
       const tag = child.tagName;
       if (tag === 'SECTION' || tag === 'ARTICLE' || containsGridOrShowLink(child)) {
@@ -1881,6 +1931,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         }
         const ownHeadingCls = findLeadingDirectHeadingClass(cur);
         if (ownHeadingCls.hasNonLib) {
+          return true;
+        }
+        if (classifyInlineOrLeadingHeadingNode(cur).hasNonLib) {
           return true;
         }
       }
@@ -2016,14 +2069,33 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   let latestValidContainers = [];
   let abortedBySurfaceDrift = null;
 
-  const OVERFLOW_SCROLL_STYLE_RE = /\\boverflow(?:-y)?\\s*:\\s*(?:auto|scroll|overlay)\\b/i;
+  const VERTICAL_OVERFLOW_PROP_RE = /(?:^|;|\\s)overflow-y\\s*:\\s*([a-z-]+)/i;
+  const SHORTHAND_OVERFLOW_PROP_RE = /(?:^|;|\\s)overflow\\s*:\\s*([a-z-]+)(?:\\s+([a-z-]+))?/i;
+  const SCROLLABLE_VALUE_RE = /^(?:auto|scroll|overlay)$/i;
   const isSpotifyScrollViewportElement = (el) => {
     if (!el || !el.getAttribute) return false;
     if (el.hasAttribute && el.hasAttribute('data-overlayscrollbars-viewport')) return true;
-    if (el.style && /^(?:auto|scroll|overlay)$/i.test(el.style.overflow || el.style.overflowY || '')) {
-      return true;
+    const styleObjOy = (el.style && el.style.overflowY) ? String(el.style.overflowY).trim() : '';
+    if (styleObjOy) {
+      return SCROLLABLE_VALUE_RE.test(styleObjOy);
     }
-    return OVERFLOW_SCROLL_STYLE_RE.test(el.getAttribute('style') || '');
+    const styleObjO = (el.style && el.style.overflow) ? String(el.style.overflow).trim() : '';
+    if (styleObjO) {
+      const parts = styleObjO.split(/\\s+/);
+      const yVal = parts.length > 1 ? parts[1] : parts[0];
+      return SCROLLABLE_VALUE_RE.test(yVal);
+    }
+    const rawStyle = el.getAttribute('style') || '';
+    if (!rawStyle) return false;
+    const oyMatch = rawStyle.match(VERTICAL_OVERFLOW_PROP_RE);
+    if (oyMatch) {
+      return SCROLLABLE_VALUE_RE.test(oyMatch[1]);
+    }
+    const oMatch = rawStyle.match(SHORTHAND_OVERFLOW_PROP_RE);
+    if (oMatch) {
+      return SCROLLABLE_VALUE_RE.test(oMatch[2] || oMatch[1]);
+    }
+    return false;
   };
 
   const isPositiveSpotifyLibraryContextNode = (anc, activeMain) => {
@@ -2060,37 +2132,67 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   const captureVerifiedCollectionHosts = (el, activeMain) => {
     const hosts = [];
     let cur = el ? el.parentElement : null;
-    while (cur && cur !== activeMain && cur !== document.body) {
-      if (
-        isSpotifyScrollViewportElement(cur) ||
-        isPositiveSpotifyLibraryContextNode(cur, activeMain)
-      ) {
-        hosts.push(cur);
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const insideMain = Boolean(activeMain.contains(cur) && cur !== activeMain);
+      const relatedToMain = insideMain || cur === activeMain || Boolean(cur.contains && cur.contains(activeMain));
+      if (relatedToMain) {
+        if (isSpotifyScrollViewportElement(cur)) {
+          hosts.push({ el: cur, kind: 'scroll_viewport', insideMain });
+        } else if (insideMain && isPositiveSpotifyLibraryContextNode(cur, activeMain)) {
+          hosts.push({ el: cur, kind: 'positive_context', insideMain: true });
+        }
       }
       cur = cur.parentElement;
     }
     return hosts;
   };
 
-  const hasDisconnectedContainerContextInvalidated = (cand, activeMain) => {
+  const hasDisconnectedContainerContextInvalidated = (cand, activeMain, liveAcceptedCount) => {
     if (!activeMain || activeMain !== pinnedCollectionMain || isSpotifyElementHiddenOrInert(activeMain)) {
       return true;
     }
-    // Retained virtualized observations require a surviving verified collection viewport or positive library section;
-    // a surviving generic neutral wrapper alone provides insufficient authorization (P1-10/11-C)!
+    // Retained virtualized observations require a surviving verified collection viewport or positive library section
+    // whose qualifying attributes/labels STILL hold in the current harvest (P1-10/11-C & P2-05)!
     const verifiedHosts = verifiedHostsByContainer.get(cand) || [];
     if (verifiedHosts.length === 0) {
       return true;
     }
+    let hasSurvivingInnerHost = false;
     for (const vh of verifiedHosts) {
-      if (!activeMain.contains(vh) || isSpotifyElementHiddenOrInert(vh)) {
+      const hostEl = vh.el;
+      const connectedAndRelated = Boolean(
+        document.documentElement &&
+          document.documentElement.contains(hostEl) &&
+          (activeMain.contains(hostEl) || (hostEl.contains && hostEl.contains(activeMain)))
+      );
+      if (!connectedAndRelated || isSpotifyElementHiddenOrInert(hostEl)) {
         return true;
       }
+      if (vh.kind === 'scroll_viewport') {
+        if (!isSpotifyScrollViewportElement(hostEl)) {
+          return true;
+        }
+      } else if (vh.kind === 'positive_context') {
+        if (!activeMain.contains(hostEl) || !isPositiveSpotifyLibraryContextNode(hostEl, activeMain)) {
+          return true;
+        }
+      }
+      if (vh.insideMain) {
+        hasSurvivingInnerHost = true;
+      }
     }
+    // When the only verified host is an outer scroll viewport enclosing <main>, require either an active
+    // mounted saved-library container in <main> (grid remount) or an intact intermediate ancestor inside <main>
+    // so wholesale in-place replacement of <main>.innerHTML with Browse content fails closed!
     const chain = ancestorsByContainer.get(cand) || [];
+    const innerChain = chain.filter((a) => a && a !== activeMain);
+    let connectedInnerAncestors = 0;
     for (const anc of chain) {
       const ancConnected = Boolean(activeMain.contains(anc) || anc === activeMain);
       if (!ancConnected) continue;
+      if (anc !== activeMain) {
+        connectedInnerAncestors += 1;
+      }
       if (isSpotifyElementHiddenOrInert(anc)) return true;
       if (isDisallowedLandmarkNode(anc)) return true;
       const ancTid = ((anc.getAttribute && anc.getAttribute('data-testid')) || '').trim();
@@ -2100,6 +2202,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         if (findLeadingDirectHeadingClass(anc).hasNonLib) return true;
         const gov = spNodeGovMap.get(anc);
         if (gov && gov.headingCls.hasNonLib) return true;
+      }
+    }
+    if (!hasSurvivingInnerHost && liveAcceptedCount === 0) {
+      if (innerChain.length === 0 || connectedInnerAncestors === 0) {
+        return true;
       }
     }
     return false;
@@ -2147,9 +2254,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     }
     spNodeGovMap = new WeakMap();
     spInlineHeadingsByParent = new WeakMap();
+    spHiddenOrInertCache = new WeakMap();
     spAccessibleLabelsCache = new WeakMap();
     spHeadingTextsCache = new WeakMap();
     spHeadingMetaCache = new WeakMap();
+    spWrapperSubtreeCache = new WeakMap();
     spWrapperHeadingClassCache = new WeakMap();
     spLabelInfoCache = new Map();
     spLeadingHeadingsCache = new WeakMap();
@@ -2202,7 +2311,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     }
 
     for (const cand of disconnectedRetainedCandidates) {
-      if (hasDisconnectedContainerContextInvalidated(cand, curMain)) {
+      if (hasDisconnectedContainerContextInvalidated(cand, curMain, acceptedNow.length)) {
         contributionsByContainer.delete(cand);
         containerOverflowIdsByContainer.delete(cand);
         validAnchorsByContainer.delete(cand);
@@ -2324,37 +2433,36 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   }
   const resolveActiveSpotifyScroller = (activeMain) => {
     if (!activeMain || isSpotifyElementHiddenOrInert(activeMain)) return null;
-    const isUsableScroller = (cand) => {
+    const isUsableVerticalScroller = (cand) => {
       if (!cand) return false;
-      if (cand === document.scrollingElement || cand === document.documentElement) return true;
+      if (cand === document.scrollingElement) return true;
       if (!document.documentElement || !document.documentElement.contains(cand)) return false;
       if (isSpotifyElementHiddenOrInert(cand)) return false;
+      if (!isSpotifyScrollViewportElement(cand)) return false;
       return Boolean(activeMain.contains(cand) || cand.contains(activeMain));
     };
+    const findClosestVerticalScroller = (startNode) => {
+      let cur = startNode;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (isUsableVerticalScroller(cur)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    };
+
     const primaryGrid = latestValidContainers[0] || null;
-    const gridClosestVp =
-      primaryGrid && primaryGrid.closest
-        ? primaryGrid.closest('[data-overlayscrollbars-viewport], [style*="overflow"]')
-        : null;
-    if (isUsableScroller(gridClosestVp)) return gridClosestVp;
+    if (primaryGrid) {
+      const gridAncVp = findClosestVerticalScroller(primaryGrid);
+      if (gridAncVp) return gridAncVp;
+    }
 
-    const innerOverlayVp = Array.from(
-      activeMain.querySelectorAll('[data-overlayscrollbars-viewport]')
-    ).find((el) => !isSpotifyElementHiddenOrInert(el));
-    if (isUsableScroller(innerOverlayVp)) return innerOverlayVp;
+    const innerVp = Array.from(
+      activeMain.querySelectorAll('[data-overlayscrollbars-viewport], [style]')
+    ).find(isUsableVerticalScroller);
+    if (innerVp) return innerVp;
 
-    const outerOverlayVp =
-      activeMain.closest && activeMain.closest('[data-overlayscrollbars-viewport]');
-    if (isUsableScroller(outerOverlayVp)) return outerOverlayVp;
-
-    const innerOverflowVp = Array.from(
-      activeMain.querySelectorAll('[style*="overflow"]')
-    ).find((el) => !isSpotifyElementHiddenOrInert(el));
-    if (isUsableScroller(innerOverflowVp)) return innerOverflowVp;
-
-    const outerOverflowVp =
-      activeMain.closest && activeMain.closest('[style*="overflow"]');
-    if (isUsableScroller(outerOverflowVp)) return outerOverflowVp;
+    const outerVp = findClosestVerticalScroller(activeMain);
+    if (outerVp) return outerVp;
 
     return document.scrollingElement || null;
   };
@@ -2692,23 +2800,29 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       const c = childrenArr[i];
       const cm = precomputeYtSubtree(c);
       childMetaByEl.set(c, cm);
-      if (cm.hasRenderer) {
+      if (!isHidden && cm.hasRenderer) {
         hasRenderer = true;
       }
-      if (cm.hasHeadingCandidate) {
+      if (!isHidden && cm.hasHeadingCandidate) {
         hasHeadingCandidate = true;
       }
       const cTag = (c.tagName || '').toLowerCase();
       const cRole = ((c.getAttribute && c.getAttribute('role')) || '').trim().toLowerCase();
       if (
-        cm.hasClosedSectionDescendant ||
-        cTag === 'section' ||
-        cTag === 'article' ||
-        cRole === 'region' ||
-        ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS.has(cTag)
+        !isHidden &&
+        (cm.hasClosedSectionDescendant ||
+          cTag === 'section' ||
+          cTag === 'article' ||
+          cRole === 'region' ||
+          ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS.has(cTag))
       ) {
         hasClosedSectionDescendant = true;
       }
+    }
+    if (isHidden) {
+      hasRenderer = false;
+      hasHeadingCandidate = false;
+      hasClosedSectionDescendant = false;
     }
 
     let ownWithAllAnchors = '';
@@ -2999,12 +3113,12 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       //    so contradictory negative evidence never disappears inside nested presentation wrappers (P1-10-B)!
       if (
         el !== mainContainer &&
-        !elMeta.hasRenderer &&
         !isExplicitSemanticBoundary &&
         !ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS.has(tag) &&
         (tag === 'header' ||
-          isYtHeadingCandidate(el) ||
-          (elMeta.hasHeadingCandidate && !elMeta.hasClosedSectionDescendant))
+          (!elMeta.hasRenderer &&
+            (isYtHeadingCandidate(el) ||
+              (elMeta.hasHeadingCandidate && !elMeta.hasClosedSectionDescendant))))
       ) {
         let subPos = false;
         let subNeg = false;
@@ -3023,14 +3137,36 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         const walkHeadingSubtree = (hNode) => {
           if (!hNode || exclusionBudgetExhausted) return;
           if (!chargeYtOps(1)) return;
-          if (isYtHiddenOrDisallowedNode(hNode, true)) return;
+          if (isYtHiddenOrDisallowedNode(hNode, true)) {
+            walkDisallowedSubtreeForExclusions(hNode);
+            return;
+          }
           const hTag = (hNode.tagName || '').toLowerCase();
+          if (hTag === 'ytd-channel-renderer' || hTag === 'ytd-grid-channel-renderer') {
+            walkDisallowedSubtreeForExclusions(hNode);
+            return;
+          }
+          if (hNode !== el) {
+            const hRole = ((hNode.getAttribute && hNode.getAttribute('role')) || '').trim().toLowerCase();
+            if (
+              hTag === 'section' ||
+              hTag === 'article' ||
+              hRole === 'region' ||
+              ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS.has(hTag)
+            ) {
+              // Independent closed section/region/shelf inside <header>: exclude any inner renderers
+              // without leaking its closed internal heading into the outer <header> (P1-10-B Part B)!
+              walkDisallowedSubtreeForExclusions(hNode);
+              return;
+            }
+          }
           const hMeta = getYtMeta(hNode);
           const hSelfCand = isYtHeadingCandidate(hNode);
           if (
             isYtInteractiveControl(hNode) &&
             !(hTag === 'a' && (hSelfCand || hMeta.hasHeadingCandidate))
           ) {
+            walkDisallowedSubtreeForExclusions(hNode);
             return;
           }
           if (
@@ -3492,10 +3628,12 @@ export async function syncBilibiliFollowings(
   const reportedBiliOverflow =
     maxReportedBiliTotal > entries.length ? maxReportedBiliTotal - entries.length : 0;
   const truncatedBiliCount = Math.max(overflowBiliUids.size, reportedBiliOverflow);
+  // Treat provider totals smaller than observed unique entries as unreliable so hitting the 10-page / 500-entry
+  // cap without confirmed total completion still emits an actionable truncation warning (`P2-04`)!
   const hitBiliPageCapWithoutTotal =
     !terminatedByBiliPageError &&
     !reachedNaturalEndOfBiliList &&
-    maxReportedBiliTotal === 0 &&
+    maxReportedBiliTotal < entries.length &&
     truncatedBiliCount === 0;
 
   if (!terminatedByBiliPageError && (truncatedBiliCount > 0 || hitBiliPageCapWithoutTotal)) {

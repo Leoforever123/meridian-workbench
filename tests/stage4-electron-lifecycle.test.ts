@@ -1706,6 +1706,121 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     );
     mediaWc.loadHook = undefined;
 
+    // 16. Round 22 regressions (`P2-02` page-link-initiated cross-provider authentication context & `P2-03` pre-setImmediate target failure/abort):
+    //     (a) Committed Spotify -> page-link `will-navigate` to YouTube -> redirect to Google sign-in MUST BE ALLOWED (`P2-02`)!
+    await manager.safeLoadMediaURL('https://open.spotify.com/collection/podcasts', {
+      timeoutMs: 2000,
+    });
+    expect(mediaWc.getURL()).toBe('https://open.spotify.com/collection/podcasts');
+    let pageLinkToYtPrevented = false;
+    mediaWc.emit(
+      'will-navigate',
+      {
+        preventDefault: () => {
+          pageLinkToYtPrevented = true;
+        },
+      },
+      'https://www.youtube.com/watch?v=AAAAAAAAAAA'
+    );
+    expect(pageLinkToYtPrevented).toBe(false);
+    let pageLinkSpotifyToYtGooglePrevented = false;
+    mediaWc.emit(
+      'will-redirect',
+      {
+        isMainFrame: true,
+        preventDefault: () => {
+          pageLinkSpotifyToYtGooglePrevented = true;
+        },
+      },
+      'https://accounts.google.com/ServiceLogin?service=youtube',
+      false,
+      true
+    );
+    expect(pageLinkSpotifyToYtGooglePrevented).toBe(false);
+    mediaWc.emit('did-stop-loading');
+
+    //     (b) Committed YouTube -> page-link `will-navigate` to Spotify -> redirect to Google sign-in MUST BE BLOCKED (`P2-02`)!
+    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
+      timeoutMs: 2000,
+    });
+    expect(mediaWc.getURL()).toBe('https://www.youtube.com/watch?v=AAAAAAAAAAA');
+    let pageLinkToSpotifyPrevented = false;
+    mediaWc.emit(
+      'will-navigate',
+      {
+        preventDefault: () => {
+          pageLinkToSpotifyPrevented = true;
+        },
+      },
+      'https://open.spotify.com/collection/podcasts'
+    );
+    expect(pageLinkToSpotifyPrevented).toBe(false);
+    let pageLinkYtToSpotifyGooglePrevented = false;
+    mediaWc.emit(
+      'will-redirect',
+      {
+        isMainFrame: true,
+        preventDefault: () => {
+          pageLinkYtToSpotifyGooglePrevented = true;
+        },
+      },
+      'https://accounts.google.com/ServiceLogin?service=youtube',
+      false,
+      true
+    );
+    expect(pageLinkYtToSpotifyGooglePrevented).toBe(true);
+    mediaWc.emit('did-stop-loading');
+
+    //     (c) Target D commits AND synchronously aborts (`-3`) BEFORE `setImmediate` yields -> MUST BE REJECTED (`P2-03`)!
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=EARLYFAIL01') {
+        const hopD = 'https://www.youtube.com/watch?v=EARLYFAIL01&themeRefresh=1';
+        mediaWc.emit('will-frame-navigate', {
+          url: hopD,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        mediaWc.currentUrl = hopD;
+        mediaWc.emit('did-navigate', {}, hopD);
+        // Immediate abort of hopD BEFORE initial loadURL rejection yields through setImmediate!
+        mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', hopD, true);
+        mediaWc.loading = false;
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${u}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    await expect(
+      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=EARLYFAIL01', { timeoutMs: 2000 })
+    ).rejects.toThrow(/ERR_ABORTED/);
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+
+    //     (d) Target D commits AND synchronously fails with network error (`-101`) BEFORE `setImmediate` yields -> MUST BE REJECTED (`P2-03`)!
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=EARLYFAIL02') {
+        const hopD = 'https://www.youtube.com/watch?v=EARLYFAIL02&themeRefresh=1';
+        mediaWc.emit('will-frame-navigate', {
+          url: hopD,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        mediaWc.currentUrl = hopD;
+        mediaWc.emit('did-navigate', {}, hopD);
+        mediaWc.emit('did-fail-load', {}, -101, 'ERR_CONNECTION_RESET', hopD, true);
+        mediaWc.loading = false;
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${u}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    await expect(
+      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=EARLYFAIL02', { timeoutMs: 2000 })
+    ).rejects.toThrow(/ERR_CONNECTION_RESET/);
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+    mediaWc.loadHook = undefined;
+
     manager.destroy();
   }, 20_000);
 

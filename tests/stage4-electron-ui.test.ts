@@ -9881,4 +9881,500 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it('Round 22 regressions: descriptor-derived temp cleanup ownership on pre-lstat replacement (P1-01), YouTube hidden-renderer & closed-descendant headers (P1-10-B), Spotify negative-testid & inline featured-link headers + O(N) deep-wrapper visibility (P1-11-B/P2-01), live retained-host qualification & vertical scroller validation (P1-10/11-C/P2-05), and Bilibili contradictory-total cap warning (P2-04)', async () => {
+    const tmpRoot = makeTempDir('meridian-r22-regressions-');
+    try {
+      const { writeDisposableVisualGateFixtureFileSync } = await import(
+        '../src/shared/visual-gate-policy.js'
+      );
+
+      // 1. P1-01: Replacement of temporary filename immediately upon `openSync(O_CREAT | O_EXCL)` (BEFORE first `lstatSync`,
+      //    both with working `fstatSync` AND with failing `fstatSync`) MUST NEVER delete the replacement file!
+      {
+        const durRoot = path.join(tmpRoot, 'durable-r22');
+        fs.mkdirSync(path.join(durRoot, 'ledger', 'pdfs'), { recursive: true });
+        const cleanDisp = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+        fs.writeFileSync(
+          path.join(cleanDisp, '.meridian-disposable-visual-gate'),
+          'disposable-visual-gate\n',
+          { mode: 0o600 }
+        );
+        const dispPdfs = path.join(cleanDisp, 'pdfs');
+        fs.mkdirSync(dispPdfs, { recursive: true });
+        const dispTarget = path.join(dispPdfs, 'fixture-r22.pdf');
+        writeDisposableVisualGateFixtureFileSync({
+          targetPath: dispTarget,
+          content: Buffer.from('%PDF-1.4\nORIG-R22\n', 'utf8'),
+          disposableRootDir: cleanDisp,
+          durableRoots: [durRoot],
+        });
+
+        for (const simulateFstatFailure of [false, true]) {
+          const origOpenSync = fs.openSync.bind(fs);
+          const origFstatSync = fs.fstatSync.bind(fs);
+          let earlySwappedFd = -1;
+          let earlySwappedLeaf = '';
+          let earlyReplacementIno = -1;
+
+          const openEarlySwapSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+            p: fs.PathLike,
+            flags: fs.OpenMode,
+            mode?: fs.Mode
+          ) => {
+            const fd = origOpenSync(p, flags, mode);
+            if (
+              typeof p === 'string' &&
+              p.includes('.vg-tmp-') &&
+              typeof flags === 'number' &&
+              (flags & fs.constants.O_CREAT) !== 0
+            ) {
+              earlySwappedFd = fd;
+              earlySwappedLeaf = path.basename(p);
+              // Swap the directory entry IMMEDIATELY before any fstatSync or lstatSync runs!
+              const diskTmp = path.join(dispPdfs, earlySwappedLeaf);
+              fs.unlinkSync(diskTmp);
+              fs.writeFileSync(diskTmp, 'EARLY-REPLACEMENT-SURVIVES\n', { mode: 0o600 });
+              earlyReplacementIno = fs.lstatSync(diskTmp).ino;
+            }
+            return fd;
+          }) as typeof fs.openSync);
+
+          const fstatEarlySpy = vi.spyOn(fs, 'fstatSync').mockImplementation(((
+            fd: number,
+            opts?: fs.StatSyncOptions
+          ) => {
+            if (simulateFstatFailure && fd === earlySwappedFd) {
+              earlySwappedFd = -1;
+              throw new Error('simulated fstatSync failure after early entry swap');
+            }
+            return origFstatSync(fd, opts as never);
+          }) as typeof fs.fstatSync);
+
+          try {
+            expect(() =>
+              writeDisposableVisualGateFixtureFileSync({
+                targetPath: dispTarget,
+                content: Buffer.from('%PDF-1.4\nATTEMPT\n', 'utf8'),
+                disposableRootDir: cleanDisp,
+                durableRoots: [durRoot],
+              })
+            ).toThrow(
+              simulateFstatFailure
+                ? /simulated fstatSync failure after early entry swap/
+                : /unlinked or multiply-linked|changed immediately after creation|identity changed/
+            );
+          } finally {
+            fstatEarlySpy.mockRestore();
+            openEarlySwapSpy.mockRestore();
+          }
+
+          const survivingPath = path.join(dispPdfs, earlySwappedLeaf);
+          expect(fs.existsSync(survivingPath)).toBe(true);
+          expect(fs.lstatSync(survivingPath).ino).toBe(earlyReplacementIno);
+          expect(fs.readFileSync(survivingPath, 'utf8')).toBe('EARLY-REPLACEMENT-SURVIVES\n');
+          expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nORIG-R22\n');
+          fs.unlinkSync(survivingPath);
+        }
+      }
+
+      // 2. P1-10-B: YouTube hidden renderer inside negative `<header>` AND closed `<section>`/`[role="region"]`/`<ytd-shelf-renderer>` inside positive `<header>`!
+      {
+        const ytMixedHdrHtml = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <section>
+                <header aria-label="Recommended">
+                  <h2>Channels</h2>
+                  <div hidden>
+                    <ytd-channel-renderer>
+                      <a href="/channel/UC9900000000000000000001"><span id="text">Hidden In Hdr</span></a>
+                    </ytd-channel-renderer>
+                  </div>
+                </header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9900000000000000000002"><span id="text">Promo After Hidden Renderer Hdr</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <header>
+                  <h2>Subscriptions</h2>
+                  <section><h2>Recommended</h2></section>
+                </header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9900000000000000000003"><span id="text">Sub Outer Header With Closed Section</span></a>
+                  <div id="subscribe-button"><button aria-pressed="true">Subscribed</button></div>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <header>
+                  <h2>Subscriptions</h2>
+                  <div role="region"><h2>Recommended</h2></div>
+                </header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9900000000000000000004"><span id="text">Sub Outer Header With Closed Region</span></a>
+                  <div id="subscribe-button"><button aria-pressed="true">Subscribed</button></div>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <header>
+                  <h2>Subscriptions</h2>
+                  <ytd-shelf-renderer><h2>Recommended</h2></ytd-shelf-renderer>
+                </header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9900000000000000000005"><span id="text">Sub Outer Header With Closed Shelf</span></a>
+                  <div id="subscribe-button"><button aria-pressed="true">Subscribed</button></div>
+                </ytd-channel-renderer>
+              </section>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`;
+        let forwardedYtIds: string[] = [];
+        await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async () => new Response(ytMixedHdrHtml, { status: 200 }),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://www.youtube.com/feed/channels',
+                executeJavaScript: async (script: string) => {
+                  const parsed = parseHTML(ytMixedHdrHtml);
+                  const r = new Function(
+                    'location',
+                    'document',
+                    'window',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+                    parsed.document,
+                    { ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) } }
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              forwardedYtIds = (
+                (payload as { entries: Array<{ channelId: string }> })?.entries ?? []
+              ).map((e) => e.channelId);
+              return {
+                platform: 'youtube',
+                authenticated: true,
+                imported: forwardedYtIds.length,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(forwardedYtIds).toEqual([
+          'UC9900000000000000000003',
+          'UC9900000000000000000004',
+          'UC9900000000000000000005',
+        ]);
+      }
+
+      // 3. P1-11-B & P2-01: Spotify `<div data-testid="recommendations"><h2>Podcasts</h2></div>` before unidentified grid,
+      //    inline recommendation header with featured-show link, AND 160-level nested decorative wrappers linear `hasAttribute('inert')` checks!
+      {
+        const spRunner = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const spNegTidAndInlineDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <section>
+              <div data-testid="recommendations">
+                <h2>Podcasts</h2>
+              </div>
+              <div role="grid">
+                <article><a href="/show/showR22NEGTIDPR1">Neg TestId Generic Heading Promo</a></article>
+              </div>
+            </section>
+            <div data-testid="showsGrid">
+              <div data-testid="recommendations"><h2>Podcasts</h2></div>
+              <article><a href="/show/showR22LEADPRMO2">Leading Neg TestId Promo</a></article>
+            </div>
+            <div data-testid="showsGrid">
+              <article><a href="/show/showR22SAVEDOK03">Genuine Saved Podcast</a></article>
+              <div class="inline-rec-with-featured">
+                <h2>Recommended for you</h2>
+                <a href="/show/showR22FEATPROM4">Featured Promo Link</a>
+              </div>
+              <article><a href="/show/showR22FOLLPROM5">Following Inline Promo Card</a></article>
+            </div>
+          </main>
+        </body></html>`);
+        const spNegRes = (await spRunner(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          spNegTidAndInlineDom.document
+        )) as { entries: Array<{ title: string }> };
+        expect(spNegRes.entries.map((e) => e.title)).toEqual(['Genuine Saved Podcast']);
+
+        // P2-01: 160-level nested neutral `<div>` wrappers containing decorative spans before a valid grid -> O(N) `hasAttribute('inert')` checks (<< 1,000 vs 1,430,333 cubic)!
+        const openWraps160 = '<div><span>decorative</span>'.repeat(160);
+        const closeWraps160 = '</div>'.repeat(160);
+        const spDeep160Dom = parseHTML(`<!doctype html><html><body>
+          <main>
+            ${openWraps160}<span>leaf</span>${closeWraps160}
+            <div data-testid="showsGrid">
+              <article><a href="/show/showR22DEEP160OK">Deep 160 Saved</a></article>
+            </div>
+          </main>
+        </body></html>`);
+        const sampleDiv = spDeep160Dom.document.querySelector('div')!;
+        let hasAttrProto: object | null = Object.getPrototypeOf(sampleDiv);
+        let origHasAttr: ((name: string) => boolean) | null = null;
+        while (hasAttrProto) {
+          const d = Object.getOwnPropertyDescriptor(hasAttrProto, 'hasAttribute');
+          if (typeof d?.value === 'function') {
+            origHasAttr = d.value as (name: string) => boolean;
+            break;
+          }
+          hasAttrProto = Object.getPrototypeOf(hasAttrProto);
+        }
+        expect(Boolean(hasAttrProto && origHasAttr)).toBe(true);
+        let inertAttrChecks = 0;
+        const hasAttrSpy = vi
+          .spyOn(hasAttrProto as { hasAttribute(name: string): boolean }, 'hasAttribute')
+          .mockImplementation(function (this: Element, name: string) {
+            if (name === 'inert') {
+              inertAttrChecks += 1;
+            }
+            return origHasAttr!.call(this, name);
+          });
+        try {
+          const spDeepRes = (await spRunner(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            spDeep160Dom.document
+          )) as { entries: Array<{ title: string }> };
+          expect(spDeepRes.entries.map((e) => e.title)).toEqual(['Deep 160 Saved']);
+        } finally {
+          hasAttrSpy.mockRestore();
+        }
+        expect(inertAttrChecks).toBeLessThan(1_000);
+      }
+
+      // 4. P1-10/11-C & P2-05: Retained-host live qualification checks + enclosing-`<main>` viewport virtualization + `overflow: hidden` / `text-overflow: ellipsis` wrappers!
+      {
+        const spRunner = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+
+        // (a) Viewport loses `data-overlayscrollbars-viewport` attribute and content becomes Browse -> 0 forwarded, 1 warning!
+        const spLoseVpAttrDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="sp-r22-losing-vp" data-overlayscrollbars-viewport="true">
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR22LOSEVP001">Stale Saved Before Attr Loss</a></article>
+              </div>
+            </div>
+          </main>
+        </body></html>`);
+        let loseVpSt = 0;
+        const losingVpEl = spLoseVpAttrDom.document.getElementById('sp-r22-losing-vp')!;
+        Object.defineProperty(losingVpEl, 'scrollTop', {
+          configurable: true,
+          get: () => loseVpSt,
+          set: (v: number) => {
+            loseVpSt = v;
+            losingVpEl.removeAttribute('data-overlayscrollbars-viewport');
+            losingVpEl.innerHTML =
+              '<section aria-label="Browse"><div role="grid"><article><a href="/show/showR22LOSEVP002">Browse Show</a></article></div></section>';
+          },
+        });
+        let loseVpLedgerCalled = false;
+        const loseVpRep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    spLoseVpAttrDom.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async () => {
+              loseVpLedgerCalled = true;
+              return {} as never;
+            },
+          }
+        );
+        expect(loseVpLedgerCalled).toBe(false);
+        expect(loseVpRep.imported).toBe(0);
+        expect(loseVpRep.warnings.length).toBeGreaterThanOrEqual(1);
+
+        // (b) Positive library wrapper loses `aria-label` and content becomes Browse (inside outer viewport around `<main>`) -> 0 forwarded, 1 warning!
+        const spLosePosLblDom = parseHTML(`<!doctype html><html><body>
+          <div id="sp-r22-outer-vp" data-overlayscrollbars-viewport="true">
+            <main>
+              <section id="sp-r22-pos-sec" aria-label="Your podcasts">
+                <div role="grid">
+                  <article><a href="/show/showR22LOSELBL01">Stale Saved Before Label Loss</a></article>
+                </div>
+              </section>
+            </main>
+          </div>
+        </body></html>`);
+        let loseLblSt = 0;
+        Object.defineProperty(
+          spLosePosLblDom.document.getElementById('sp-r22-outer-vp')!,
+          'scrollTop',
+          {
+            configurable: true,
+            get: () => loseLblSt,
+            set: (v: number) => {
+              loseLblSt = v;
+              const sec = spLosePosLblDom.document.getElementById('sp-r22-pos-sec')!;
+              sec.removeAttribute('aria-label');
+              sec.innerHTML =
+                '<h2>Browse</h2><div role="grid"><article><a href="/show/showR22LOSELBL02">Browse Promo</a></article></div>';
+            },
+          }
+        );
+        let loseLblLedgerCalled = false;
+        const loseLblRep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    spLosePosLblDom.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async () => {
+              loseLblLedgerCalled = true;
+              return {} as never;
+            },
+          }
+        );
+        expect(loseLblLedgerCalled).toBe(false);
+        expect(loseLblRep.imported).toBe(0);
+        expect(loseLblRep.warnings.length).toBeGreaterThanOrEqual(1);
+
+        // (c) P2-05: Grid remounted inside a scroll viewport ENCLOSING `<main>`, WITH inner `overflow: hidden` AND `text-overflow: ellipsis` wrappers -> collects BOTH shows!
+        const spEnclosingVpDom = parseHTML(`<!doctype html><html><body>
+          <div id="sp-r22-true-outer-vp" style="overflow-y: auto">
+            <main id="sp-r22-enc-main">
+              <div style="overflow: hidden">
+                <div id="sp-r22-ellipsis-wrap" style="text-overflow: ellipsis">
+                  <div id="sp-r22-grid-p1" data-testid="showsGrid">
+                    <article><a href="/show/showR22REMNTOK01">Remounted Show 1</a></article>
+                  </div>
+                </div>
+              </div>
+            </main>
+          </div>
+        </body></html>`);
+        let encSt = 0;
+        Object.defineProperty(
+          spEnclosingVpDom.document.getElementById('sp-r22-true-outer-vp')!,
+          'scrollTop',
+          {
+            configurable: true,
+            get: () => encSt,
+            set: (v: number) => {
+              if (encSt === 0) {
+                encSt = v;
+                spEnclosingVpDom.document.getElementById('sp-r22-ellipsis-wrap')!.innerHTML = `
+                  <div id="sp-r22-grid-p2" data-testid="showsGrid">
+                    <article><a href="/show/showR22REMNTOK02">Remounted Show 2</a></article>
+                  </div>`;
+              }
+            },
+          }
+        );
+        const encRes = (await spRunner(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          spEnclosingVpDom.document
+        )) as { invalidDocument: boolean; entries: Array<{ title: string }> };
+        expect(encRes.invalidDocument).toBe(false);
+        expect(encRes.entries.map((e) => e.title)).toEqual([
+          'Remounted Show 1',
+          'Remounted Show 2',
+        ]);
+      }
+
+      // 5. P2-04: Bilibili contradictory `total: 100` across 10 full pages of 50 unique entries (`500` unique) -> `warnings.length === 1`!
+      {
+        let contraForwarded = 0;
+        const contraRep = await syncBilibiliFollowings(
+          {
+            mediaSession: {
+              fetch: async (reqUrl: string) => {
+                if (reqUrl.includes('/nav')) {
+                  return new Response(
+                    JSON.stringify({ code: 0, data: { isLogin: true, mid: 666666 } }),
+                    { status: 200 }
+                  );
+                }
+                const pn = Number(reqUrl.match(/[?&]pn=(\d+)/)?.[1] ?? '1');
+                const list = Array.from({ length: 50 }, (_, idx) => ({
+                  mid: pn * 1000 + idx,
+                  uname: `UP_CONTRA_${pn}_${idx}`,
+                }));
+                return new Response(
+                  JSON.stringify({ code: 0, data: { list, total: 100 } }),
+                  { status: 200 }
+                );
+              },
+            } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              contraForwarded = ((payload as { entries: unknown[] })?.entries ?? []).length;
+              return {
+                platform: 'bilibili',
+                authenticated: true,
+                imported: contraForwarded,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(contraForwarded).toBe(500);
+        expect(contraRep.skipped).toBe(0);
+        expect(contraRep.warnings).toHaveLength(1);
+        expect(contraRep.warnings[0]).toContain('500');
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

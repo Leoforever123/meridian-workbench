@@ -743,31 +743,52 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
     let origTmpIno = 0;
     try {
       try {
-        // Capture initial directory-entry identity immediately after O_CREAT | O_EXCL so failure cleanup
-        // knows the exact original (dev, ino) even if fstatSync(tmpFd) fails (`P1-01`)!
+        // Establish temporary-file cleanup ownership STRICTLY from the open descriptor `tmpFd`
+        // (via `fstatSync(tmpFd)` or Linux `/proc/self/fd/<tmpFd>`, NEVER from mutable directory-entry `lstatSync`!)
+        // so an early directory-entry swap before the first stat can never authorize deleting a replacement file (`P1-01`).
+        let tmpStat: fs.Stats | null = null;
+        let initialFstatErr: unknown = null;
         try {
-          const entrySt = fs.lstatSync(boundTmpPath);
-          if (!entrySt.isSymbolicLink() && entrySt.isFile()) {
-            haveOrigTmpIdentity = true;
-            origTmpDev = entrySt.dev;
-            origTmpIno = entrySt.ino;
+          tmpStat = fs.fstatSync(tmpFd);
+        } catch (fErr) {
+          initialFstatErr = fErr;
+          try {
+            const procTmpStat = fs.statSync(`/proc/self/fd/${tmpFd}`);
+            if (procTmpStat.isFile()) {
+              haveOrigTmpIdentity = true;
+              origTmpDev = procTmpStat.dev;
+              origTmpIno = procTmpStat.ino;
+            }
+          } catch {
+            // No verified descriptor identity available; cleanup will fail closed without unlinking unknown entries
           }
-        } catch {
-          // Verified via fstatSync below
+          throw initialFstatErr;
         }
-        const tmpStat = fs.fstatSync(tmpFd);
-        if (
-          !tmpStat.isFile() ||
-          tmpStat.nlink !== 1 ||
-          (haveOrigTmpIdentity && (tmpStat.dev !== origTmpDev || tmpStat.ino !== origTmpIno))
-        ) {
+        if (!tmpStat.isFile()) {
           throw new Error(
-            `Refusing to write to non-regular or multiply-linked temp descriptor at ${displayFinalPath}`
+            `Refusing to write to non-regular temp descriptor at ${displayFinalPath}`
           );
         }
         haveOrigTmpIdentity = true;
         origTmpDev = tmpStat.dev;
         origTmpIno = tmpStat.ino;
+        if (tmpStat.nlink !== 1) {
+          throw new Error(
+            `Refusing to write to unlinked or multiply-linked temp descriptor at ${displayFinalPath}`
+          );
+        }
+        const entrySt = fs.lstatSync(boundTmpPath);
+        if (
+          entrySt.isSymbolicLink() ||
+          !entrySt.isFile() ||
+          entrySt.nlink !== 1 ||
+          entrySt.dev !== origTmpDev ||
+          entrySt.ino !== origTmpIno
+        ) {
+          throw new Error(
+            `Temporary fixture directory entry changed immediately after creation at ${displayFinalPath}`
+          );
+        }
         const buf =
           typeof options.content === 'string'
             ? Buffer.from(options.content, 'utf8')

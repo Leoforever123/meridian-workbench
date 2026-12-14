@@ -74,6 +74,8 @@ async function loadMediaWebContentsAllowingRedirects(
   let committedLatestReplacement = false;
   let committedMainFrameUrl: string | null = null;
   let expectedLatestMainFrameTargetUrl: string | null = normalizedUrl;
+  let fatalLatestTargetError: Error | null = null;
+  let notifyActiveWaitFatalError = null as ((fatalErr: Error) => void) | null;
   let cancelRequested = false;
   let cancelInnerWait = null as (() => void) | null;
 
@@ -89,6 +91,7 @@ async function loadMediaWebContentsAllowingRedirects(
       // requiring positive commit evidence strictly for the latest outstanding main-frame target (`P1-05`).
       committedLatestReplacement = false;
       committedMainFrameUrl = null;
+      fatalLatestTargetError = null;
       expectedLatestMainFrameTargetUrl = targetUrl;
       options.onAllowedMainFrameHop?.(targetUrl);
     } else {
@@ -147,6 +150,7 @@ async function loadMediaWebContentsAllowingRedirects(
       hasCommittedCrossDocInAttempt = true;
       committedLatestReplacement = true;
       committedMainFrameUrl = navUrl;
+      fatalLatestTargetError = null;
       if (navUrl !== normalizedUrl) {
         sawAllowedFollowUpMainFrameNav = true;
       }
@@ -175,15 +179,54 @@ async function loadMediaWebContentsAllowingRedirects(
     }
   };
 
+  // Track `did-fail-load` alongside the initial navigation listeners so failure or abort events arriving
+  // BEFORE `setImmediate` yields are correlated with the active target and never missed (`P2-03`)!
+  const onOuterDidFailLoad = (
+    _ev: unknown,
+    errorCode: number,
+    errorDescription: string,
+    validatedURL: string,
+    isMainFrame?: boolean
+  ) => {
+    if (isMainFrame === false) {
+      return;
+    }
+    const appliesToLatestTarget =
+      !validatedURL ||
+      validatedURL === expectedLatestMainFrameTargetUrl ||
+      validatedURL === committedMainFrameUrl;
+    if (errorCode === -3 && !blockedMainFrameFollowUp) {
+      if (appliesToLatestTarget) {
+        committedLatestReplacement = false;
+        committedMainFrameUrl = null;
+      }
+      return;
+    }
+    if (!appliesToLatestTarget) {
+      // Ignore stale failure notification for an earlier redirect hop after a newer target took over (`P2-03`)
+      return;
+    }
+    committedLatestReplacement = false;
+    committedMainFrameUrl = null;
+    fatalLatestTargetError = new Error(
+      `${errorDescription || 'ERR_FAILED'} (${errorCode}) loading '${
+        validatedURL || expectedLatestMainFrameTargetUrl || normalizedUrl
+      }'`
+    );
+    notifyActiveWaitFatalError?.(fatalLatestTargetError);
+  };
+
   const detachOuterNavigationListeners = () => {
     if (!outerListenersAttached) return;
     outerListenersAttached = false;
+    notifyActiveWaitFatalError = null;
     if (hasEventApi && !wc.isDestroyed()) {
       wc.off('will-navigate', onWillNavigate as never);
       wc.off('will-redirect', onWillRedirect as never);
       wc.off('will-frame-navigate', onWillFrameNavigate as never);
       wc.off('did-navigate', onDidNavigate as never);
       wc.off('did-navigate-in-page', onDidNavigateInPage as never);
+      wc.off('did-fail-load', onOuterDidFailLoad as never);
     }
   };
 
@@ -196,6 +239,7 @@ async function loadMediaWebContentsAllowingRedirects(
   const hasPositivelyCommittedReplacement = (): boolean => {
     if (
       blockedMainFrameFollowUp ||
+      fatalLatestTargetError !== null ||
       !hasCommittedCrossDocInAttempt ||
       !committedLatestReplacement ||
       !committedMainFrameUrl ||
@@ -220,6 +264,7 @@ async function loadMediaWebContentsAllowingRedirects(
     wc.on('will-frame-navigate', onWillFrameNavigate as never);
     wc.on('did-navigate', onDidNavigate as never);
     wc.on('did-navigate-in-page', onDidNavigateInPage as never);
+    wc.on('did-fail-load', onOuterDidFailLoad as never);
     outerListenersAttached = true;
   }
 
@@ -298,6 +343,9 @@ async function loadMediaWebContentsAllowingRedirects(
       ) {
         throw err;
       }
+      if (fatalLatestTargetError !== null) {
+        throw fatalLatestTargetError;
+      }
 
       if (!sawAllowedFollowUpMainFrameNav && !hasCommittedCrossDocInAttempt) {
         throw err;
@@ -307,7 +355,7 @@ async function loadMediaWebContentsAllowingRedirects(
         if (hasPositivelyCommittedReplacement()) {
           return;
         }
-        throw err;
+        throw fatalLatestTargetError ?? err;
       }
 
       // Follow allowed in-tab redirects until the replacement main-frame navigation positively commits and finishes loading.
@@ -317,10 +365,10 @@ async function loadMediaWebContentsAllowingRedirects(
           if (settled) return;
           settled = true;
           cancelInnerWait = null;
+          notifyActiveWaitFatalError = null;
           if (hasEventApi && !wc.isDestroyed()) {
             wc.off('did-finish-load', onFinishOrStop);
             wc.off('did-stop-loading', onFinishOrStop);
-            wc.off('did-fail-load', onFailLoad as never);
           }
         };
 
@@ -334,6 +382,18 @@ async function loadMediaWebContentsAllowingRedirects(
           cancelInnerWait();
           return;
         }
+        if (fatalLatestTargetError !== null) {
+          const fatalErr = fatalLatestTargetError;
+          cleanup();
+          reject(fatalErr);
+          return;
+        }
+
+        notifyActiveWaitFatalError = (fatalErr: Error) => {
+          if (settled) return;
+          cleanup();
+          reject(fatalErr);
+        };
 
         const onFinishOrStop = () => {
           setImmediate(() => {
@@ -341,6 +401,12 @@ async function loadMediaWebContentsAllowingRedirects(
             if (cancelRequested || options.isSuperseded() || wc.isDestroyed()) {
               cleanup();
               reject(err);
+              return;
+            }
+            if (fatalLatestTargetError !== null) {
+              const fatalErr = fatalLatestTargetError;
+              cleanup();
+              reject(fatalErr);
               return;
             }
             if (wc.isLoading()) {
@@ -351,61 +417,20 @@ async function loadMediaWebContentsAllowingRedirects(
               resolve();
             } else {
               cleanup();
-              reject(err);
+              reject(fatalLatestTargetError ?? err);
             }
           });
-        };
-
-        const onFailLoad = (
-          _ev: unknown,
-          errorCode: number,
-          errorDescription: string,
-          validatedURL: string,
-          isMainFrame?: boolean
-        ) => {
-          if (isMainFrame === false) {
-            return;
-          }
-          if (errorCode === -3 && !blockedMainFrameFollowUp) {
-            // Correlate ERR_ABORTED with the active outstanding target before clearing commit evidence so a delayed
-            // abort notification from an already-superseded earlier redirect hop never discards a valid latest commit (`P2-03`)!
-            const appliesToLatestTarget =
-              !validatedURL ||
-              validatedURL === expectedLatestMainFrameTargetUrl ||
-              validatedURL === committedMainFrameUrl;
-            if (appliesToLatestTarget) {
-              committedLatestReplacement = false;
-              committedMainFrameUrl = null;
-            }
-            return;
-          }
-          if (
-            committedLatestReplacement &&
-            validatedURL &&
-            validatedURL !== expectedLatestMainFrameTargetUrl &&
-            validatedURL !== committedMainFrameUrl
-          ) {
-            // Ignore stale failure notification for an earlier redirect hop after the latest target has positively committed (`P2-03`)
-            return;
-          }
-          cleanup();
-          reject(
-            new Error(
-              `${errorDescription || 'ERR_FAILED'} (${errorCode}) loading '${validatedURL || normalizedUrl}'`
-            )
-          );
         };
 
         if (hasEventApi) {
           wc.on('did-finish-load', onFinishOrStop);
           wc.on('did-stop-loading', onFinishOrStop);
-          wc.on('did-fail-load', onFailLoad as never);
         } else if (hasPositivelyCommittedReplacement()) {
           cleanup();
           resolve();
         } else {
           cleanup();
-          reject(err);
+          reject(fatalLatestTargetError ?? err);
         }
       });
     }
@@ -671,6 +696,13 @@ export class MediaViewsManager {
     return false;
   }
 
+  private recordAcceptedMainFramePendingTarget(targetUrl: string): void {
+    this.pendingMediaMainFrameUrl = targetUrl;
+    if (!isGoogleAuthFlowUrl(targetUrl)) {
+      this.googleAuthFlowActive = false;
+    }
+  }
+
   private updateGoogleAuthStateAfterMediaNavigate(currentUrl: string): void {
     if (!this.googleAuthFlowActive || !currentUrl) {
       return;
@@ -700,6 +732,9 @@ export class MediaViewsManager {
         if (resolvedMainFrame) {
           this.recordBlockedNavigation(targetUrl);
         }
+      } else if (resolvedMainFrame) {
+        // Track pending main-frame navigation context uniformly across page-initiated links and programmatic loads (`P2-02`)!
+        this.recordAcceptedMainFramePendingTarget(targetUrl);
       }
     });
 
@@ -716,6 +751,8 @@ export class MediaViewsManager {
         if (resolvedMainFrame) {
           this.recordBlockedNavigation(targetUrl);
         }
+      } else if (resolvedMainFrame) {
+        this.recordAcceptedMainFramePendingTarget(targetUrl);
       }
     });
 
@@ -728,6 +765,8 @@ export class MediaViewsManager {
         if (details.isMainFrame) {
           this.recordBlockedNavigation(details.url);
         }
+      } else if (details.isMainFrame) {
+        this.recordAcceptedMainFramePendingTarget(details.url);
       }
     });
 
@@ -768,8 +807,29 @@ export class MediaViewsManager {
     });
 
     wc.on('did-start-loading', () => this.emitSnapshot());
-    wc.on('did-stop-loading', () => this.emitSnapshot());
+    wc.on('did-stop-loading', () => {
+      if (this.pendingMediaMainFrameSeq === 0 && !wc.isDestroyed() && !wc.isLoading()) {
+        this.pendingMediaMainFrameUrl = null;
+        this.updateGoogleAuthStateAfterMediaNavigate(wc.getURL());
+      }
+      this.emitSnapshot();
+    });
+    wc.on('did-fail-load', (_ev, _code, _desc, validatedURL, isMainFrame) => {
+      if (isMainFrame === false) return;
+      if (
+        this.pendingMediaMainFrameSeq === 0 &&
+        (!validatedURL || this.pendingMediaMainFrameUrl === validatedURL)
+      ) {
+        this.pendingMediaMainFrameUrl = null;
+        if (!wc.isDestroyed()) {
+          this.updateGoogleAuthStateAfterMediaNavigate(wc.getURL());
+        }
+      }
+    });
     wc.on('did-navigate', (_ev, navUrl) => {
+      if (this.pendingMediaMainFrameSeq === 0) {
+        this.pendingMediaMainFrameUrl = null;
+      }
       this.updateGoogleAuthStateAfterMediaNavigate(navUrl);
       this.emitSnapshot();
     });
