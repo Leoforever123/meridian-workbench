@@ -2635,7 +2635,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       ],
       [
         'WeChat',
-        '      dict entry(\n         string "desktop-entry"\n         variant             string "\n      )',
+        '      dict entry(\n         string "desktop-entry"\n         variant             variant             string "com.tencent.WeChat"\n      )',
         'desktop-entry',
         null,
       ],
@@ -2695,8 +2695,34 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       expect(classifyNotificationPlatform(parsedTextFrames[0]!)).toBe(expectedTextClass);
     }
 
-    // Verify `vRaw.length >= 2` independently on non-security string hints (`variant string "` unclosed 1-quote line vs valid `variant string ""`)
-    // AND verify embedded NUL (`\u0000`) rejection in `DbusTextNotifyParser`!
+    // Verify unterminated 1-quote string in `hints` (`variant string "\n      )`) rejects frame completion (`length === 0`),
+    // valid empty `variant string ""` succeeds (`hints['valid-empty-quote'] === ''`),
+    // AND embedded NUL (`\u0000`) frame is dropped while preserving subsequent frames!
+    const unclosedHintFrames: ParsedDbusNotification[] = [];
+    const unclosedHintParser = new DbusTextNotifyParser((n) => unclosedHintFrames.push(n));
+    unclosedHintParser.push(
+      [
+        'method call time=1797199595.432297 sender=:1.727 -> destination=:1.8 serial=10 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+        '   string "WeChat"',
+        '   uint32 0',
+        '   string ""',
+        '   string "Room"',
+        '   string "Unclosed hint string MUST reject frame"',
+        '   array [',
+        '   ]',
+        '   array [',
+        '      dict entry(',
+        '         string "malformed-single-quote"',
+        '         variant             string "',
+        '      )',
+        '   ]',
+        '   int32 -1',
+        '',
+      ].join('\n')
+    );
+    unclosedHintParser.flush();
+    expect(unclosedHintFrames.length).toBe(0);
+
     const quoteEdgeFrames: ParsedDbusNotification[] = [];
     const quoteEdgeParser = new DbusTextNotifyParser((n) => quoteEdgeFrames.push(n));
     quoteEdgeParser.push(
@@ -2722,10 +2748,6 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
         '   ]',
         '   array [',
         '      dict entry(',
-        '         string "malformed-single-quote"',
-        '         variant             string "',
-        '      )',
-        '      dict entry(',
         '         string "valid-empty-quote"',
         '         variant             string ""',
         '      )',
@@ -2737,9 +2759,6 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     quoteEdgeParser.flush();
     expect(quoteEdgeFrames.length).toBe(1);
     expect(quoteEdgeFrames[0]!.body).toBe('Quote length guard');
-    expect(
-      Object.prototype.hasOwnProperty.call(quoteEdgeFrames[0]!.hints, 'malformed-single-quote')
-    ).toBe(false);
     expect(quoteEdgeFrames[0]!.hints['valid-empty-quote']).toBe('');
 
     // End-to-end `BridgeManager` -> real SQLite across LE binary, BE binary, and text modes:
@@ -3455,6 +3474,222 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     );
     paddedHeaderParser.flush();
     expect(paddedHeaderFrames.map((n) => n.serial)).toEqual([1]);
+
+    // Round-11 Closure Suite:
+    // (A) Multiline `action` label, `hint` key, and `hint` value containing escaped quotes + apparent container endings + embedded headers
+    //     followed by duplicate security-sensitive hints MUST NOT emit prematurely, MUST reject duplicate hints (`[30]` only),
+    //     and MUST preserve full multiline `actions`/`hints` values when single valid hints are used!
+    const escText = (s: string) => s.replace(/["\\]/g, '\\$&');
+    for (const [bKey, bText] of Object.entries(nonNotifyInterleavingBoundaries)) {
+      const hdrLine = bText.split('\n')[0]!;
+      for (const frag of ['whole', '1byte'] as const) {
+        for (const where of ['action', 'key', 'value'] as const) {
+          const fakeEnd =
+            where === 'action' ? '   ]\n   array [\n   ]\n   int32 -1' : '   ]\n   int32 -1';
+          const embedText = `Preview"\n${fakeEnd}\n${hdrLine}\nlast line 🐟`;
+          const actionsList = where === 'action' ? ['default', embedText] : ['default', 'Open'];
+          const appName = where === 'action' ? 'WeChat' : 'Chromium';
+          const dupHints: Array<[string, string]> =
+            where === 'action'
+              ? [
+                  ['desktop-entry', 'com.tencent.WeChat'],
+                  ['desktop-entry', 'com.tencent.WeChat'],
+                ]
+              : [
+                  ['desktop-entry', 'chromium'],
+                  ['x-kde-origin-name', 'https://web.whatsapp.com'],
+                  ...(where === 'key'
+                    ? ([[embedText, 'value']] as Array<[string, string]>)
+                    : ([['category', embedText]] as Array<[string, string]>)),
+                  ['x-kde-origin-name', 'https://other.example'],
+                ];
+
+          const mkFullFrame = (id: number, hList: Array<[string, string]>) =>
+            [
+              `method call time=1750000123.${id} sender=:1.9 -> destination=:1.90 serial=${id} path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify`,
+              `   string "${escText(appName)}"`,
+              '   uint32 17',
+              '   string "icon"',
+              `   string "测试 🐟 ${id}"`,
+              '   string "Reply soon"',
+              '   array [',
+              ...actionsList.map((a) => `      string "${escText(a)}"`),
+              '   ]',
+              '   array [',
+              ...hList.flatMap(([hk, hv]) => [
+                '      dict entry(',
+                `         string "${escText(hk)}"`,
+                `         variant             string "${escText(hv)}"`,
+                '      )',
+              ]),
+              '   ]',
+              '   int32 5000',
+              '',
+            ].join('\n');
+
+          const fullStreamText = mkFullFrame(20, dupHints) + validFrame30.toString('utf8');
+          // Prefix cut right after the embedded header line MUST emit ZERO premature notifications!
+          const cutPos = fullStreamText.indexOf(hdrLine) + hdrLine.length + 1;
+          const earlyOut: ParsedDbusNotification[] = [];
+          const earlyParser = new DbusTextNotifyParser((n) => earlyOut.push(n));
+          const cutBuf = Buffer.from(fullStreamText.slice(0, cutPos), 'utf8');
+          if (frag === 'whole') earlyParser.push(cutBuf);
+          else for (let i = 0; i < cutBuf.length; i++) earlyParser.push(cutBuf.subarray(i, i + 1));
+          expect(earlyOut).toEqual([]);
+
+          const dbField = new MeridianDatabase(r5Dir, `r11-${where}-${bKey}-${frag}.sqlite`);
+          try {
+            dbField.saveWorkbenchSettings({
+              telegramPublicChannels: [],
+              whatsappSidecarEnabled: false,
+            });
+            const proc = Object.assign(new EventEmitter(), {
+              stdout: new PassThrough(),
+              stderr: new PassThrough(),
+              kill: () => true,
+            });
+            const seenIds: number[] = [];
+            const mgr = new BridgeManager({
+              dataDir: r5Dir,
+              env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+              dbusOptions: {
+                wireMode: 'text',
+                spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+              },
+              ledger: {
+                getWorkbenchSettings: async () => dbField.getWorkbenchSettings(),
+                ingestMessage: async (m) => {
+                  seenIds.push(Number(m.meta?.serial));
+                  return dbField.upsertMessage(m);
+                },
+              },
+            });
+            await mgr.start();
+            const fullBuf = Buffer.from(fullStreamText, 'utf8');
+            if (frag === 'whole') proc.stdout.write(fullBuf);
+            else for (let i = 0; i < fullBuf.length; i++) proc.stdout.write(fullBuf.subarray(i, i + 1));
+            await mgr.stop();
+            expect(seenIds).toEqual([30]);
+          } finally {
+            dbField.close();
+          }
+
+          // Also verify positive single-hint frame preserves exact multiline `actions` / `hints` parity!
+          const cleanHints: Array<[string, string]> =
+            where === 'action'
+              ? [['desktop-entry', 'com.tencent.WeChat']]
+              : [
+                  ['desktop-entry', 'chromium'],
+                  ['x-kde-origin-name', 'https://web.whatsapp.com'],
+                  ...(where === 'key'
+                    ? ([[embedText, 'value']] as Array<[string, string]>)
+                    : ([['category', embedText]] as Array<[string, string]>)),
+                ];
+          const posParsed: ParsedDbusNotification[] = [];
+          const posParser = new DbusTextNotifyParser((n) => posParsed.push(n));
+          posParser.push(mkFullFrame(21, cleanHints));
+          posParser.flush();
+          expect(posParsed.length).toBe(1);
+          expect(posParsed[0]!.actions).toEqual(actionsList);
+          if (where === 'key') expect(posParsed[0]!.hints[embedText]).toBe('value');
+          if (where === 'value') expect(posParsed[0]!.hints['category']).toBe(embedText);
+        }
+      }
+    }
+
+    // (B) Noncanonical separator spacing (`;  interface=`, `;  member=`, `;\tinterface=`, `;member=`) in intervening
+    //     signal headers MUST still isolate preceding completed/duplicate-hint frames without merging into serial 10!
+    for (const frag of ['whole', '1byte'] as const) {
+      for (const sep of [';  interface=', ';  member=', ';\tinterface=', ';member='] as const) {
+        const baseBroadcast = nonNotifyInterleavingBoundaries.broadcastSignal!;
+        const mutatedSig = baseBroadcast.replace(
+          sep.includes('interface') ? '; interface=' : '; member=',
+          sep
+        );
+        const dupWeChat10 = [
+          'method call time=1750000123.10 sender=:1.9 -> destination=:1.90 serial=10 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+          '   string "WeChat"',
+          '   uint32 17',
+          '   string "icon"',
+          '   string "Topic 10"',
+          '   string "First"',
+          '   array [',
+          '   ]',
+          '   array [',
+          '      dict entry(',
+          '         string "desktop-entry"',
+          '         variant             string "com.tencent.WeChat"',
+          '      )',
+          '      dict entry(',
+          '         string "desktop-entry"',
+          '         variant             string "com.tencent.WeChat"',
+          '      )',
+          '   ]',
+          '   int32 5000',
+          '',
+        ].join('\n');
+        const controlWeChat30 = [
+          'method call time=1750000123.30 sender=:1.9 -> destination=:1.90 serial=30 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify',
+          '   string "WeChat"',
+          '   uint32 17',
+          '   string "icon"',
+          '   string "Topic 30"',
+          '   string "Control"',
+          '   array [',
+          '   ]',
+          '   array [',
+          '      dict entry(',
+          '         string "desktop-entry"',
+          '         variant             string "com.tencent.WeChat"',
+          '      )',
+          '   ]',
+          '   int32 5000',
+          '',
+        ].join('\n');
+        const sepDb = new MeridianDatabase(
+          r5Dir,
+          `r11-sep-${frag}-${Buffer.from(sep).toString('hex')}.sqlite`
+        );
+        try {
+          sepDb.saveWorkbenchSettings({
+            telegramPublicChannels: [],
+            whatsappSidecarEnabled: false,
+          });
+          const proc = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: () => true,
+          });
+          const seenIds: number[] = [];
+          const mgr = new BridgeManager({
+            dataDir: r5Dir,
+            env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+            dbusOptions: {
+              wireMode: 'text',
+              spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+            },
+            ledger: {
+              getWorkbenchSettings: async () => sepDb.getWorkbenchSettings(),
+              ingestMessage: async (m) => {
+                seenIds.push(Number(m.meta?.serial));
+                return sepDb.upsertMessage(m);
+              },
+            },
+          });
+          await mgr.start();
+          const buf = Buffer.from(dupWeChat10 + mutatedSig + controlWeChat30, 'utf8');
+          if (frag === 'whole') proc.stdout.write(buf);
+          else for (let i = 0; i < buf.length; i++) proc.stdout.write(buf.subarray(i, i + 1));
+          await mgr.stop();
+          expect(seenIds).toEqual([30]);
+          const rows = sepDb.listMessages('wechat');
+          expect(rows.length).toBe(1);
+          expect(rows[0]!.body).toBe('Control');
+        } finally {
+          sepDb.close();
+        }
+      }
+    }
 
     // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries asserted BEFORE `b.stop()`
     //    with `autoDestroy: false` so `stdout.end()` and `stdout.destroy()` are independently mutation-tested!

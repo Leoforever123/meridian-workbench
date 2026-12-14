@@ -715,8 +715,22 @@ function endsWithUnescapedQuote(str: string, openPrefixLen: number): boolean {
   return backslashes % 2 === 0;
 }
 
-const TEXT_HEADER_RE =
-  /^(method call|method return|signal|error)\s+(?:time=(\d+(?:\.\d+)?)\s+)?sender=(\(null sender\)|\S+)\s+->\s+destination=(\(null destination\)|\S+)\s+(?:serial=(\d+)(?:\s+reply_serial=\d+)?(?:\s+path=([^;]+); interface=([^;]+); member=(.+))?|(?:serial=\d+\s+)?error_name=\S+\s+reply_serial=\d+)$/;
+// 1. `TEXT_BOUNDARY_HEADER_RE`: Broad structural boundary detector for ALL top-level `dbus-monitor` message headers
+//    (`method call`, `method return`, `signal` including broadcast `destination=(null destination)`, and `error` with `error_name=...`),
+//    tolerating noncanonical separator whitespace (`;  interface=`, `;\tinterface=`, `;member=`) so intervening frames ALWAYS isolate notifications.
+const TEXT_BOUNDARY_HEADER_RE =
+  /^(method call|method return|signal|error|\(unknown message type\))\s+(?:time=\d+(?:\.\d+)?\s+)?sender=(?:\(null sender\)|\S+)\s+->\s+destination=(?:\(null destination\)|\S+)\s+(?:serial=\d+(?:\s+reply_serial=\d+)?(?:\s+path=[^;]+;\s*interface=[^;]+;\s*member=.+)?|(?:serial=\d+\s+)?error_name=(?:\(null\)|\S+)\s+reply_serial=\d+)$/;
+
+// 2. `STRICT_NOTIFY_ADMISSION_RE`: Exact literal admission gate for `org.freedesktop.Notifications.Notify` `method call` headers
+//    (zero leading/trailing/padded whitespace allowed on `path`, `interface`, or `member`).
+const STRICT_NOTIFY_ADMISSION_RE =
+  /^method call\s+(?:time=(\d+(?:\.\d+)?)\s+)?sender=(\(null sender\)|\S+)\s+->\s+destination=(\(null destination\)|\S+)\s+serial=(\d+)\s+path=\/org\/freedesktop\/Notifications; interface=org\.freedesktop\.Notifications; member=Notify$/;
+
+type ParsedTextVariantValue =
+  | { kind: 'direct_string'; value: string; singleLine: boolean }
+  | { kind: 'boolean'; value: boolean }
+  | { kind: 'number'; value: number }
+  | { kind: 'other' };
 
 /**
  * Parses `dbus-monitor --session` text output frames for `org.freedesktop.Notifications.Notify`
@@ -772,11 +786,17 @@ export class DbusTextNotifyParser {
     this.tryFinalizeFrameOnBoundary();
   }
 
-  private matchTopLevelHeader(line: string): RegExpMatchArray | null {
-    if (line.startsWith(' ') || line.startsWith('\t')) return null;
+  private isTopLevelBoundaryLine(line: string): boolean {
+    if (line.startsWith(' ') || line.startsWith('\t')) return false;
     // Strip embedded NUL ONLY for structural boundary recognition so NUL-corrupted headers still demarcate frame boundaries!
     const boundaryProbe = line.includes('\u0000') ? line.replace(/\u0000/g, '') : line;
-    return boundaryProbe.match(TEXT_HEADER_RE);
+    return TEXT_BOUNDARY_HEADER_RE.test(boundaryProbe);
+  }
+
+  private matchStrictNotifyAdmission(line: string): RegExpMatchArray | null {
+    if (line.startsWith(' ') || line.startsWith('\t')) return null;
+    const probe = line.includes('\u0000') ? line.replace(/\u0000/g, '') : line;
+    return probe.match(STRICT_NOTIFY_ADMISSION_RE);
   }
 
   private resetCurrentFrame(): void {
@@ -787,19 +807,12 @@ export class DbusTextNotifyParser {
 
   private processLine(line: string): void {
     if (!this.currentHeader) {
-      const m = this.matchTopLevelHeader(line);
-      if (
-        m &&
-        m[1] === 'method call' &&
-        m[5] !== undefined &&
-        m[6] === '/org/freedesktop/Notifications' &&
-        m[7] === 'org.freedesktop.Notifications' &&
-        m[8] === 'Notify'
-      ) {
+      const m = this.matchStrictNotifyAdmission(line);
+      if (m) {
         this.currentHeader = {
-          timeSec: Number(m[2] ?? 0),
-          sender: m[3]!,
-          serial: Number(m[5]),
+          timeSec: Number(m[1] ?? 0),
+          sender: m[2]!,
+          serial: Number(m[4]),
         };
         this.frameLines = [];
         this.currentFramePoisoned = line.includes('\u0000');
@@ -808,8 +821,7 @@ export class DbusTextNotifyParser {
     }
 
     // Genuine top-level D-Bus message header begins -> finalize or discard previous frame and start new message!
-    const nextHdrMatch = this.matchTopLevelHeader(line);
-    if (nextHdrMatch) {
+    if (this.isTopLevelBoundaryLine(line)) {
       if (this.currentFramePoisoned) {
         // Poisoned frames (e.g. embedded NUL in header, replaces_id, or expire_timeout) cannot parse cleanly,
         // so discard immediately on the next top-level header boundary without losing the following frame!
@@ -880,6 +892,12 @@ export class DbusTextNotifyParser {
     });
   }
 
+  /**
+   * Exact top-to-bottom grammar parser for `org.freedesktop.Notifications.Notify` `(susssasa{sv}i)`.
+   * Every string (`app_name`, `app_icon`, `summary`, `body`, `actions` elements, `hints` keys, and `hints` string values)
+   * MUST terminate with an unescaped `"`, and both `actions` and `hints` containers MUST consume 100% of their lines
+   * with zero skipped/unterminated entries before the terminal `   int32 <expire_timeout>` line.
+   */
   private parseNotifyFrameLines(lines: string[]): {
     hasEmbeddedNul: boolean;
     appName: string;
@@ -892,195 +910,293 @@ export class DbusTextNotifyParser {
     expireTimeout: number;
   } | null {
     if (lines.length < 7) return null;
+    if (!/^   int32 (-?\d+)$/.test(lines[lines.length - 1]!)) return null;
     const hasEmbeddedNul = lines.some((line) => line.includes('\u0000'));
-    const lastMatch = lines[lines.length - 1]!.match(/^   int32 (-?\d+)$/);
-    if (!lastMatch) return null;
-    const expireTimeout = Number(lastMatch[1]);
 
-    // Locate Arg 7 (`hints` array `[ ... ]`) immediately preceding `   int32`
-    const hintsCloseIdx = lines.length - 2;
-    if (lines[hintsCloseIdx] !== '   ]') return null;
-    let hintsOpenIdx = -1;
-    let bracketDepth = 0;
-    for (let i = hintsCloseIdx; i >= 4; i--) {
-      if (lines[i] === '   ]') bracketDepth++;
-      else if (lines[i] === '   array [') {
-        bracketDepth--;
-        if (bracketDepth === 0) {
-          hintsOpenIdx = i;
-          break;
+    let steps = 0;
+    const tick = (): boolean => ++steps <= 8192;
+
+    const findQuotedSpanEndings = (
+      startIdx: number,
+      openPrefix: string
+    ): Array<{ value: string; nextIdx: number; singleLine: boolean }> => {
+      if (startIdx >= lines.length || !lines[startIdx]!.startsWith(openPrefix)) {
+        return [];
+      }
+      const results: Array<{ value: string; nextIdx: number; singleLine: boolean }> = [];
+      let joined = '';
+      for (let endIdx = startIdx; endIdx < lines.length; endIdx++) {
+        if (!tick()) break;
+        joined = endIdx === startIdx ? lines[endIdx]! : `${joined}\n${lines[endIdx]!}`;
+        if (endsWithUnescapedQuote(joined, openPrefix.length)) {
+          results.push({
+            value: this.unescapeTextMonitorString(joined.slice(openPrefix.length, -1)),
+            nextIdx: endIdx + 1,
+            singleLine: endIdx === startIdx,
+          });
         }
       }
-    }
-    if (hintsOpenIdx < 4) return null;
+      return results;
+    };
 
-    // Locate Arg 6 (`actions` array `[ ... ]`) immediately preceding `hintsOpenIdx`
-    const actionsCloseIdx = hintsOpenIdx - 1;
-    if (lines[actionsCloseIdx] !== '   ]') return null;
-    let actionsOpenIdx = -1;
-    bracketDepth = 0;
-    for (let i = actionsCloseIdx; i >= 3; i--) {
-      if (lines[i] === '   ]') bracketDepth++;
-      else if (lines[i] === '   array [') {
-        bracketDepth--;
-        if (bracketDepth === 0) {
-          actionsOpenIdx = i;
-          break;
+    const parseValuePayload = (
+      idx: number,
+      linePrefix: string,
+      containerIndent: string,
+      isDirectTopVariant: boolean,
+      cont: (val: ParsedTextVariantValue, nextIdx: number) => boolean
+    ): boolean => {
+      if (!tick() || idx >= lines.length) return false;
+      const line = lines[idx]!;
+      if (!line.startsWith(linePrefix)) return false;
+      const rest = line.slice(linePrefix.length);
+
+      if (rest.startsWith('string "')) {
+        for (const cand of findQuotedSpanEndings(idx, `${linePrefix}string "`)) {
+          if (
+            cont(
+              isDirectTopVariant
+                ? { kind: 'direct_string', value: cand.value, singleLine: cand.singleLine }
+                : { kind: 'other' },
+              cand.nextIdx
+            )
+          ) {
+            return true;
+          }
         }
+        return false;
       }
-    }
-    if (actionsOpenIdx < 4) return null;
 
-    // Locate Arg 2 (`   uint32 <replaces_id>`) near top
-    let uintIdx = -1;
-    let replacesId = 0;
-    for (let i = 1; i < actionsOpenIdx - 2; i++) {
-      const um = lines[i]!.match(/^   uint32 (\d+)$/);
-      if (um) {
-        uintIdx = i;
-        replacesId = Number(um[1]);
-        break;
+      if (rest.startsWith('object path "') || rest.startsWith('signature "')) {
+        const kw = rest.startsWith('object path "') ? 'object path "' : 'signature "';
+        for (const cand of findQuotedSpanEndings(idx, `${linePrefix}${kw}`)) {
+          if (cont({ kind: 'other' }, cand.nextIdx)) return true;
+        }
+        return false;
       }
-    }
-    if (uintIdx < 1) return null;
 
-    const appName = this.unwrapTextStringSpan(lines.slice(0, uintIdx));
-    if (appName === null) return null;
-
-    // Arg 3 (`app_icon`) starts at `uintIdx + 1`
-    let iconEndIdx = uintIdx + 1;
-    while (
-      iconEndIdx < actionsOpenIdx - 2 &&
-      this.unwrapTextStringSpan(lines.slice(uintIdx + 1, iconEndIdx + 1)) === null
-    ) {
-      iconEndIdx++;
-    }
-    const appIcon = this.unwrapTextStringSpan(lines.slice(uintIdx + 1, iconEndIdx + 1));
-    if (appIcon === null) return null;
-
-    // Remaining slice `[iconEndIdx + 1 .. actionsOpenIdx - 1]` holds Arg 4 (`summary`) + Arg 5 (`body`)
-    const sumBodyLines = lines.slice(iconEndIdx + 1, actionsOpenIdx);
-    if (sumBodyLines.length < 2) return null;
-    let summary: string | null = null;
-    let body: string | null = null;
-    for (let i = 1; i < sumBodyLines.length; i++) {
-      if (!sumBodyLines[i]!.startsWith('   string "')) continue;
-      const candidateSummary = this.unwrapTextStringSpan(sumBodyLines.slice(0, i));
-      if (candidateSummary === null) continue;
-      const candidateBody = this.unwrapTextStringSpan(sumBodyLines.slice(i));
-      if (candidateBody !== null) {
-        summary = candidateSummary;
-        body = candidateBody;
-        break;
+      if (rest.startsWith('array of bytes "')) {
+        const openPrefix = `${linePrefix}array of bytes "`;
+        let joined = '';
+        for (let endIdx = idx; endIdx < lines.length; endIdx++) {
+          if (!tick()) break;
+          joined = endIdx === idx ? lines[endIdx]! : `${joined}\n${lines[endIdx]!}`;
+          const closedPlain = endsWithUnescapedQuote(joined, openPrefix.length);
+          const closedWithNulSuffix =
+            joined.endsWith(' + \\0') &&
+            endsWithUnescapedQuote(joined.slice(0, -5), openPrefix.length);
+          if (closedPlain || closedWithNulSuffix) {
+            if (cont({ kind: 'other' }, endIdx + 1)) return true;
+          }
+        }
+        return false;
       }
-    }
-    if (summary === null || body === null) return null;
 
-    const actions: string[] = [];
-    const actionPrefix = '      string "';
-    for (let i = actionsOpenIdx + 1; i < actionsCloseIdx; i++) {
-      const actionLine = lines[i]!;
-      if (
-        actionLine.startsWith(actionPrefix) &&
-        endsWithUnescapedQuote(actionLine, actionPrefix.length)
-      ) {
-        actions.push(
-          this.unescapeTextMonitorString(actionLine.slice(actionPrefix.length, -1))
+      if (rest.startsWith('boolean ')) {
+        const bm = rest.match(/^boolean\s+(true|false)$/);
+        if (!bm) return false;
+        return cont(
+          isDirectTopVariant ? { kind: 'boolean', value: bm[1] === 'true' } : { kind: 'other' },
+          idx + 1
         );
       }
-    }
 
-    const hints: Record<string, string | number | boolean> = {};
-    const seenSecurityHintKeys = new Set<string>();
-    const hintKeyPrefix = '         string "';
-    for (let i = hintsOpenIdx + 1; i < hintsCloseIdx - 1; i++) {
-      if (lines[i] === '      dict entry(') {
-        const keyLine = lines[i + 1];
-        const hasValidKeyLine =
-          typeof keyLine === 'string' &&
-          keyLine.startsWith(hintKeyPrefix) &&
-          endsWithUnescapedQuote(keyLine, hintKeyPrefix.length);
-        const vm = lines[i + 2]?.match(/^         variant\s+(string|byte|int32|uint32|int64|boolean)\s+(.*)$/);
-        if (hasValidKeyLine && keyLine) {
-          const key = this.unescapeTextMonitorString(
-            keyLine.slice(hintKeyPrefix.length, -1)
+      const nm = rest.match(
+        /^(?:byte|int16|uint16|int32|uint32|int64|uint64|double)\s+([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)$/
+      );
+      if (nm) {
+        const num = Number(nm[1]);
+        if (!Number.isFinite(num)) return false;
+        return cont(
+          isDirectTopVariant ? { kind: 'number', value: num } : { kind: 'other' },
+          idx + 1
+        );
+      }
+
+      const vm = rest.match(/^variant\s+/);
+      if (vm) {
+        return parseValuePayload(idx, `${linePrefix}${vm[0]}`, containerIndent, false, cont);
+      }
+
+      if (rest === 'array [' || rest === 'struct {') {
+        const closeLine = `${containerIndent}${rest === 'array [' ? ']' : '}'}`;
+        const childIndent = `${containerIndent}   `;
+        const parseElements = (curIdx: number): boolean => {
+          if (!tick() || curIdx >= lines.length) return false;
+          if (lines[curIdx] === closeLine) {
+            return cont({ kind: 'other' }, curIdx + 1);
+          }
+          return parseValuePayload(curIdx, childIndent, childIndent, false, (_v, nextIdx) =>
+            parseElements(nextIdx)
           );
-          const isSecuritySensitiveKey =
-            key === 'x-kde-origin-name' || key === 'desktop-entry';
-          if (isSecuritySensitiveKey) {
-            if (seenSecurityHintKeys.has(key)) {
-              // Duplicate security-sensitive dictionary keys permanently poison the key for the remainder of the frame!
-              hints[key] = '__invalid_hint_variant__';
-              continue;
-            }
-            seenSecurityHintKeys.add(key);
+        };
+        return parseElements(idx + 1);
+      }
+
+      if (rest === 'array of bytes [') {
+        const closeLine = `${containerIndent}]`;
+        let curIdx = idx + 1;
+        while (curIdx < lines.length && lines[curIdx] !== closeLine) {
+          if (!tick()) return false;
+          if (!/^ +[0-9a-fA-F]{2}(?: [0-9a-fA-F]{2})*\s*$/.test(lines[curIdx]!)) {
+            return false;
+          }
+          curIdx++;
+        }
+        if (curIdx >= lines.length) return false;
+        return cont({ kind: 'other' }, curIdx + 1);
+      }
+
+      if (rest === 'dict entry(') {
+        const closeLine = `${containerIndent})`;
+        const childIndent = `${containerIndent}   `;
+        return parseValuePayload(idx + 1, childIndent, childIndent, false, (_k, valIdx) =>
+          parseValuePayload(valIdx, childIndent, childIndent, false, (_v, closeIdx) =>
+            closeIdx < lines.length &&
+            lines[closeIdx] === closeLine &&
+            cont({ kind: 'other' }, closeIdx + 1)
+          )
+        );
+      }
+
+      return false;
+    };
+
+    let matchedResult: {
+      hasEmbeddedNul: boolean;
+      appName: string;
+      replacesId: number;
+      appIcon: string;
+      summary: string;
+      body: string;
+      actions: string[];
+      hints: Record<string, string | number | boolean>;
+      expireTimeout: number;
+    } | null = null;
+
+    const buildHintsMap = (
+      entries: Array<{ key: string; val: ParsedTextVariantValue }>
+    ): Record<string, string | number | boolean> => {
+      const hints: Record<string, string | number | boolean> = {};
+      const seenSecurityHintKeys = new Set<string>();
+      for (const { key, val } of entries) {
+        const isSecuritySensitiveKey =
+          key === 'x-kde-origin-name' || key === 'desktop-entry';
+        if (isSecuritySensitiveKey) {
+          if (seenSecurityHintKeys.has(key)) {
+            hints[key] = '__invalid_hint_variant__';
+            continue;
+          }
+          seenSecurityHintKeys.add(key);
+          if (val.kind === 'direct_string' && val.singleLine) {
+            const isValid =
+              key === 'x-kde-origin-name'
+                ? isValidOriginHintString(val.value)
+                : isCleanSingleLineIdentifier(val.value);
+            hints[key] = isValid ? val.value : '__invalid_hint_variant__';
+          } else {
             hints[key] = '__invalid_hint_variant__';
           }
-          if (vm) {
-            const vType = vm[1]!;
-            const vRaw = vm[2]!;
-            const parsedStr = this.parseSingleLineTextVariantString(vType, vRaw, lines[i + 3]);
-            if (isSecuritySensitiveKey) {
-              if (parsedStr !== null) {
-                const isValidHint =
-                  key === 'x-kde-origin-name'
-                    ? isValidOriginHintString(parsedStr)
-                    : isCleanSingleLineIdentifier(parsedStr);
-                if (isValidHint) {
-                  hints[key] = parsedStr;
-                }
+        } else if (val.kind === 'direct_string') {
+          hints[key] = val.value;
+        } else if (val.kind === 'boolean') {
+          hints[key] = val.value;
+        } else if (val.kind === 'number') {
+          hints[key] = val.value;
+        }
+      }
+      return hints;
+    };
+
+    for (const appCand of findQuotedSpanEndings(0, '   string "')) {
+      if (appCand.nextIdx >= lines.length) continue;
+      const uintMatch = lines[appCand.nextIdx]!.match(/^   uint32 (\d+)$/);
+      if (!uintMatch) continue;
+      const replacesId = Number(uintMatch[1]);
+
+      for (const iconCand of findQuotedSpanEndings(appCand.nextIdx + 1, '   string "')) {
+        for (const sumCand of findQuotedSpanEndings(iconCand.nextIdx, '   string "')) {
+          for (const bodyCand of findQuotedSpanEndings(sumCand.nextIdx, '   string "')) {
+            if (bodyCand.nextIdx >= lines.length || lines[bodyCand.nextIdx] !== '   array [') {
+              continue;
+            }
+
+            const actionAcc: string[] = [];
+            const hintAcc: Array<{ key: string; val: ParsedTextVariantValue }> = [];
+
+            const parseHintsFrom = (hIdx: number): boolean => {
+              if (!tick() || hIdx >= lines.length) return false;
+              if (lines[hIdx] === '   ]') {
+                const expIdx = hIdx + 1;
+                if (expIdx !== lines.length - 1) return false;
+                const expMatch = lines[expIdx]!.match(/^   int32 (-?\d+)$/);
+                if (!expMatch) return false;
+                matchedResult = {
+                  hasEmbeddedNul,
+                  appName: appCand.value,
+                  replacesId,
+                  appIcon: iconCand.value,
+                  summary: sumCand.value,
+                  body: bodyCand.value,
+                  actions: [...actionAcc],
+                  hints: buildHintsMap(hintAcc),
+                  expireTimeout: Number(expMatch[1]),
+                };
+                return true;
               }
-            } else if (parsedStr !== null) {
-              hints[key] = parsedStr;
-            } else if (vType === 'boolean') {
-              hints[key] = vRaw.trim() === 'true';
-            } else if (vType !== 'string') {
-              const n = Number(vRaw.trim());
-              if (Number.isFinite(n)) hints[key] = n;
+
+              if (lines[hIdx] !== '      dict entry(') return false;
+              for (const keyCand of findQuotedSpanEndings(hIdx + 1, '         string "')) {
+                if (keyCand.nextIdx >= lines.length) continue;
+                const vLineMatch = lines[keyCand.nextIdx]!.match(/^(         variant\s+)/);
+                if (!vLineMatch) continue;
+                const found = parseValuePayload(
+                  keyCand.nextIdx,
+                  vLineMatch[1]!,
+                  '         ',
+                  true,
+                  (valInfo, closeParenIdx) => {
+                    if (closeParenIdx >= lines.length || lines[closeParenIdx] !== '      )') {
+                      return false;
+                    }
+                    hintAcc.push({ key: keyCand.value, val: valInfo });
+                    const ok = parseHintsFrom(closeParenIdx + 1);
+                    if (!ok) hintAcc.pop();
+                    return ok;
+                  }
+                );
+                if (found) return true;
+              }
+              return false;
+            };
+
+            const parseActionsFrom = (aIdx: number): boolean => {
+              if (!tick() || aIdx >= lines.length) return false;
+              if (lines[aIdx] === '   ]') {
+                const hintsOpenIdx = aIdx + 1;
+                if (hintsOpenIdx >= lines.length || lines[hintsOpenIdx] !== '   array [') {
+                  return false;
+                }
+                return parseHintsFrom(hintsOpenIdx + 1);
+              }
+              for (const actCand of findQuotedSpanEndings(aIdx, '      string "')) {
+                actionAcc.push(actCand.value);
+                const ok = parseActionsFrom(actCand.nextIdx);
+                if (ok) return true;
+                actionAcc.pop();
+              }
+              return false;
+            };
+
+            if (parseActionsFrom(bodyCand.nextIdx + 1) && matchedResult) {
+              return matchedResult;
             }
           }
         }
       }
     }
 
-    return {
-      hasEmbeddedNul,
-      appName,
-      replacesId,
-      appIcon,
-      summary,
-      body,
-      actions,
-      hints,
-      expireTimeout,
-    };
-  }
-
-  private parseSingleLineTextVariantString(
-    vType: string,
-    vRaw: string,
-    closingLine: string | undefined
-  ): string | null {
-    if (
-      vType !== 'string' ||
-      vRaw.length < 2 ||
-      !vRaw.startsWith('"') ||
-      !endsWithUnescapedQuote(vRaw, 1) ||
-      closingLine !== '      )'
-    ) {
-      return null;
-    }
-    return this.unescapeTextMonitorString(vRaw.slice(1, -1));
-  }
-
-  private unwrapTextStringSpan(span: string[]): string | null {
-    if (span.length === 0) return null;
-    const joined = span.join('\n');
-    const prefix = '   string "';
-    if (!joined.startsWith(prefix) || !endsWithUnescapedQuote(joined, prefix.length)) {
-      return null;
-    }
-    return this.unescapeTextMonitorString(joined.slice(prefix.length, -1));
+    return null;
   }
 
   private unescapeTextMonitorString(raw: string): string {
