@@ -1353,6 +1353,86 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(afterInitialTimeoutListeners).toEqual(beforeInitialTimeoutListeners);
     mediaWc.loadHook = undefined;
 
+    // 13. Round 19 regressions (`P1-05` off-chain cross-document `did-navigate` rejection & `P2-02` immediate cancellation on stage close/reader):
+    //     (a) Request Video B -> replacement Video B&themeRefresh=1 announced -> replacement aborts while an OFF-CHAIN cross-document
+    //         `did-navigate` commits an unrelated allowed URL -> MUST reject and reset `activeTarget` to `null` (`P1-05`)!
+    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
+      timeoutMs: 2000,
+    });
+    expect(manager.getSnapshot().currentUrl).toBe('https://www.youtube.com/watch?v=AAAAAAAAAAA');
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=BBBBBBBBBBB') {
+        const repUrl = 'https://www.youtube.com/watch?v=BBBBBBBBBBB&themeRefresh=1';
+        mediaWc.emit('will-frame-navigate', {
+          url: repUrl,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        setTimeout(() => {
+          mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', repUrl, true);
+          const offChainAllowedUrl = 'https://www.youtube.com/watch?v=AAAAAAAAAAA';
+          mediaWc.currentUrl = offChainAllowedUrl;
+          mediaWc.emit('did-navigate', {}, offChainAllowedUrl);
+          mediaWc.loading = false;
+          mediaWc.emit('did-stop-loading');
+        }, 10);
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repUrl}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    await expect(
+      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=BBBBBBBBBBB', { timeoutMs: 2000 })
+    ).rejects.toThrow(/ERR_ABORTED/);
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+    expect(manager.mediaView.getVisible()).toBe(false);
+    await new Promise((r) => setTimeout(r, 15));
+    mediaWc.loadHook = undefined;
+
+    //     (b) Three consecutive superseded/cancelled unsettled initial `loadURL()` calls terminated by explicit `closeEmbeddedStage()`
+    //         AND a pending `loadURL()` terminated by `syncGeometry(reader)` MUST settle immediately (`committed: false`) with ZERO retained listeners (`P2-02`)!
+    const beforeCancelListeners = Object.fromEntries(
+      trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)])
+    );
+    mediaWc.loadHook = () =>
+      new Promise<void>(() => {
+        // Never-settling initial loadURL promise
+      });
+    const cancelStartMs = Date.now();
+    const p1 = manager.safeLoadMediaURL('https://www.youtube.com/watch?v=CANCELPEND1', {
+      timeoutMs: 10_000,
+    });
+    const p2 = manager.safeLoadMediaURL('https://www.youtube.com/watch?v=CANCELPEND2', {
+      timeoutMs: 10_000,
+    });
+    const p3 = manager.safeLoadMediaURL('https://www.youtube.com/watch?v=CANCELPEND3', {
+      timeoutMs: 10_000,
+    });
+    manager.closeEmbeddedStage();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(Date.now() - cancelStartMs).toBeLessThan(1000);
+    expect([r1.committed, r2.committed, r3.committed]).toEqual([false, false, false]);
+    expect(Object.fromEntries(trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)]))).toEqual(
+      beforeCancelListeners
+    );
+
+    const p4 = manager.safeLoadMediaURL('https://www.youtube.com/watch?v=CANCELPEND4', {
+      timeoutMs: 10_000,
+    });
+    manager.syncGeometry({
+      rect: { x: 280, y: 64, width: 800, height: 520, visible: false },
+      stageMode: 'reader',
+      activeTarget: null,
+      occlusionCount: 0,
+    });
+    const r4 = await p4;
+    expect(r4.committed).toBe(false);
+    expect(Object.fromEntries(trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)]))).toEqual(
+      beforeCancelListeners
+    );
+    mediaWc.loadHook = undefined;
+
     manager.destroy();
   }, 20_000);
 

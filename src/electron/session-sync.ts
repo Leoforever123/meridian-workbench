@@ -246,6 +246,7 @@ export interface ParsedYouTubeSubscriptionsPayload {
   signedOut: boolean;
   entries: Array<{ channelId: string; title: string }>;
   excludedChannelIds?: string[];
+  overflowChannelIds?: string[];
   exclusionBudgetExhausted?: boolean;
   invalidSurface?: boolean;
   continuationTokens: string[];
@@ -425,7 +426,7 @@ function collectExcludedChannelIdsFromSubtree(
   root: unknown,
   seen: Map<string, string>,
   excluded: Set<string>,
-  budgetState: { exhausted: boolean }
+  budgetState: { exhausted: boolean; overflowIds?: Set<string> }
 ): void {
   if (!root || typeof root !== 'object') return;
   const stack: unknown[] = [root];
@@ -445,6 +446,7 @@ function collectExcludedChannelIdsFromSubtree(
     const cid = typeof obj.channelId === 'string' ? obj.channelId.trim() : '';
     if (/^UC[a-zA-Z0-9_-]{20,28}$/.test(cid)) {
       seen.delete(cid);
+      budgetState.overflowIds?.delete(cid);
       excluded.add(cid);
     }
     for (const v of Object.values(obj)) {
@@ -460,7 +462,7 @@ function collectExplicitlyUnsubscribedChannelIdsFromRoot(
   root: unknown,
   seen: Map<string, string>,
   excluded: Set<string>,
-  budgetState: { exhausted: boolean }
+  budgetState: { exhausted: boolean; overflowIds?: Set<string> }
 ): void {
   if (!root || typeof root !== 'object') return;
   const stack: unknown[] = [root];
@@ -504,6 +506,7 @@ function collectExplicitlyUnsubscribedChannelIdsFromRoot(
         const cid = typeof ch.channelId === 'string' ? ch.channelId.trim() : '';
         if (/^UC[a-zA-Z0-9_-]{20,28}$/.test(cid) && hasAnyUnsubscribedIndicator(ch)) {
           seen.delete(cid);
+          budgetState.overflowIds?.delete(cid);
           excluded.add(cid);
         }
       }
@@ -522,7 +525,7 @@ function collectChannelsAndContinuationsFromRendererTree(
   seen: Map<string, string>,
   continuations: Map<string, string | null>,
   excluded: Set<string>,
-  budgetState: { exhausted: boolean },
+  budgetState: { exhausted: boolean; overflowIds?: Set<string> },
   enclosingTargetId: string | null = null,
   requiredContinuationTargetId: string | null = null,
   isTabRoot = false,
@@ -613,18 +616,18 @@ function collectChannelsAndContinuationsFromRendererTree(
       ) {
         if (/^UC[a-zA-Z0-9_-]{20,28}$/.test(cid)) {
           seen.delete(cid);
+          budgetState.overflowIds?.delete(cid);
           excluded.add(cid);
         }
         continue;
       }
-      if (
-        /^UC[a-zA-Z0-9_-]{20,28}$/.test(cid) &&
-        !excluded.has(cid) &&
-        !seen.has(cid) &&
-        seen.size < 500
-      ) {
-        const cleanTitle = (extractYouTubeHeadingText(ch.title) || cid).trim().slice(0, 200);
-        seen.set(cid, cleanTitle || cid);
+      if (/^UC[a-zA-Z0-9_-]{20,28}$/.test(cid) && !excluded.has(cid) && !seen.has(cid)) {
+        if (seen.size < 500) {
+          const cleanTitle = (extractYouTubeHeadingText(ch.title) || cid).trim().slice(0, 200);
+          seen.set(cid, cleanTitle || cid);
+        } else {
+          budgetState.overflowIds?.add(cid);
+        }
       }
       continue;
     }
@@ -733,6 +736,7 @@ export function extractYouTubeChannelsFromBrowseJson(
 ): {
   entries: Array<{ channelId: string; title: string }>;
   excludedChannelIds: string[];
+  overflowChannelIds?: string[];
   exclusionBudgetExhausted: boolean;
   invalidSurface?: boolean;
   continuationTokens: string[];
@@ -743,7 +747,7 @@ export function extractYouTubeChannelsFromBrowseJson(
   const seen = new Map<string, string>();
   const continuations = new Map<string, string | null>();
   const excluded = new Set<string>();
-  const budgetState = { exhausted: false };
+  const budgetState = { exhausted: false, overflowIds: new Set<string>() };
 
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return {
@@ -963,6 +967,9 @@ export function extractYouTubeChannelsFromBrowseJson(
   return {
     entries: [...seen.entries()].map(([channelId, title]) => ({ channelId, title })),
     excludedChannelIds: [...excluded],
+    overflowChannelIds: [...budgetState.overflowIds].filter(
+      (cid) => !excluded.has(cid) && !seen.has(cid)
+    ),
     exclusionBudgetExhausted: false,
     continuationTokens: [...continuations.keys()],
     continuationTargetByToken: Object.fromEntries(continuations.entries()),
@@ -1025,6 +1032,7 @@ export function extractYouTubeChannelsFromHtml(html: string): ParsedYouTubeSubsc
           signedOut: false,
           entries: res.entries,
           excludedChannelIds: res.excludedChannelIds,
+          overflowChannelIds: res.overflowChannelIds,
           exclusionBudgetExhausted: res.exclusionBudgetExhausted,
           invalidSurface: res.invalidSurface,
           continuationTokens: res.continuationTokens,
@@ -1078,12 +1086,27 @@ function buildYouTubeSapisidHash(sapisidValue: string, origin = 'https://www.you
 // Static, zero-interpolation reader script executed strictly on `https://open.spotify.com/collection/podcasts` (`P1-11`)
 export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 (async () => {
-  if (location.origin !== 'https://open.spotify.com' || !/^\\/collection\\/podcasts\\/?$/.test(location.pathname)) {
-    return { signedOut: false, invalidDocument: true, entries: [] };
-  }
-  const loginLink = document.querySelector('a[href*="accounts.spotify.com"], button[data-testid="login-button"]');
-  if (loginLink) {
-    return { signedOut: true, invalidDocument: false, entries: [] };
+  const verifySpotifySurfaceState = () => {
+    if (location.origin !== 'https://open.spotify.com' || !/^\\/collection\\/podcasts\\/?$/.test(location.pathname)) {
+      return { ok: false, signedOut: false };
+    }
+    const loginLink = document.querySelector('a[href*="accounts.spotify.com"], button[data-testid="login-button"]');
+    if (loginLink) {
+      return { ok: false, signedOut: true };
+    }
+    if (!document.querySelector('main')) {
+      return { ok: false, signedOut: false };
+    }
+    return { ok: true, signedOut: false };
+  };
+  const initialSurface = verifySpotifySurfaceState();
+  if (!initialSurface.ok) {
+    return {
+      signedOut: initialSurface.signedOut,
+      invalidDocument: !initialSurface.signedOut,
+      entries: [],
+      truncatedCount: 0,
+    };
   }
   const POSITIVE_SAVED_LIBRARY_RE =
     /^(your\\s+(shows|podcasts|library|episodes)|podcasts|shows|saved\\s+(shows|podcasts)|library|你的播客|你的节目|播客|已收藏|我的播客|收藏的播客)$/i;
@@ -1179,6 +1202,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
   let spAccessibleLabelsCache = new WeakMap();
   let spHeadingTextsCache = new WeakMap();
+  let spHeadingMetaCache = new WeakMap();
   let spLeadingHeadingsCache = new WeakMap();
   let spSingleCardCache = new WeakMap();
   let spContainsGridOrShowCache = new WeakMap();
@@ -1186,46 +1210,65 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
   const AUX_SPOTIFY_HEADING_ACTION_RE = /^(?:more|manage|see\\s+all|view\\s+all|show\\s+all|edit|settings|filter|sort|更多|管理|查看全部|全部|设置|编辑)$/i;
 
-  const extractCleanSpotifyNodeHeadingText = (root) => {
-    if (!root) return '';
-    let nonAuxText = '';
-    let fullText = '';
-    const visit = (n, insideAnchor, anchorIsAux) => {
-      if (!n) return;
-      if (n.nodeType === 3) {
-        const v = n.nodeValue || '';
-        fullText += v;
-        if (!anchorIsAux) nonAuxText += v;
-        return;
-      }
-      if (n.nodeType !== 1) return;
-      if (
-        (n.hasAttribute && n.hasAttribute('hidden')) ||
-        (n.getAttribute && n.getAttribute('aria-hidden') === 'true')
-      ) {
-        return;
-      }
-      const nt = n.tagName;
-      const nRole = ((n.getAttribute && n.getAttribute('role')) || '').trim().toLowerCase();
-      if (nt === 'BUTTON' || nt === 'INPUT' || nt === 'SELECT' || nt === 'TEXTAREA' || nRole === 'button') {
-        return;
-      }
-      let nextInsideAnchor = insideAnchor;
-      let nextAnchorIsAux = anchorIsAux;
-      if (nt === 'A' && !insideAnchor) {
-        nextInsideAnchor = true;
-        const aTxt = (n.textContent || '').trim();
-        nextAnchorIsAux = AUX_SPOTIFY_HEADING_ACTION_RE.test(aTxt);
-      }
-      const cNodes = n.childNodes;
-      if (cNodes) {
-        for (let i = 0; i < cNodes.length; i++) {
-          visit(cNodes[i], nextInsideAnchor, nextAnchorIsAux);
+  const computeSpotifyHeadingTextMeta = (node) => {
+    const emptyMeta = { visAll: '', visSkipAux: '', refRootText: '', visText: '' };
+    if (!node) return emptyMeta;
+    if (node.nodeType === 3) {
+      const v = node.nodeValue || '';
+      return { visAll: v, visSkipAux: v, refRootText: v.trim(), visText: v.trim() };
+    }
+    if (node.nodeType !== 1) return emptyMeta;
+    const cached = spHeadingMetaCache.get(node);
+    if (cached !== undefined) return cached;
+
+    const nt = node.tagName;
+    const nRole = ((node.getAttribute && node.getAttribute('role')) || '').trim().toLowerCase();
+    if (nt === 'BUTTON' || nt === 'INPUT' || nt === 'SELECT' || nt === 'TEXTAREA' || nRole === 'button') {
+      spHeadingMetaCache.set(node, emptyMeta);
+      return emptyMeta;
+    }
+
+    let ownAll = '';
+    let ownSkipAux = '';
+    const cNodes = node.childNodes;
+    if (cNodes) {
+      for (let i = 0; i < cNodes.length; i++) {
+        const cn = cNodes[i];
+        if (!cn) continue;
+        if (cn.nodeType === 3) {
+          const tv = cn.nodeValue || '';
+          ownAll += tv;
+          ownSkipAux += tv;
+        } else if (cn.nodeType === 1) {
+          const cm = computeSpotifyHeadingTextMeta(cn);
+          // Child contributions always use cm.vis* so decorative hidden descendants are excluded even inside a referenced hidden root!
+          ownAll += cm.visAll;
+          ownSkipAux += cm.visSkipAux;
         }
       }
+    }
+    if (nt === 'A' && AUX_SPOTIFY_HEADING_ACTION_RE.test(ownAll.trim())) {
+      ownSkipAux = '';
+    }
+    const refRootText = ownSkipAux.trim() || ownAll.trim();
+    const isHidden = Boolean(
+      (node.hasAttribute && node.hasAttribute('hidden')) ||
+        (node.getAttribute && node.getAttribute('aria-hidden') === 'true')
+    );
+    const meta = {
+      visAll: isHidden ? '' : ownAll,
+      visSkipAux: isHidden ? '' : ownSkipAux,
+      refRootText,
+      visText: isHidden ? '' : refRootText,
     };
-    visit(root, false, false);
-    return nonAuxText.trim() || fullText.trim();
+    spHeadingMetaCache.set(node, meta);
+    return meta;
+  };
+
+  const extractCleanSpotifyNodeHeadingText = (root, allowHiddenRoot = false) => {
+    if (!root) return '';
+    const meta = computeSpotifyHeadingTextMeta(root);
+    return allowHiddenRoot ? meta.refRootText : meta.visText;
   };
 
   const resolveAriaLabelledByTexts = (el) => {
@@ -1238,7 +1281,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       const refEl = document.getElementById(id);
       if (refEl) {
         const refAria = ((refEl.getAttribute && refEl.getAttribute('aria-label')) || '').trim();
-        const refTxt = extractCleanSpotifyNodeHeadingText(refEl);
+        const refTxt = extractCleanSpotifyNodeHeadingText(refEl, true);
         if (refAria && !out.includes(refAria)) out.push(refAria);
         if (refTxt && !out.includes(refTxt)) out.push(refTxt);
       }
@@ -1422,6 +1465,10 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (!el || isGridLikeNode(el) || isSingleShowCardNode(el) || isRegionHeadingElement(el)) {
       return false;
     }
+    // Section-local <header> inside <main> (even with aria-label) is a header for the enclosing section, NEVER a closed section (P1-11-B)!
+    if (el.tagName === 'HEADER' && !isDisallowedLandmarkNode(el)) {
+      return false;
+    }
     if (isInteractiveOrHiddenSpotifyControl(el)) {
       return false;
     }
@@ -1483,6 +1530,38 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     for (const child of Array.from(containerEl.children)) {
       if (isDisallowedLandmarkNode(child)) {
         spNodeGovMap.set(child, cloneSpGovState(state));
+        continue;
+      }
+      // Section-local <header> (including <header aria-label="Recommended">) or anchor wrapping a heading (<a><h2>Recommended</h2></a>)
+      // streams its accessible labels and inner headings directly into the enclosing section's heading state (P1-11-B)!
+      if (
+        (child.tagName === 'HEADER' || child.tagName === 'A') &&
+        !containsGridOrShowLink(child) &&
+        !(
+          (child.hasAttribute && child.hasAttribute('hidden')) ||
+          (child.getAttribute && child.getAttribute('aria-hidden') === 'true')
+        )
+      ) {
+        const hdrTexts = [];
+        if (child.tagName === 'HEADER') {
+          for (const lbl of extractElementAccessibleLabels(child)) {
+            if (lbl && !hdrTexts.includes(lbl)) hdrTexts.push(lbl);
+          }
+        }
+        for (const t of findRegionHeadingsInsideHeaderWrapper(child)) {
+          if (t && !hdrTexts.includes(t)) hdrTexts.push(t);
+        }
+        if (hdrTexts.length > 0) {
+          if (!state.lastWasHeading) {
+            state.headings = [];
+            state.crossedGrid = false;
+          }
+          for (const t of hdrTexts) {
+            if (t && !state.headings.includes(t)) state.headings.push(t);
+          }
+          state.lastWasHeading = true;
+          sawHeading = true;
+        }
         continue;
       }
       if (isInteractiveOrHiddenSpotifyControl(child) && !isRegionHeadingElement(child) && !isGridLikeNode(child)) {
@@ -1609,7 +1688,15 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           continue;
         }
         if (!containsGridOrShowLink(sib)) {
-          const wrapperHeadings = findRegionHeadingsInsideHeaderWrapper(sib);
+          const wrapperHeadings = [];
+          if (sib.tagName === 'HEADER' && !isDisallowedLandmarkNode(sib)) {
+            for (const lbl of extractElementAccessibleLabels(sib)) {
+              if (lbl && !wrapperHeadings.includes(lbl)) wrapperHeadings.push(lbl);
+            }
+          }
+          for (const t of findRegionHeadingsInsideHeaderWrapper(sib)) {
+            if (t && !wrapperHeadings.includes(t)) wrapperHeadings.push(t);
+          }
           if (wrapperHeadings.length > 0) {
             appendHeadingTexts(wrapperHeadings);
             continue;
@@ -1651,6 +1738,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       }
       const tag = child.tagName;
       if (!containsGridOrShowLink(child)) {
+        if (tag === 'HEADER' && !isDisallowedLandmarkNode(child)) {
+          for (const lbl of extractElementAccessibleLabels(child)) {
+            if (lbl && !out.includes(lbl)) out.push(lbl);
+          }
+        }
         for (const t of findRegionHeadingsInsideHeaderWrapper(child)) {
           if (t && !out.includes(t)) out.push(t);
         }
@@ -1829,11 +1921,13 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   // - Revokes shows only on confirmed container invalidation or in-place mutation of all previously valid anchors for that show;
   // - Records full per-container duplicate ownership and applies the 250-distinct-show cap only during final deduplication.
   const contributionsByContainer = new Map();
+  const containerOverflowIdsByContainer = new Map();
   const validAnchorsByContainer = new Map();
   const ancestorsByContainer = new Map();
   const knownContainers = new Set();
   const unrevokedContainers = new Set();
   let latestValidContainers = [];
+  let abortedBySurfaceDrift = null;
 
   const captureAncestorsToMain = (el) => {
     const chain = [];
@@ -1882,6 +1976,13 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         }
       }
     }
+    for (const cOverflowSet of containerOverflowIdsByContainer.values()) {
+      for (const sid of cOverflowSet) {
+        if (!merged.has(sid)) {
+          overflowIds.add(sid);
+        }
+      }
+    }
     return {
       entries: Array.from(merged.values()),
       truncatedCount: overflowIds.size,
@@ -1889,10 +1990,20 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   };
 
   const collectNow = () => {
+    const surfaceCheck = verifySpotifySurfaceState();
+    if (!surfaceCheck.ok) {
+      abortedBySurfaceDrift = surfaceCheck;
+      contributionsByContainer.clear();
+      containerOverflowIdsByContainer.clear();
+      validAnchorsByContainer.clear();
+      unrevokedContainers.clear();
+      return;
+    }
     spNodeGovMap = new WeakMap();
     spInlineHeadingsByParent = new WeakMap();
     spAccessibleLabelsCache = new WeakMap();
     spHeadingTextsCache = new WeakMap();
+    spHeadingMetaCache = new WeakMap();
     spLeadingHeadingsCache = new WeakMap();
     spSingleCardCache = new WeakMap();
     spContainsGridOrShowCache = new WeakMap();
@@ -1921,6 +2032,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         } else {
           // Confirmed in-DOM invalidation (lost grid identity or mutated into promotional/non-library region)
           contributionsByContainer.delete(cand);
+          containerOverflowIdsByContainer.delete(cand);
           validAnchorsByContainer.delete(cand);
           unrevokedContainers.delete(cand);
         }
@@ -1928,6 +2040,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         // Disconnected during virtualized scrolling: preserve unless enclosing live context mutated to non-library
         if (hasDisconnectedContainerContextInvalidated(cand)) {
           contributionsByContainer.delete(cand);
+          containerOverflowIdsByContainer.delete(cand);
           validAnchorsByContainer.delete(cand);
           unrevokedContainers.delete(cand);
         }
@@ -1944,6 +2057,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       if (!containerMap) {
         containerMap = new Map();
         contributionsByContainer.set(root, containerMap);
+      }
+      let containerOverflowSet = containerOverflowIdsByContainer.get(root);
+      if (!containerOverflowSet) {
+        containerOverflowSet = new Set();
+        containerOverflowIdsByContainer.set(root, containerOverflowSet);
       }
       let anchorMap = validAnchorsByContainer.get(root);
       if (!anchorMap) {
@@ -1979,12 +2097,16 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             anchorMap.set(showId, validSet);
           }
           validSet.add(anchor);
-          if (!containerMap.has(showId) && containerMap.size < 2000) {
-            containerMap.set(showId, {
-              showId,
-              title: rawTitle,
-              publisher: publisher !== rawTitle ? publisher.slice(0, 240) : '',
-            });
+          if (!containerMap.has(showId)) {
+            if (containerMap.size < 2000) {
+              containerMap.set(showId, {
+                showId,
+                title: rawTitle,
+                publisher: publisher !== rawTitle ? publisher.slice(0, 240) : '',
+              });
+            } else {
+              containerOverflowSet.add(showId);
+            }
           }
         }
       }
@@ -1996,6 +2118,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     //   (including cards reparented out of an unmounted saved grid into a mounted promotional grid!) is revoked immediately (P1-11-B).
     for (const [containerEl, anchorMap] of Array.from(validAnchorsByContainer.entries())) {
       const containerMap = contributionsByContainer.get(containerEl);
+      const containerOverflowSet = containerOverflowIdsByContainer.get(containerEl);
       const verifiedForThisContainer = verifiedAnchorsByContainer.get(containerEl);
       for (const [recordedShowId, prevValidSet] of Array.from(anchorMap.entries())) {
         for (const prevAnchor of Array.from(prevValidSet)) {
@@ -2014,11 +2137,22 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           if (containerMap) {
             containerMap.delete(recordedShowId);
           }
+          if (containerOverflowSet) {
+            containerOverflowSet.delete(recordedShowId);
+          }
         }
       }
     }
   };
   collectNow();
+  if (abortedBySurfaceDrift) {
+    return {
+      signedOut: abortedBySurfaceDrift.signedOut,
+      invalidDocument: !abortedBySurfaceDrift.signedOut,
+      entries: [],
+      truncatedCount: 0,
+    };
+  }
   const mainRootEl = document.querySelector('main');
   if (!mainRootEl) {
     return { signedOut: false, invalidDocument: true, entries: [], truncatedCount: 0 };
@@ -2030,12 +2164,21 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     (mainRootEl.closest && mainRootEl.closest('[style*="overflow"]')) ||
     document.scrollingElement;
   for (let step = 0; step < 8; step++) {
-    if (!scroller) break;
+    if (!scroller || abortedBySurfaceDrift) break;
     const prevTop = scroller.scrollTop;
     scroller.scrollTop = prevTop + 720;
     await new Promise((r) => setTimeout(r, 180));
     collectNow();
-    if (scroller.scrollTop === prevTop) break;
+    if (abortedBySurfaceDrift || scroller.scrollTop === prevTop) break;
+  }
+  const finalSurface = abortedBySurfaceDrift || verifySpotifySurfaceState();
+  if (!finalSurface.ok) {
+    return {
+      signedOut: finalSurface.signedOut,
+      invalidDocument: !finalSurface.signedOut,
+      entries: [],
+      truncatedCount: 0,
+    };
   }
   const dedupedResult = buildDeduplicatedEntries();
   if (dedupedResult.entries.length === 0 && unrevokedContainers.size === 0) {
@@ -2052,23 +2195,35 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
 export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
 (async () => {
-  if (location.origin !== 'https://www.youtube.com' || !location.pathname.startsWith('/feed/channels')) {
-    return { signedOut: true, entries: [] };
-  }
-  if (document.querySelector('a[href*="accounts.google.com/ServiceLogin"]')) {
-    return { signedOut: true, entries: [] };
-  }
-  const hasPositiveLogin = Boolean(
-    (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('LOGGED_IN') === true) ||
-    /"LOGGED_IN"\\s*:\\s*true\\b/.test(document.documentElement ? document.documentElement.innerHTML : '')
-  );
-  if (!hasPositiveLogin) {
-    return { signedOut: true, entries: [] };
-  }
-  const mainContainer = document.querySelector('ytd-browse[page-subtype="channels"], ytd-two-column-browse-results-renderer[page-subtype="channels"]');
-  if (!mainContainer) {
+  const verifyYouTubeChannelsSurface = () => {
+    if (location.origin !== 'https://www.youtube.com' || !/^\\/feed\\/channels(?:\\/|$)/.test(location.pathname)) {
+      return { ok: false, signedOut: false, mainContainer: null };
+    }
+    if (document.querySelector('a[href*="accounts.google.com/ServiceLogin"]')) {
+      return { ok: false, signedOut: true, mainContainer: null };
+    }
+    const hasPositiveLogin = Boolean(
+      (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('LOGGED_IN') === true) ||
+      /"LOGGED_IN"\\s*:\\s*true\\b/.test(document.documentElement ? document.documentElement.innerHTML : '')
+    );
+    if (!hasPositiveLogin) {
+      return { ok: false, signedOut: true, mainContainer: null };
+    }
+    const mc = document.querySelector('ytd-browse[page-subtype="channels"], ytd-two-column-browse-results-renderer[page-subtype="channels"]');
+    if (!mc) {
+      return { ok: false, signedOut: false, mainContainer: null };
+    }
+    return { ok: true, signedOut: false, mainContainer: mc };
+  };
+  const initialYtSurface = verifyYouTubeChannelsSurface();
+  if (!initialYtSurface.ok) {
+    if (initialYtSurface.signedOut) {
+      return { signedOut: true, entries: [] };
+    }
     return { signedOut: false, invalidDocument: true, entries: [] };
   }
+  let mainContainer = initialYtSurface.mainContainer;
+  let abortedYtSurface = null;
   const found = new Map();
   const truncatedIds = new Set();
   const domExcluded = new Set();
@@ -2140,7 +2295,9 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       if (refEl) {
         const refAria = ((refEl.getAttribute && refEl.getAttribute('aria-label')) || '').trim();
         const refMeta = ytNodeMetaMap.get(refEl);
-        const refTxt = refMeta ? refMeta.headingText : '';
+        // W3C accname-1.2: directly referenced aria-labelledby targets contribute their text even when hidden/aria-hidden,
+        // while unreferenced hidden descendants inside the target stay excluded (P1-10-B)!
+        const refTxt = refMeta ? refMeta.referencedRootHeadingText : '';
         if (refAria && !out.includes(refAria)) out.push(refAria);
         if (refTxt && !out.includes(refTxt)) out.push(refTxt);
       }
@@ -2231,9 +2388,11 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     const emptyMeta = {
       children: [],
       hasRenderer: false,
-      textSkippingAuxAnchors: '',
-      textWithAllAnchors: '',
-      headingText: '',
+      hasHeadingCandidate: false,
+      visibleSkippingAux: '',
+      visibleWithAll: '',
+      visibleHeadingText: '',
+      referencedRootHeadingText: '',
     };
     if (!root || exclusionBudgetExhausted) return emptyMeta;
     if (!chargeYtOps(1)) return emptyMeta;
@@ -2253,11 +2412,13 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     );
     const isNonLinkCtrl = isYtNonLinkControl(root);
     const isAnchor = tag === 'a';
+    const selfIsHeadingCand = isYtHeadingCandidate(root);
 
     const rawChildren = root.children;
     const childrenArr = rawChildren ? Array.from(rawChildren) : [];
     const childMetaByEl = new WeakMap();
     let hasRenderer = isRenderer;
+    let hasHeadingCandidate = selfIsHeadingCand;
 
     for (let i = 0; i < childrenArr.length; i++) {
       const c = childrenArr[i];
@@ -2266,11 +2427,14 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       if (cm.hasRenderer) {
         hasRenderer = true;
       }
+      if (cm.hasHeadingCandidate) {
+        hasHeadingCandidate = true;
+      }
     }
 
-    let textWithAllAnchors = '';
-    let textSkippingAuxAnchors = '';
-    if (!isHidden && !isNonLinkCtrl && !isRenderer) {
+    let ownWithAllAnchors = '';
+    let ownSkippingAuxAnchors = '';
+    if (!isNonLinkCtrl && !isRenderer) {
       const cNodes = root.childNodes;
       if (cNodes) {
         for (let i = 0; i < cNodes.length; i++) {
@@ -2278,31 +2442,37 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
           if (!cn) continue;
           if (cn.nodeType === 3) {
             const tv = cn.nodeValue || '';
-            textWithAllAnchors += tv;
-            textSkippingAuxAnchors += tv;
+            ownWithAllAnchors += tv;
+            ownSkippingAuxAnchors += tv;
           } else if (cn.nodeType === 1) {
             const cm = childMetaByEl.get(cn);
             if (cm) {
-              textWithAllAnchors += cm.textWithAllAnchors;
-              textSkippingAuxAnchors += cm.textSkippingAuxAnchors;
+              // Child contributions always use cm.visible* so decorative hidden descendants are excluded even inside a referenced hidden root!
+              ownWithAllAnchors += cm.visibleWithAll;
+              ownSkippingAuxAnchors += cm.visibleSkippingAux;
             }
           }
         }
       }
-      if (isAnchor && AUX_YT_HEADING_ACTION_RE.test(textWithAllAnchors.trim())) {
-        // Only concise auxiliary action links (More / Manage / See all / 更多 / 管理) are stripped when accompanying heading text exists;
-        // linked heading words such as <a>Recommended</a> Channels or Channels <a>recommended for you</a> stay preserved (P1-10-B)!
-        textSkippingAuxAnchors = '';
+      if (isAnchor && AUX_YT_HEADING_ACTION_RE.test(ownWithAllAnchors.trim())) {
+        ownSkippingAuxAnchors = '';
       }
     }
 
-    const headingText = textSkippingAuxAnchors.trim() || textWithAllAnchors.trim();
+    const referencedRootHeadingText =
+      ownSkippingAuxAnchors.trim() || ownWithAllAnchors.trim();
+    const visibleSkippingAux = isHidden ? '' : ownSkippingAuxAnchors;
+    const visibleWithAll = isHidden ? '' : ownWithAllAnchors;
+    const visibleHeadingText = isHidden ? '' : referencedRootHeadingText;
+
     const meta = {
       children: childrenArr,
       hasRenderer,
-      textSkippingAuxAnchors,
-      textWithAllAnchors,
-      headingText,
+      hasHeadingCandidate,
+      visibleSkippingAux,
+      visibleWithAll,
+      visibleHeadingText,
+      referencedRootHeadingText,
     };
     ytNodeMetaMap.set(root, meta);
     return meta;
@@ -2312,9 +2482,11 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     ytNodeMetaMap.get(el) || {
       children: [],
       hasRenderer: false,
-      textSkippingAuxAnchors: '',
-      textWithAllAnchors: '',
-      headingText: '',
+      hasHeadingCandidate: false,
+      visibleSkippingAux: '',
+      visibleWithAll: '',
+      visibleHeadingText: '',
+      referencedRootHeadingText: '',
     };
 
   const classifyYtHeadingElement = (hEl) => {
@@ -2338,7 +2510,7 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         consider(ariaRefText);
       }
     }
-    consider(getYtMeta(hEl).headingText);
+    consider(getYtMeta(hEl).visibleHeadingText);
     return { count, state: makeYtHeadingState(hasPos, hasNeg) };
   };
 
@@ -2413,6 +2585,14 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
   // - Decorative [aria-hidden="true"]/[hidden] nodes and interactive <button>/<a> controls never invalidate headings;
   // - Closed <section>/<article>/ARIA/headed ytd-* containers terminate headings regardless of renderer presence while owning their inner renderers.
   const harvest = () => {
+    const liveSurface = verifyYouTubeChannelsSurface();
+    if (!liveSurface.ok) {
+      abortedYtSurface = liveSurface;
+      found.clear();
+      truncatedIds.clear();
+      return;
+    }
+    mainContainer = liveSurface.mainContainer;
     let seenRenderersInHarvest = 0;
 
     const walkDisallowedSubtreeForExclusions = (root) => {
@@ -2548,8 +2728,13 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         return unchanged;
       }
 
-      // 5. Interactive controls (<button>, <input>, <a>, etc.): never act as section boundaries or overwrite active headings!
-      if (el !== mainContainer && isYtInteractiveControl(el)) {
+      // 5. Interactive controls (<button>, <input>, <a>, etc.): never act as section boundaries or overwrite active headings,
+      //    EXCEPT when an <a> link wraps a genuine heading element (such as <a href="/explore"><h2>Recommended</h2></a>, P1-10-B)!
+      if (
+        el !== mainContainer &&
+        isYtInteractiveControl(el) &&
+        !(tag === 'a' && !elMeta.hasRenderer && elMeta.hasHeadingCandidate)
+      ) {
         const ch = elMeta.children;
         for (let i = 0; i < ch.length; i++) {
           walkDisallowedSubtreeForExclusions(ch[i]);
@@ -2557,8 +2742,8 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         return unchanged;
       }
 
-      // 5b. Section-local <header> inside mainContainer: stream headings out to the enclosing section while disallowing any renderers inside <header>!
-      if (el !== mainContainer && tag === 'header') {
+      // 5b. Section-local <header> or heading-wrapping <a> inside mainContainer: stream headings out to the enclosing section while disallowing any renderers inside!
+      if (el !== mainContainer && (tag === 'header' || (tag === 'a' && elMeta.hasHeadingCandidate))) {
         let hdrStream = stream;
         let hdrSawHeading = false;
         const hdrCtx = {
@@ -2734,20 +2919,32 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     }
   };
   harvest();
+  if (abortedYtSurface) {
+    return abortedYtSurface.signedOut
+      ? { signedOut: true, entries: [] }
+      : { signedOut: false, invalidDocument: true, entries: [] };
+  }
   const scroller = document.scrollingElement || document.documentElement;
   for (let step = 0; step < 6; step++) {
-    if (!scroller || exclusionBudgetExhausted) break;
+    if (!scroller || exclusionBudgetExhausted || abortedYtSurface) break;
     const prev = scroller.scrollTop;
     scroller.scrollTop = prev + 900;
     await new Promise((r) => setTimeout(r, 200));
     harvest();
-    if (scroller.scrollTop === prev) break;
+    if (abortedYtSurface || scroller.scrollTop === prev) break;
+  }
+  const finalYtSurface = abortedYtSurface || verifyYouTubeChannelsSurface();
+  if (!finalYtSurface.ok) {
+    return finalYtSurface.signedOut
+      ? { signedOut: true, entries: [] }
+      : { signedOut: false, invalidDocument: true, entries: [] };
   }
   return {
     signedOut: false,
     exclusionBudgetExhausted,
     entries: exclusionBudgetExhausted ? [] : Array.from(found.values()),
     excludedChannelIds: Array.from(domExcluded),
+    truncatedChannelIds: exclusionBudgetExhausted ? [] : Array.from(truncatedIds),
     truncatedCount: exclusionBudgetExhausted ? 0 : truncatedIds.size,
   };
 })();
@@ -2876,6 +3073,8 @@ export async function syncBilibiliFollowings(
   const entries: Array<{ uid: string; title: string }> = [];
   const warnings: string[] = [];
   const seenUids = new Set<string>();
+  const overflowBiliUids = new Set<string>();
+  let hitBiliCapWithMorePagesLikely = false;
 
   for (let pn = 1; pn <= 10; pn++) {
     if (pn > 1) {
@@ -2931,8 +3130,26 @@ export async function syncBilibiliFollowings(
         const title = item.uname.trim();
         if (/^\d+$/.test(uid) && title && !seenUids.has(uid)) {
           seenUids.add(uid);
-          entries.push({ uid, title });
+          if (entries.length < 500) {
+            entries.push({ uid, title });
+          } else {
+            overflowBiliUids.add(uid);
+          }
         }
+      }
+      if (entries.length >= 500) {
+        const reportedTotal =
+          typeof pageData?.total === 'number' && Number.isFinite(pageData.total)
+            ? Math.floor(pageData.total)
+            : 0;
+        if (reportedTotal > 500 && reportedTotal - 500 > overflowBiliUids.size) {
+          for (let extra = overflowBiliUids.size; extra < reportedTotal - 500; extra++) {
+            overflowBiliUids.add(`total_overflow_${extra}`);
+          }
+        } else if (list.length >= 50 && pn < 10) {
+          hitBiliCapWithMorePagesLikely = true;
+        }
+        break;
       }
       if (list.length < 50) {
         break;
@@ -2945,12 +3162,21 @@ export async function syncBilibiliFollowings(
     }
   }
 
+  if (overflowBiliUids.size > 0 || hitBiliCapWithMorePagesLikely) {
+    warnings.push(
+      overflowBiliUids.size > 0
+        ? `已按单次同步安全上限导入前 ${entries.length} 位 B 站关注 UP 主，另有 ${overflowBiliUids.size} 位关注因 500 上限跳过；其余可通过手动粘贴 UP 主空间链接或 UID 补充。`
+        : `已按单次同步安全上限导入前 ${entries.length} 位 B 站关注 UP 主；超出 500 上限的部分可通过手动粘贴 UP 主空间链接或 UID 补充。`
+    );
+  }
+
   const report = await ledger.call<SessionSyncReport>('importSessionExtractedFollowings', {
     platform: 'bilibili',
     entries,
   });
   return {
     ...report,
+    skipped: report.skipped + overflowBiliUids.size,
     warnings: [...warnings, ...report.warnings],
   };
 }
@@ -3042,8 +3268,21 @@ export async function syncYouTubeSubscriptions(
 
   let parsed = extractYouTubeChannelsFromHtml(htmlRes.text);
   const excludedIds = new Set<string>(parsed.excludedChannelIds ?? []);
+  const overflowChannelIds = new Set<string>(
+    (parsed.overflowChannelIds ?? []).filter((cid) => !excludedIds.has(cid))
+  );
   const warnings: string[] = [];
-  let truncatedChannelCount = 0;
+  let domFallbackOverflowFloor = 0;
+
+  const isAuthorizedYouTubeChannelsUrl = (rawUrl: string): boolean => {
+    if (!isAllowedMediaUrl(rawUrl)) return false;
+    try {
+      const u = new URL(rawUrl);
+      return u.origin === 'https://www.youtube.com' && /^\/feed\/channels(?:\/|$)/.test(u.pathname);
+    } catch {
+      return false;
+    }
+  };
 
   if (
     !parsed.signedOut &&
@@ -3057,11 +3296,7 @@ export async function syncYouTubeSubscriptions(
     }) => {
       await sleepMs(600);
       const activeUrl = wc.getURL();
-      if (
-        isAllowedMediaUrl(activeUrl) &&
-        new URL(activeUrl).origin === 'https://www.youtube.com' &&
-        new URL(activeUrl).pathname.startsWith('/feed/channels')
-      ) {
+      if (isAuthorizedYouTubeChannelsUrl(activeUrl)) {
         const domRes = (await withBoundedDeadline(
           wc.executeJavaScript(STATIC_YOUTUBE_CHANNELS_DOM_READER_JS, false),
           SESSION_DOM_TIMEOUT_MS,
@@ -3071,22 +3306,41 @@ export async function syncYouTubeSubscriptions(
           invalidDocument?: boolean;
           exclusionBudgetExhausted?: boolean;
           excludedChannelIds?: unknown;
+          truncatedChannelIds?: unknown;
           entries?: unknown;
           truncatedCount?: unknown;
         };
-        if (
-          typeof domRes?.truncatedCount === 'number' &&
-          Number.isFinite(domRes.truncatedCount) &&
-          domRes.truncatedCount > 0
-        ) {
-          truncatedChannelCount += Math.floor(domRes.truncatedCount);
+        // Revalidate host WebContents URL AFTER asynchronous scrolling completes (`P1-10/11-C`)!
+        if (!isAuthorizedYouTubeChannelsUrl(wc.getURL())) {
+          parsed = { ...parsed, invalidSurface: true, entries: [] };
+          overflowChannelIds.clear();
+          domFallbackOverflowFloor = 0;
+          return;
         }
         if (Array.isArray(domRes?.excludedChannelIds)) {
           for (const rawEx of domRes.excludedChannelIds) {
             if (typeof rawEx === 'string' && /^UC[a-zA-Z0-9_-]{20,28}$/.test(rawEx.trim())) {
-              excludedIds.add(rawEx.trim());
+              const cleanEx = rawEx.trim();
+              excludedIds.add(cleanEx);
+              overflowChannelIds.delete(cleanEx);
             }
           }
+        }
+        if (Array.isArray(domRes?.truncatedChannelIds)) {
+          for (const rawTr of domRes.truncatedChannelIds) {
+            if (typeof rawTr === 'string' && /^UC[a-zA-Z0-9_-]{20,28}$/.test(rawTr.trim())) {
+              const cleanTr = rawTr.trim();
+              if (!excludedIds.has(cleanTr)) {
+                overflowChannelIds.add(cleanTr);
+              }
+            }
+          }
+        } else if (
+          typeof domRes?.truncatedCount === 'number' &&
+          Number.isFinite(domRes.truncatedCount) &&
+          domRes.truncatedCount > 0
+        ) {
+          domFallbackOverflowFloor = Math.floor(domRes.truncatedCount);
         }
         if (domRes?.signedOut) {
           parsed = { ...parsed, signedOut: true, entries: [] };
@@ -3188,7 +3442,14 @@ export async function syncYouTubeSubscriptions(
   // Consume bounded YouTube Innertube continuation pages (`P1-09`)
   const mergedMap = new Map<string, string>();
   for (const entry of parsed.entries) {
-    mergedMap.set(entry.channelId, entry.title);
+    if (!excludedIds.has(entry.channelId)) {
+      if (mergedMap.size < 500) {
+        mergedMap.set(entry.channelId, entry.title);
+        overflowChannelIds.delete(entry.channelId);
+      } else {
+        overflowChannelIds.add(entry.channelId);
+      }
+    }
   }
 
   const visitedTokens = new Set<string>();
@@ -3280,11 +3541,14 @@ export async function syncYouTubeSubscriptions(
       for (const ex of contExtracted.excludedChannelIds) {
         excludedIds.add(ex);
         mergedMap.delete(ex);
+        overflowChannelIds.delete(ex);
       }
       if (contExtracted.exclusionBudgetExhausted || contExtracted.invalidSurface) {
         // Fail closed across the entire sync if any continuation returns an invalid non-subscription surface
         // or exceeds its exclusion verification budget (`P1-10-C`), emitting actionable recovery guidance.
         mergedMap.clear();
+        overflowChannelIds.clear();
+        domFallbackOverflowFloor = 0;
         tokenQueue.length = 0;
         warnings.push(
           contExtracted.invalidSurface
@@ -3297,9 +3561,15 @@ export async function syncYouTubeSubscriptions(
         if (!excludedIds.has(ch.channelId) && !mergedMap.has(ch.channelId)) {
           if (mergedMap.size < 500) {
             mergedMap.set(ch.channelId, ch.title);
+            overflowChannelIds.delete(ch.channelId);
           } else {
-            truncatedChannelCount += 1;
+            overflowChannelIds.add(ch.channelId);
           }
+        }
+      }
+      for (const oid of contExtracted.overflowChannelIds ?? []) {
+        if (!excludedIds.has(oid) && !mergedMap.has(oid)) {
+          overflowChannelIds.add(oid);
         }
       }
       for (const nextTok of contExtracted.continuationTokens) {
@@ -3320,6 +3590,16 @@ export async function syncYouTubeSubscriptions(
       break;
     }
   }
+
+  for (const oid of Array.from(overflowChannelIds)) {
+    if (excludedIds.has(oid) || mergedMap.has(oid)) {
+      overflowChannelIds.delete(oid);
+    }
+  }
+  const truncatedChannelCount =
+    parsed.invalidSurface || parsed.exclusionBudgetExhausted
+      ? 0
+      : Math.max(overflowChannelIds.size, domFallbackOverflowFloor);
 
   if (truncatedChannelCount > 0 || tokenQueue.length > 0 || mergedMap.size >= 500) {
     warnings.push(
@@ -3393,6 +3673,22 @@ export async function syncSpotifySavedPodcasts(
       entries?: unknown;
       truncatedCount?: unknown;
     };
+
+    // Revalidate host WebContents URL immediately AFTER asynchronous scrolling finishes (`P1-10/11-C`)!
+    const postUrl = wc.getURL();
+    if (!isAllowedMediaUrl(postUrl)) {
+      return { outcome: 'blocked' };
+    }
+    const parsedPost = new URL(postUrl);
+    if (parsedPost.hostname.toLowerCase() === 'accounts.spotify.com') {
+      return { outcome: 'login_redirect' };
+    }
+    if (
+      parsedPost.origin !== 'https://open.spotify.com' ||
+      !/^\/collection\/podcasts\/?$/.test(parsedPost.pathname)
+    ) {
+      return { outcome: 'wrong_surface' };
+    }
 
     if (domPayload?.signedOut || domPayload?.invalidDocument) {
       return { outcome: 'signed_out_or_invalid', signedOut: Boolean(domPayload?.signedOut) };

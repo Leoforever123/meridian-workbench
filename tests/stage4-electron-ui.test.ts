@@ -8,7 +8,7 @@ import { Readable } from 'node:stream';
 import url from 'node:url';
 import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MeridianDatabase } from '../src/core/database.js';
 import { LedgerWorkerClient } from '../src/core/ledger-client.js';
 import { sanitizeUntrustedPayload } from '../src/core/dsh-runner.js';
@@ -7940,6 +7940,649 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       } else {
         process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = prevVgEnv;
       }
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('Round 19 regressions: zero-O_TRUNC atomic fixture write & hardened removal (P1-01), hidden aria-labelledby roots & anchor/header labels (P1-10-B/P1-11-B/P2-01), mid-scroll SPA route drift rejection (P1-10/11-C), and exact overflow skipped accounting across YouTube, Spotify & Bilibili (P2-03/P2-04)', async () => {
+    const tmpRoot = makeTempDir('meridian-r19-regressions-');
+    try {
+      const {
+        removeDisposableVisualGateFixtureFileSync,
+        writeDisposableVisualGateFixtureFileSync,
+      } = await import('../src/shared/visual-gate-policy.js');
+
+      // 1. P1-01: Zero-`O_TRUNC` atomic fixture write + hardened `removeDisposableVisualGateFixtureFileSync`
+      {
+        const durRoot = path.join(tmpRoot, 'durable-r19');
+        fs.mkdirSync(path.join(durRoot, 'ledger', 'pdfs'), { recursive: true });
+        const durablePdfSentinel = path.join(durRoot, 'ledger', 'pdfs', 'precious-r19.pdf');
+        const preciousBytes = Buffer.from('%PDF-1.4\nPRECIOUS-DURABLE-R19-DO-NOT-TRUNCATE\n', 'utf8');
+        fs.writeFileSync(durablePdfSentinel, preciousBytes, { mode: 0o600 });
+
+        const cleanDisp = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+        fs.writeFileSync(
+          path.join(cleanDisp, '.meridian-disposable-visual-gate'),
+          'disposable-visual-gate\n',
+          { mode: 0o600 }
+        );
+        fs.mkdirSync(path.join(cleanDisp, 'pdfs'), { recursive: true });
+
+        const hardlinkedTarget = path.join(cleanDisp, 'pdfs', 'hardlinked-r19.pdf');
+        fs.linkSync(durablePdfSentinel, hardlinkedTarget);
+        const symlinkedTarget = path.join(cleanDisp, 'pdfs', 'symlinked-r19.pdf');
+        fs.symlinkSync(durablePdfSentinel, symlinkedTarget);
+
+        const observedOpenFlags: number[] = [];
+        const openSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+          p: fs.PathLike,
+          flags: fs.OpenMode,
+          mode?: fs.Mode
+        ) => {
+          if (typeof flags === 'number') {
+            observedOpenFlags.push(flags);
+          }
+          return Reflect.apply(openSpy.getMockImplementation() ? fs.openSync : fs.openSync, fs, [
+            p,
+            flags,
+            mode,
+          ]);
+        }) as typeof fs.openSync);
+        // Restore real call-through via wrapped original before testing
+        openSpy.mockRestore();
+
+        const origOpenSync = fs.openSync.bind(fs);
+        const trackingSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+          p: fs.PathLike,
+          flags: fs.OpenMode,
+          mode?: fs.Mode
+        ) => {
+          if (typeof flags === 'number') {
+            observedOpenFlags.push(flags);
+          }
+          return origOpenSync(p, flags, mode);
+        }) as typeof fs.openSync);
+
+        try {
+          // (a) Attempting to write over a multiply-linked (`nlink = 2`) destination MUST throw BEFORE any truncation
+          //     and MUST NEVER pass `O_TRUNC` to `fs.openSync`!
+          expect(() =>
+            writeDisposableVisualGateFixtureFileSync({
+              targetPath: hardlinkedTarget,
+              content: Buffer.from('ATTEMPTED-CORRUPTION\n', 'utf8'),
+              disposableRootDir: cleanDisp,
+              durableRoots: [durRoot],
+            })
+          ).toThrow(/hardlinked|multiply-linked|Refusing to write/);
+          expect(
+            observedOpenFlags.every((fl) => (fl & (fs.constants.O_TRUNC ?? 0)) === 0)
+          ).toBe(true);
+          expect(fs.readFileSync(durablePdfSentinel).equals(preciousBytes)).toBe(true);
+
+          // (b) Clean create + atomic overwrite of a genuine `nlink = 1` fixture file ALSO uses zero `O_TRUNC` calls!
+          fs.unlinkSync(hardlinkedTarget);
+          fs.unlinkSync(symlinkedTarget);
+          const cleanFixture = path.join(cleanDisp, 'pdfs', 'clean-fixture.pdf');
+          writeDisposableVisualGateFixtureFileSync({
+            targetPath: cleanFixture,
+            content: Buffer.from('%PDF-1.4\nV1\n', 'utf8'),
+            disposableRootDir: cleanDisp,
+            durableRoots: [durRoot],
+          });
+          writeDisposableVisualGateFixtureFileSync({
+            targetPath: cleanFixture,
+            content: Buffer.from('%PDF-1.4\nV2-ATOMIC-REPLACE\n', 'utf8'),
+            disposableRootDir: cleanDisp,
+            durableRoots: [durRoot],
+          });
+          expect(fs.readFileSync(cleanFixture, 'utf8')).toBe('%PDF-1.4\nV2-ATOMIC-REPLACE\n');
+          expect(
+            observedOpenFlags.every((fl) => (fl & (fs.constants.O_TRUNC ?? 0)) === 0)
+          ).toBe(true);
+
+          // (c) `removeDisposableVisualGateFixtureFileSync` rejects durable-root overlap, hardlinks, and symlinks,
+          //     and cleanly removes genuine `nlink = 1` disposable files!
+          expect(() =>
+            removeDisposableVisualGateFixtureFileSync({
+              targetPath: cleanFixture,
+              disposableRootDir: cleanDisp,
+              durableRoots: [cleanDisp],
+            })
+          ).toThrow(/unverified directory/);
+          expect(fs.existsSync(cleanFixture)).toBe(true);
+
+          fs.linkSync(durablePdfSentinel, hardlinkedTarget);
+          expect(() =>
+            removeDisposableVisualGateFixtureFileSync({
+              targetPath: hardlinkedTarget,
+              disposableRootDir: cleanDisp,
+              durableRoots: [durRoot],
+            })
+          ).toThrow(/hardlinked|Refusing to unlink/);
+          fs.unlinkSync(hardlinkedTarget);
+
+          fs.symlinkSync(durablePdfSentinel, symlinkedTarget);
+          expect(() =>
+            removeDisposableVisualGateFixtureFileSync({
+              targetPath: symlinkedTarget,
+              disposableRootDir: cleanDisp,
+              durableRoots: [durRoot],
+            })
+          ).toThrow(/outside disposable root|symlink|Refusing/);
+          fs.unlinkSync(symlinkedTarget);
+          expect(fs.readFileSync(durablePdfSentinel).equals(preciousBytes)).toBe(true);
+
+          removeDisposableVisualGateFixtureFileSync({
+            targetPath: cleanFixture,
+            disposableRootDir: cleanDisp,
+            durableRoots: [durRoot],
+          });
+          expect(fs.existsSync(cleanFixture)).toBe(false);
+        } finally {
+          trackingSpy.mockRestore();
+        }
+      }
+
+      // 2. P1-10-B: YouTube `hidden` & `aria-hidden="true"` `aria-labelledby` roots + `<a href="/explore"><h2>Recommended</h2></a>`
+      {
+        const ytHiddenAriaDom = parseHTML(`<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <div id="yt-hid-rec" hidden>Recommended for you<button>Dismiss</button></div>
+              <section aria-labelledby="yt-hid-rec">
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9100000000000000000001"><span id="text">Hidden Aria Promo</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <div id="yt-ariahid-rec" aria-hidden="true">Trending channels<span hidden>internal</span></div>
+              <section aria-labelledby="yt-ariahid-rec">
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9100000000000000000002"><span id="text">AriaHidden Promo</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <a href="/feed/explore"><h2>Recommended</h2></a>
+              <ytd-channel-renderer>
+                <a href="/channel/UC9100000000000000000003"><span id="text">Anchor Wrapped H2 Promo</span></a>
+              </ytd-channel-renderer>
+              <div id="yt-hid-subs" hidden>Subscriptions<button>Manage</button></div>
+              <section aria-labelledby="yt-hid-subs">
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9100000000000000000004"><span id="text">Hidden Aria Genuine Sub</span></a>
+                  <div id="subscribe-button"><button aria-pressed="true">Subscribed</button></div>
+                </ytd-channel-renderer>
+              </section>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`);
+        const ytRunner = new Function(
+          'location',
+          'document',
+          'window',
+          `return (${STATIC_YOUTUBE_CHANNELS_DOM_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const ytAriaRes = (await ytRunner(
+          { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+          ytHiddenAriaDom.document,
+          { ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) } }
+        )) as {
+          entries: Array<{ channelId: string; title: string }>;
+          excludedChannelIds: string[];
+        };
+        expect(ytAriaRes.entries.map((e) => e.channelId)).toEqual(['UC9100000000000000000004']);
+        expect(ytAriaRes.excludedChannelIds).toEqual(
+          expect.arrayContaining([
+            'UC9100000000000000000001',
+            'UC9100000000000000000002',
+            'UC9100000000000000000003',
+          ])
+        );
+      }
+
+      // 3. P1-11-B & P2-01: Spotify `hidden` & `aria-hidden="true"` `aria-labelledby` roots, `<header aria-label="Recommended"><h2>Recommended</h2></header>`,
+      //    `<a href="/browse"><h2>Featured Podcasts</h2></a>`, and O(1) cached shared `aria-labelledby` root traversal!
+      {
+        const spRunner = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const spAriaHeaderDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="sp-hid-rec" hidden>Recommended for you</div>
+            <section aria-labelledby="sp-hid-rec">
+              <div role="grid">
+                <article><a href="/show/showR19HIDPROMO1">Hidden Rec Show</a></article>
+              </div>
+            </section>
+            <div id="sp-ariahid-rec" aria-hidden="true">Popular podcasts<span hidden>badge</span></div>
+            <section aria-labelledby="sp-ariahid-rec">
+              <div role="grid">
+                <article><a href="/show/showR19ARIAPROM2">AriaHidden Rec Show</a></article>
+              </div>
+            </section>
+            <section>
+              <header aria-label="Recommended"><h2>Recommended</h2></header>
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR19HDRARIA03">Header AriaLabel Promo</a></article>
+              </div>
+            </section>
+            <section>
+              <a href="/browse"><h2>Featured Podcasts</h2></a>
+              <div role="grid">
+                <article><a href="/show/showR19ANCHORH24">Anchor Wrapped H2 Promo</a></article>
+              </div>
+            </section>
+            <div id="sp-hid-lib" hidden>Your Podcasts<button>Sort</button></div>
+            <section aria-labelledby="sp-hid-lib">
+              <h2><a href="/collection/podcasts">Your Podcasts</a> <a href="/collection/podcasts/all">See all</a></h2>
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR19SAVEDOK05">Genuine Saved Podcast</a></article>
+              </div>
+            </section>
+          </main>
+        </body></html>`);
+        const spAriaHeaderRes = (await spRunner(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          spAriaHeaderDom.document
+        )) as { entries: Array<{ title: string }> };
+        expect(spAriaHeaderRes.entries.map((e) => e.title)).toEqual(['Genuine Saved Podcast']);
+
+        // P2-01: 400 referencing sections sharing `#sp-shared-400` with 400 descendant spans -> O(1) `childNodes` reads!
+        const spSpans400 = `${'<span></span>'.repeat(399)}<span>Recommended for you</span>`;
+        const spSections400 = Array.from(
+          { length: 400 },
+          (_, i) =>
+            `<section aria-labelledby="sp-shared-400" data-idx="${i}"><div role="grid"></div></section>`
+        ).join('');
+        const spSharedAriaDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="sp-shared-400">${spSpans400}</div>
+            ${spSections400}
+            <div data-testid="showsGrid">
+              <article><a href="/show/showR19SHAREDOK6">Linear Aria Saved</a></article>
+            </div>
+          </main>
+        </body></html>`);
+        const spSharedEl = spSharedAriaDom.document.getElementById('sp-shared-400')!;
+        let cnProto: object | null = Object.getPrototypeOf(spSharedEl);
+        let cnDesc: PropertyDescriptor | undefined;
+        while (cnProto && !cnDesc) {
+          const d = Object.getOwnPropertyDescriptor(cnProto, 'childNodes');
+          if (d?.get) {
+            cnDesc = d;
+            break;
+          }
+          cnProto = Object.getPrototypeOf(cnProto);
+        }
+        expect(Boolean(cnProto && cnDesc?.get)).toBe(true);
+        let spSharedChildNodesReads = 0;
+        Object.defineProperty(spSharedEl, 'childNodes', {
+          configurable: true,
+          get() {
+            spSharedChildNodesReads += 1;
+            return cnDesc!.get!.call(spSharedEl);
+          },
+        });
+        const spPerfRes = (await spRunner(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          spSharedAriaDom.document
+        )) as { entries: Array<{ title: string }> };
+        expect(spPerfRes.entries.map((e) => e.title)).toEqual(['Linear Aria Saved']);
+        // Memoized per harvest (`<= 6` reads across initial + stationary scroll check vs `400+` quadratic walks!)
+        expect(spSharedChildNodesReads).toBeLessThanOrEqual(6);
+      }
+
+      // 4. P1-10/11-C: Mid-scroll SPA route drift rejection (`YouTube` `/feed/channels` -> `/feed/explore`; `Spotify` `/collection/podcasts` -> `/browse`)
+      {
+        const ytDriftHtml = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer id="yt-drift-list">
+              <h2>Subscriptions</h2>
+              <ytd-channel-renderer>
+                <a href="/channel/UC9200000000000000000001"><span id="text">Initial Sub Before Drift</span></a>
+                <div id="subscribe-button"><button aria-pressed="true">Subscribed</button></div>
+              </ytd-channel-renderer>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`;
+        let currentYtUrl = 'https://www.youtube.com/feed/channels';
+        let ytDriftForwarded = -1;
+        const ytDriftRep = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async () => new Response(ytDriftHtml, { status: 200 }),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => currentYtUrl,
+                executeJavaScript: async (script: string) => {
+                  const parsed = parseHTML(ytDriftHtml);
+                  const loc = { origin: 'https://www.youtube.com', pathname: '/feed/channels' };
+                  let ytSt = 0;
+                  Object.defineProperty(parsed.document.documentElement, 'scrollTop', {
+                    configurable: true,
+                    get: () => ytSt,
+                    set: (v: number) => {
+                      ytSt = v;
+                      loc.pathname = '/feed/explore';
+                      currentYtUrl = 'https://www.youtube.com/feed/explore';
+                    },
+                  });
+                  const r = new Function(
+                    'location',
+                    'document',
+                    'window',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(loc, parsed.document, {
+                    ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) },
+                  });
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              ytDriftForwarded = ((payload as { entries: unknown[] })?.entries ?? []).length;
+              return {
+                platform: 'youtube',
+                authenticated: true,
+                imported: ytDriftForwarded,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(ytDriftForwarded).toBe(0);
+        expect(ytDriftRep.warnings.some((w) => w.includes('/feed/channels'))).toBe(true);
+
+        const spDriftDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="sp-drift-vp" data-overlayscrollbars-viewport="true">
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR19DRIFTSAV1">Initial Saved Before Drift</a></article>
+              </div>
+            </div>
+          </main>
+        </body></html>`);
+        const spLoc = { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' };
+        let currentSpUrl = 'https://open.spotify.com/collection/podcasts';
+        let spSt = 0;
+        Object.defineProperty(spDriftDom.document.getElementById('sp-drift-vp')!, 'scrollTop', {
+          configurable: true,
+          get: () => spSt,
+          set: (v: number) => {
+            spSt = v;
+            spLoc.pathname = '/browse';
+            currentSpUrl = 'https://open.spotify.com/browse';
+          },
+        });
+        let spDriftLedgerCalled = false;
+        const spDriftRep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => currentSpUrl,
+                executeJavaScript: async (script: string) => {
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(spLoc, spDriftDom.document);
+                },
+              } as never),
+          },
+          {
+            call: async () => {
+              spDriftLedgerCalled = true;
+              return {} as never;
+            },
+          }
+        );
+        expect(spDriftLedgerCalled).toBe(false);
+        expect(spDriftRep.authenticated).toBe(false);
+        expect(spDriftRep.failureKind).toBe('invalid_surface');
+        expect(spDriftRep.warnings.some((w) => w.includes('/collection/podcasts'))).toBe(true);
+      }
+
+      // 5. P2-03 & P2-04: Exact overflow `skipped` accounting across YouTube JSON (`525`), YouTube continuation (`1 + 510`),
+      //    Spotify single grid (`2,001`), and Bilibili (`10 x 51 = 510`)!
+      {
+        // (a) YouTube initial JSON with 525 subscribed channels -> forwards 500, `skipped: 25`!
+        const yt525Items = Array.from({ length: 525 }, (_, i) => ({
+          channelRenderer: {
+            channelId: `UC9300000000000000${String(i).padStart(6, '0')}`,
+            title: { simpleText: `YT JSON Sub ${i}` },
+          },
+        }));
+        const yt525Html = `<script>ytcfg.set({"LOGGED_IN":true}); var ytInitialData = ${JSON.stringify({
+          contents: {
+            twoColumnBrowseResultsRenderer: {
+              tabs: [
+                {
+                  tabRenderer: {
+                    selected: true,
+                    endpoint: { browseEndpoint: { browseId: 'FEchannels' } },
+                    content: { sectionListRenderer: { contents: yt525Items } },
+                  },
+                },
+              ],
+            },
+          },
+        })};</script>`;
+        let yt525Forwarded = 0;
+        const yt525Rep = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async () => new Response(yt525Html, { status: 200 }),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              yt525Forwarded = ((payload as { entries: unknown[] })?.entries ?? []).length;
+              return {
+                platform: 'youtube',
+                authenticated: true,
+                imported: yt525Forwarded,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(yt525Forwarded).toBe(500);
+        expect(yt525Rep.skipped).toBe(25);
+        expect(yt525Rep.warnings.some((w) => w.includes('25'))).toBe(true);
+
+        // (b) YouTube initial JSON (1 channel) + continuation (510 distinct channels) -> forwards 500, `skipped: 11`!
+        const ytInit1Html = `<script>ytcfg.set({"LOGGED_IN":true,"INNERTUBE_API_KEY":"AIzaSyDummyKey123"}); var ytInitialData = ${JSON.stringify({
+          contents: {
+            twoColumnBrowseResultsRenderer: {
+              tabs: [
+                {
+                  tabRenderer: {
+                    selected: true,
+                    endpoint: { browseEndpoint: { browseId: 'FEchannels' } },
+                    content: {
+                      sectionListRenderer: {
+                        contents: [
+                          {
+                            channelRenderer: {
+                              channelId: 'UC9400000000000000999999',
+                              title: { simpleText: 'Initial Sub 0' },
+                            },
+                          },
+                          {
+                            continuationItemRenderer: {
+                              continuationEndpoint: {
+                                continuationCommand: { token: 'CONT_510_TOKEN' },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        })};</script>`;
+        const cont510Items = Array.from({ length: 510 }, (_, i) => ({
+          channelRenderer: {
+            channelId: `UC9400000000000000${String(i).padStart(6, '0')}`,
+            title: { simpleText: `Cont Sub ${i}` },
+          },
+        }));
+        let ytContForwarded = 0;
+        const ytContRep = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async (reqUrl: string) => {
+                if (reqUrl.includes('/feed/channels')) {
+                  return new Response(ytInit1Html, { status: 200 });
+                }
+                return new Response(
+                  JSON.stringify({
+                    onResponseReceivedActions: [
+                      {
+                        appendContinuationItemsAction: {
+                          continuationItems: cont510Items,
+                        },
+                      },
+                    ],
+                  }),
+                  { status: 200 }
+                );
+              },
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              ytContForwarded = ((payload as { entries: unknown[] })?.entries ?? []).length;
+              return {
+                platform: 'youtube',
+                authenticated: true,
+                imported: ytContForwarded,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(ytContForwarded).toBe(500);
+        expect(ytContRep.skipped).toBe(11);
+        expect(ytContRep.warnings.some((w) => w.includes('11'))).toBe(true);
+
+        // (c) Spotify single `showsGrid` with 2,001 distinct shows -> forwards 250, `skipped: 1751`!
+        const spCards2001 = Array.from(
+          { length: 2001 },
+          (_, i) =>
+            `<article><a href="/show/showOVFL${String(i).padStart(8, '0')}">Overflow Show ${i}</a></article>`
+        ).join('');
+        const sp2001Dom = parseHTML(`<!doctype html><html><body>
+          <main><div data-testid="showsGrid">${spCards2001}</div></main>
+        </body></html>`);
+        let sp2001Forwarded = 0;
+        const sp2001Rep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    sp2001Dom.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              sp2001Forwarded = ((payload as { entries: unknown[] })?.entries ?? []).length;
+              return {
+                platform: 'spotify',
+                authenticated: true,
+                imported: sp2001Forwarded,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(sp2001Forwarded).toBe(250);
+        expect(sp2001Rep.skipped).toBe(1751);
+
+        // (d) P2-04: Bilibili 10 pages x 51 distinct followings (`510` total) -> caps forwarded entries at 500, `skipped: 10`!
+        let bili510Forwarded = 0;
+        const bili510Rep = await syncBilibiliFollowings(
+          {
+            mediaSession: {
+              fetch: async (reqUrl: string) => {
+                if (reqUrl.includes('/nav')) {
+                  return new Response(
+                    JSON.stringify({ code: 0, data: { isLogin: true, mid: 888888 } }),
+                    { status: 200 }
+                  );
+                }
+                const pnMatch = reqUrl.match(/[?&]pn=(\d+)/);
+                const pn = Number(pnMatch?.[1] ?? '1');
+                const pageList = Array.from({ length: 51 }, (_, idx) => ({
+                  mid: pn * 1000 + idx,
+                  uname: `UP_${pn}_${idx}`,
+                }));
+                return new Response(
+                  JSON.stringify({ code: 0, data: { list: pageList, total: 510 } }),
+                  { status: 200 }
+                );
+              },
+            } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              bili510Forwarded = ((payload as { entries: unknown[] })?.entries ?? []).length;
+              return {
+                platform: 'bilibili',
+                authenticated: true,
+                imported: bili510Forwarded,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(bili510Forwarded).toBe(500);
+        expect(bili510Rep.skipped).toBe(10);
+        expect(bili510Rep.warnings.some((w) => w.includes('10') && w.includes('500'))).toBe(true);
+      }
+    } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }, 30_000);

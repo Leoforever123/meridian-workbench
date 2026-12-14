@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-14T14:16:09.889Z",
+  "generatedAt": "2026-12-14T14:41:13.888Z",
   "electronVersion": "40.10.6",
   "chromeVersion": "144.0.7559.236",
   "nodeVersion": "24.15.0",
@@ -830,13 +830,13 @@
   "screenshots": [
     {
       "filename": "01-dark-1440-all-stream.png",
-      "bytes": 284254,
+      "bytes": 284293,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "02-dark-1440-videos-partition.png",
-      "bytes": 276557,
+      "bytes": 276574,
       "width": 1440,
       "height": 920
     },
@@ -848,7 +848,7 @@
     },
     {
       "filename": "04-dark-1440-newsletter-gfm-katex.png",
-      "bytes": 316429,
+      "bytes": 316464,
       "width": 1440,
       "height": 920
     },
@@ -914,25 +914,25 @@
     },
     {
       "filename": "13-paper-1280-compact-reader.png",
-      "bytes": 268982,
+      "bytes": 268936,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "14-dark-1280-copilot-drawer.png",
-      "bytes": 252944,
+      "bytes": 252912,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "15-paper-860-icon-rail-reflow.png",
-      "bytes": 182767,
+      "bytes": 182670,
       "width": 860,
       "height": 720
     },
     {
       "filename": "16-dark-1440-zoom-200pct.png",
-      "bytes": 217113,
+      "bytes": 216931,
       "width": 1440,
       "height": 920
     },

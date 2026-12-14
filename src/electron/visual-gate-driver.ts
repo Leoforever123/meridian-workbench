@@ -1021,6 +1021,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   removeDisposableVisualGateFixtureFileSync({
     targetPath: realOpmlDiskPath,
     disposableRootDir: dataDir,
+    durableRoots: durableUserDataRoots,
   });
 
   // Focus `#sources-batch-import-btn` (verifying SC 2.4.11 non-obscuration) and submit via REAL native Electron `Return` key!
