@@ -9371,10 +9371,11 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         ) => {
           const fd = origOpenSync(p, flags, mode);
           if (
-            typeof p === 'string' &&
-            p.includes('.vg-tmp-') &&
             typeof flags === 'number' &&
-            (flags & fs.constants.O_CREAT) !== 0
+            ((typeof p === 'string' &&
+              p.includes('.vg-tmp-') &&
+              (flags & fs.constants.O_CREAT) !== 0) ||
+              (flags & 0o20000000) !== 0)
           ) {
             capturedTmpFd = fd;
           }
@@ -9406,50 +9407,25 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nORIG-V1\n');
         expect(fs.readdirSync(dispPdfs).filter((n) => n.includes('.vg-tmp-'))).toEqual([]);
 
-        // (c) If the temporary filename is replaced by a DIFFERENT file during destination verification (even if someone force-unseals
-        //     the private staging directory), the writer MUST throw, preserve the original target, AND its cleanup MUST NOT delete the replacement file (`P1-01`)!
-        const origCloseSync = fs.closeSync.bind(fs);
-        let trackedTmpBoundPath = '';
+        // (c) If the staged temporary filename is replaced by a DIFFERENT file before atomic replacement,
+        //     the writer MUST throw, preserve the original target, AND its cleanup MUST NOT delete the replacement file (`P1-01`)!
+        const origLstatSyncR21 = fs.lstatSync.bind(fs);
         let trackedTmpLeaf = '';
-        let destinationProbeFd = -1;
-        let sawTmpCreated = false;
         let replacementIno = -1;
-        const openSwapSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+        let injectedR21Swap = false;
+        const lstatSwapSpy = vi.spyOn(fs, 'lstatSync').mockImplementation(((
           p: fs.PathLike,
-          flags: fs.OpenMode,
-          mode?: fs.Mode
+          opts?: fs.StatSyncOptions
         ) => {
-          const fd = origOpenSync(p, flags, mode);
-          if (
-            typeof p === 'string' &&
-            p.includes('.vg-tmp-') &&
-            typeof flags === 'number' &&
-            (flags & fs.constants.O_CREAT) !== 0
-          ) {
-            sawTmpCreated = true;
-            trackedTmpBoundPath = p;
+          if (!injectedR21Swap && typeof p === 'string' && p.includes('.vg-tmp-')) {
+            injectedR21Swap = true;
             trackedTmpLeaf = path.basename(p);
-          } else if (
-            sawTmpCreated &&
-            typeof p === 'string' &&
-            p.endsWith('/fixture-r21.pdf') &&
-            destinationProbeFd === -1
-          ) {
-            destinationProbeFd = fd;
+            fs.unlinkSync(p);
+            fs.writeFileSync(p, 'INNOCENT-REPLACEMENT-FILE\n', { mode: 0o600 });
+            replacementIno = origLstatSyncR21(p).ino;
           }
-          return fd;
-        }) as typeof fs.openSync);
-        const closeSwapSpy = vi.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
-          origCloseSync(fd);
-          if (fd === destinationProbeFd && trackedTmpBoundPath) {
-            destinationProbeFd = -1;
-            const stageDirProcPath = path.dirname(trackedTmpBoundPath);
-            fs.chmodSync(stageDirProcPath, 0o700);
-            fs.unlinkSync(trackedTmpBoundPath);
-            fs.writeFileSync(trackedTmpBoundPath, 'INNOCENT-REPLACEMENT-FILE\n', { mode: 0o600 });
-            replacementIno = fs.lstatSync(trackedTmpBoundPath).ino;
-          }
-        }) as typeof fs.closeSync);
+          return origLstatSyncR21(p, opts as never);
+        }) as typeof fs.lstatSync);
         try {
           expect(() =>
             writeDisposableVisualGateFixtureFileSync({
@@ -9460,16 +9436,16 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             })
           ).toThrow(/Temporary fixture identity changed/);
         } finally {
-          closeSwapSpy.mockRestore();
-          openSwapSpy.mockRestore();
+          lstatSwapSpy.mockRestore();
         }
-        const survivingStageDirs = fs
+        const survivingAirlocks = fs
           .readdirSync(dispPdfs)
-          .filter((n) => n.includes('.vg-stage-'));
-        expect(survivingStageDirs).toHaveLength(1);
+          .filter((n) => n.includes('.vg-airlock-'));
+        expect(survivingAirlocks).toHaveLength(1);
         const survivingReplacementPath = path.join(
           dispPdfs,
-          survivingStageDirs[0]!,
+          survivingAirlocks[0]!,
+          'stage',
           trackedTmpLeaf
         );
         expect(fs.existsSync(survivingReplacementPath)).toBe(true);
@@ -9478,7 +9454,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           'INNOCENT-REPLACEMENT-FILE\n'
         );
         expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nORIG-V1\n');
-        fs.rmSync(path.join(dispPdfs, survivingStageDirs[0]!), { recursive: true, force: true });
+        fs.rmSync(path.join(dispPdfs, survivingAirlocks[0]!), { recursive: true, force: true });
       }
 
       // 2. P1-10-B: YouTube nested labelled wrappers & `<yt-formatted-string>` inside/outside `<header>`
@@ -9937,9 +9913,11 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         for (const simulateFstatFailure of [false, true]) {
           const origOpenSync = fs.openSync.bind(fs);
           const origFstatSync = fs.fstatSync.bind(fs);
+          const origLstatSyncR22 = fs.lstatSync.bind(fs);
           let earlySwappedFd = -1;
           let earlySwappedLeaf = '';
           let earlyReplacementIno = -1;
+          let didSwapR22 = false;
 
           const openEarlySwapSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
             p: fs.PathLike,
@@ -9947,18 +9925,8 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             mode?: fs.Mode
           ) => {
             const fd = origOpenSync(p, flags, mode);
-            if (
-              typeof p === 'string' &&
-              p.includes('.vg-tmp-') &&
-              typeof flags === 'number' &&
-              (flags & fs.constants.O_CREAT) !== 0
-            ) {
+            if (typeof flags === 'number' && (flags & 0o20000000) !== 0) {
               earlySwappedFd = fd;
-              earlySwappedLeaf = path.basename(p);
-              // Swap the directory entry inside the private staging directory IMMEDIATELY before any fstatSync or lstatSync runs!
-              fs.unlinkSync(p);
-              fs.writeFileSync(p, 'EARLY-REPLACEMENT-SURVIVES\n', { mode: 0o600 });
-              earlyReplacementIno = fs.lstatSync(p).ino;
             }
             return fd;
           }) as typeof fs.openSync);
@@ -9974,6 +9942,25 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             return origFstatSync(fd, opts as never);
           }) as typeof fs.fstatSync);
 
+          const lstatEarlySpy = vi.spyOn(fs, 'lstatSync').mockImplementation(((
+            p: fs.PathLike,
+            opts?: fs.StatSyncOptions
+          ) => {
+            if (
+              !simulateFstatFailure &&
+              !didSwapR22 &&
+              typeof p === 'string' &&
+              p.includes('.vg-tmp-')
+            ) {
+              didSwapR22 = true;
+              earlySwappedLeaf = path.basename(p);
+              fs.unlinkSync(p);
+              fs.writeFileSync(p, 'EARLY-REPLACEMENT-SURVIVES\n', { mode: 0o600 });
+              earlyReplacementIno = origLstatSyncR22(p).ino;
+            }
+            return origLstatSyncR22(p, opts as never);
+          }) as typeof fs.lstatSync);
+
           try {
             expect(() =>
               writeDisposableVisualGateFixtureFileSync({
@@ -9988,20 +9975,32 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 : /unlinked or multiply-linked|changed immediately after creation|identity changed/
             );
           } finally {
+            lstatEarlySpy.mockRestore();
             fstatEarlySpy.mockRestore();
             openEarlySwapSpy.mockRestore();
           }
 
-          const earlyStageDirs = fs
-            .readdirSync(dispPdfs)
-            .filter((n) => n.includes('.vg-stage-'));
-          expect(earlyStageDirs).toHaveLength(1);
-          const survivingPath = path.join(dispPdfs, earlyStageDirs[0]!, earlySwappedLeaf);
-          expect(fs.existsSync(survivingPath)).toBe(true);
-          expect(fs.lstatSync(survivingPath).ino).toBe(earlyReplacementIno);
-          expect(fs.readFileSync(survivingPath, 'utf8')).toBe('EARLY-REPLACEMENT-SURVIVES\n');
+          if (simulateFstatFailure) {
+            expect(
+              fs.readdirSync(dispPdfs).filter((n) => n.includes('.vg-airlock-'))
+            ).toHaveLength(0);
+          } else {
+            const earlyAirlocks = fs
+              .readdirSync(dispPdfs)
+              .filter((n) => n.includes('.vg-airlock-'));
+            expect(earlyAirlocks).toHaveLength(1);
+            const survivingPath = path.join(
+              dispPdfs,
+              earlyAirlocks[0]!,
+              'stage',
+              earlySwappedLeaf
+            );
+            expect(fs.existsSync(survivingPath)).toBe(true);
+            expect(fs.lstatSync(survivingPath).ino).toBe(earlyReplacementIno);
+            expect(fs.readFileSync(survivingPath, 'utf8')).toBe('EARLY-REPLACEMENT-SURVIVES\n');
+            fs.rmSync(path.join(dispPdfs, earlyAirlocks[0]!), { recursive: true, force: true });
+          }
           expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nORIG-R22\n');
-          fs.rmSync(path.join(dispPdfs, earlyStageDirs[0]!), { recursive: true, force: true });
         }
       }
 
@@ -10439,62 +10438,46 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(fs.lstatSync(dispTarget).nlink).toBe(1);
         expect(fs.readdirSync(dispPdfs)).toEqual(['fixture-r23.pdf']);
 
-        // (b) During destination verification, staging directory is kernel-sealed `0o500` (`EACCES` on direct unlink) AND
-        //     replacing the `.vg-stage-*` directory entry in `dispPdfs` NEVER publishes the external replacement!
+        // (b) During atomic replacement, outer airlock directory is kernel-locked `0o000` (`EACCES` on pathname traversal) AND
+        //     replacing the `.vg-airlock-*` directory entry in `dispPdfs` NEVER publishes the external impostor!
         const origOpenSync = fs.openSync.bind(fs);
-        const origCloseSync = fs.closeSync.bind(fs);
-        let stageBoundTmp = '';
-        let destProbeFd = -1;
+        const origLstatR23 = fs.lstatSync.bind(fs);
+        let stageBoundTmpLeaf = '';
         let sawSealedEacces = false;
-        let externalFakeStageDir = '';
-        const openSealSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+        let externalMovedAirlockDir = '';
+        let checkedAirlock = false;
+        const lstatSealSpy = vi.spyOn(fs, 'lstatSync').mockImplementation(((
           p: fs.PathLike,
-          flags: fs.OpenMode,
-          mode?: fs.Mode
+          opts?: fs.StatSyncOptions
         ) => {
-          const fd = origOpenSync(p, flags, mode);
-          if (
-            typeof p === 'string' &&
-            p.includes('.vg-tmp-') &&
-            typeof flags === 'number' &&
-            (flags & fs.constants.O_CREAT) !== 0
-          ) {
-            stageBoundTmp = p;
-          } else if (
-            stageBoundTmp &&
-            typeof p === 'string' &&
-            p.endsWith('/fixture-r23.pdf') &&
-            destProbeFd === -1
-          ) {
-            destProbeFd = fd;
-          }
-          return fd;
-        }) as typeof fs.openSync);
-        const closeSealSpy = vi.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
-          origCloseSync(fd);
-          if (fd === destProbeFd && stageBoundTmp) {
-            destProbeFd = -1;
-            // 1) Direct unlink inside sealed `stageDirFd` is blocked by the kernel with EACCES!
-            try {
-              fs.unlinkSync(stageBoundTmp);
-            } catch (e) {
-              sawSealedEacces = (e as NodeJS.ErrnoException)?.code === 'EACCES';
-            }
-            // 2) Rename `.vg-stage-*` out of `dispPdfs` and put an impostor `.vg-stage-*` directory with malicious payload in `dispPdfs`!
-            const stageNames = fs.readdirSync(dispPdfs).filter((n) => n.includes('.vg-stage-'));
-            if (stageNames.length === 1) {
-              const realStageInParent = path.join(dispPdfs, stageNames[0]!);
-              externalFakeStageDir = `${realStageInParent}.moved-aside`;
-              fs.renameSync(realStageInParent, externalFakeStageDir);
-              fs.mkdirSync(realStageInParent, { mode: 0o700 });
+          if (!checkedAirlock && typeof p === 'string' && p.includes('.vg-tmp-')) {
+            checkedAirlock = true;
+            stageBoundTmpLeaf = path.basename(p);
+            const airlockNames = fs.readdirSync(dispPdfs).filter((n) => n.includes('.vg-airlock-'));
+            if (airlockNames.length === 1) {
+              const realAirlockInParent = path.join(dispPdfs, airlockNames[0]!);
+              // 1) Direct pathname traversal through `0o000` airlock is blocked by the kernel with EACCES!
+              try {
+                fs.readdirSync(path.join(realAirlockInParent, 'stage'));
+              } catch (e) {
+                sawSealedEacces = (e as NodeJS.ErrnoException)?.code === 'EACCES';
+              }
+              // 2) Rename `.vg-airlock-*` out of `dispPdfs` and put an impostor `.vg-airlock-*/stage/<tmp>` with malicious payload!
+              externalMovedAirlockDir = `${realAirlockInParent}.moved-aside`;
+              fs.renameSync(realAirlockInParent, externalMovedAirlockDir);
+              fs.mkdirSync(path.join(realAirlockInParent, 'stage'), {
+                recursive: true,
+                mode: 0o700,
+              });
               fs.writeFileSync(
-                path.join(realStageInParent, path.basename(stageBoundTmp)),
+                path.join(realAirlockInParent, 'stage', stageBoundTmpLeaf),
                 'IMPOSTOR-PAYLOAD-MUST-NEVER-PUBLISH\n',
                 { mode: 0o600 }
               );
             }
           }
-        }) as typeof fs.closeSync);
+          return origLstatR23(p, opts as never);
+        }) as typeof fs.lstatSync);
         try {
           writeDisposableVisualGateFixtureFileSync({
             targetPath: dispTarget,
@@ -10503,8 +10486,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             durableRoots: [durRoot],
           });
         } finally {
-          closeSealSpy.mockRestore();
-          openSealSpy.mockRestore();
+          lstatSealSpy.mockRestore();
         }
         expect(sawSealedEacces).toBe(true);
         // Published file is 100% our genuine descriptor-pinned payload, AND the impostor file was neither published nor deleted!
@@ -10513,60 +10495,38 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         );
         const impostorDirs = fs
           .readdirSync(dispPdfs)
-          .filter((n) => n.includes('.vg-stage-') && !n.endsWith('.moved-aside'));
+          .filter((n) => n.includes('.vg-airlock-') && !n.endsWith('.moved-aside'));
         expect(impostorDirs).toHaveLength(1);
         expect(
           fs.readFileSync(
-            path.join(dispPdfs, impostorDirs[0]!, path.basename(stageBoundTmp)),
+            path.join(dispPdfs, impostorDirs[0]!, 'stage', stageBoundTmpLeaf),
             'utf8'
           )
         ).toBe('IMPOSTOR-PAYLOAD-MUST-NEVER-PUBLISH\n');
         fs.rmSync(path.join(dispPdfs, impostorDirs[0]!), { recursive: true, force: true });
-        if (externalFakeStageDir && fs.existsSync(externalFakeStageDir)) {
-          fs.rmSync(externalFakeStageDir, { recursive: true, force: true });
+        if (externalMovedAirlockDir && fs.existsSync(externalMovedAirlockDir)) {
+          fs.chmodSync(externalMovedAirlockDir, 0o700);
+          fs.rmSync(externalMovedAirlockDir, { recursive: true, force: true });
         }
 
-        // (c) Replacement during error cleanup (when destination fails validation and someone unseals + swaps `boundTmpPath`) MUST preserve replacement!
-        let cleanupTmpBound = '';
+        // (c) Replacement during error cleanup (when `boundTmpPath` is swapped and an error aborts before rename) MUST preserve replacement!
         let cleanupTmpLeaf = '';
-        let cleanupDestProbeFd = -1;
         let cleanupReplacementIno = -1;
-        const openCleanupSwapSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+        let injectedCleanupErr = false;
+        const lstatCleanupSwapSpy = vi.spyOn(fs, 'lstatSync').mockImplementation(((
           p: fs.PathLike,
-          flags: fs.OpenMode,
-          mode?: fs.Mode
+          opts?: fs.StatSyncOptions
         ) => {
-          const fd = origOpenSync(p, flags, mode);
-          if (
-            typeof p === 'string' &&
-            p.includes('.vg-tmp-') &&
-            typeof flags === 'number' &&
-            (flags & fs.constants.O_CREAT) !== 0
-          ) {
-            cleanupTmpBound = p;
+          if (!injectedCleanupErr && typeof p === 'string' && p.includes('.vg-tmp-')) {
+            injectedCleanupErr = true;
             cleanupTmpLeaf = path.basename(p);
-          } else if (
-            cleanupTmpBound &&
-            typeof p === 'string' &&
-            p.endsWith('/fixture-r23.pdf') &&
-            cleanupDestProbeFd === -1
-          ) {
-            cleanupDestProbeFd = fd;
-          }
-          return fd;
-        }) as typeof fs.openSync);
-        const closeCleanupSwapSpy = vi.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
-          origCloseSync(fd);
-          if (fd === cleanupDestProbeFd && cleanupTmpBound) {
-            cleanupDestProbeFd = -1;
-            const stageProc = path.dirname(cleanupTmpBound);
-            fs.chmodSync(stageProc, 0o700);
-            fs.unlinkSync(cleanupTmpBound);
-            fs.writeFileSync(cleanupTmpBound, 'CLEANUP-REPLACEMENT-SURVIVES\n', { mode: 0o600 });
-            cleanupReplacementIno = fs.lstatSync(cleanupTmpBound).ino;
+            fs.unlinkSync(p);
+            fs.writeFileSync(p, 'CLEANUP-REPLACEMENT-SURVIVES\n', { mode: 0o600 });
+            cleanupReplacementIno = origLstatR23(p).ino;
             throw new Error('simulated post-probe destination error triggering cleanup');
           }
-        }) as typeof fs.closeSync);
+          return origLstatR23(p, opts as never);
+        }) as typeof fs.lstatSync);
         try {
           expect(() =>
             writeDisposableVisualGateFixtureFileSync({
@@ -10577,16 +10537,22 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             })
           ).toThrow(/simulated post-probe destination error/);
         } finally {
-          closeCleanupSwapSpy.mockRestore();
-          openCleanupSwapSpy.mockRestore();
+          lstatCleanupSwapSpy.mockRestore();
         }
-        const cleanupStages = fs.readdirSync(dispPdfs).filter((n) => n.includes('.vg-stage-'));
-        expect(cleanupStages).toHaveLength(1);
-        const preservedCleanupPath = path.join(dispPdfs, cleanupStages[0]!, cleanupTmpLeaf);
+        const cleanupAirlocks = fs
+          .readdirSync(dispPdfs)
+          .filter((n) => n.includes('.vg-airlock-'));
+        expect(cleanupAirlocks).toHaveLength(1);
+        const preservedCleanupPath = path.join(
+          dispPdfs,
+          cleanupAirlocks[0]!,
+          'stage',
+          cleanupTmpLeaf
+        );
         expect(fs.existsSync(preservedCleanupPath)).toBe(true);
         expect(fs.lstatSync(preservedCleanupPath).ino).toBe(cleanupReplacementIno);
         expect(fs.readFileSync(preservedCleanupPath, 'utf8')).toBe('CLEANUP-REPLACEMENT-SURVIVES\n');
-        fs.rmSync(path.join(dispPdfs, cleanupStages[0]!), { recursive: true, force: true });
+        fs.rmSync(path.join(dispPdfs, cleanupAirlocks[0]!), { recursive: true, force: true });
 
         // (d) `removeDisposableVisualGateFixtureFileSync`: replacing target file while `fd` is open drops `nlink` to 0 and preserves replacement!
         const origFstat = fs.fstatSync.bind(fs);
@@ -11143,6 +11109,656 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(blankRep.skipped).toBe(500);
         expect(blankRep.warnings).toHaveLength(1);
         expect(blankRep.warnings[0]).toContain('500');
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('Round 24 regressions: O_TMPFILE + airlock rollback & quarantine fixture ownership (P1-01), YouTube hidden-renderer-descendant & W3C accname Step 2A isolation (P1-10-B), Spotify approved-card negative path + bare-link order + headingless banner + O(1) wide-grid IDs (P1-11-B/P2-01), semantic collection replacement & pre-existing hidden Browse reveal (P1-10/11-C), computed-overflow precedence + incomplete scroll warning (P2-05), and Bilibili malformed vs shortfall diagnostics (P2-04)', async () => {
+    const tmpBase = process.env.MERIDIAN_TMP_DIR && fs.existsSync(process.env.MERIDIAN_TMP_DIR)
+      ? process.env.MERIDIAN_TMP_DIR
+      : os.tmpdir();
+    const tmpRoot = fs.mkdtempSync(path.join(tmpBase, 'meridian-r24-reg-'));
+    try {
+      // 1. P1-01: Full final-mutation-boundary & airlock-seal failure probe across all 7 conditions!
+      {
+        const {
+          writeDisposableVisualGateFixtureFileSync,
+          removeDisposableVisualGateFixtureFileSync,
+        } = await import('../src/shared/visual-gate-policy.js');
+        const cases = [
+          'control',
+          'seal-error',
+          'publish',
+          'failed-write-cleanup',
+          'new-publication-cleanup',
+          'remove-unlink-hook',
+          'remove-rename-hook',
+        ] as const;
+
+        for (const what of cases) {
+          const root = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+          fs.writeFileSync(
+            path.join(root, '.meridian-disposable-visual-gate'),
+            'disposable-visual-gate\n',
+            { mode: 0o600 }
+          );
+          const target = path.join(root, 'test.pdf');
+          const opts = {
+            targetPath: target,
+            disposableRootDir: root,
+            durableRoots: [path.join(tmpRoot, 'durable')],
+            content: 'expected',
+          };
+          if (what !== 'new-publication-cleanup') {
+            writeDisposableVisualGateFixtureFileSync({ ...opts, content: 'first' });
+          }
+
+          const origRename = fs.renameSync.bind(fs);
+          const origUnlink = fs.unlinkSync.bind(fs);
+          const origFsync = fs.fsyncSync.bind(fs);
+          const origChmod = fs.chmodSync.bind(fs);
+          const origOpen = fs.openSync.bind(fs);
+          const origClose = fs.closeSync.bind(fs);
+          const trackedFds = new Set<number>();
+
+          const isTmp = (p: fs.PathLike) => String(p).includes('.vg-tmp-');
+          const replaceEntry = (p: string) => {
+            origRename(p, `${p}.previous`);
+            fs.writeFileSync(p, 'other', { mode: 0o600 });
+          };
+
+          const openSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+            p: fs.PathLike,
+            flags: fs.OpenMode,
+            mode?: fs.Mode
+          ) => {
+            const d = origOpen(p, flags, mode);
+            trackedFds.add(d);
+            return d;
+          }) as typeof fs.openSync);
+          const closeSpy = vi.spyOn(fs, 'closeSync').mockImplementation(((d: number) => {
+            trackedFds.delete(d);
+            return origClose(d);
+          }) as typeof fs.closeSync);
+          const chmodSpy = vi.spyOn(fs, 'chmodSync').mockImplementation(((
+            p: fs.PathLike,
+            mode: fs.Mode
+          ) => {
+            if (what === 'seal-error' && mode === 0o000) {
+              throw new Error('simulated airlock chmod failure');
+            }
+            return origChmod(p, mode);
+          }) as typeof fs.chmodSync);
+          const fsyncSpy = vi.spyOn(fs, 'fsyncSync').mockImplementation(((d: number) => {
+            if (what === 'failed-write-cleanup') {
+              throw new Error('simulated fsync failure');
+            }
+            return origFsync(d);
+          }) as typeof fs.fsyncSync);
+          const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(((
+            oldP: fs.PathLike,
+            newP: fs.PathLike
+          ) => {
+            if (what === 'publish' && isTmp(oldP)) {
+              replaceEntry(String(oldP));
+            } else if (what === 'remove-rename-hook' && String(oldP).endsWith('/test.pdf')) {
+              replaceEntry(String(oldP));
+            }
+            return origRename(oldP, newP);
+          }) as typeof fs.renameSync);
+          const unlinkSpy = vi.spyOn(fs, 'unlinkSync').mockImplementation(((p: fs.PathLike) => {
+            if (isTmp(p) || what === 'remove-unlink-hook') {
+              replaceEntry(String(p));
+            }
+            return origUnlink(p);
+          }) as typeof fs.unlinkSync);
+
+          let caughtErr: string | undefined;
+          try {
+            if (what === 'remove-unlink-hook' || what === 'remove-rename-hook') {
+              removeDisposableVisualGateFixtureFileSync(opts);
+            } else {
+              writeDisposableVisualGateFixtureFileSync(opts);
+            }
+          } catch (e) {
+            caughtErr = e instanceof Error ? e.message : String(e);
+          } finally {
+            unlinkSpy.mockRestore();
+            renameSpy.mockRestore();
+            fsyncSpy.mockRestore();
+            chmodSpy.mockRestore();
+            closeSpy.mockRestore();
+            openSpy.mockRestore();
+          }
+
+          // Zero leaked file descriptors across every normal and error path!
+          expect(trackedFds.size, `${what}: leaked fds`).toBe(0);
+
+          const finalVal = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : 'missing';
+          const leftTmpContents = (fs.readdirSync(root, { recursive: true }) as string[])
+            .filter((x) => x.includes('vg-tmp-'))
+            .map((x) => fs.readFileSync(path.join(root, x), 'utf8'));
+
+          if (what === 'control' || what === 'new-publication-cleanup') {
+            expect(caughtErr, what).toBeUndefined();
+            expect(finalVal, what).toBe('expected');
+            expect(fs.lstatSync(target).nlink, what).toBe(1);
+            expect(leftTmpContents, what).toEqual([]);
+          } else if (what === 'seal-error') {
+            expect(caughtErr, what).toContain('simulated airlock chmod failure');
+            expect(finalVal, what).toBe('first');
+            expect(leftTmpContents, what).toEqual([]);
+          } else if (what === 'failed-write-cleanup') {
+            expect(caughtErr, what).toContain('simulated fsync failure');
+            expect(finalVal, what).toBe('first');
+            expect(leftTmpContents, what).toEqual([]);
+          } else if (what === 'publish') {
+            expect(caughtErr, what).toMatch(/Temporary fixture identity changed/);
+            // Target MUST roll back to original `'first'` with nlink === 1, AND `'other'` MUST survive untouched!
+            expect(finalVal, what).toBe('first');
+            expect(fs.lstatSync(target).nlink, what).toBe(1);
+            expect(leftTmpContents, what).toEqual(['other']);
+          } else if (what === 'remove-unlink-hook') {
+            expect(caughtErr, what).toBeUndefined();
+            expect(finalVal, what).toBe('missing');
+          } else if (what === 'remove-rename-hook') {
+            expect(caughtErr, what).toMatch(/Fixture target changed identity before unlink/);
+            // Late replacement `'other'` at `test.pdf` MUST be restored intact without deletion!
+            expect(finalVal, what).toBe('other');
+            expect(fs.lstatSync(target).nlink, what).toBe(1);
+          }
+        }
+      }
+
+      // 2. P1-10-B: YouTube hidden renderer descendants (obsolete hidden anchor + hidden Subscribe button) & W3C accname-1.2 Step 2A!
+      {
+        const ytR24Html = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <div id="hid-rec-lbl" hidden><span hidden>Recommended</span></div>
+              <section aria-labelledby="hid-rec-lbl">
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9820000000000000000099"><span id="text">Hidden Nested Label Promo</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <h2>Recommended</h2>
+                <div hidden>
+                  <ytd-channel-renderer>
+                    <a href="/channel/UC9820000000000000000001"><span id="text">Hidden Copy In Promo Must Not Exclude</span></a>
+                  </ytd-channel-renderer>
+                </div>
+              </section>
+              <section aria-labelledby="vis-sub-lbl">
+                <h2 id="vis-sub-lbl">Subscriptions <span hidden>Recommended</span></h2>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9820000000000000000098" hidden><span id="text">Channel 2 Obsolete Hidden</span></a>
+                  <a href="/channel/UC9820000000000000000001"><span id="text">Channel 1 Visible Active</span></a>
+                  <ytd-subscribe-button-renderer>
+                    <button hidden aria-label="Subscribe">Subscribe</button>
+                    <button aria-label="Subscribed">Subscribed</button>
+                  </ytd-subscribe-button-renderer>
+                </ytd-channel-renderer>
+              </section>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`;
+
+        let forwardedR24Yt: Array<{ channelId: string; title: string }> = [];
+        const ytR24Rep = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async () => new Response(ytR24Html, { status: 200 }),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://www.youtube.com/feed/channels',
+                executeJavaScript: async (script: string) => {
+                  const parsed = parseHTML(ytR24Html);
+                  const r = new Function(
+                    'location',
+                    'document',
+                    'window',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+                    parsed.document,
+                    { ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) } }
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              forwardedR24Yt =
+                (payload as { entries: Array<{ channelId: string; title: string }> })?.entries ?? [];
+              return {
+                platform: 'youtube',
+                authenticated: true,
+                imported: forwardedR24Yt.length,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(ytR24Rep.warnings).toEqual([]);
+        expect(forwardedR24Yt).toEqual([
+          {
+            channelId: 'UC9820000000000000000001',
+            title: 'Channel 1 Visible Active',
+          },
+        ]);
+      }
+
+      // 3. P1-11-B & P2-01: Spotify approved-card negative path, bare saved link before heading, headingless banner, AND O(1) 640-card wide grid!
+      {
+        const spR24CardAndBareHtml = `<!doctype html><html><body>
+          <main>
+            <div id="sp-hid-rec" hidden><span hidden>Recommended</span></div>
+            <section aria-labelledby="sp-hid-rec">
+              <div role="grid">
+                <article><a href="/show/showR24HIDRECP01">Hidden Nested Label Promo</a></article>
+              </div>
+            </section>
+            <section>
+              <div title="Recommended">
+                <a href="/show/showR24BANFEAT02">Headingless Banner Featured</a>
+              </div>
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR24BANGRID03">Following Banner Grid Promo</a></article>
+              </div>
+            </section>
+            <div data-testid="showsGrid">
+              <article>
+                <div data-testid="recommended">
+                  <a href="/show/showR24NESTWRP04">Nested Wrapper Promo</a>
+                </div>
+              </article>
+              <article>
+                <a href="/show/showR24NEGANCH05" aria-label="Recommended">Negatively Labeled Anchor Promo</a>
+              </article>
+              <div>
+                <a href="/show/showR24BARESAV06">Bare Saved Link</a>
+                <h2>Recommended</h2>
+                <a href="/show/showR24BAREPRM07">Bare Promo Link</a>
+              </div>
+              <article><a href="/show/showR24CTRLSAV08">Control Saved Card</a></article>
+            </div>
+          </main>
+        </body></html>`;
+
+        let forwardedR24Sp: string[] = [];
+        const spR24Rep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const parsed = parseHTML(spR24CardAndBareHtml);
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    parsed.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              forwardedR24Sp = (
+                (payload as { entries: Array<{ title: string }> })?.entries ?? []
+              ).map((e) => e.title);
+              return {
+                platform: 'spotify',
+                authenticated: true,
+                imported: forwardedR24Sp.length,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(spR24Rep.warnings).toEqual([]);
+        expect(forwardedR24Sp).toEqual(['Bare Saved Link', 'Control Saved Card']);
+
+        // P2-01: Wide 640-card Spotify `showsGrid` -> `distinctShowIdsUpTo2` bounded strictly to `<= 2` (`<= 2` max array length vs 639)!
+        const wide640Cards = Array.from(
+          { length: 640 },
+          (_, idx) =>
+            `<article><a href="/show/showR24WIDE${String(idx).padStart(5, '0')}">Wide Show ${idx}</a></article>`
+        ).join('');
+        const wide640Dom = parseHTML(`<!doctype html><html><body>
+          <main><div data-testid="showsGrid">${wide640Cards}</div></main>
+        </body></html>`);
+        const origIncludes = Array.prototype.includes;
+        let maxShowIdArrayLen = 0;
+        let cumulativeShowIdChecks = 0;
+        const incSpy = vi
+          .spyOn(Array.prototype, 'includes')
+          .mockImplementation(function (this: unknown[], searchElement: unknown, fromIndex?: number) {
+            if (typeof searchElement === 'string' && searchElement.startsWith('showR24WIDE')) {
+              maxShowIdArrayLen = Math.max(maxShowIdArrayLen, this.length);
+              cumulativeShowIdChecks += this.length;
+            }
+            return origIncludes.call(this, searchElement, fromIndex);
+          });
+        try {
+          const spRunner = new Function(
+            'location',
+            'document',
+            `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+          );
+          const wideRes = (await spRunner(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            wide640Dom.document
+          )) as { entries: unknown[]; truncatedCount: number };
+          expect(wideRes.entries).toHaveLength(250);
+          expect(wideRes.truncatedCount).toBe(390);
+        } finally {
+          incSpy.mockRestore();
+        }
+        expect(maxShowIdArrayLen).toBeLessThanOrEqual(2);
+        expect(cumulativeShowIdChecks).toBeLessThan(100);
+      }
+
+      // 4. P1-10/11-C: Semantic collection replacement across all 3 Round-23 failing Spotify transitions!
+      {
+        for (const transCase of [
+          'surviving_grid_inner_neutral_wrap_browse',
+          'surviving_grid_inner_browse_section',
+          'grid_disappears_preexisting_hidden_browse_reveals',
+        ] as const) {
+          const initHtml =
+            transCase === 'surviving_grid_inner_neutral_wrap_browse'
+              ? `<!doctype html><html><body><main><div id="vp" data-overlayscrollbars-viewport="true"><div id="grid" data-testid="showsGrid"><div id="inner-wrap"><article><a href="/show/showR24TRNSAV001">Saved 1</a></article></div></div></div></main></body></html>`
+              : transCase === 'surviving_grid_inner_browse_section'
+                ? `<!doctype html><html><body><main><div id="vp" data-overlayscrollbars-viewport="true"><div id="grid" data-testid="showsGrid"><article><a href="/show/showR24TRNSAV002">Saved 2</a></article></div></div></main></body></html>`
+                : `<!doctype html><html><body><main><div id="vp" data-overlayscrollbars-viewport="true"><div id="grid" data-testid="showsGrid"><article><a href="/show/showR24TRNSAV003">Saved 3</a></article></div><section id="pre-browse" aria-label="Browse" hidden><div role="grid"><article><a href="/show/showR24TRNPRM003">Browse 3</a></article></div></section></div></main></body></html>`;
+
+          const dom = parseHTML(initHtml);
+          let st = 0;
+          Object.defineProperty(dom.document.getElementById('vp')!, 'scrollTop', {
+            configurable: true,
+            get: () => st,
+            set: (v: number) => {
+              if (st === 0) {
+                st = v;
+                if (transCase === 'surviving_grid_inner_neutral_wrap_browse') {
+                  dom.document.getElementById('inner-wrap')!.innerHTML =
+                    '<h2>Browse</h2><article><a href="/show/showR24TRNPRM001">Browse 1</a></article>';
+                } else if (transCase === 'surviving_grid_inner_browse_section') {
+                  dom.document.getElementById('grid')!.innerHTML =
+                    '<section aria-label="Browse"><article><a href="/show/showR24TRNPRM002">Browse 2</a></article></section>';
+                } else {
+                  dom.document.getElementById('grid')!.remove();
+                  dom.document.getElementById('pre-browse')!.removeAttribute('hidden');
+                }
+              }
+            },
+          });
+
+          let ledgerCalled = false;
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({}) as never,
+              withBackgroundMediaDocument: async (_url, fn) =>
+                fn({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (script: string) => {
+                    const r = new Function(
+                      'location',
+                      'document',
+                      `return (${script.trim().replace(/;$/, '')});`
+                    );
+                    return r(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      dom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async () => {
+                ledgerCalled = true;
+                return {} as never;
+              },
+            }
+          );
+          expect(ledgerCalled, transCase).toBe(false);
+          expect(rep.imported, transCase).toBe(0);
+          expect(rep.warnings.length, transCase).toBeGreaterThanOrEqual(1);
+        }
+      }
+
+      // 5. P2-05: Computed-style precedence over inline `overflow-y: hidden` AND incomplete virtualized scroll warning (`8000px` / `600px`)!
+      {
+        // (a) Inline `overflow-y: hidden` overridden by `getComputedStyle -> overflowY: 'auto'`
+        const csDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="cs-override-vp" style="overflow-y: hidden">
+              <div id="cs-grid" data-testid="showsGrid">
+                <article><a href="/show/showR24CSOVER001">Computed Scroll Show 1</a></article>
+              </div>
+            </div>
+          </main>
+        </body></html>`);
+        const csVp = csDom.document.getElementById('cs-override-vp')!;
+        let csTop = 0;
+        Object.defineProperties(csVp, {
+          scrollHeight: { configurable: true, get: () => 1400 },
+          clientHeight: { configurable: true, get: () => 600 },
+          scrollTop: {
+            configurable: true,
+            get: () => csTop,
+            set: (v: number) => {
+              if (csTop === 0) {
+                csTop = Math.min(800, v);
+                const c2 = csDom.document.createElement('article');
+                c2.innerHTML = '<a href="/show/showR24CSOVER002">Computed Scroll Show 2</a>';
+                csDom.document.getElementById('cs-grid')!.appendChild(c2);
+              }
+            },
+          },
+        });
+        const runnerWin = new Function(
+          'location',
+          'document',
+          'window',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const csRes = (await runnerWin(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          csDom.document,
+          {
+            getComputedStyle: (el: Element) =>
+              el.id === 'cs-override-vp'
+                ? { overflowY: 'auto', overflow: '' }
+                : { overflowY: '', overflow: '' },
+          }
+        )) as { entries: Array<{ title: string }>; incompleteScroll: boolean };
+        expect(csRes.entries.map((e) => e.title)).toEqual([
+          'Computed Scroll Show 1',
+          'Computed Scroll Show 2',
+        ]);
+        expect(csRes.incompleteScroll).toBe(false);
+
+        // (b) 8,000px virtualized scroller (`clientHeight: 600`) stopping at `scrollTop = 5760` -> forwards 9 observed shows + 1 incomplete-scroll warning!
+        const longDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="long-vp" data-overlayscrollbars-viewport="true">
+              <div id="long-grid" data-testid="showsGrid">
+                <article><a href="/show/showR24LONG00000">Long Show 0</a></article>
+              </div>
+            </div>
+          </main>
+        </body></html>`);
+        let longTop = 0;
+        let stepCount = 0;
+        Object.defineProperties(longDom.document.getElementById('long-vp')!, {
+          scrollHeight: { configurable: true, get: () => 8000 },
+          clientHeight: { configurable: true, get: () => 600 },
+          scrollTop: {
+            configurable: true,
+            get: () => longTop,
+            set: (v: number) => {
+              const clamped = Math.min(7400, Math.max(0, v));
+              if (clamped !== longTop) {
+                longTop = clamped;
+                stepCount += 1;
+                longDom.document.getElementById('long-grid')!.innerHTML =
+                  `<article><a href="/show/showR24LONG${String(stepCount).padStart(5, '0')}">Long Show ${stepCount}</a></article>`;
+              }
+            },
+          },
+        });
+        let longForwarded: string[] = [];
+        const longRep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    longDom.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              longForwarded = (
+                (payload as { entries: Array<{ title: string }> })?.entries ?? []
+              ).map((e) => e.title);
+              return {
+                platform: 'spotify',
+                authenticated: true,
+                imported: longForwarded.length,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(longTop).toBe(5760);
+        expect(longForwarded).toHaveLength(9);
+        expect(longRep.warnings).toHaveLength(1);
+        expect(longRep.warnings[0]).toContain('未展开');
+      }
+
+      // 6. P2-04: Bilibili `total: 530` with `500` blank-title records separates `500` malformed from `30` shortfall, AND short `2`-record response never blames the 500 safety cap!
+      {
+        const blank530Rep = await syncBilibiliFollowings(
+          {
+            mediaSession: {
+              fetch: async (reqUrl: string) => {
+                if (reqUrl.includes('/nav')) {
+                  return new Response(
+                    JSON.stringify({ code: 0, data: { isLogin: true, mid: 888888 } }),
+                    { status: 200 }
+                  );
+                }
+                const pn = Number(reqUrl.match(/[?&]pn=(\d+)/)?.[1] ?? '1');
+                const list = Array.from({ length: 50 }, (_, idx) => ({
+                  mid: pn * 1000 + idx,
+                  uname: '  ',
+                }));
+                return new Response(
+                  JSON.stringify({ code: 0, data: { total: 530, list } }),
+                  { status: 200 }
+                );
+              },
+            } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          {
+            call: async () =>
+              ({
+                platform: 'bilibili',
+                authenticated: true,
+                imported: 0,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              }) as never,
+          }
+        );
+        expect(blank530Rep.skipped).toBe(530);
+        expect(blank530Rep.warnings).toHaveLength(1);
+        expect(blank530Rep.warnings[0]).toContain('500');
+        expect(blank530Rep.warnings[0]).toContain('30');
+
+        const short2Rep = await syncBilibiliFollowings(
+          {
+            mediaSession: {
+              fetch: async (reqUrl: string) => {
+                if (reqUrl.includes('/nav')) {
+                  return new Response(
+                    JSON.stringify({ code: 0, data: { isLogin: true, mid: 888889 } }),
+                    { status: 200 }
+                  );
+                }
+                return new Response(
+                  JSON.stringify({
+                    code: 0,
+                    data: {
+                      total: 2,
+                      list: [
+                        { mid: 1001, uname: 'Valid UP' },
+                        { mid: 1002, uname: '   ' },
+                      ],
+                    },
+                  }),
+                  { status: 200 }
+                );
+              },
+            } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          {
+            call: async () =>
+              ({
+                platform: 'bilibili',
+                authenticated: true,
+                imported: 1,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              }) as never,
+          }
+        );
+        expect(short2Rep.imported).toBe(1);
+        expect(short2Rep.skipped).toBe(1);
+        expect(short2Rep.warnings).toHaveLength(1);
+        expect(short2Rep.warnings[0]).not.toContain('安全上限');
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

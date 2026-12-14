@@ -738,6 +738,71 @@ function createIsolatedTempWorkspace(
     : new Error('Unable to allocate isolated temporary directory for dsh sandbox');
 }
 
+let dshRequiresNodeCarrier = false;
+
+function prepareWorkspaceHardenedDshEnv(
+  workspaceDir: string,
+  hasMockSpawn: boolean,
+  isPreflightOnly = false
+): NodeJS.ProcessEnv {
+  const env = buildHardenedDshEnv();
+  if (!hasMockSpawn) {
+    const activeHome = env.HOME || os.homedir();
+    const defaultHeadlessDir = path.join(activeHome, '.dsh', 'profiles', 'headless');
+    const defaultDshDir = path.join(activeHome, '.dsh');
+    let dshProfileReadyOrWritable = false;
+    try {
+      if (fs.existsSync(defaultHeadlessDir)) {
+        dshProfileReadyOrWritable = true;
+      } else if (fs.existsSync(defaultDshDir)) {
+        fs.accessSync(defaultDshDir, fs.constants.W_OK);
+        dshProfileReadyOrWritable = true;
+      } else {
+        fs.accessSync(activeHome, fs.constants.W_OK);
+        dshProfileReadyOrWritable = true;
+      }
+    } catch {
+      dshProfileReadyOrWritable = false;
+    }
+    if (!dshProfileReadyOrWritable) {
+      const isolatedHome = path.join(workspaceDir, 'dsh-home');
+      fs.mkdirSync(path.join(isolatedHome, '.dsh', 'profiles', 'headless'), {
+        recursive: true,
+        mode: 0o700,
+      });
+      if (!isPreflightOnly) {
+        const srcCred = path.join(activeHome, '.dsh', '.credentials.yaml');
+        try {
+          if (fs.existsSync(srcCred)) {
+            fs.copyFileSync(srcCred, path.join(isolatedHome, '.dsh', '.credentials.yaml'));
+          }
+        } catch {
+          // ignore unreadable credentials in restricted sandbox
+        }
+      }
+      env.HOME = isolatedHome;
+      env.DSH_HOME = path.join(isolatedHome, '.dsh');
+    }
+  }
+  return env;
+}
+
+function buildNodeCarrierInvocation(
+  bin: string,
+  baseEnv: NodeJS.ProcessEnv
+): { execBin: string; execPrefixArgs: string[]; execEnv: NodeJS.ProcessEnv } {
+  const nodeCarrier = resolveExecutableOnDisk('node') ?? process.execPath;
+  const execEnv: NodeJS.ProcessEnv =
+    nodeCarrier === process.execPath && process.versions.electron
+      ? { ...baseEnv, ELECTRON_RUN_AS_NODE: '1' }
+      : baseEnv;
+  return {
+    execBin: nodeCarrier,
+    execPrefixArgs: [bin],
+    execEnv,
+  };
+}
+
 export async function verifyDshZeroToolPreflight(
   settings: Pick<WorkbenchSettings, 'dshProvider' | 'dshModel'>,
   options: {
@@ -781,15 +846,59 @@ export async function verifyDshZeroToolPreflight(
       'meridian-dsh-preflight-',
       Boolean(options.spawnImpl)
     );
-    const env = buildHardenedDshEnv();
+    const env = prepareWorkspaceHardenedDshEnv(
+      workspace.dir,
+      Boolean(options.spawnImpl),
+      true
+    );
 
-    const verRes = await runProcessCapture(bin, ['--version'], {
+    let execBin = bin;
+    let execPrefixArgs: string[] = [];
+    let execEnv = env;
+    if (
+      !options.spawnImpl &&
+      dshRequiresNodeCarrier &&
+      /\.(?:m|c)?js$/i.test(bin) &&
+      fs.existsSync(bin)
+    ) {
+      ({ execBin, execPrefixArgs, execEnv } = buildNodeCarrierInvocation(bin, env));
+    }
+
+    let verRes = await runProcessCapture(execBin, [...execPrefixArgs, '--version'], {
       cwd: workspace.dir,
-      env,
+      env: execEnv,
       timeoutMs: options.timeoutMs ?? 5000,
       signal: options.signal,
       spawnImpl: options.spawnImpl,
     });
+    if (
+      !options.spawnImpl &&
+      execPrefixArgs.length === 0 &&
+      !verRes.aborted &&
+      !verRes.timedOut &&
+      (verRes.code !== 0 || !verRes.stdout.trim()) &&
+      /\.(?:m|c)?js$/i.test(bin) &&
+      fs.existsSync(bin)
+    ) {
+      const carrier = buildNodeCarrierInvocation(bin, env);
+      const retryVer = await runProcessCapture(
+        carrier.execBin,
+        [...carrier.execPrefixArgs, '--version'],
+        {
+          cwd: workspace.dir,
+          env: carrier.execEnv,
+          timeoutMs: options.timeoutMs ?? 5000,
+          signal: options.signal,
+        }
+      );
+      if (!retryVer.aborted && !retryVer.timedOut && retryVer.code === 0 && retryVer.stdout.trim()) {
+        dshRequiresNodeCarrier = true;
+        verRes = retryVer;
+        execBin = carrier.execBin;
+        execPrefixArgs = carrier.execPrefixArgs;
+        execEnv = carrier.execEnv;
+      }
+    }
     if (
       verRes.aborted ||
       options.signal?.aborted ||
@@ -811,17 +920,24 @@ export async function verifyDshZeroToolPreflight(
 
     const version = verRes.code === 0 ? verRes.stdout.trim() : null;
     if (!version) {
-      return { ok: false, version: null, detail: 'DeepSeek Harness (`dsh`) CLI not reachable' };
+      const diag = verRes.stderr.trim().slice(0, 140);
+      return {
+        ok: false,
+        version: null,
+        detail: diag
+          ? `DeepSeek Harness (\`dsh\`) CLI not reachable (exit ${verRes.code}): ${diag}`
+          : 'DeepSeek Harness (`dsh`) CLI not reachable',
+      };
     }
 
     const patchPath = workspace.writeFile('meridian-safe.patch.yml', yamlText);
 
     const dump = await runProcessCapture(
-      bin,
-      ['--profile', 'headless', '--patch', patchPath, '--dump-config'],
+      execBin,
+      [...execPrefixArgs, '--profile', 'headless', '--patch', patchPath, '--dump-config'],
       {
         cwd: workspace.dir,
-        env,
+        env: execEnv,
         timeoutMs: options.timeoutMs ?? 8000,
         signal: options.signal,
         spawnImpl: options.spawnImpl,
@@ -967,9 +1083,23 @@ export async function executeZeroToolDshPrompt(options: {
     } | null = null;
     let lastCommittedText = '';
 
+    const resolvedRunBin = resolveDshBinary();
+    const baseRunEnv = prepareWorkspaceHardenedDshEnv(
+      runWorkspace.dir,
+      Boolean(options.spawnImpl)
+    );
+    const runInvocation =
+      !options.spawnImpl &&
+      dshRequiresNodeCarrier &&
+      /\.(?:m|c)?js$/i.test(resolvedRunBin) &&
+      fs.existsSync(resolvedRunBin)
+        ? buildNodeCarrierInvocation(resolvedRunBin, baseRunEnv)
+        : { execBin: resolvedRunBin, execPrefixArgs: [] as string[], execEnv: baseRunEnv };
+
     const res = await runProcessCapture(
-      resolveDshBinary(),
+      runInvocation.execBin,
       [
+        ...runInvocation.execPrefixArgs,
         '--profile',
         'headless',
         '--patch',
@@ -983,7 +1113,7 @@ export async function executeZeroToolDshPrompt(options: {
       ],
       {
         cwd: runWorkspace.dir,
-        env: buildHardenedDshEnv(),
+        env: runInvocation.execEnv,
         stdinText: framedPrompt,
         timeoutMs: options.timeoutMs ?? 45_000,
         signal: options.signal,

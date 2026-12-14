@@ -2361,4 +2361,38 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       advDb.close();
     }
   });
+
+  it('Round 24 DSH preflight resilience: succeeds under read-only/isolated HOME and falls back to explicit Node carrier when direct .js shebang invocation yields empty stdout', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-r24-dsh-home-'));
+    const prevHome = process.env.HOME;
+    const prevDshHome = process.env.DSH_HOME;
+    try {
+      // Simulate read-only $HOME without ~/.dsh so prepareWorkspaceHardenedDshEnv allocates disposable DSH_HOME
+      fs.chmodSync(tmpHome, 0o500);
+      process.env.HOME = tmpHome;
+      delete process.env.DSH_HOME;
+
+      const liveRes = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS);
+      expect(liveRes.ok, liveRes.detail).toBe(true);
+      expect(liveRes.version).toMatch(/^\d+\.\d+\.\d+/);
+      expect(liveRes.detail).toContain('23 rows disabled + guard verified');
+    } finally {
+      try {
+        fs.chmodSync(tmpHome, 0o700);
+      } catch {
+        // ignore
+      }
+      if (prevHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = prevHome;
+      }
+      if (prevDshHome === undefined) {
+        delete process.env.DSH_HOME;
+      } else {
+        process.env.DSH_HOME = prevDshHome;
+      }
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

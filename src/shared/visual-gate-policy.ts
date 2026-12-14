@@ -1,7 +1,12 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+const LINUX_O_TMPFILE_FLAG =
+  ((fs.constants as Record<string, number>).O_TMPFILE ?? 0o20000000) |
+  ((fs.constants as Record<string, number>).O_DIRECTORY ?? 0o200000);
 
 export const VISUAL_GATE_DISPOSABLE_SENTINEL = '.meridian-disposable-visual-gate';
 export const VISUAL_GATE_DIR_PREFIX = 'meridian-visual-gate-ledger-';
@@ -681,7 +686,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
     const displayFinalPath = path.join(dirHandle.curDir, leafName);
 
     let destinationExistedAtVerify = false;
-    const verifyExistingTargetDescriptorSafe = () => {
+    const inspectExistingTargetStatSync = (): fs.Stats | null => {
       dirHandle.assertChainIntact();
       let existingLstat: fs.Stats;
       try {
@@ -690,7 +695,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
         if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
           destinationExistedAtVerify = false;
           dirHandle.assertChainIntact();
-          return;
+          return null;
         }
         throw err;
       }
@@ -704,7 +709,6 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
           `Refusing to overwrite symlink, special file, or hardlinked file at ${displayFinalPath}`
         );
       }
-      // Validate the opened descriptor WITHOUT O_TRUNC so multiply-linked files are never truncated (`P1-01`)!
       const probeFd = fs.openSync(
         boundFinalPath,
         fs.constants.O_RDONLY | noFollowFlagDefault
@@ -725,347 +729,347 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
         fs.closeSync(probeFd);
       }
       dirHandle.assertChainIntact();
+      return existingLstat;
     };
 
-    verifyExistingTargetDescriptorSafe();
+    inspectExistingTargetStatSync();
 
-    // Isolate temporary fixture creation inside a private per-operation `0o700` -> `0o500` write-sealed
-    // descriptor-pinned staging directory (`/proc/self/fd/<stageDirFd>`) and keep `tmpFd` open through
-    // publication and cleanup so no external directory-entry swap or intervening check/close window can
-    // publish or delete an independently replaced file (`P1-01`).
-    const stageDirName = `.${leafName}.vg-stage-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-    const boundStageDir = dirHandle.boundPath(stageDirName);
-    dirHandle.assertChainIntact();
-    fs.mkdirSync(boundStageDir, { mode: 0o700 });
-
-    let stageDirFd = -1;
-    let stageDirFdOpen = false;
-    let stageDirSealed = false;
-    let stageDirStat: fs.Stats | null = null;
-    try {
-      const stageEntrySt = fs.lstatSync(boundStageDir);
-      if (stageEntrySt.isSymbolicLink() || !stageEntrySt.isDirectory()) {
-        throw new Error(
-          `Staging directory entry invalid immediately after creation: ${displayFinalPath}`
-        );
-      }
-      stageDirFd = fs.openSync(
-        boundStageDir,
-        fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
-      );
-      stageDirFdOpen = true;
-      stageDirStat = fs.fstatSync(stageDirFd);
-      let procStageStat: fs.Stats | null = null;
+    const inspectTmpDescriptorSync = (fd: number): fs.Stats | null => {
       try {
-        procStageStat = fs.statSync(`/proc/self/fd/${stageDirFd}`);
-      } catch (err) {
-        throw new Error(
-          `Failed to establish descriptor-bound directory handle at ${boundStageDir}: ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
-      }
-      if (
-        !stageDirStat.isDirectory() ||
-        stageDirStat.nlink !== 2 ||
-        (stageDirStat.mode & 0o777) !== 0o700 ||
-        stageDirStat.dev !== stageEntrySt.dev ||
-        stageDirStat.ino !== stageEntrySt.ino ||
-        !procStageStat.isDirectory() ||
-        procStageStat.dev !== stageDirStat.dev ||
-        procStageStat.ino !== stageDirStat.ino
-      ) {
-        throw new Error(`Staging directory descriptor mismatch at ${displayFinalPath}`);
-      }
-
-      const tmpLeafName = `.${leafName}.vg-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-      const boundTmpPath = `/proc/self/fd/${stageDirFd}/${tmpLeafName}`;
-      const exclFlags =
-        fs.constants.O_WRONLY |
-        fs.constants.O_CREAT |
-        fs.constants.O_EXCL |
-        noFollowFlagDefault;
-
-      const inspectTmpDescriptorSync = (fd: number): fs.Stats | null => {
+        return fs.fstatSync(fd);
+      } catch {
         try {
-          return fs.fstatSync(fd);
+          return fs.statSync(`/proc/self/fd/${fd}`);
         } catch {
-          try {
-            return fs.statSync(`/proc/self/fd/${fd}`);
-          } catch {
-            return null;
-          }
+          return null;
         }
-      };
+      }
+    };
 
-      const tmpFd = fs.openSync(boundTmpPath, exclFlags, options.mode ?? 0o600);
-      let tmpFdOpen = true;
-      let renamed = false;
-      let publishedViaSealedLink = false;
-      let haveOrigTmpIdentity = false;
-      let origTmpDev = 0;
-      let origTmpIno = 0;
-
-      // Immediately write-seal `stageDirFd` (`0o500`) before `writeSync` or destination re-verification so
-      // non-root actors cannot unlink or replace `boundTmpPath` inside `stageDirFd` (`EACCES`).
-      fs.fchmodSync(stageDirFd, 0o500);
-      stageDirSealed = true;
-
+    // Create the fixture payload inside an unnamed kernel `O_TMPFILE` inode (`nlink === 0`, zero directory entries!)
+    // and enter its `try / finally { closeSync(tmpFd) }` on the very next statement so:
+    // 1. Any failure during stat, write, fsync, or destination verification closes `tmpFd` with ZERO `unlink` calls;
+    // 2. New fixtures publish `tmpFd` directly to `boundFinalPath` via `/usr/bin/ln -L /proc/self/fd/3` with ZERO staging cleanup `unlink`;
+    // 3. Existing-fixture replacements hold `prevDestFd` open across `renameSync` inside a `0o000`-airlocked staging directory and
+    //    atomically roll back `boundFinalPath` to `prevDestFd` while preserving any late replacement file if `boundTmpPath` was swapped (`P1-01`).
+    const boundParentDir = `/proc/self/fd/${dirHandle.parentDirFd}`;
+    const tmpFd = fs.openSync(
+      boundParentDir,
+      LINUX_O_TMPFILE_FLAG | fs.constants.O_WRONLY,
+      options.mode ?? 0o600
+    );
+    try {
+      let tmpStat: fs.Stats;
       try {
-        // Establish temporary-file cleanup ownership STRICTLY from the open descriptor `tmpFd`
-        // (via `fstatSync(tmpFd)` or Linux `/proc/self/fd/<tmpFd>`, NEVER from mutable directory-entry `lstatSync`!)
-        // so an early directory-entry swap before the first stat can never authorize deleting a replacement file (`P1-01`).
-        let tmpStat: fs.Stats | null = null;
+        tmpStat = fs.fstatSync(tmpFd);
+      } catch (fErr) {
+        // Attempt `/proc/self/fd/<tmpFd>` verification for diagnostic parity before rethrowing; `closeSync(tmpFd)` frees `nlink=0` inode cleanly.
         try {
-          tmpStat = fs.fstatSync(tmpFd);
-        } catch (fErr) {
-          try {
-            const procTmpStat = fs.statSync(`/proc/self/fd/${tmpFd}`);
-            if (procTmpStat.isFile()) {
-              haveOrigTmpIdentity = true;
-              origTmpDev = procTmpStat.dev;
-              origTmpIno = procTmpStat.ino;
-            }
-          } catch {
-            // No verified descriptor identity available; cleanup will fail closed without unlinking unknown entries
+          fs.statSync(`/proc/self/fd/${tmpFd}`);
+        } catch {
+          // ignore secondary proc check error
+        }
+        throw fErr;
+      }
+      if (!tmpStat.isFile() || tmpStat.nlink !== 0) {
+        throw new Error(
+          `Refusing to write to unexpected non-O_TMPFILE descriptor at ${displayFinalPath}`
+        );
+      }
+      const origTmpDev = tmpStat.dev;
+      const origTmpIno = tmpStat.ino;
+
+      const buf =
+        typeof options.content === 'string'
+          ? Buffer.from(options.content, 'utf8')
+          : options.content;
+      let offset = 0;
+      while (offset < buf.length) {
+        offset += fs.writeSync(tmpFd, buf, offset, buf.length - offset);
+      }
+      fs.fsyncSync(tmpFd);
+
+      inspectExistingTargetStatSync();
+      dirHandle.assertChainIntact();
+
+      const prePubFdSt = inspectTmpDescriptorSync(tmpFd);
+      if (
+        !prePubFdSt ||
+        !prePubFdSt.isFile() ||
+        prePubFdSt.nlink !== 0 ||
+        prePubFdSt.dev !== origTmpDev ||
+        prePubFdSt.ino !== origTmpIno
+      ) {
+        throw new Error(
+          `Temporary fixture identity changed before atomic replacement: ${displayFinalPath}`
+        );
+      }
+
+      let publishedNewDirectly = false;
+      if (!destinationExistedAtVerify) {
+        const lnNew = spawnSync(
+          '/usr/bin/ln',
+          ['-L', '/proc/self/fd/3', `/proc/self/fd/4/${leafName}`],
+          {
+            stdio: ['ignore', 'pipe', 'pipe', tmpFd, dirHandle.parentDirFd],
+            encoding: 'utf8',
           }
-          throw fErr;
-        }
-        if (!tmpStat.isFile()) {
-          throw new Error(
-            `Refusing to write to non-regular temp descriptor at ${displayFinalPath}`
-          );
-        }
-        haveOrigTmpIdentity = true;
-        origTmpDev = tmpStat.dev;
-        origTmpIno = tmpStat.ino;
-        if (tmpStat.nlink !== 1) {
-          throw new Error(
-            `Refusing to write to unlinked or multiply-linked temp descriptor at ${displayFinalPath}`
-          );
-        }
-        const entrySt = fs.lstatSync(boundTmpPath);
-        if (
-          entrySt.isSymbolicLink() ||
-          !entrySt.isFile() ||
-          entrySt.nlink !== 1 ||
-          entrySt.dev !== origTmpDev ||
-          entrySt.ino !== origTmpIno
-        ) {
-          throw new Error(
-            `Temporary fixture directory entry changed immediately after creation at ${displayFinalPath}`
-          );
-        }
-        const buf =
-          typeof options.content === 'string'
-            ? Buffer.from(options.content, 'utf8')
-            : options.content;
-        let offset = 0;
-        while (offset < buf.length) {
-          offset += fs.writeSync(tmpFd, buf, offset, buf.length - offset);
-        }
-        fs.fsyncSync(tmpFd);
-
-        // Run destination & ancestor-chain verification WHILE `stageDirFd` remains sealed (`0o500`) and `tmpFd` stays open!
-        verifyExistingTargetDescriptorSafe();
-        dirHandle.assertChainIntact();
-
-        const prePubStageSt = fs.fstatSync(stageDirFd);
-        const prePubFdSt = inspectTmpDescriptorSync(tmpFd);
-        const prePubEntrySt = fs.lstatSync(boundTmpPath);
-        if (
-          !haveOrigTmpIdentity ||
-          !prePubStageSt.isDirectory() ||
-          prePubStageSt.dev !== stageDirStat.dev ||
-          prePubStageSt.ino !== stageDirStat.ino ||
-          prePubStageSt.nlink !== 2 ||
-          (prePubStageSt.mode & 0o222) !== 0 ||
-          !prePubFdSt ||
-          !prePubFdSt.isFile() ||
-          prePubFdSt.nlink !== 1 ||
-          prePubFdSt.dev !== origTmpDev ||
-          prePubFdSt.ino !== origTmpIno ||
-          prePubEntrySt.isSymbolicLink() ||
-          !prePubEntrySt.isFile() ||
-          prePubEntrySt.nlink !== 1 ||
-          prePubEntrySt.dev !== origTmpDev ||
-          prePubEntrySt.ino !== origTmpIno
-        ) {
-          throw new Error(
-            `Temporary fixture identity changed before atomic replacement: ${displayFinalPath}`
-          );
-        }
-
-        if (!destinationExistedAtVerify) {
-          try {
-            // Publish directly from the still-sealed (`0o500`) staging directory via atomic hardlink!
-            fs.linkSync(boundTmpPath, boundFinalPath);
-            publishedViaSealedLink = true;
-            renamed = true;
-          } catch (linkErr) {
-            if ((linkErr as NodeJS.ErrnoException)?.code !== 'EEXIST') {
-              throw linkErr;
-            }
-            verifyExistingTargetDescriptorSafe();
-            dirHandle.assertChainIntact();
-          }
-        }
-
-        if (!renamed) {
-          fs.fchmodSync(stageDirFd, 0o700);
-          stageDirSealed = false;
-          const liveFdBeforeRename = inspectTmpDescriptorSync(tmpFd);
-          const liveEntryBeforeRename = fs.lstatSync(boundTmpPath);
+        );
+        if (lnNew.status === 0) {
+          const linkedSt = fs.lstatSync(boundFinalPath);
+          const linkedFdSt = inspectTmpDescriptorSync(tmpFd);
           if (
-            !liveFdBeforeRename ||
-            !liveFdBeforeRename.isFile() ||
-            liveFdBeforeRename.nlink !== 1 ||
-            liveFdBeforeRename.dev !== origTmpDev ||
-            liveFdBeforeRename.ino !== origTmpIno ||
-            liveEntryBeforeRename.isSymbolicLink() ||
-            !liveEntryBeforeRename.isFile() ||
-            liveEntryBeforeRename.nlink !== 1 ||
-            liveEntryBeforeRename.dev !== origTmpDev ||
-            liveEntryBeforeRename.ino !== origTmpIno
+            linkedSt.isSymbolicLink() ||
+            !linkedSt.isFile() ||
+            linkedSt.dev !== origTmpDev ||
+            linkedSt.ino !== origTmpIno ||
+            (linkedFdSt !== null && linkedFdSt.nlink !== 1)
           ) {
             throw new Error(
-              `Temporary fixture identity changed before atomic replacement: ${displayFinalPath}`
+              `Direct descriptor publication verification failed at ${displayFinalPath}`
             );
           }
-          fs.renameSync(boundTmpPath, boundFinalPath);
-          renamed = true;
+          publishedNewDirectly = true;
+        } else {
+          // If destination appeared concurrently (`File exists`), fall through to verified atomic replacement; otherwise fail closed.
+          let nowExists = false;
+          try {
+            fs.lstatSync(boundFinalPath);
+            nowExists = true;
+          } catch {
+            nowExists = false;
+          }
+          if (!nowExists) {
+            throw new Error(
+              `Failed to publish new visual-gate fixture via descriptor link at ${displayFinalPath}: ${(lnNew.stderr || '').trim()}`
+            );
+          }
         }
-      } finally {
+      }
+
+      if (!publishedNewDirectly) {
+        const existingBeforeOpen = inspectExistingTargetStatSync();
+        if (!existingBeforeOpen) {
+          throw new Error(`Destination disappeared unexpectedly during replacement: ${displayFinalPath}`);
+        }
+        const prevDestFd = fs.openSync(
+          boundFinalPath,
+          fs.constants.O_RDONLY | noFollowFlagDefault
+        );
         try {
-          if (publishedViaSealedLink && haveOrigTmpIdentity) {
-            const postLinkFdSt = inspectTmpDescriptorSync(tmpFd);
-            const postLinkEntrySt = fs.lstatSync(boundTmpPath);
-            if (
-              postLinkFdSt &&
-              postLinkFdSt.isFile() &&
-              postLinkFdSt.dev === origTmpDev &&
-              postLinkFdSt.ino === origTmpIno &&
-              !postLinkEntrySt.isSymbolicLink() &&
-              postLinkEntrySt.isFile() &&
-              postLinkEntrySt.dev === origTmpDev &&
-              postLinkEntrySt.ino === origTmpIno
-            ) {
-              if (stageDirSealed) {
-                fs.fchmodSync(stageDirFd, 0o700);
-                stageDirSealed = false;
-              }
-              const finalStageLinkSt = fs.lstatSync(boundTmpPath);
-              if (
-                !finalStageLinkSt.isSymbolicLink() &&
-                finalStageLinkSt.isFile() &&
-                finalStageLinkSt.dev === origTmpDev &&
-                finalStageLinkSt.ino === origTmpIno
-              ) {
-                fs.unlinkSync(boundTmpPath);
-              }
-            }
-          } else if (!renamed && haveOrigTmpIdentity) {
-            const liveFdStat = fs.fstatSync(dirHandle.parentDirFd);
-            const liveStageStat = fs.fstatSync(stageDirFd);
-            const openTmpStat = inspectTmpDescriptorSync(tmpFd);
-            if (
-              liveFdStat.isDirectory() &&
-              liveFdStat.dev === dirHandle.parentStat.dev &&
-              liveFdStat.ino === dirHandle.parentStat.ino &&
-              stageDirStat &&
-              liveStageStat.isDirectory() &&
-              liveStageStat.dev === stageDirStat.dev &&
-              liveStageStat.ino === stageDirStat.ino &&
-              (stageDirSealed ? (liveStageStat.mode & 0o222) === 0 : true) &&
-              openTmpStat &&
-              openTmpStat.isFile() &&
-              openTmpStat.nlink === 1 &&
-              openTmpStat.dev === origTmpDev &&
-              openTmpStat.ino === origTmpIno
-            ) {
-              const leftover = fs.lstatSync(boundTmpPath);
-              if (
-                !leftover.isSymbolicLink() &&
-                leftover.isFile() &&
-                leftover.nlink === 1 &&
-                leftover.dev === origTmpDev &&
-                leftover.ino === origTmpIno
-              ) {
-                if (stageDirSealed) {
-                  fs.fchmodSync(stageDirFd, 0o700);
-                  stageDirSealed = false;
-                }
-                // Keep `tmpFd` OPEN across `unlinkSync` (no separate open/close gap!) and re-check `nlink === 1`.
-                const preUnlinkFdSt = inspectTmpDescriptorSync(tmpFd);
-                const preUnlinkEntrySt = fs.lstatSync(boundTmpPath);
-                if (
-                  preUnlinkFdSt &&
-                  preUnlinkFdSt.isFile() &&
-                  preUnlinkFdSt.nlink === 1 &&
-                  preUnlinkFdSt.dev === origTmpDev &&
-                  preUnlinkFdSt.ino === origTmpIno &&
-                  !preUnlinkEntrySt.isSymbolicLink() &&
-                  preUnlinkEntrySt.isFile() &&
-                  preUnlinkEntrySt.nlink === 1 &&
-                  preUnlinkEntrySt.dev === origTmpDev &&
-                  preUnlinkEntrySt.ino === origTmpIno
-                ) {
-                  fs.unlinkSync(boundTmpPath);
-                }
-              }
-            }
+          const prevDestSt = fs.fstatSync(prevDestFd);
+          if (
+            !prevDestSt.isFile() ||
+            prevDestSt.nlink !== 1 ||
+            prevDestSt.dev !== existingBeforeOpen.dev ||
+            prevDestSt.ino !== existingBeforeOpen.ino
+          ) {
+            throw new Error(
+              `Refusing to overwrite multiply-linked or swapped descriptor at ${displayFinalPath}`
+            );
           }
-        } catch {
-          // ignore best-effort temp cleanup
-        } finally {
-          if (tmpFdOpen) {
-            tmpFdOpen = false;
+
+          const airlockName = `.${leafName}.vg-airlock-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+          const boundAirlockDir = dirHandle.boundPath(airlockName);
+          const boundInnerStageDir = `${boundAirlockDir}/stage`;
+          dirHandle.assertChainIntact();
+          fs.mkdirSync(boundAirlockDir, { mode: 0o700 });
+          let airlockLocked = false;
+          let stageCreated = false;
+          try {
+            const airEntrySt = fs.lstatSync(boundAirlockDir);
+            if (airEntrySt.isSymbolicLink() || !airEntrySt.isDirectory()) {
+              throw new Error(`Airlock staging entry invalid at ${displayFinalPath}`);
+            }
+            fs.mkdirSync(boundInnerStageDir, { mode: 0o700 });
+            stageCreated = true;
+            const innerEntrySt = fs.lstatSync(boundInnerStageDir);
+            if (innerEntrySt.isSymbolicLink() || !innerEntrySt.isDirectory()) {
+              throw new Error(`Inner staging entry invalid at ${displayFinalPath}`);
+            }
+            const stageDirFd = fs.openSync(
+              boundInnerStageDir,
+              fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
+            );
             try {
-              fs.closeSync(tmpFd);
+              const stageDirStat = fs.fstatSync(stageDirFd);
+              let procStageStat: fs.Stats | null = null;
+              try {
+                procStageStat = fs.statSync(`/proc/self/fd/${stageDirFd}`);
+              } catch (err) {
+                throw new Error(
+                  `Failed to establish descriptor-bound directory handle at ${boundInnerStageDir}: ${
+                    err instanceof Error ? err.message : String(err)
+                  }`
+                );
+              }
+              if (
+                !stageDirStat.isDirectory() ||
+                stageDirStat.nlink !== 2 ||
+                (stageDirStat.mode & 0o777) !== 0o700 ||
+                stageDirStat.dev !== innerEntrySt.dev ||
+                stageDirStat.ino !== innerEntrySt.ino ||
+                !procStageStat.isDirectory() ||
+                procStageStat.dev !== stageDirStat.dev ||
+                procStageStat.ino !== stageDirStat.ino
+              ) {
+                throw new Error(`Staging directory descriptor mismatch at ${displayFinalPath}`);
+              }
+
+              // Lock the outer airlock (`0o000`) so external same-UID processes cannot traverse into `stage` by path,
+              // while our open `/proc/self/fd/<stageDirFd>` remains usable for atomic `renameSync`.
+              fs.chmodSync(boundAirlockDir, 0o000);
+              airlockLocked = true;
+
+              const tmpLeafName = `.${leafName}.vg-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+              const boundTmpPath = `/proc/self/fd/${stageDirFd}/${tmpLeafName}`;
+              const backupLeafName = `.${leafName}.vg-prev-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+              const boundBackupPath = `/proc/self/fd/${stageDirFd}/${backupLeafName}`;
+              const lnStage = spawnSync(
+                '/usr/bin/ln',
+                ['-L', '/proc/self/fd/3', `/proc/self/fd/4/${tmpLeafName}`],
+                {
+                  stdio: ['ignore', 'pipe', 'pipe', tmpFd, stageDirFd],
+                  encoding: 'utf8',
+                }
+              );
+              if (lnStage.status !== 0) {
+                throw new Error(
+                  `Failed to materialize staged descriptor at ${displayFinalPath}: ${(lnStage.stderr || '').trim()}`
+                );
+              }
+
+              try {
+                dirHandle.assertChainIntact();
+                fs.linkSync(boundFinalPath, boundBackupPath);
+                const livePrevFdSt = fs.fstatSync(prevDestFd);
+                const liveBackupSt = fs.lstatSync(boundBackupPath);
+                const liveFinalBeforeRename = fs.lstatSync(boundFinalPath);
+                const liveTmpFdSt = inspectTmpDescriptorSync(tmpFd);
+                const liveTmpEntrySt = fs.lstatSync(boundTmpPath);
+                if (
+                  !livePrevFdSt.isFile() ||
+                  livePrevFdSt.nlink !== 2 ||
+                  livePrevFdSt.dev !== prevDestSt.dev ||
+                  livePrevFdSt.ino !== prevDestSt.ino ||
+                  liveBackupSt.isSymbolicLink() ||
+                  !liveBackupSt.isFile() ||
+                  liveBackupSt.nlink !== 2 ||
+                  liveBackupSt.dev !== prevDestSt.dev ||
+                  liveBackupSt.ino !== prevDestSt.ino ||
+                  liveFinalBeforeRename.isSymbolicLink() ||
+                  !liveFinalBeforeRename.isFile() ||
+                  liveFinalBeforeRename.nlink !== 2 ||
+                  liveFinalBeforeRename.dev !== prevDestSt.dev ||
+                  liveFinalBeforeRename.ino !== prevDestSt.ino ||
+                  !liveTmpFdSt ||
+                  !liveTmpFdSt.isFile() ||
+                  liveTmpFdSt.nlink !== 1 ||
+                  liveTmpFdSt.dev !== origTmpDev ||
+                  liveTmpFdSt.ino !== origTmpIno ||
+                  liveTmpEntrySt.isSymbolicLink() ||
+                  !liveTmpEntrySt.isFile() ||
+                  liveTmpEntrySt.nlink !== 1 ||
+                  liveTmpEntrySt.dev !== origTmpDev ||
+                  liveTmpEntrySt.ino !== origTmpIno
+                ) {
+                  throw new Error(
+                    `Temporary fixture identity changed before atomic replacement: ${displayFinalPath}`
+                  );
+                }
+
+                fs.renameSync(boundTmpPath, boundFinalPath);
+
+                // Post-rename descriptor ownership verification: if `boundTmpPath` was replaced right at the
+                // `renameSync` boundary (publishing an impostor inode instead of `origTmpIno`), preserve the
+                // replacement back inside `stageDirFd`, atomically restore `boundBackupPath` (`prevDestSt.ino`)
+                // onto `boundFinalPath`, and remove ONLY our own `origTmpIno` links (`P1-01`)!
+                const postFinalSt = fs.lstatSync(boundFinalPath);
+                const postTmpFdSt = inspectTmpDescriptorSync(tmpFd);
+                if (
+                  postFinalSt.isSymbolicLink() ||
+                  !postFinalSt.isFile() ||
+                  postFinalSt.dev !== origTmpDev ||
+                  postFinalSt.ino !== origTmpIno ||
+                  (postTmpFdSt !== null && postTmpFdSt.nlink !== 1)
+                ) {
+                  try {
+                    if (!fs.existsSync(boundTmpPath)) {
+                      fs.linkSync(boundFinalPath, boundTmpPath);
+                    }
+                  } catch {
+                    // best-effort preserve replacement in stage slot
+                  }
+                  const postBackupSt = fs.lstatSync(boundBackupPath);
+                  if (
+                    !postBackupSt.isSymbolicLink() &&
+                    postBackupSt.isFile() &&
+                    postBackupSt.dev === prevDestSt.dev &&
+                    postBackupSt.ino === prevDestSt.ino
+                  ) {
+                    fs.renameSync(boundBackupPath, boundFinalPath);
+                  }
+                  throw new Error(
+                    `Temporary fixture identity changed before atomic replacement: ${displayFinalPath}`
+                  );
+                }
+              } finally {
+                // Remove ONLY leftover staging entries matching our own `(origTmpDev, origTmpIno)` or `(prevDestSt.dev, prevDestSt.ino)`
+                // via `/usr/bin/unlink`, never touching any independently placed replacement file (`P1-01`)!
+                try {
+                  for (const entry of fs.readdirSync(`/proc/self/fd/${stageDirFd}`)) {
+                    const ep = `/proc/self/fd/${stageDirFd}/${entry}`;
+                    const est = fs.lstatSync(ep);
+                    if (
+                      !est.isSymbolicLink() &&
+                      est.isFile() &&
+                      ((est.dev === origTmpDev && est.ino === origTmpIno) ||
+                        (est.dev === prevDestSt.dev && est.ino === prevDestSt.ino))
+                    ) {
+                      spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${entry}`], {
+                        stdio: ['ignore', 'pipe', 'pipe', stageDirFd],
+                      });
+                    }
+                  }
+                } catch {
+                  // ignore best-effort own-inode stage cleanup
+                }
+              }
+            } finally {
+              fs.closeSync(stageDirFd);
+            }
+          } finally {
+            if (airlockLocked) {
+              airlockLocked = false;
+              try {
+                fs.chmodSync(boundAirlockDir, 0o700);
+              } catch {
+                // ignore restore chmod error
+              }
+            }
+            if (stageCreated) {
+              try {
+                if (fs.readdirSync(boundInnerStageDir).length === 0) {
+                  fs.rmdirSync(boundInnerStageDir);
+                }
+              } catch {
+                // preserve non-empty inner stage dir when it holds an untouched external replacement
+              }
+            }
+            try {
+              if (fs.readdirSync(boundAirlockDir).length === 0) {
+                fs.rmdirSync(boundAirlockDir);
+              }
             } catch {
-              // ignore close error
+              // preserve non-empty airlock dir
             }
           }
+        } finally {
+          fs.closeSync(prevDestFd);
         }
       }
     } finally {
-      let stageEmpty = false;
-      if (stageDirFdOpen) {
-        if (stageDirSealed) {
-          stageDirSealed = false;
-          try {
-            fs.fchmodSync(stageDirFd, 0o700);
-          } catch {
-            // ignore restore chmod error
-          }
-        }
-        try {
-          stageEmpty = fs.readdirSync(`/proc/self/fd/${stageDirFd}`).length === 0;
-        } catch {
-          stageEmpty = false;
-        }
-        stageDirFdOpen = false;
-        try {
-          fs.closeSync(stageDirFd);
-        } catch {
-          // ignore close error
-        }
-      }
-      if (stageEmpty && stageDirStat) {
-        try {
-          const curStageEntry = fs.lstatSync(boundStageDir);
-          if (
-            !curStageEntry.isSymbolicLink() &&
-            curStageEntry.isDirectory() &&
-            curStageEntry.dev === stageDirStat.dev &&
-            curStageEntry.ino === stageDirStat.ino
-          ) {
-            fs.rmdirSync(boundStageDir);
-          }
-        } catch {
-          // ignore best-effort empty stage dir removal
-        }
-      }
+      fs.closeSync(tmpFd);
     }
   } finally {
     dirHandle.close();
@@ -1133,8 +1137,6 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
             `Descriptor identity mismatch during fixture cleanup at ${displayFinalPath}`
           );
         }
-        // Keep `fd` OPEN across parent-chain verification and `unlinkSync` so any directory-entry replacement
-        // immediately drops `fstatSync(fd).nlink` from `1` to `0` before unlink (`P1-01`)!
         dirHandle.assertChainIntact();
         const postFdSt = fs.fstatSync(fd);
         const postSt = fs.lstatSync(boundFinalPath);
@@ -1151,7 +1153,93 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
         ) {
           throw new Error(`Fixture target changed identity before unlink at ${displayFinalPath}`);
         }
-        fs.unlinkSync(boundFinalPath);
+
+        // Move `boundFinalPath` into a `0o000`-airlocked private quarantine directory BEFORE unlinking:
+        // if an actor replaced `boundFinalPath` at the final mutation boundary, the replacement file is NOT
+        // destroyed and is atomically restored back to `boundFinalPath` (`P1-01`)!
+        const qAirlockName = `.${leafName}.vg-qair-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+        const boundQAirlock = dirHandle.boundPath(qAirlockName);
+        const boundQuarantineDir = `${boundQAirlock}/q`;
+        fs.mkdirSync(boundQAirlock, { mode: 0o700 });
+        let qAirLocked = false;
+        let qCreated = false;
+        try {
+          fs.mkdirSync(boundQuarantineDir, { mode: 0o700 });
+          qCreated = true;
+          const qDirFd = fs.openSync(
+            boundQuarantineDir,
+            fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
+          );
+          try {
+            fs.chmodSync(boundQAirlock, 0o000);
+            qAirLocked = true;
+            const qSlotName = '.vg-qslot';
+            const boundQSlot = `/proc/self/fd/${qDirFd}/${qSlotName}`;
+            fs.renameSync(boundFinalPath, boundQSlot);
+
+            const qSt = fs.lstatSync(boundQSlot);
+            if (
+              qSt.isSymbolicLink() ||
+              !qSt.isFile() ||
+              qSt.dev !== st.dev ||
+              qSt.ino !== st.ino
+            ) {
+              // Restore the replacement file back to `boundFinalPath` untouched!
+              try {
+                fs.linkSync(boundQSlot, boundFinalPath);
+                spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
+                  stdio: ['ignore', 'pipe', 'pipe', qDirFd],
+                });
+              } catch {
+                spawnSync(
+                  '/usr/bin/mv',
+                  ['-n', `/proc/self/fd/3/${qSlotName}`, `/proc/self/fd/4/${leafName}`],
+                  { stdio: ['ignore', 'pipe', 'pipe', qDirFd, dirHandle.parentDirFd] }
+                );
+              }
+              throw new Error(
+                `Fixture target changed identity before unlink at ${displayFinalPath}`
+              );
+            }
+
+            const ulRes = spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
+              stdio: ['ignore', 'pipe', 'pipe', qDirFd],
+              encoding: 'utf8',
+            });
+            if (ulRes.status !== 0) {
+              throw new Error(
+                `Quarantine unlink failed at ${displayFinalPath}: ${(ulRes.stderr || '').trim()}`
+              );
+            }
+          } finally {
+            fs.closeSync(qDirFd);
+          }
+        } finally {
+          if (qAirLocked) {
+            qAirLocked = false;
+            try {
+              fs.chmodSync(boundQAirlock, 0o700);
+            } catch {
+              // ignore restore chmod error
+            }
+          }
+          if (qCreated) {
+            try {
+              if (fs.readdirSync(boundQuarantineDir).length === 0) {
+                fs.rmdirSync(boundQuarantineDir);
+              }
+            } catch {
+              // ignore non-empty quarantine dir
+            }
+          }
+          try {
+            if (fs.readdirSync(boundQAirlock).length === 0) {
+              fs.rmdirSync(boundQAirlock);
+            }
+          } catch {
+            // ignore non-empty airlock dir
+          }
+        }
       } finally {
         fs.closeSync(fd);
       }
