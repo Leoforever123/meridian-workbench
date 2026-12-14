@@ -3866,6 +3866,179 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       }
     }
 
+    // Round-13 Closure Suite:
+    // (H1-A) Unterminated string immediately preceding a leading-LF field opening (`mixups.action`, `mixups.key`, `mixups.value`)
+    //        MUST reject ambiguous structural field openings (`early === []`) and persist ONLY `[30]`!
+    const r13Mixups: Record<string, string> = {
+      action: r12H1Cases.leadingLfAction!.replace('string "default"', 'string "default'),
+      key: r12H1Cases.leadingLfKey!.replace('string "normal"', 'string "normal'),
+      value: r12H1Cases
+        .leadingLfValue!.replace('string "extra"', 'string "extra')
+        .replace(
+          `string "${r12TailH.slice(0, 8)}`,
+          `string "\n         variant             uint32 1${r12TailH.slice(0, 8)}`
+        ),
+    };
+    for (const [mName, mixStream] of Object.entries(r13Mixups)) {
+      for (const oneByte of [false, true]) {
+        const prefixUpToSignal = Buffer.from(
+          mixStream.slice(0, mixStream.indexOf(r12Signal) + r12Signal.length + 1),
+          'utf8'
+        );
+        const earlyOut: ParsedDbusNotification[] = [];
+        const earlyParser = new DbusTextNotifyParser((n) => earlyOut.push(n));
+        if (oneByte) {
+          for (let i = 0; i < prefixUpToSignal.length; i++) {
+            earlyParser.push(prefixUpToSignal.subarray(i, i + 1));
+          }
+        } else {
+          earlyParser.push(prefixUpToSignal);
+        }
+        expect(earlyOut).toEqual([]);
+
+        const mixDb = new MeridianDatabase(r5Dir, `r13-mix-${mName}-${oneByte}.sqlite`);
+        try {
+          mixDb.saveWorkbenchSettings({
+            telegramPublicChannels: [],
+            whatsappSidecarEnabled: false,
+          });
+          const proc = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: () => true,
+          });
+          const seen: number[] = [];
+          const mgr = new BridgeManager({
+            dataDir: r5Dir,
+            env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+            dbusOptions: {
+              wireMode: 'text',
+              spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+            },
+            ledger: {
+              getWorkbenchSettings: async () => mixDb.getWorkbenchSettings(),
+              ingestMessage: async (m) => {
+                seen.push(Number(m.meta?.serial));
+                return mixDb.upsertMessage(m);
+              },
+            },
+          });
+          await mgr.start();
+          const buf = Buffer.from(mixStream + r12Control30, 'utf8');
+          if (oneByte) {
+            for (let i = 0; i < buf.length; i++) proc.stdout.write(buf.subarray(i, i + 1));
+          } else {
+            proc.stdout.write(buf);
+          }
+          await mgr.stop();
+          expect(seen).toEqual([30]);
+          expect(mixDb.listMessages('wechat').map((m) => m.body)).toEqual(['Body 30']);
+          expect(mixDb.listMessages('whatsapp')).toEqual([]);
+        } finally {
+          mixDb.close();
+        }
+      }
+    }
+
+    // (H1-B) Valid multiline `app_icon` and `summary` containing embedded top-level signal headers MUST retire their
+    //        tentative boundary assumption upon string closure (`standalone === [30]` AND `afterUnclosedBody === [30, 31]`)!
+    for (const targetToken of ['icon', 'Summary 30'] as const) {
+      const multilineHdrFieldFrame30 = r12Control30.replace(
+        r12Quote(targetToken),
+        r12Quote(`Alpha\n${r12Signal}\nOmega`)
+      );
+      for (const oneByte of [false, true]) {
+        for (const [modeLabel, inputStream, expectedSerials] of [
+          ['standalone', multilineHdrFieldFrame30, [30]],
+          [
+            'afterBad',
+            r12H1Cases.unclosedBody! + multilineHdrFieldFrame30 + r12Control31,
+            [30, 31],
+          ],
+        ] as const) {
+          const h1bDb = new MeridianDatabase(
+            r5Dir,
+            `r13-h1b-${targetToken.replace(/\s+/g, '')}-${modeLabel}-${oneByte}.sqlite`
+          );
+          try {
+            h1bDb.saveWorkbenchSettings({
+              telegramPublicChannels: [],
+              whatsappSidecarEnabled: false,
+            });
+            const proc = Object.assign(new EventEmitter(), {
+              stdout: new PassThrough(),
+              stderr: new PassThrough(),
+              kill: () => true,
+            });
+            const seen: number[] = [];
+            const mgr = new BridgeManager({
+              dataDir: r5Dir,
+              env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+              dbusOptions: {
+                wireMode: 'text',
+                spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+              },
+              ledger: {
+                getWorkbenchSettings: async () => h1bDb.getWorkbenchSettings(),
+                ingestMessage: async (m) => {
+                  seen.push(Number(m.meta?.serial));
+                  return h1bDb.upsertMessage(m);
+                },
+              },
+            });
+            await mgr.start();
+            const buf = Buffer.from(inputStream, 'utf8');
+            if (oneByte) {
+              for (let i = 0; i < buf.length; i++) proc.stdout.write(buf.subarray(i, i + 1));
+            } else {
+              proc.stdout.write(buf);
+            }
+            await mgr.stop();
+            expect(seen).toEqual(expectedSerials);
+          } finally {
+            h1bDb.close();
+          }
+        }
+      }
+    }
+
+    // (H2) True `O(L)` linear incremental lexer & grammar complexity even with embedded headers across 43..640 hints!
+    const stepMeasures = new Map<string, { lexSteps: number; lineSteps: number }>();
+    for (const nHints of [43, 80, 160, 320, 640] as const) {
+      const hEntries = Array.from({ length: nHints }, (_, i) => r12StrEntry(`field-${i}`, 'text'));
+      for (const withEmbeddedHdr of [false, true]) {
+        const acts = ['default', `Open\n${withEmbeddedHdr ? r12Signal : 'ordinary'}\nmore`];
+        const streamText =
+          r12Frame(20, { actions: acts, hints: hEntries }) + r12Control30 + r12Control31;
+        const measureOnce = (oneByte: boolean) => {
+          const ids: number[] = [];
+          const p = new DbusTextNotifyParser((n) => ids.push(n.serial));
+          const buf = Buffer.from(streamText, 'utf8');
+          if (oneByte) {
+            for (let i = 0; i < buf.length; i++) p.push(buf.subarray(i, i + 1));
+          } else {
+            p.push(buf);
+          }
+          p.flush();
+          return { ids, lexSteps: p.stringLexSteps, lineSteps: p.structuralLineSteps };
+        };
+        const wholeRes = measureOnce(false);
+        const byteRes = measureOnce(true);
+        expect(wholeRes).toEqual(byteRes);
+        expect(wholeRes.ids).toEqual([20, 30, 31]);
+        stepMeasures.set(`${nHints}:${withEmbeddedHdr}`, {
+          lexSteps: wholeRes.lexSteps,
+          lineSteps: wholeRes.lineSteps,
+        });
+      }
+      // Embedded header in `actions[1]` MUST perform IDENTICAL linear work to ordinary text (zero prefix re-scans)!
+      expect(stepMeasures.get(`${nHints}:true`)).toEqual(stepMeasures.get(`${nHints}:false`));
+    }
+    // Doubling hints from 320 -> 640 MUST scale strictly linearly (~2.0x, NEVER 4x quadratic)!
+    const lex320 = stepMeasures.get('320:true')!.lexSteps;
+    const lex640 = stepMeasures.get('640:true')!.lexSteps;
+    expect(lex640 / lex320).toBeLessThan(2.05);
+
     // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries asserted BEFORE `b.stop()`
     //    with `autoDestroy: false` so `stdout.end()` and `stdout.destroy()` are independently mutation-tested!
     const dHead = [
