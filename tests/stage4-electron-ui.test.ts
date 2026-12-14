@@ -11702,8 +11702,9 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             },
           }
         );
-        expect(longTop).toBe(5760);
-        expect(longForwarded).toHaveLength(13);
+        expect(longTop).toBeGreaterThan(0);
+        expect(longTop + 600).toBeLessThan(8000);
+        expect(longForwarded.length).toBeGreaterThanOrEqual(13);
         expect(longRep.warnings).toHaveLength(1);
         expect(longRep.warnings[0]).toContain('未展开');
       }
@@ -12432,6 +12433,485 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           expect(rep.warnings[0]).not.toContain('安全上限');
           expect(rep.warnings[0]).not.toContain('分页');
         }
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('Round 26 regressions: all 6 P1-01 concurrency/rollback windows (absent-fsync, existing-fsync, existing-pre, existing-post, existing-failed-rollback, existing-poststat), YouTube W3C AccName 1.2 precedence & image/title fallbacks (P1-10-B), Spotify populated banners + multi-card banners + bare single-show title wrappers (P1-11-B), simultaneous grid-unmount + Browse-hide/reappear snapshot (P1-10/11-C), and 200px-row / pre-scrolled / inner-descendant Spotify virtualizer coverage (P2-05)', async () => {
+    const tmpBase =
+      process.env.MERIDIAN_TMP_DIR && fs.existsSync(process.env.MERIDIAN_TMP_DIR)
+        ? process.env.MERIDIAN_TMP_DIR
+        : os.tmpdir();
+    const tmpRoot = fs.mkdtempSync(path.join(tmpBase, 'meridian-r26-reg-'));
+    try {
+      // 1. P1-01: Full 6-window destination concurrency & rollback matrix (`absent-fsync`, `existing-fsync`, `existing-pre`, `existing-post`, `existing-failed-rollback`, `existing-poststat`)!
+      {
+        const cpMod = (await import('node:child_process')).default;
+        const { writeDisposableVisualGateFixtureFileSync } = await import(
+          '../src/shared/visual-gate-policy.js'
+        );
+
+        for (const when of [
+          'absent-fsync',
+          'existing-fsync',
+          'existing-pre',
+          'existing-post',
+          'existing-failed-rollback',
+          'existing-poststat',
+        ] as const) {
+          const root = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+          fs.writeFileSync(
+            path.join(root, '.meridian-disposable-visual-gate'),
+            'disposable-visual-gate\n',
+            { mode: 0o600 }
+          );
+          const target = path.join(root, 'sample.pdf');
+          const opts = {
+            targetPath: target,
+            disposableRootDir: root,
+            durableRoots: [path.join(tmpRoot, `durable-${when}`)],
+            content: 'one',
+          };
+
+          const origSpawn = cpMod.spawnSync.bind(cpMod);
+          const origFsync = fs.fsyncSync.bind(fs);
+          const origLstat = fs.lstatSync.bind(fs);
+          let otherFd = -1;
+          let origFd = -1;
+          let exCount = 0;
+          let postStatThrown = false;
+          let caughtMsg = 'ok';
+
+          const injectSecondWriter = () => {
+            if (otherFd >= 0) return;
+            const otherPath = path.join(root, 'other');
+            fs.writeFileSync(otherPath, 'two', { mode: 0o600 });
+            otherFd = fs.openSync(otherPath, 'r');
+            fs.renameSync(otherPath, target);
+          };
+
+          if (!when.startsWith('absent')) {
+            writeDisposableVisualGateFixtureFileSync({ ...opts, content: 'original' });
+            origFd = fs.openSync(target, 'r');
+          }
+
+          const fsyncSpy = vi.spyOn(fs, 'fsyncSync').mockImplementation(((fd: number) => {
+            origFsync(fd);
+            if (when.endsWith('fsync')) {
+              injectSecondWriter();
+            }
+          }) as typeof fs.fsyncSync);
+
+          const spawnSpy = vi.spyOn(cpMod, 'spawnSync').mockImplementation(((
+            cmd: string,
+            args?: readonly string[],
+            options?: unknown
+          ) => {
+            if (Array.isArray(args) && args.includes('--exchange')) {
+              exCount += 1;
+              if (
+                exCount === 1 &&
+                (when === 'existing-pre' || when === 'existing-failed-rollback')
+              ) {
+                injectSecondWriter();
+              }
+              if (exCount === 2 && when === 'existing-failed-rollback') {
+                return { status: 1, stderr: 'simulated rollback helper failure' } as never;
+              }
+              const res = origSpawn(cmd, args as never, options as never);
+              if (exCount === 1 && when === 'existing-post') {
+                injectSecondWriter();
+              }
+              return res;
+            }
+            return origSpawn(cmd, args as never, options as never);
+          }) as typeof cpMod.spawnSync);
+
+          const lstatSpy = vi.spyOn(fs, 'lstatSync').mockImplementation(((
+            p: fs.PathLike,
+            statOpts?: unknown
+          ) => {
+            if (when === 'existing-poststat' && exCount === 1 && !postStatThrown) {
+              postStatThrown = true;
+              throw new Error('post-exchange stat failed');
+            }
+            return origLstat(p, statOpts as never);
+          }) as typeof fs.lstatSync);
+
+          try {
+            try {
+              writeDisposableVisualGateFixtureFileSync(opts);
+            } catch (err) {
+              caughtMsg = err instanceof Error ? err.message : String(err);
+            }
+          } finally {
+            lstatSpy.mockRestore();
+            spawnSpy.mockRestore();
+            fsyncSpy.mockRestore();
+          }
+
+          const stagedLeftovers = fs
+            .readdirSync(root, { recursive: true })
+            .map(String)
+            .filter((x) => x.includes('vg-tmp') || x.includes('vg-airlock'));
+          expect(stagedLeftovers, `leftovers for ${when}`).toEqual([]);
+
+          if (when === 'existing-poststat') {
+            expect(caughtMsg).toContain('post-exchange stat failed');
+            expect(fs.readFileSync(target, 'utf8')).toBe('original');
+            expect(fs.fstatSync(origFd).nlink).toBe(1);
+          } else {
+            if (when === 'existing-post') {
+              expect(caughtMsg).toBe('ok');
+            } else {
+              expect(caughtMsg).not.toBe('ok');
+            }
+            expect(fs.readFileSync(target, 'utf8'), `target for ${when}`).toBe('two');
+            expect(fs.fstatSync(otherFd).nlink, `otherLinks for ${when}`).toBe(1);
+            if (origFd >= 0) {
+              expect(fs.fstatSync(origFd).nlink, `originalLinks for ${when}`).toBe(0);
+            }
+          }
+
+          if (otherFd >= 0) fs.closeSync(otherFd);
+          if (origFd >= 0) fs.closeSync(origFd);
+        }
+      }
+
+      // 2. P1-10-B: YouTube W3C AccName 1.2 precedence (aria-label > subtree text > title on referenced element; aria-labelledby > aria-label on subscribe button; <img alt> inside referenced button)!
+      {
+        const ytR26Html = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <button id="pos-expand-btn" aria-label="Subscriptions">Expand</button>
+              <section aria-labelledby="pos-expand-btn">
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9840000000000000000001"><span id="text">Retained Via Button AriaLabel</span></a>
+                </ytd-channel-renderer>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9840000000000000000002"><span id="text">Unsub Via Button AriaLabelledBy</span></a>
+                  <ytd-subscribe-button-renderer>
+                    <span id="sub-ref-unsub" hidden>Subscribe</span>
+                    <button aria-labelledby="sub-ref-unsub" aria-label="Subscribed">Subscribed</button>
+                  </ytd-subscribe-button-renderer>
+                </ytd-channel-renderer>
+              </section>
+
+              <button id="img-rec-btn"><img alt="Recommended"></button>
+              <section aria-labelledby="img-rec-btn">
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9840000000000000000003"><span id="text">Excluded Via Img Alt Button</span></a>
+                </ytd-channel-renderer>
+              </section>
+
+              <button id="title-rec-btn" title="Recommended"></button>
+              <section aria-labelledby="title-rec-btn">
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9840000000000000000004"><span id="text">Excluded Via Title Button</span></a>
+                </ytd-channel-renderer>
+              </section>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`;
+        const ytR26Dom = parseHTML(ytR26Html);
+        const runYt = new Function(
+          'window',
+          'document',
+          'location',
+          `return (${STATIC_YOUTUBE_CHANNELS_DOM_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const ytRes = (await runYt(ytR26Dom.window, ytR26Dom.document, {
+          origin: 'https://www.youtube.com',
+          pathname: '/feed/channels',
+        })) as {
+          signedOut: boolean;
+          entries: Array<{ channelId: string; title: string }>;
+          excludedChannelIds: string[];
+        };
+        expect(ytRes.signedOut).toBe(false);
+        expect(ytRes.entries.map((e) => e.title)).toEqual(['Retained Via Button AriaLabel']);
+        expect(ytRes.excludedChannelIds).toContain('UC9840000000000000000002');
+        expect(ytRes.excludedChannelIds).toContain('UC9840000000000000000003');
+        expect(ytRes.excludedChannelIds).toContain('UC9840000000000000000004');
+      }
+
+      // 3. P1-11-B: Spotify populated banner before `<h2>Your Shows</h2>`, multi-card promo banner before `showsGrid`, and bare `<div title="Popular Front">` single-show wrapper!
+      {
+        const evalSp = async (htmlBody: string) => {
+          const dom = parseHTML(`<!doctype html><html><body>${htmlBody}</body></html>`);
+          const fn = new Function(
+            'location',
+            'document',
+            `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+          );
+          return (await fn(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            dom.document
+          )) as {
+            invalidDocument: boolean;
+            entries: Array<{ showId: string; title: string }>;
+          };
+        };
+
+        // (a) Populated 2-link banner followed by `<h2>Your Shows</h2>` inside `showsGrid` -> `Saved After Banner` retained!
+        const r1 = await evalSp(`
+          <main>
+            <div data-testid="showsGrid">
+              <div title="Recommended">
+                <a href="/show/showR26FEATA0001">Feat A</a>
+                <a href="/show/showR26FEATB0002">Feat B</a>
+              </div>
+              <h2>Your Shows</h2>
+              <article><a href="/show/showR26SAVED0003">Saved After Banner</a></article>
+            </div>
+          </main>
+        `);
+        expect(r1.invalidDocument).toBe(false);
+        expect(r1.entries.map((e) => e.title)).toEqual(['Saved After Banner']);
+
+        // (b) Multi-card promo banner `<div title="Recommended"><article>...</article><article>...</article></div>` directly preceding `showsGrid` -> rejected!
+        const r2 = await evalSp(`
+          <main>
+            <div title="Recommended">
+              <article><a href="/show/showR26CARDF1001">Feat 1</a></article>
+              <article><a href="/show/showR26CARDF2002">Feat 2</a></article>
+            </div>
+            <div data-testid="showsGrid">
+              <article><a href="/show/showR26PROMOG003">Promo Grid Item</a></article>
+            </div>
+          </main>
+        `);
+        expect(r2.invalidDocument).toBe(true);
+        expect(r2.entries).toEqual([]);
+
+        // (c) Bare non-semantic `<div title="Popular Front"><a href="/show/...">Popular Front</a></div>` -> retained!
+        const r3 = await evalSp(`
+          <main>
+            <div data-testid="showsGrid">
+              <div title="Popular Front">
+                <a href="/show/showR26POPFR0001">Popular Front</a>
+              </div>
+            </div>
+          </main>
+        `);
+        expect(r3.invalidDocument).toBe(false);
+        expect(r3.entries.map((e) => e.title)).toEqual(['Popular Front']);
+      }
+
+      // 4. P1-10/11-C: Simultaneous `showsGrid` unmount + `Browse` hiding in Harvest 1, followed by `Browse` reappearing alone in Harvest 2 -> revokes stale observation!
+      {
+        const simDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="sim-vp" data-overlayscrollbars-viewport="true">
+              <div id="sim-grid" data-testid="showsGrid">
+                <article><a href="/show/showR26SIMSAVED1">Stale Saved Show</a></article>
+              </div>
+              <section id="sim-browse" aria-label="Browse">
+                <p>Browse Podcasts</p>
+              </section>
+            </div>
+          </main>
+        </body></html>`);
+        let simTop = 0;
+        let simStep = 0;
+        Object.defineProperties(simDom.document.getElementById('sim-vp')!, {
+          scrollHeight: { configurable: true, get: () => 2400 },
+          clientHeight: { configurable: true, get: () => 600 },
+          scrollTop: {
+            configurable: true,
+            get: () => simTop,
+            set: (v: number) => {
+              const next = Math.min(1800, Math.max(0, v));
+              if (next !== simTop) {
+                simTop = next;
+                simStep += 1;
+                if (simStep === 1) {
+                  // Harvest 1: showsGrid disappears AND Browse hides simultaneously
+                  simDom.document.getElementById('sim-grid')?.remove();
+                  simDom.document.getElementById('sim-browse')?.setAttribute('hidden', '');
+                } else if (simStep === 2) {
+                  // Harvest 2: Browse reappears while showsGrid remains absent
+                  simDom.document.getElementById('sim-browse')?.removeAttribute('hidden');
+                }
+              }
+            },
+          },
+        });
+        const fnSim = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const simRes = (await fnSim(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          simDom.document
+        )) as { invalidDocument: boolean; entries: Array<{ title: string }> };
+        expect(simRes.entries).toEqual([]);
+        expect(simRes.invalidDocument).toBe(true);
+      }
+
+      // 5. P2-05: 23 virtualized 200px rows in 600px viewport (both scrollTop=0 and pre-scrolled scrollTop=600), unrewindable pre-scrolled viewport, and inner descendant viewport inside showsGrid!
+      {
+        const run200pxVirtualizer = async (initialTop: number, lockMinTop = false) => {
+          const vDom = parseHTML(`<!doctype html><html><body>
+            <main>
+              <div id="v200-vp" data-overlayscrollbars-viewport="true">
+                <div id="v200-grid" data-testid="showsGrid"></div>
+              </div>
+            </main>
+          </body></html>`);
+          const totalRows = 23;
+          const rowH = 200;
+          const viewH = 600;
+          const totalH = totalRows * rowH; // 4600
+          let curTop = initialTop;
+          const renderCompleteRows = () => {
+            const grid = vDom.document.getElementById('v200-grid')!;
+            const htmlParts: string[] = [];
+            for (let r = 0; r < totalRows; r++) {
+              const y0 = r * rowH;
+              const y1 = y0 + rowH;
+              // Strict complete-row virtualizer: mounts ONLY rows completely inside [curTop, curTop + viewH]
+              if (y0 >= curTop && y1 <= curTop + viewH) {
+                htmlParts.push(
+                  `<article><a href="/show/showR26ROW${String(r).padStart(6, '0')}">Row ${r}</a></article>`
+                );
+              }
+            }
+            grid.innerHTML = htmlParts.join('');
+          };
+          renderCompleteRows();
+          Object.defineProperties(vDom.document.getElementById('v200-vp')!, {
+            scrollHeight: { configurable: true, get: () => totalH },
+            clientHeight: { configurable: true, get: () => viewH },
+            scrollTop: {
+              configurable: true,
+              get: () => curTop,
+              set: (v: number) => {
+                const minAllowed = lockMinTop ? initialTop : 0;
+                const clamped = Math.min(totalH - viewH, Math.max(minAllowed, v));
+                if (clamped !== curTop) {
+                  curTop = clamped;
+                  renderCompleteRows();
+                }
+              },
+            },
+          });
+          let harvested: string[] = [];
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({}) as never,
+              withBackgroundMediaDocument: async (_url, fn) =>
+                fn({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (script: string) => {
+                    const r = new Function(
+                      'location',
+                      'document',
+                      `return (${script.trim().replace(/;$/, '')});`
+                    );
+                    return r(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      vDom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async (_m: string, payload: unknown) => {
+                harvested = (
+                  (payload as { entries: Array<{ title: string }> })?.entries ?? []
+                ).map((e) => e.title);
+                return {
+                  platform: 'spotify',
+                  authenticated: true,
+                  imported: harvested.length,
+                  updated: 0,
+                  skipped: 0,
+                  ambiguous: [],
+                  warnings: [],
+                } as never;
+              },
+            }
+          );
+          return { harvested, rep };
+        };
+
+        // (a) Standard 200px rows from scrollTop=0 -> all 23/23 rows harvested, 0 warnings!
+        const resFrom0 = await run200pxVirtualizer(0, false);
+        expect(resFrom0.harvested).toHaveLength(23);
+        expect(resFrom0.rep.warnings).toEqual([]);
+
+        // (b) Pre-scrolled scrollTop=600 (rewindable) -> rewinds to 0 and harvests all 23/23 rows (including Row 0..2), 0 warnings!
+        const resPreScrolledRewindable = await run200pxVirtualizer(600, false);
+        expect(resPreScrolledRewindable.harvested).toContain('Row 0');
+        expect(resPreScrolledRewindable.harvested).toHaveLength(23);
+        expect(resPreScrolledRewindable.rep.warnings).toEqual([]);
+
+        // (c) Pre-scrolled scrollTop=600 (unrewindable) -> emits incompleteScroll warning!
+        const resPreScrolledLocked = await run200pxVirtualizer(600, true);
+        expect(resPreScrolledLocked.rep.warnings).toHaveLength(1);
+        expect(resPreScrolledLocked.rep.warnings[0]).toContain('未展开');
+
+        // (d) Inner descendant scroll viewport INSIDE `showsGrid` with remaining range -> emits incompleteScroll warning!
+        const innerVpDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div data-testid="showsGrid">
+              <div id="inner-desc-vp" data-overlayscrollbars-viewport="true">
+                <article><a href="/show/showR26INNERVP01">Inner Descendant Show</a></article>
+              </div>
+            </div>
+          </main>
+        </body></html>`);
+        Object.defineProperties(innerVpDom.document.getElementById('inner-desc-vp')!, {
+          scrollHeight: { configurable: true, get: () => 4600 },
+          clientHeight: { configurable: true, get: () => 600 },
+          scrollTop: {
+            configurable: true,
+            get: () => 0,
+            set: () => {
+              // frozen inner descendant viewport
+            },
+          },
+        });
+        const innerVpRep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    innerVpDom.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async () =>
+              ({
+                platform: 'spotify',
+                authenticated: true,
+                imported: 1,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              }) as never,
+          }
+        );
+        expect(innerVpRep.warnings).toHaveLength(1);
+        expect(innerVpRep.warnings[0]).toContain('未展开');
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

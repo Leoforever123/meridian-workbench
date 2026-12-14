@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import url from 'node:url';
 import * as yaml from 'js-yaml';
 import type {
@@ -318,6 +319,48 @@ function runProcessCaptureViaTempFiles(
     let outFd = -1;
     let errFd = -1;
     let inFd = -1;
+    let tailReadFd = -1;
+    let tailOffset = 0;
+    let tailCarry = '';
+    const tailDecoder = new StringDecoder('utf8');
+
+    const closeTailReadFd = () => {
+      if (tailReadFd >= 0) {
+        try {
+          fs.closeSync(tailReadFd);
+        } catch {
+          // ignore
+        }
+        tailReadFd = -1;
+      }
+    };
+
+    const drainIncrementalStdoutLines = (flushRemainder: boolean) => {
+      if (!opts.onLine || tailReadFd < 0) return;
+      const chunkBuf = Buffer.allocUnsafe(16_384);
+      try {
+        while (true) {
+          const bytesRead = fs.readSync(tailReadFd, chunkBuf, 0, chunkBuf.length, tailOffset);
+          if (bytesRead <= 0) break;
+          tailOffset += bytesRead;
+          tailCarry += tailDecoder.write(chunkBuf.subarray(0, bytesRead));
+          const lines = tailCarry.split('\n');
+          tailCarry = lines.pop() ?? '';
+          for (const l of lines) {
+            if (l.trim()) opts.onLine(l);
+          }
+        }
+        if (flushRemainder) {
+          tailCarry += tailDecoder.end();
+          if (tailCarry.trim()) {
+            opts.onLine(tailCarry);
+          }
+          tailCarry = '';
+        }
+      } catch {
+        // ignore transient read race during abort/teardown
+      }
+    };
 
     const closeParentFds = () => {
       if (inFd >= 0) {
@@ -347,6 +390,7 @@ function runProcessCaptureViaTempFiles(
     };
 
     const cleanupCaptureFiles = () => {
+      closeTailReadFd();
       for (const p of [inPath, outPath, errPath]) {
         if (!p) continue;
         try {
@@ -361,6 +405,9 @@ function runProcessCaptureViaTempFiles(
     try {
       outFd = fs.openSync(outPath, createFlags, 0o600);
       errFd = fs.openSync(errPath, createFlags, 0o600);
+      if (opts.onLine) {
+        tailReadFd = fs.openSync(outPath, fs.constants.O_RDONLY | noFollow);
+      }
       let stdinSpec: 'ignore' | number = 'ignore';
       if (opts.stdinText !== undefined) {
         inPath = path.join(opts.cwd, `.dsh-stdin-${nonce}`);
@@ -395,6 +442,15 @@ function runProcessCaptureViaTempFiles(
     let aborted = false;
     let timedOut = false;
 
+    const pollTimer = opts.onLine
+      ? setInterval(() => {
+          if (!settled && !timedOut && !aborted) {
+            drainIncrementalStdoutLines(false);
+          }
+        }, 50)
+      : null;
+    pollTimer?.unref?.();
+
     const onAbort = () => {
       aborted = true;
       if (!settled) {
@@ -419,6 +475,7 @@ function runProcessCaptureViaTempFiles(
     }, opts.timeoutMs);
 
     child.on('error', (err) => {
+      if (pollTimer) clearInterval(pollTimer);
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', onAbort);
       cleanupCaptureFiles();
@@ -431,8 +488,13 @@ function runProcessCaptureViaTempFiles(
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
+      if (pollTimer) clearInterval(pollTimer);
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', onAbort);
+      if (!timedOut && !aborted && opts.onLine) {
+        drainIncrementalStdoutLines(true);
+      }
+      closeTailReadFd();
       let stdout = '';
       let stderr = '';
       try {
@@ -446,11 +508,6 @@ function runProcessCaptureViaTempFiles(
         // ignore read error on aborted workspace
       } finally {
         cleanupCaptureFiles();
-      }
-      if (!timedOut && !aborted && opts.onLine && stdout) {
-        for (const l of stdout.split('\n')) {
-          if (l.trim()) opts.onLine(l);
-        }
       }
       resolve({
         code: timedOut || aborted ? null : code,
@@ -484,10 +541,11 @@ async function runProcessCapture(
   timedOut: boolean;
   stdoutCleanlyEnded: boolean;
 }> {
-  // For real non-streaming OS invocations (such as DSH preflight `--version` and `--dump-config`),
-  // inherit descriptor-backed capture files inside the isolated workspace so restricted Linux seccomp
-  // sandboxes that block libuv's `socketpair(AF_UNIX)` stdio pipes still capture child output reliably.
-  if (!opts.spawnImpl && !opts.onLine) {
+  // Route ALL real OS invocations (both non-streaming preflight and incremental JSON-line prompt runs)
+  // directly through descriptor-backed capture files inside the isolated workspace:
+  // - Zero `socketpair(AF_UNIX)` calls in restricted Linux seccomp sandboxes;
+  // - Strictly single-launch execution with zero post-exit retries on empty stdout!
+  if (!opts.spawnImpl) {
     return runProcessCaptureViaTempFiles(bin, args, opts);
   }
 
@@ -624,16 +682,6 @@ async function runProcessCapture(
     child.stdin?.end();
   });
 
-  if (
-    !opts.spawnImpl &&
-    !pipeResult.aborted &&
-    !pipeResult.timedOut &&
-    pipeResult.code === 0 &&
-    !pipeResult.stdout &&
-    !pipeResult.stderr
-  ) {
-    return runProcessCaptureViaTempFiles(bin, args, opts);
-  }
   return pipeResult;
 }
 
@@ -963,10 +1011,16 @@ function prepareWorkspaceHardenedDshEnv(
   if (!hasMockSpawn) {
     const activeHome = env.HOME || os.homedir();
     const defaultHeadlessDir = path.join(activeHome, '.dsh', 'profiles', 'headless');
+    const defaultCordisYml = path.join(defaultHeadlessDir, 'cordis.yml');
     const defaultDshDir = path.join(activeHome, '.dsh');
     let dshProfileReadyOrWritable = false;
     try {
       if (fs.existsSync(defaultHeadlessDir)) {
+        fs.accessSync(defaultDshDir, fs.constants.W_OK);
+        fs.accessSync(defaultHeadlessDir, fs.constants.W_OK);
+        if (fs.existsSync(defaultCordisYml)) {
+          fs.accessSync(defaultCordisYml, fs.constants.W_OK);
+        }
         dshProfileReadyOrWritable = true;
       } else if (fs.existsSync(defaultDshDir)) {
         fs.accessSync(defaultDshDir, fs.constants.W_OK);
@@ -980,15 +1034,32 @@ function prepareWorkspaceHardenedDshEnv(
     }
     if (!dshProfileReadyOrWritable) {
       const isolatedHome = path.join(workspaceDir, 'dsh-home');
-      fs.mkdirSync(path.join(isolatedHome, '.dsh', 'profiles', 'headless'), {
+      const isolatedHeadlessDir = path.join(isolatedHome, '.dsh', 'profiles', 'headless');
+      fs.mkdirSync(isolatedHeadlessDir, {
         recursive: true,
         mode: 0o700,
       });
+      // Clone readable existing headless profile configs with writable 0o600 permissions so read-only host mounts
+      // (`EROFS` / `0o400` on `~/.dsh/profiles/headless/cordis.yml`) work seamlessly inside `isolatedHome`.
+      for (const cfgFile of ['cordis.yml', 'cordis.patch.yml', 'package.json']) {
+        const srcCfg = path.join(defaultHeadlessDir, cfgFile);
+        try {
+          if (fs.existsSync(srcCfg)) {
+            const rawBuf = fs.readFileSync(srcCfg);
+            fs.writeFileSync(path.join(isolatedHeadlessDir, cfgFile), rawBuf, { mode: 0o600 });
+          }
+        } catch {
+          // ignore unreadable host profile file; dsh initializes defaults inside isolatedHeadlessDir
+        }
+      }
       if (!isPreflightOnly) {
         const srcCred = path.join(activeHome, '.dsh', '.credentials.yaml');
         try {
           if (fs.existsSync(srcCred)) {
-            fs.copyFileSync(srcCred, path.join(isolatedHome, '.dsh', '.credentials.yaml'));
+            const rawCred = fs.readFileSync(srcCred);
+            fs.writeFileSync(path.join(isolatedHome, '.dsh', '.credentials.yaml'), rawCred, {
+              mode: 0o600,
+            });
           }
         } catch {
           // ignore unreadable credentials in restricted sandbox

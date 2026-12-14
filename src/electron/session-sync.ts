@@ -1213,6 +1213,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (el.nodeType === 3) return el.nodeValue || '';
     if (el.nodeType !== 1) return '';
     if (isOwnSpotifyNodeHiddenOrInert(el)) return '';
+    if ((el.tagName === 'IMG' || el.tagName === 'AREA') && el.getAttribute) {
+      return el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || '';
+    }
     let out = '';
     const cNodes = el.childNodes;
     if (cNodes) {
@@ -1358,6 +1361,40 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         }
       }
     }
+    if ((nt === 'IMG' || nt === 'AREA' || nRole === 'img') && node.getAttribute) {
+      const imgAlt = (
+        node.getAttribute('aria-label') ||
+        node.getAttribute('alt') ||
+        node.getAttribute('title') ||
+        ''
+      ).trim();
+      if (imgAlt) {
+        if (!ownAll.trim()) {
+          ownAll = imgAlt;
+          ownSkipAux = imgAlt;
+        }
+        if (!ownAccVisAll.trim()) {
+          ownAccVisAll = imgAlt;
+          ownAccVisSkipAux = imgAlt;
+        }
+        if (!ownHiddenAll.trim()) {
+          ownHiddenAll = imgAlt;
+          ownHiddenSkipAux = imgAlt;
+        }
+      }
+    } else if (!isNonLinkCtrl && node.getAttribute) {
+      const selfAria = (node.getAttribute('aria-label') || '').trim();
+      if (selfAria) {
+        if (!ownAccVisAll.trim()) {
+          ownAccVisAll = selfAria;
+          ownAccVisSkipAux = selfAria;
+        }
+        if (!ownHiddenAll.trim()) {
+          ownHiddenAll = selfAria;
+          ownHiddenSkipAux = selfAria;
+        }
+      }
+    }
     if (nt === 'A' && AUX_SPOTIFY_HEADING_ACTION_RE.test(ownAll.trim())) {
       ownSkipAux = '';
     }
@@ -1406,8 +1443,10 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       if (refEl) {
         const refAria = ((refEl.getAttribute && refEl.getAttribute('aria-label')) || '').trim();
         const refTxt = extractCleanSpotifyNodeHeadingText(refEl, true);
-        if (refAria && !out.includes(refAria)) out.push(refAria);
-        if (refTxt && !out.includes(refTxt)) out.push(refTxt);
+        const refTitle = ((refEl.getAttribute && refEl.getAttribute('title')) || '').trim();
+        // W3C AccName 1.2 single name per referenced target: Step 2C aria-label > Step 2F subtree text/alt > Step 2I title
+        const resolved = refAria || refTxt || refTitle;
+        if (resolved && !out.includes(resolved)) out.push(resolved);
       }
     }
     return out;
@@ -1507,6 +1546,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     hasGridOrShowLink: false,
     isSingleCard: false,
     hasDescendantShowCard: false,
+    ownSingleAnchorTitle: '',
     headingCandsForCard: [],
     semanticSig: '',
   });
@@ -1532,6 +1572,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         hasGridOrShowLink: false,
         isSingleCard: false,
         hasDescendantShowCard: false,
+        ownSingleAnchorTitle: '',
         headingCandsForCard: [],
         semanticSig: '',
       };
@@ -1660,6 +1701,26 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     const ownTitleAttr = ((node.getAttribute && node.getAttribute('title')) || '').trim();
     const ownHrefAttr = ((node.getAttribute && node.getAttribute('href')) || '').trim();
     const selfIsRegionHeading = selfMatchesHeading && !spVerifiedCardTitleHeadings.has(node);
+    const isExplicitNonCardBoundary =
+      !isSingleCard &&
+      (node.tagName === 'HEADER' ||
+        node.tagName === 'SECTION' ||
+        node.tagName === 'ASIDE' ||
+        node.tagName === 'NAV' ||
+        node.tagName === 'FOOTER' ||
+        node.tagName === 'SEARCH' ||
+        node.tagName === 'FORM' ||
+        node.tagName === 'DIALOG' ||
+        ownRole === 'region');
+    const ownSingleAnchorTitle =
+      !isGrid &&
+      !hasDescendantGrid &&
+      !selfIsRegionHeading &&
+      !isExplicitNonCardBoundary &&
+      distinctShowIdsUpTo2.length === 1 &&
+      firstShowAnchor
+        ? extractVisibleSpotifySubtreeText(firstShowAnchor).trim()
+        : '';
     const semanticLabelsKey = selfIsRegionHeading
       ? extractHeadingTexts(node).join('|')
       : extractElementAccessibleLabels(node).join('|');
@@ -1675,6 +1736,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (trackBaselineDrift && rootMain && node !== rootMain) {
       const prevSig = lastLiveLibraryVisibleSigByEl.get(node);
       if (prevSig === undefined || prevSig !== semanticSig) {
+        const nonTitleLabels = ownSingleAnchorTitle
+          ? extractElementAccessibleLabels(node).filter((l) => l !== ownSingleAnchorTitle)
+          : extractElementAccessibleLabels(node);
+        const nonTitleAttr =
+          ownSingleAnchorTitle && ownTitleAttr === ownSingleAnchorTitle ? '' : ownTitleAttr;
         if (
           isGrid ||
           selfIsRegionHeading ||
@@ -1684,8 +1750,8 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           node.tagName === 'A' ||
           ownRole === 'region' ||
           (!isSingleCard &&
-            (extractElementAccessibleLabels(node).some(isNonLibraryLabel) ||
-              Boolean(ownTitleAttr && isNonLibraryLabel(ownTitleAttr))))
+            (nonTitleLabels.some(isNonLibraryLabel) ||
+              Boolean(nonTitleAttr && isNonLibraryLabel(nonTitleAttr))))
         ) {
           hasNewlyMountedNonLibEvidence = true;
         }
@@ -1704,6 +1770,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       hasGridOrShowLink,
       isSingleCard,
       hasDescendantShowCard,
+      ownSingleAnchorTitle,
       headingCandsForCard,
       semanticSig,
     };
@@ -1761,13 +1828,26 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return cls;
   };
 
+  const getEffectiveNonShowLabels = (el) => {
+    const raw = extractElementAccessibleLabels(el);
+    const singleTitle = getSpMeta(el).ownSingleAnchorTitle;
+    return singleTitle ? raw.filter((l) => l !== singleTitle) : raw;
+  };
+
+  const getEffectiveNonShowTitleAttr = (el) => {
+    const raw = ((el && el.getAttribute && el.getAttribute('title')) || '').trim();
+    if (!raw) return '';
+    const singleTitle = getSpMeta(el).ownSingleAnchorTitle;
+    return singleTitle && raw === singleTitle ? '' : raw;
+  };
+
   const hasExplicitBannerOwnMetadata = (el) => {
     if (!el || el.nodeType !== 1) return false;
     if (el.tagName === 'HEADER' || isRegionHeadingElement(el)) return true;
     const ownTid = ((el.getAttribute && el.getAttribute('data-testid')) || '').trim();
     if (isNegativeTestId(ownTid) || isPositiveLibraryTestId(ownTid)) return true;
-    if (extractElementAccessibleLabels(el).length > 0) return true;
-    if (((el.getAttribute && el.getAttribute('title')) || '').trim()) return true;
+    if (getEffectiveNonShowLabels(el).length > 0) return true;
+    if (getEffectiveNonShowTitleAttr(el)) return true;
     return false;
   };
 
@@ -1851,8 +1931,8 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     const ownTid = ((node.getAttribute && node.getAttribute('data-testid')) || '').trim();
     const selfHasNegTid = isNegativeTestId(ownTid);
     const selfHasPosTid = isPositiveLibraryTestId(ownTid);
-    const ownLabels = selfIsHeading ? [] : extractElementAccessibleLabels(node);
-    const ownTitle = ((node.getAttribute && node.getAttribute('title')) || '').trim();
+    const ownLabels = selfIsHeading ? [] : getEffectiveNonShowLabels(node);
+    const ownTitle = selfIsHeading ? '' : getEffectiveNonShowTitleAttr(node);
     const selfHasBannerLabelsOrTitle =
       ownLabels.length > 0 || Boolean(ownTitle) || selfHasPosTid;
 
@@ -2028,11 +2108,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (isNegativeTestId(rawTid) || isPositiveLibraryTestId(rawTid)) {
       return true;
     }
-    const ownTitle = ((el.getAttribute && el.getAttribute('title')) || '').trim();
+    const ownTitle = getEffectiveNonShowTitleAttr(el);
     if (ownTitle) {
       return true;
     }
-    return extractElementAccessibleLabels(el).length > 0;
+    return getEffectiveNonShowLabels(el).length > 0;
   };
 
   const isNeutralSpotifyWrapper = (el) => {
@@ -2102,11 +2182,14 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       ) {
         const hdrCls = classifyWrapperOrRegionHeading(child);
         if (hdrCls.hasAny) {
+          // A populated banner containing featured show links still governs an immediately following unheaded grid,
+          // while setting lastWasHeading: false so an explicit positive heading (<h2>Your Shows</h2>) after the banner
+          // cleanly starts the saved library section (P1-11-B)!
           state = {
             headingCls: state.lastWasHeading
               ? mergeSpHeadingClass(state.headingCls, hdrCls)
               : hdrCls,
-            lastWasHeading: true,
+            lastWasHeading: !childMeta.hasShowLink,
             crossedGrid: false,
             crossedClosedSection: state.crossedClosedSection,
           };
@@ -2114,6 +2197,39 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           continue;
         }
         if (child.tagName === 'HEADER') {
+          continue;
+        }
+      }
+      // Grid-free non-section banners containing featured show cards (e.g. <div title="Recommended"><article>Feat 1</article><article>Feat 2</article></div>
+      // or <header><h2>Recommended</h2><article>Feat 1</article></header>) directly preceding a sibling grid propagate negative
+      // ownership to that unheaded grid unless superseded by an explicit positive heading or enclosing positive section (P1-11-B)!
+      if (
+        !childMeta.isGrid &&
+        !isExplicitSectionOrRegion &&
+        !childMeta.hasDescendantGrid &&
+        !childMeta.isSingleCard &&
+        childMeta.hasDescendantShowCard
+      ) {
+        const cTid = ((child.getAttribute && child.getAttribute('data-testid')) || '').trim();
+        const cLabels = getEffectiveNonShowLabels(child);
+        const cTitle = getEffectiveNonShowTitleAttr(child);
+        const cLead = findLeadingDirectHeadingClass(child);
+        const isNegCardBanner =
+          isNegativeTestId(cTid) ||
+          cLabels.some(isNonLibraryLabel) ||
+          Boolean(cTitle && isNonLibraryLabel(cTitle)) ||
+          cLead.hasNonLib;
+        if (isNegCardBanner) {
+          spNodeGovMap.set(child, cloneSpGovState(state));
+          populateSpotifyScope(child);
+          state = {
+            headingCls: SP_H_NONLIB,
+            lastWasHeading: false,
+            crossedGrid: true,
+            crossedClosedSection: true,
+          };
+          sawHeading = true;
+          sawClosedBoundary = true;
           continue;
         }
       }
@@ -2741,13 +2857,14 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             const nextHeading = stream.lastWasHeading
               ? mergeSpHeadingClass(stream.headingCls, hCls)
               : hCls;
+            const bannerHasOwnItems = nm.hasShowLink;
             return {
-              state: { headingCls: nextHeading, lastWasHeading: true },
+              state: { headingCls: nextHeading, lastWasHeading: !bannerHasOwnItems },
               sawHeading: true,
-              sawCard: false,
+              sawCard: bannerHasOwnItems,
             };
           }
-          if (node.tagName === 'HEADER') {
+          if (node.tagName === 'HEADER' && !nm.hasShowLink) {
             return { state: stream, sawHeading: false, sawCard: false };
           }
         }
@@ -2800,21 +2917,28 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         }
 
         const ownTid = node !== root ? ((node.getAttribute && node.getAttribute('data-testid')) || '').trim() : '';
-        const ownLabels = node !== root ? extractElementAccessibleLabels(node) : [];
-        const ownTitleAttr = node !== root ? ((node.getAttribute && node.getAttribute('title')) || '').trim() : '';
+        const ownLabels = node !== root ? getEffectiveNonShowLabels(node) : [];
+        const ownTitleAttr = node !== root ? getEffectiveNonShowTitleAttr(node) : '';
+        const isSectionLocalHeaderWithItems =
+          node !== root && node.tagName === 'HEADER' && nm.hasShowLink;
         const isClosedSubContainer =
           node !== root &&
           (isExplicitSectionOrRegion ||
+            isSectionLocalHeaderWithItems ||
             isNegativeTestId(ownTid) ||
             isPositiveLibraryTestId(ownTid) ||
             ownLabels.length > 0 ||
             Boolean(ownTitleAttr));
 
         if (isClosedSubContainer) {
+          const leadSubCls = !isExplicitSectionOrRegion
+            ? findLeadingDirectHeadingClass(node)
+            : SP_H_NONE;
           const ownNeg =
             isNegativeTestId(ownTid) ||
             ownLabels.some(isNonLibraryLabel) ||
-            Boolean(ownTitleAttr && isNonLibraryLabel(ownTitleAttr));
+            Boolean(ownTitleAttr && isNonLibraryLabel(ownTitleAttr)) ||
+            leadSubCls.hasNonLib;
           if (ownNeg) {
             sawNonLibInsideAcceptedRoot = true;
           }
@@ -2831,9 +2955,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             const sub = walkAcceptedGridNode(ch[i], childDisallowed, innerStream);
             innerStream = sub.state;
           }
+          const nextOuterHeadingCls =
+            !isExplicitSectionOrRegion && ownNeg ? SP_H_NONLIB : SP_H_NONE;
           return {
-            state: { headingCls: SP_H_NONE, lastWasHeading: false },
-            sawHeading: false,
+            state: { headingCls: nextOuterHeadingCls, lastWasHeading: false },
+            sawHeading: Boolean(!isExplicitSectionOrRegion && ownNeg),
             sawCard: true,
           };
         }
@@ -2897,13 +3023,6 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
     latestValidContainers = acceptedNow.filter((c) => unrevokedContainers.has(c));
 
-    // Snapshot ONLY currently visible semantic signatures when at least one unrevoked live library grid is mounted:
-    // any element that later hides is dropped from the fresh WeakMap snapshot so its subsequent reappearance is caught (P1-10/11-C)!
-    if (latestValidContainers.length > 0) {
-      lastLiveLibraryVisibleSigByEl = new WeakMap();
-      recordBaselineLiveLibrarySubtree(curMain);
-    }
-
     for (const cand of disconnectedRetainedCandidates) {
       if (hasDisconnectedContainerContextInvalidated(cand, curMain, latestValidContainers.length)) {
         contributionsByContainer.delete(cand);
@@ -2916,6 +3035,14 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (hadValidatedContainersBefore && latestValidContainers.length === 0 && unrevokedContainers.size === 0) {
       abortCollection(false);
       return;
+    }
+
+    // Refresh consecutive visible DOM baseline AFTER disconnected-container validation whenever any live or retained
+    // library container survives: if a grid unmounts simultaneously with a Browse section hiding, this harvest drops
+    // Browse from the visible snapshot so Browse reappearing in the next harvest is detected immediately (P1-10/11-C)!
+    if (latestValidContainers.length > 0 || unrevokedContainers.size > 0) {
+      lastLiveLibraryVisibleSigByEl = new WeakMap();
+      recordBaselineLiveLibrarySubtree(curMain);
     }
 
     // Revalidate previously recorded anchors across EVERY retained container (both mounted and virtualized/disconnected!):
@@ -3032,36 +3159,129 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     }
     return ids.size;
   };
-  const hasRemainingPositiveScrollRangeForCollection = (activeMain) => {
-    const checkList = resolveSpotifyScrollerCandidates(activeMain);
-    for (let i = 0; i < checkList.length; i++) {
-      const sc = checkList[i];
-      if (!sc) continue;
-      const sh = typeof sc.scrollHeight === 'number' && Number.isFinite(sc.scrollHeight) ? sc.scrollHeight : 0;
-      const ch = typeof sc.clientHeight === 'number' && Number.isFinite(sc.clientHeight) ? sc.clientHeight : 0;
-      const st = typeof sc.scrollTop === 'number' && Number.isFinite(sc.scrollTop) ? sc.scrollTop : 0;
-      if (sh > ch && sh > 0 && st + ch < sh - 1) {
-        // Confirm this positive-range scroller actually encloses or belongs to an unrevoked collection container
-        let relevant = sc === document.scrollingElement || (sc.contains && sc.contains(activeMain));
-        if (!relevant) {
-          for (const uCont of unrevokedContainers) {
-            if (sc === uCont || (sc.contains && sc.contains(uCont))) {
-              relevant = true;
-              break;
-            }
-            const savedAncs = ancestorsByContainer.get(uCont);
-            if (savedAncs && savedAncs.includes(sc)) {
-              relevant = true;
-              break;
-            }
-          }
-        }
-        if (relevant) return true;
+  const isScrollerRelevantToCollection = (sc, activeMain) => {
+    if (!sc) return false;
+    if (sc === document.scrollingElement || (sc.contains && sc.contains(activeMain))) {
+      return true;
+    }
+    for (const uCont of unrevokedContainers) {
+      if (
+        sc === uCont ||
+        (sc.contains && sc.contains(uCont)) ||
+        (uCont.contains && uCont.contains(sc))
+      ) {
+        return true;
+      }
+      const savedAncs = ancestorsByContainer.get(uCont);
+      if (savedAncs && savedAncs.includes(sc)) {
+        return true;
       }
     }
     return false;
   };
-  const MAX_SPOTIFY_SCROLL_STEPS = 12;
+  const minObservedTopByScroller = new Map();
+  const recordObservedScrollerTops = (activeMain) => {
+    const cands = resolveSpotifyScrollerCandidates(activeMain);
+    for (let i = 0; i < cands.length; i++) {
+      const sc = cands[i];
+      if (!sc || typeof sc.scrollTop !== 'number' || !Number.isFinite(sc.scrollTop)) continue;
+      const prev = minObservedTopByScroller.get(sc);
+      minObservedTopByScroller.set(
+        sc,
+        prev === undefined ? sc.scrollTop : Math.min(prev, sc.scrollTop)
+      );
+    }
+  };
+  const computeSafeScrollerStepDelta = (scroller, ch) => {
+    if (ch <= 0) return 300;
+    let maxCardH = 0;
+    for (const [contEl, anchorMap] of validAnchorsByContainer.entries()) {
+      if (!unrevokedContainers.has(contEl) || !anchorMap) continue;
+      for (const anchorSet of anchorMap.values()) {
+        for (const anc of anchorSet) {
+          if (
+            !anc ||
+            !document.documentElement ||
+            !document.documentElement.contains(anc) ||
+            (scroller.contains && !scroller.contains(anc))
+          ) {
+            continue;
+          }
+          const cardNode = (anc.closest && anc.closest(CARD_ITEM_SEL)) || anc;
+          let rectH = 0;
+          if (cardNode && typeof cardNode.getBoundingClientRect === 'function') {
+            try {
+              const r = cardNode.getBoundingClientRect();
+              if (r && typeof r.height === 'number' && Number.isFinite(r.height)) {
+                rectH = r.height;
+              }
+            } catch {
+              // ignore synthetic rect failure
+            }
+          }
+          const offH =
+            cardNode &&
+            typeof cardNode.offsetHeight === 'number' &&
+            Number.isFinite(cardNode.offsetHeight)
+              ? cardNode.offsetHeight
+              : 0;
+          const h = Math.max(rectH, offH);
+          if (h > maxCardH) maxCardH = h;
+        }
+      }
+    }
+    // Guarantee >= 50% viewport overlap (e.g. 300px step in a 600px viewport so 200px or 300px rows are NEVER skipped!)
+    // and shrink further if measured live cards exceed 50% of clientHeight (P2-05)!
+    const minRowOverlap = Math.max(
+      Math.ceil(ch * 0.5),
+      maxCardH > 0 && maxCardH < ch ? Math.ceil(maxCardH) : 0
+    );
+    return Math.max(1, Math.min(480, ch - minRowOverlap));
+  };
+  const hasRemainingPositiveScrollRangeForCollection = (activeMain) => {
+    const checkList = resolveSpotifyScrollerCandidates(activeMain);
+    for (let i = 0; i < checkList.length; i++) {
+      const sc = checkList[i];
+      if (!sc || !isScrollerRelevantToCollection(sc, activeMain)) continue;
+      const sh = typeof sc.scrollHeight === 'number' && Number.isFinite(sc.scrollHeight) ? sc.scrollHeight : 0;
+      const ch = typeof sc.clientHeight === 'number' && Number.isFinite(sc.clientHeight) ? sc.clientHeight : 0;
+      const st = typeof sc.scrollTop === 'number' && Number.isFinite(sc.scrollTop) ? sc.scrollTop : 0;
+      const minTop = minObservedTopByScroller.has(sc) ? minObservedTopByScroller.get(sc) : st;
+      if ((sh > ch && sh > 0 && st + ch < sh - 1) || minTop > 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  recordObservedScrollerTops(pinnedCollectionMain);
+  // If any relevant collection viewport started pre-scrolled (scrollTop > 0), rewind to 0 first so top rows are harvested (P2-05)!
+  {
+    let rewoundAny = false;
+    const initialCands = resolveSpotifyScrollerCandidates(pinnedCollectionMain);
+    for (let i = 0; i < initialCands.length; i++) {
+      const sc = initialCands[i];
+      if (
+        !sc ||
+        !isScrollerRelevantToCollection(sc, pinnedCollectionMain) ||
+        typeof sc.scrollTop !== 'number' ||
+        !Number.isFinite(sc.scrollTop) ||
+        sc.scrollTop <= 0
+      ) {
+        continue;
+      }
+      const prevTop = sc.scrollTop;
+      sc.scrollTop = 0;
+      if (typeof sc.scrollTop === 'number' && !Number.isNaN(sc.scrollTop) && sc.scrollTop < prevTop) {
+        rewoundAny = true;
+      }
+    }
+    if (rewoundAny) {
+      await new Promise((r) => setTimeout(r, 100));
+      collectNow();
+      recordObservedScrollerTops(pinnedCollectionMain);
+    }
+  }
+  const MAX_SPOTIFY_SCROLL_STEPS = 20;
   let incompleteScroll = false;
   for (let step = 0; step < MAX_SPOTIFY_SCROLL_STEPS; step++) {
     if (abortedBySurfaceDrift) break;
@@ -3081,10 +3301,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         scroller.clientHeight > 0
           ? scroller.clientHeight
           : 0;
-      // Viewport-aware increment (~80% of clientHeight) guarantees >= 20% row overlap so virtualized rows
-      // (such as 120px rows inside a 600px viewport) are NEVER skipped between steps (P2-05)!
-      const stepDelta =
-        ch > 0 ? Math.max(1, Math.min(720, ch > 24 ? Math.floor(ch * 0.8) : ch)) : 480;
+      const stepDelta = computeSafeScrollerStepDelta(scroller, ch);
       const prevTop = scroller.scrollTop;
       attemptedAnyWrite = true;
       scroller.scrollTop = prevTop + stepDelta;
@@ -3100,11 +3317,13 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (!advancedScroller) {
       if (attemptedAnyWrite && step === 0) {
         collectNow();
+        recordObservedScrollerTops(pinnedCollectionMain);
       }
       break;
     }
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 100));
     collectNow();
+    recordObservedScrollerTops(pinnedCollectionMain);
     if (abortedBySurfaceDrift) break;
     if (step === MAX_SPOTIFY_SCROLL_STEPS - 1 && countRecordedDistinctShows() > recordedBeforeStep) {
       const advSh =
@@ -3345,15 +3564,16 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       if (refEl) {
         const refAria = ((refEl.getAttribute && refEl.getAttribute('aria-label')) || '').trim();
         const refMeta = ytNodeMetaMap.get(refEl);
-        // W3C accname-1.2 Step 2A: when the directly referenced aria-labelledby target itself is hidden,
-        // traverse its hidden subtree; when the referenced target is visibly active, exclude hidden decorative descendants (P1-10-B)!
+        // W3C accname-1.2 Step 2A..2I: compute ONE accessible name per referenced ID
+        // (Step 2C aria-label > Step 2F subtree text / image alt > Step 2I title) (P1-10-B)!
         const refTxt = refMeta
           ? isYtElementVisiblyActive(refEl)
             ? refMeta.referencedRootHeadingText
             : refMeta.hiddenReferencedRootHeadingText
           : '';
-        if (refAria && !out.includes(refAria)) out.push(refAria);
-        if (refTxt && !out.includes(refTxt)) out.push(refTxt);
+        const refTitle = ((refEl.getAttribute && refEl.getAttribute('title')) || '').trim();
+        const resolved = refAria || refTxt || refTitle;
+        if (resolved && !out.includes(resolved)) out.push(resolved);
       }
     }
     return out;
@@ -3557,6 +3777,40 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
           }
         }
       }
+      if ((tag === 'img' || tag === 'area' || role === 'img') && root.getAttribute) {
+        const imgAlt = (
+          root.getAttribute('aria-label') ||
+          root.getAttribute('alt') ||
+          root.getAttribute('title') ||
+          ''
+        ).trim();
+        if (imgAlt) {
+          if (!ownHeadingWithAll.trim()) {
+            ownHeadingWithAll = imgAlt;
+            ownHeadingSkippingAux = imgAlt;
+          }
+          if (!ownAccWithAll.trim()) {
+            ownAccWithAll = imgAlt;
+            ownAccSkippingAux = imgAlt;
+          }
+          if (!ownAccHiddenWithAll.trim()) {
+            ownAccHiddenWithAll = imgAlt;
+            ownAccHiddenSkippingAux = imgAlt;
+          }
+        }
+      } else if (!isNonLinkCtrl && root.getAttribute) {
+        const selfAria = (root.getAttribute('aria-label') || '').trim();
+        if (selfAria) {
+          if (!ownAccWithAll.trim()) {
+            ownAccWithAll = selfAria;
+            ownAccSkippingAux = selfAria;
+          }
+          if (!ownAccHiddenWithAll.trim()) {
+            ownAccHiddenWithAll = selfAria;
+            ownAccHiddenSkippingAux = selfAria;
+          }
+        }
+      }
       if (isAnchor && AUX_YT_HEADING_ACTION_RE.test(ownHeadingWithAll.trim())) {
         ownHeadingSkippingAux = '';
       }
@@ -3642,6 +3896,9 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       }
     }
     consider(getYtMeta(hEl).visibleHeadingText);
+    if (count === 0 && hEl.getAttribute) {
+      consider(hEl.getAttribute('title'));
+    }
     return { count, state: makeYtHeadingState(hasPos, hasNeg) };
   };
 
@@ -3651,6 +3908,10 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     if (el.nodeType !== 1) return '';
     if (isOwnYtNodeHidden(el)) return '';
     if (!chargeYtOps(1)) return '';
+    const elTag = (el.tagName || '').toLowerCase();
+    if ((elTag === 'img' || elTag === 'area') && el.getAttribute) {
+      return el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || '';
+    }
     let acc = '';
     const cNodes = el.childNodes;
     if (cNodes) {
@@ -3705,9 +3966,12 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         titleText = extractVisibleYtSubtreeText(node).trim();
       }
       if (nextInsideSubBtn && tag === 'button') {
-        const btnAria = ((node.getAttribute && node.getAttribute('aria-label')) || '').trim();
         const btnLabelledBy = resolveYtAriaLabelledBy(node).join(' ').trim();
-        const subAria = btnAria || btnLabelledBy || extractVisibleYtSubtreeText(node).trim();
+        const btnAria = ((node.getAttribute && node.getAttribute('aria-label')) || '').trim();
+        const btnTitle = ((node.getAttribute && node.getAttribute('title')) || '').trim();
+        // W3C AccName 1.2 precedence: Step 2B aria-labelledby > Step 2C aria-label > Step 2F subtree text/alt > Step 2I title (P1-10-B)!
+        const subAria =
+          btnLabelledBy || btnAria || extractVisibleYtSubtreeText(node).trim() || btnTitle;
         const pressedFalse = Boolean(
           node.getAttribute && node.getAttribute('aria-pressed') === 'false'
         );

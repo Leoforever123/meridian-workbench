@@ -11,6 +11,7 @@ import {
   buildZeroToolCordisPatchYaml,
   computePreflightIdentityKey,
   DISABLED_DSH_TOOL_AND_PRIVACY_ROWS,
+  executeZeroToolDshPrompt,
   resolveDshBinary,
   resolveExecutableOnDisk,
   resolveZeroToolGuardPath,
@@ -2381,6 +2382,71 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       expect(liveRes.version).toMatch(/^\d+\.\d+\.\d+/);
       expect(liveRes.detail).toContain('23 rows disabled + guard verified');
 
+      // Round 26: Simulate EXISTING read-only ~/.dsh/profiles/headless/cordis.yml (`0o400` inside `0o500` dirs)
+      // matching Codex's read-only host mount (`EROFS` / `EACCES`), verifying writable profile cloning inside `isolatedHome`!
+      fs.chmodSync(tmpHome, 0o700);
+      const roHeadless = path.join(tmpHome, '.dsh', 'profiles', 'headless');
+      fs.mkdirSync(roHeadless, { recursive: true, mode: 0o700 });
+      const roCordisPath = path.join(roHeadless, 'cordis.yml');
+      fs.writeFileSync(roCordisPath, 'plugins: {}\n', { mode: 0o400 });
+      fs.chmodSync(roHeadless, 0o500);
+      fs.chmodSync(path.join(tmpHome, '.dsh', 'profiles'), 0o500);
+      fs.chmodSync(path.join(tmpHome, '.dsh'), 0o500);
+      fs.chmodSync(tmpHome, 0o500);
+
+      const roExistingRes = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS);
+      expect(roExistingRes.ok, roExistingRes.detail).toBe(true);
+      expect(roExistingRes.detail).toContain('23 rows disabled + guard verified');
+
+      // Round 26: Verify strictly single-launch prompt execution (0 post-exit retries) when a real OS binary exits 0 with empty stdout!
+      const fakeBinDir = fs.mkdtempSync(path.join(writableTmpBase, 'meridian-r26-fake-dsh-'));
+      const prevDshBin = process.env.MERIDIAN_DSH_BIN;
+      try {
+        const counterFile = path.join(fakeBinDir, 'launches.log');
+        const guardUrl = url.pathToFileURL(resolveZeroToolGuardPath()).href;
+        const dumpYaml = buildZeroToolCordisPatchYaml({
+          provider: DEFAULT_WORKBENCH_SETTINGS.dshProvider,
+          model: DEFAULT_WORKBENCH_SETTINGS.dshModel,
+          reasoningEffort: 'low',
+          guardFileUrl: guardUrl,
+        });
+        const dumpFixture = path.join(fakeBinDir, 'dump.yml');
+        fs.writeFileSync(dumpFixture, dumpYaml, { mode: 0o600 });
+        const fakeDshScript = path.join(fakeBinDir, 'fake-dsh.mjs');
+        fs.writeFileSync(
+          fakeDshScript,
+          [
+            `#!${process.execPath}`,
+            `import fs from 'node:fs';`,
+            `const args = process.argv.slice(2);`,
+            `if (args.includes('--version')) { process.stdout.write('0.2.2-rc.5\\n'); process.exit(0); }`,
+            `if (args.includes('--dump-config')) { process.stdout.write(fs.readFileSync(${JSON.stringify(dumpFixture)}, 'utf8')); process.exit(0); }`,
+            `fs.appendFileSync(${JSON.stringify(counterFile)}, 'run\\n');`,
+            `process.exit(0);`,
+          ].join('\n'),
+          { mode: 0o755 }
+        );
+        process.env.MERIDIAN_DSH_BIN = fakeDshScript;
+        const promptEmptyRes = await executeZeroToolDshPrompt({
+          instruction: 'Summarize cleanly',
+          untrustedContent: 'Hello world',
+          settings: DEFAULT_WORKBENCH_SETTINGS,
+        });
+        expect(promptEmptyRes.ok).toBe(false);
+        const launchLines = fs
+          .readFileSync(counterFile, 'utf8')
+          .split('\n')
+          .filter(Boolean);
+        expect(launchLines).toHaveLength(1);
+      } finally {
+        if (prevDshBin === undefined) {
+          delete process.env.MERIDIAN_DSH_BIN;
+        } else {
+          process.env.MERIDIAN_DSH_BIN = prevDshBin;
+        }
+        fs.rmSync(fakeBinDir, { recursive: true, force: true });
+      }
+
       // Verify distinct diagnostic when a child exits 0 with empty stdout
       const emptyExit0Spawn: SpawnProcessFn = (() => {
         const proc = Object.assign(new EventEmitter(), {
@@ -2401,10 +2467,18 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       expect(emptyPre.ok).toBe(false);
       expect(emptyPre.detail).toContain('exited 0 with empty stdout');
     } finally {
-      try {
-        fs.chmodSync(tmpHome, 0o700);
-      } catch {
-        // ignore
+      for (const p of [
+        tmpHome,
+        path.join(tmpHome, '.dsh'),
+        path.join(tmpHome, '.dsh', 'profiles'),
+        path.join(tmpHome, '.dsh', 'profiles', 'headless'),
+        path.join(tmpHome, '.dsh', 'profiles', 'headless', 'cordis.yml'),
+      ]) {
+        try {
+          if (fs.existsSync(p)) fs.chmodSync(p, 0o700);
+        } catch {
+          // ignore
+        }
       }
       if (prevHome === undefined) {
         delete process.env.HOME;
