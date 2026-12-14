@@ -533,7 +533,8 @@ function repairEqualInstantLocaleCompareInversions(
 export function normalizeOrRecoverThreadMessages(
   rawJson: string,
   threadId: string,
-  updatedAt?: string | null
+  updatedAt?: string | null,
+  options?: { applyEqualInstantTurnRepair?: boolean }
 ): Array<Record<string, unknown>> {
   const rawList = normalizeOrRecoverThreadMessagesRaw(rawJson, threadId, updatedAt);
   // Apply stable numeric chronological sort after envelope expansion and before deduplication (`P1-15-A`, `P1-15-B`)
@@ -545,8 +546,11 @@ export function normalizeOrRecoverThreadMessages(
     }
     return 0;
   });
-  const repairedList = repairEqualInstantLocaleCompareInversions(rawList);
-  return assignConflictFreeMessageIds(repairedList);
+  const shouldRepair = options?.applyEqualInstantTurnRepair ?? true;
+  const finalOrdered = shouldRepair
+    ? repairEqualInstantLocaleCompareInversions(rawList)
+    : rawList;
+  return assignConflictFreeMessageIds(finalOrdered);
 }
 
 function mergeCopilotThreadsOnDuplicateItem(
@@ -568,11 +572,13 @@ function mergeCopilotThreadsOnDuplicateItem(
     .get(survivingItemId) as { id: string; messages_json: string; updated_at: string } | undefined;
 
   if (!newThread) {
-    // Normalize/recover sole legacy thread BEFORE rebinding so malformed payloads survive normal reads & appends (`P1-15` C)
+    // Normalize/recover sole legacy thread WITHOUT premature equal-instant turn repair (`applyEqualInstantTurnRepair: false`)
+    // so subsequent multi-alias merges onto `survivingItemId` complete pure stable chronological merging first (`P1-15-B`).
     const recoveredSole = normalizeOrRecoverThreadMessages(
       oldThread.messages_json,
       oldThread.id,
-      oldThread.updated_at
+      oldThread.updated_at,
+      { applyEqualInstantTurnRepair: false }
     );
     const soleUpdatedAt = pickNewestNumericIsoTimestamp([
       oldThread.updated_at,
@@ -611,8 +617,9 @@ function mergeCopilotThreadsOnDuplicateItem(
     return 0;
   });
 
-  const repairedChronological = repairEqualInstantLocaleCompareInversions(combinedChronological);
-  const mergedMessages = assignConflictFreeMessageIds(repairedChronological);
+  // Complete ALL duplicate-item alias reconciliations using pure stable chronological merging first;
+  // whole-group equal-instant turn recovery runs once on the final surviving conversation in `normalizeExistingCopilotThreadPayloads` (`P1-15-B`).
+  const mergedMessages = assignConflictFreeMessageIds(combinedChronological);
 
   const newestUpdatedAt = pickNewestNumericIsoTimestamp([
     oldThread.updated_at,
@@ -1337,7 +1344,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]) {
+  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;

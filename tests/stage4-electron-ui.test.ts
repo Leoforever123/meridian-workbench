@@ -5763,4 +5763,583 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }, 25_000);
+
+  it('Round 15 regressions: enforces filename-based worker memory/file isolation & trailing-whitespace durable roots (P1-01), handles YouTube ARIA headings, wrapped closed sections & O(N) sibling precomputation (P1-10-B, P2), fixes Spotify wrapped boundaries, internally-headed sibling grids & container-scoped virtualized revocation (P1-11-B), and defers equal-instant turn repair until all 3-way/4-way duplicate aliases merge (P1-15-B)', async () => {
+    const tmpRoot = makeTempDir('meridian-r15-regressions-');
+    try {
+      const workerScriptUrl = url.pathToFileURL(
+        path.resolve(
+          path.dirname(url.fileURLToPath(import.meta.url)),
+          '../dist-electron/core/ledger-worker.js'
+        )
+      );
+
+      // 1. `P1-01`: File-backed worker pre-open isolation agreement (all 5 matrix rows)
+      const prevVgEnv = process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+      process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = path.join(tmpRoot, 'vg-out-r15');
+      try {
+        // (a) `dataDir = ':memory:'` with default `dbFilename` ('meridian.sqlite') & omitted durable root -> MUST reject without creating `:memory:` dir on disk!
+        {
+          const fakeMemDirWorker = new LedgerWorkerClient(workerScriptUrl, ':memory:');
+          try {
+            await expect(fakeMemDirWorker.call('getSettings', {})).rejects.toThrow(
+              /without durableUserDataDir|Refusing to open|exited/
+            );
+          } finally {
+            await fakeMemDirWorker.shutdown();
+          }
+          expect(fs.existsSync(path.resolve(':memory:'))).toBe(false);
+        }
+
+        // (b) Ordinary directory with `dbFilename = ':memory:'` & omitted durable root -> opens purely in-memory with zero disk files!
+        const untouchedOrdinaryDir = path.join(tmpRoot, 'untouched-inmem-dir');
+        const trueMemWorker = new LedgerWorkerClient(
+          workerScriptUrl,
+          untouchedOrdinaryDir,
+          ':memory:'
+        );
+        try {
+          const memSettings = await trueMemWorker.call<{ workbench: { theme: string } }>(
+            'getSettings',
+            {}
+          );
+          expect(memSettings.workbench.theme).toBe('dark');
+          await expect(trueMemWorker.call('seedVisualGateFixtures', {})).rejects.toThrow(
+            /in-memory/
+          );
+        } finally {
+          await trueMemWorker.shutdown();
+        }
+        expect(fs.existsSync(untouchedOrdinaryDir)).toBe(false);
+
+        // (c) Verified disposable directory with traversal `dbFilename = '../sibling-durable/meridian.sqlite'` -> rejected with zero files created!
+        const siblingDurableDir = path.join(tmpRoot, 'sibling-durable');
+        fs.mkdirSync(siblingDurableDir, { recursive: true });
+        const validDispDir = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+        fs.writeFileSync(
+          path.join(validDispDir, '.meridian-disposable-visual-gate'),
+          'disposable-visual-gate\n',
+          { mode: 0o600 }
+        );
+        const traversalFileWorker = new LedgerWorkerClient(
+          workerScriptUrl,
+          validDispDir,
+          '../sibling-durable/meridian.sqlite',
+          { durableUserDataDir: siblingDurableDir }
+        );
+        try {
+          await expect(traversalFileWorker.call('getSettings', {})).rejects.toThrow(
+            /single filename component|Refusing to open|exited/
+          );
+        } finally {
+          await traversalFileWorker.shutdown();
+        }
+        expect(fs.existsSync(path.join(siblingDurableDir, 'meridian.sqlite'))).toBe(false);
+
+        // (d) Disposable directory nested beneath a durable root whose name ends in trailing whitespace -> rejected with zero DB files created!
+        const trailingSpaceDurableRoot = path.join(tmpRoot, 'durable-root-with-space   ');
+        fs.mkdirSync(trailingSpaceDurableRoot, { recursive: true });
+        const nestedUnderSpaceDisp = fs.mkdtempSync(
+          path.join(trailingSpaceDurableRoot, 'meridian-visual-gate-ledger-')
+        );
+        fs.writeFileSync(
+          path.join(nestedUnderSpaceDisp, '.meridian-disposable-visual-gate'),
+          'disposable-visual-gate\n',
+          { mode: 0o600 }
+        );
+        const spaceDurableWorker = new LedgerWorkerClient(
+          workerScriptUrl,
+          nestedUnderSpaceDisp,
+          'meridian.sqlite',
+          { durableUserDataDir: trailingSpaceDurableRoot }
+        );
+        try {
+          await expect(spaceDurableWorker.call('getSettings', {})).rejects.toThrow(
+            /overlaps durable storage path|Refusing to open|exited/
+          );
+        } finally {
+          await spaceDurableWorker.shutdown();
+        }
+        expect(fs.existsSync(path.join(nestedUnderSpaceDisp, 'meridian.sqlite'))).toBe(false);
+      } finally {
+        if (prevVgEnv === undefined) {
+          delete process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+        } else {
+          process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = prevVgEnv;
+        }
+      }
+
+      // 2. `P1-10-B` & `P2`: YouTube ARIA-labelled headings, wrapped closed sections, and O(N) sibling precomputation
+      const runYtDomR15 = async (bodyHtml: string, customDoc?: unknown) => {
+        const fullHtml = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>${bodyHtml}</body></html>`;
+        const dom = customDoc ? { document: customDoc } : parseHTML(fullHtml);
+        const fn = new Function(
+          'location',
+          'document',
+          'window',
+          `return (${STATIC_YOUTUBE_CHANNELS_DOM_READER_JS.trim().replace(/;$/, '')});`
+        );
+        return (await fn(
+          { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+          dom.document,
+          { ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) } }
+        )) as {
+          signedOut: boolean;
+          entries: Array<{ channelId: string; title: string }>;
+          excludedChannelIds?: string[];
+        };
+      };
+
+      for (const ariaHeadingHtml of [
+        '<h2 aria-label="Recommended">Recommended</h2>',
+        '<span id="rec-h-ref">Recommended</span><h2 aria-labelledby="rec-h-ref"></h2>',
+        '<div role="heading" aria-label="Recommended"></div>',
+      ]) {
+        const ariaRes = await runYtDomR15(`
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              ${ariaHeadingHtml}
+              <ytd-item-section-renderer>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9090909090909090909091"><span id="text">ARIA Heading Promo</span></a>
+                </ytd-channel-renderer>
+              </ytd-item-section-renderer>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        `);
+        expect(ariaRes.entries, ariaHeadingHtml).toEqual([]);
+      }
+
+      // End-to-end `syncYouTubeSubscriptions` + real `LedgerWorkerClient` for `<h2 aria-label="Recommended">`
+      const ytAriaLedgerDir = path.join(tmpRoot, 'yt-aria-e2e-ledger');
+      const ytAriaWorker = new LedgerWorkerClient(workerScriptUrl, ytAriaLedgerDir);
+      try {
+        const e2eAriaDomHtml = `
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <h2 aria-label="Recommended">Recommended</h2>
+              <ytd-item-section-renderer>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9090909090909090909091"><span id="text">ARIA Promo E2E</span></a>
+                </ytd-channel-renderer>
+              </ytd-item-section-renderer>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        `;
+        const e2eReport = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async () =>
+                new Response(
+                  '<html><head><script>ytcfg.set({"LOGGED_IN":true});</script></head><body></body></html>',
+                  { status: 200 }
+                ),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://www.youtube.com/feed/channels',
+                executeJavaScript: async () => runYtDomR15(e2eAriaDomHtml),
+              } as never),
+          },
+          ytAriaWorker
+        );
+        expect(e2eReport.imported).toBe(0);
+      } finally {
+        await ytAriaWorker.shutdown();
+      }
+
+      // Wrapped closed `<section>` and wrapped closed `ytd-item-section-renderer` inside a preceding `<div>`
+      for (const wrappedClosedHtml of [
+        '<div><section><h2>Recommended</h2></section></div>',
+        '<div><ytd-item-section-renderer><h2>Recommended</h2></ytd-item-section-renderer></div>',
+      ]) {
+        const wrappedRes = await runYtDomR15(`
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              ${wrappedClosedHtml}
+              <section>
+                <h2>All subscriptions</h2>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9090909090909090909099"><span id="text">Valid After Wrapped Closed</span></a>
+                </ytd-channel-renderer>
+              </section>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        `);
+        expect(wrappedRes.entries, wrappedClosedHtml).toEqual([
+          { channelId: 'UC9090909090909090909099', title: 'Valid After Wrapped Closed' },
+        ]);
+      }
+
+      // `P2`: 600 sibling renderers across 2 harvests MUST execute in O(N) (memoized per parent, NOT 359,400 quadratic scans!)
+      {
+        const sixHundredNodes = Array.from(
+          { length: 600 },
+          (_, i) =>
+            `<ytd-channel-renderer><a href="/channel/UC${String(i).padStart(22, '0')}"><span id="text">Ch ${i}</span></a></ytd-channel-renderer>`
+        ).join('');
+        const perfDom = parseHTML(`<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <ytd-item-section-renderer id="big-list">
+                <h2>All subscriptions</h2>
+                ${sixHundredNodes}
+              </ytd-item-section-renderer>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`);
+        const bigList = perfDom.document.getElementById('big-list')!;
+        const origChildrenDesc =
+          Object.getOwnPropertyDescriptor(Object.getPrototypeOf(bigList), 'children') ??
+          Object.getOwnPropertyDescriptor(
+            Object.getPrototypeOf(Object.getPrototypeOf(bigList)),
+            'children'
+          );
+        let childrenAccessCount = 0;
+        if (origChildrenDesc?.get) {
+          Object.defineProperty(bigList, 'children', {
+            get() {
+              childrenAccessCount += 1;
+              return origChildrenDesc.get!.call(this);
+            },
+          });
+        }
+        let sTop = 0;
+        Object.defineProperty(perfDom.document.documentElement, 'scrollTop', {
+          get: () => sTop,
+          set: (v: number) => {
+            if (sTop === 0) sTop = v;
+          },
+        });
+        const perfRes = await runYtDomR15('', perfDom.document);
+        expect(perfRes.entries).toHaveLength(400);
+        // Memoized once per harvest -> at most 3 accesses across initial + scroll harvest (vs 1,200+ / 359,400)!
+        expect(childrenAccessCount).toBeLessThanOrEqual(10);
+      }
+
+      // 3. `P1-11-B`: Spotify closed boundaries in neutral wrappers, internally-headed sibling grids, and container-scoped revocation
+      const runSpDomR15 = async (bodyHtml: string) => {
+        const dom = parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`);
+        const fn = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        return (await fn(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          dom.document
+        )) as {
+          signedOut: boolean;
+          invalidDocument: boolean;
+          entries: Array<{ showId: string; title: string; publisher: string }>;
+        };
+      };
+
+      const spWrappedEmptySection = await runSpDomR15(`
+        <main>
+          <h1>Podcasts</h1>
+          <div><section></section></div>
+          <div role="grid">
+            <a href="/show/abc123456781">Unidentified After Wrapped Empty</a>
+          </div>
+        </main>
+      `);
+      expect(spWrappedEmptySection.invalidDocument).toBe(true);
+      expect(spWrappedEmptySection.entries).toEqual([]);
+
+      const spWrappedPromoSection = await runSpDomR15(`
+        <main>
+          <h1>Podcasts</h1>
+          <div>
+            <section data-testid="newReleases">
+              <div role="grid"><a href="/show/abc123456780">Promo</a></div>
+            </section>
+          </div>
+          <div role="grid">
+            <a href="/show/abc123456781">Unidentified After Wrapped Promo</a>
+          </div>
+        </main>
+      `);
+      expect(spWrappedPromoSection.invalidDocument).toBe(true);
+      expect(spWrappedPromoSection.entries).toEqual([]);
+
+      const spSharedNegOverInternallyHeadedGrids = await runSpDomR15(`
+        <main>
+          <h2>Recommended</h2>
+          <div role="grid" aria-label="Your podcasts">
+            <h3>Your podcasts</h3>
+            <a href="/show/abc123456781">Show 1</a>
+          </div>
+          <div role="grid" aria-label="Your podcasts">
+            <h3>Your podcasts</h3>
+            <a href="/show/abc123456782">Show 2</a>
+          </div>
+        </main>
+      `);
+      expect(spSharedNegOverInternallyHeadedGrids.invalidDocument).toBe(true);
+      expect(spSharedNegOverInternallyHeadedGrids.entries).toEqual([]);
+
+      // Show A appears in promotions AND independently in saved library alongside Show B -> BOTH A and B imported!
+      const spDualPresenceSavedAndPromo = await runSpDomR15(`
+        <main>
+          <section aria-label="Featured">
+            <div data-testid="shows-grid">
+              <a href="/show/showAAAAAAAA1234">Show A</a>
+            </div>
+          </section>
+          <section aria-label="Your podcasts">
+            <div data-testid="shows-grid">
+              <a href="/show/showAAAAAAAA1234">Show A</a>
+              <a href="/show/showBBBBBBBB5678">Show B</a>
+            </div>
+          </section>
+        </main>
+      `);
+      expect(spDualPresenceSavedAndPromo.invalidDocument).toBe(false);
+      expect(spDualPresenceSavedAndPromo.entries.map((e) => e.title)).toEqual([
+        'Show A',
+        'Show B',
+      ]);
+
+      // Promotional Show A subsequently appears in a newly mounted valid saved grid after scroll -> Show A imported!
+      {
+        const domPromoThenSaved = parseHTML(`<!doctype html><html><body>
+          <main id="sp-main">
+            <div data-overlayscrollbars-viewport="true">
+              <section aria-label="New releases">
+                <div data-testid="shows-grid"><a href="/show/showAAAAAAAA1234">Show A</a></div>
+              </section>
+            </div>
+          </main>
+        </body></html>`);
+        const vp = domPromoThenSaved.document.querySelector(
+          '[data-overlayscrollbars-viewport]'
+        ) as unknown as { scrollTop: number };
+        let st = 0;
+        Object.defineProperty(vp, 'scrollTop', {
+          get: () => st,
+          set: (v: number) => {
+            if (st === 0) {
+              st = v;
+              const sec = domPromoThenSaved.document.createElement('section');
+              sec.setAttribute('aria-label', 'Your podcasts');
+              sec.innerHTML =
+                '<div data-testid="shows-grid"><a href="/show/showAAAAAAAA1234">Show A</a></div>';
+              domPromoThenSaved.document.getElementById('sp-main')!.appendChild(sec);
+            }
+          },
+        });
+        const fn = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const res = (await fn(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          domPromoThenSaved.document
+        )) as { invalidDocument: boolean; entries: Array<{ title: string }> };
+        expect(res.invalidDocument).toBe(false);
+        expect(res.entries.map((e) => e.title)).toEqual(['Show A']);
+      }
+
+      // Accepted `showsGrid` WITHOUT `role="grid"` mutates into `newReleases`, retaining its show -> revoked (`0` imports)!
+      {
+        const domLostGridRole = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div data-overlayscrollbars-viewport="true">
+              <div id="roleless-grid" data-testid="showsGrid">
+                <a href="/show/showCCCCCCCC9012">Retained Show In Mutated Div</a>
+              </div>
+            </div>
+          </main>
+        </body></html>`);
+        const vp = domLostGridRole.document.querySelector(
+          '[data-overlayscrollbars-viewport]'
+        ) as unknown as { scrollTop: number };
+        let st = 0;
+        Object.defineProperty(vp, 'scrollTop', {
+          get: () => st,
+          set: (v: number) => {
+            if (st === 0) {
+              st = v;
+              domLostGridRole
+                .document.getElementById('roleless-grid')!
+                .setAttribute('data-testid', 'newReleases');
+            }
+          },
+        });
+        const fn = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const res = (await fn(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          domLostGridRole.document
+        )) as { invalidDocument: boolean; entries: Array<{ title: string }> };
+        expect(res.entries).toEqual([]);
+        expect(res.invalidDocument).toBe(true);
+      }
+
+      // 4. `P1-15-B`: Multi-alias 3-way & 4-way duplicate reconciliation completes pure stable merging BEFORE whole-group turn recovery!
+      const maRefDate = new Date(Date.now() - 3 * 86_400_000);
+      maRefDate.setUTCHours(7, 54, 12, 111);
+      const maUtcZ = maRefDate.toISOString();
+      const maPlus8 = maUtcZ.replace('T07:54:12.111Z', 'T15:54:12.111+08:00');
+      const mkMsg = (id: string, role: 'user' | 'assistant', createdAt: string) => ({
+        id,
+        role,
+        content: id,
+        provenance: role === 'assistant' ? 'dsh_live' : 'none',
+        createdAt,
+      });
+
+      const multiAliasDir = path.join(tmpRoot, 'r15-multi-alias-ledger');
+      {
+        const initDb = new MeridianDatabase(multiAliasDir);
+        initDb.close();
+
+        const maHandle = 'rss:https://multialias.example/rss.xml';
+        const rawMa = new DatabaseSync(path.join(multiAliasDir, 'meridian.sqlite'));
+        rawMa
+          .prepare(
+            `INSERT INTO sources(id, kind, platform, canonical_handle, title, feed_url, site_url)
+             VALUES ('src_ma', 'podcast', 'podcast', ?, 'MultiAlias', 'https://multialias.example/rss.xml', 'https://multialias.example')`
+          )
+          .run(maHandle);
+
+        // Case 4A (3-way ambiguous aliases: canonical `U1 (+08:00)`, unscoped `A1 (Z)`, source-scoped `A2 (Z)` — AND reverse alias order!)
+        // Case 4B (3-way ambiguous aliases where canonical initially has NO thread, alias 1 has `[A2 (Z), U1 (+08:00)]`, alias 2 has `[A1 (Z)]`!)
+        // Case 4C (4-way balanced aliases across duplicate podcast source `podcast_rss` + legacy item IDs: `A1 (Z)`, `A2 (Z)`, `U1 (+08:00)`, `U2 (+08:00)` -> `U1, A1, U2, A2`!)
+        rawMa
+          .prepare(
+            `INSERT INTO sources(id, kind, platform, canonical_handle, title, feed_url, site_url)
+             VALUES ('src_ma_leg', 'podcast', 'podcast_rss', ?, 'MultiAlias Leg', 'https://multialias.example/rss.xml', 'https://multialias.example')`
+          )
+          .run(maHandle);
+
+        rawMa
+          .prepare(
+            `INSERT INTO items(id, source_id, platform, canonical_external_id, partition, title, url, published_at)
+             VALUES
+               ('can_3way_a', 'src_ma', 'podcast', ?, 'podcast', '3Way A', 'https://multialias.example/a', ?),
+               ('unsc_3way_a', 'src_ma', 'podcast', 'pod:ep3a', 'podcast', '3Way A Unsc', 'https://multialias.example/a', ?),
+               ('sid_3way_a', 'src_ma', 'podcast', 'pod:src_ma::ep3a', 'podcast', '3Way A Sid', 'https://multialias.example/a', ?),
+               ('can_3way_b', 'src_ma', 'podcast', ?, 'podcast', '3Way B', 'https://multialias.example/b', ?),
+               ('unsc_3way_b', 'src_ma', 'podcast', 'pod:ep3b', 'podcast', '3Way B Unsc', 'https://multialias.example/b', ?),
+               ('sid_3way_b', 'src_ma', 'podcast', 'pod:src_ma::ep3b', 'podcast', '3Way B Sid', 'https://multialias.example/b', ?),
+               ('can_4way', 'src_ma', 'podcast', ?, 'podcast', '4Way', 'https://multialias.example/4', ?),
+               ('unsc_4way', 'src_ma', 'podcast', 'pod:ep4', 'podcast', '4Way Unsc', 'https://multialias.example/4', ?),
+               ('sid_4way', 'src_ma', 'podcast', 'pod:src_ma::ep4', 'podcast', '4Way Sid', 'https://multialias.example/4', ?),
+               ('legsrc_4way', 'src_ma_leg', 'podcast_rss', 'pod:src_ma_leg::ep4', 'podcast', '4Way LegSrc', 'https://multialias.example/4', ?),
+               ('can_4pair', 'src_ma', 'podcast', ?, 'podcast', '4Pair', 'https://multialias.example/4p', ?),
+               ('unsc_4pair', 'src_ma', 'podcast', 'pod:ep4p', 'podcast', '4Pair Unsc', 'https://multialias.example/4p', ?),
+               ('sid_4pair', 'src_ma', 'podcast', 'pod:src_ma::ep4p', 'podcast', '4Pair Sid', 'https://multialias.example/4p', ?),
+               ('legsrc_4pair', 'src_ma_leg', 'podcast_rss', 'pod:src_ma_leg::ep4p', 'podcast', '4Pair LegSrc', 'https://multialias.example/4p', ?)`
+          )
+          .run(
+            `pod:${maHandle}::ep3a`,
+            maUtcZ,
+            maUtcZ,
+            maUtcZ,
+            `pod:${maHandle}::ep3b`,
+            maUtcZ,
+            maUtcZ,
+            maUtcZ,
+            `pod:${maHandle}::ep4`,
+            maUtcZ,
+            maUtcZ,
+            maUtcZ,
+            maUtcZ,
+            `pod:${maHandle}::ep4p`,
+            maUtcZ,
+            maUtcZ,
+            maUtcZ,
+            maUtcZ
+          );
+
+        rawMa
+          .prepare(
+            `INSERT INTO copilot_threads (id, context_kind, context_id, model_id, messages_json, updated_at)
+             VALUES
+               ('thd_3a_can', 'item', 'can_3way_a', 'deepseek-flash', ?, ?),
+               ('thd_3a_sid', 'item', 'sid_3way_a', 'deepseek-flash', ?, ?),
+               ('thd_3a_unsc', 'item', 'unsc_3way_a', 'deepseek-flash', ?, ?),
+               ('thd_3b_unsc', 'item', 'unsc_3way_b', 'deepseek-flash', ?, ?),
+               ('thd_3b_sid', 'item', 'sid_3way_b', 'deepseek-flash', ?, ?),
+               ('thd_4_can', 'item', 'can_4way', 'deepseek-flash', ?, ?),
+               ('thd_4_unsc', 'item', 'unsc_4way', 'deepseek-flash', ?, ?),
+               ('thd_4_sid', 'item', 'sid_4way', 'deepseek-flash', ?, ?),
+               ('thd_4_leg', 'item', 'legsrc_4way', 'deepseek-flash', ?, ?),
+               ('thd_4p_can', 'item', 'can_4pair', 'deepseek-flash', ?, ?),
+               ('thd_4p_unsc', 'item', 'unsc_4pair', 'deepseek-flash', ?, ?),
+               ('thd_4p_sid', 'item', 'sid_4pair', 'deepseek-flash', ?, ?),
+               ('thd_4p_leg', 'item', 'legsrc_4pair', 'deepseek-flash', ?, ?)`
+          )
+          .run(
+            JSON.stringify([mkMsg('U1', 'user', maPlus8)]),
+            maUtcZ,
+            JSON.stringify([mkMsg('A2', 'assistant', maUtcZ)]),
+            maUtcZ,
+            JSON.stringify([mkMsg('A1', 'assistant', maUtcZ)]),
+            maUtcZ,
+            JSON.stringify([mkMsg('A2', 'assistant', maUtcZ), mkMsg('U1', 'user', maPlus8)]),
+            maUtcZ,
+            JSON.stringify([mkMsg('A1', 'assistant', maUtcZ)]),
+            maUtcZ,
+            // 4-way ambiguous (`3` assistants + `1` user across 4 aliases): must NOT prematurely flip `(A3, U1)` into `(U1, A3)`!
+            JSON.stringify([mkMsg('U1', 'user', maPlus8)]),
+            maUtcZ,
+            JSON.stringify([mkMsg('A3', 'assistant', maUtcZ)]),
+            maUtcZ,
+            JSON.stringify([mkMsg('A2', 'assistant', maUtcZ)]),
+            maUtcZ,
+            JSON.stringify([mkMsg('A1', 'assistant', maUtcZ)]),
+            maUtcZ,
+            // 4-way paired Q&A turns (`[U (+08:00), A (Z)]` on each of 4 aliases): preserves `U -> A` on all 4 pairs!
+            JSON.stringify([mkMsg('U4', 'user', maPlus8), mkMsg('A4', 'assistant', maUtcZ)]),
+            maUtcZ,
+            JSON.stringify([mkMsg('U3', 'user', maPlus8), mkMsg('A3', 'assistant', maUtcZ)]),
+            maUtcZ,
+            JSON.stringify([mkMsg('U2', 'user', maPlus8), mkMsg('A2', 'assistant', maUtcZ)]),
+            maUtcZ,
+            JSON.stringify([mkMsg('U1', 'user', maPlus8), mkMsg('A1', 'assistant', maUtcZ)]),
+            maUtcZ
+          );
+
+        rawMa.exec('DELETE FROM schema_migrations WHERE version >= 14;');
+        rawMa.close();
+
+        const maDb = new MeridianDatabase(multiAliasDir);
+        const res3a = maDb.getCopilotMessages('item', 'can_3way_a').map((m) => m.content);
+        // Must NOT interleave into `[A1, U1, A2]`; all 2 assistants precede U1 as an ambiguous 3-turn group!
+        expect(res3a.slice(0, 2).sort()).toEqual(['A1', 'A2']);
+        expect(res3a[2]).toBe('U1');
+
+        const res3b = maDb.getCopilotMessages('item', 'can_3way_b').map((m) => m.content);
+        expect(res3b).toEqual(['A1', 'A2', 'U1']);
+
+        const res4Ambig = maDb.getCopilotMessages('item', 'can_4way').map((m) => m.content);
+        expect(res4Ambig.slice(0, 3).sort()).toEqual(['A1', 'A2', 'A3']);
+        expect(res4Ambig[3]).toBe('U1');
+
+        const res4Paired = maDb.getCopilotMessages('item', 'can_4pair');
+        expect(res4Paired.map((m) => m.role)).toEqual([
+          'user',
+          'assistant',
+          'user',
+          'assistant',
+          'user',
+          'assistant',
+          'user',
+          'assistant',
+        ]);
+        maDb.close();
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 25_000);
 });

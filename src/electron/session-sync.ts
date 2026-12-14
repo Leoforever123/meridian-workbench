@@ -1316,65 +1316,153 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     );
   };
 
-  // Top-to-bottom section-heading state machine inside parent.children up to targetChild (P1-11-B):
-  // - Propagates active section headings across sibling grids sharing the same section;
-  // - Terminates active headings whenever a closed non-grid section boundary (<section>, <article>,
-  //   <aside>, <nav>, or an ARIA-labelled / internally headed non-grid wrapper) closes before targetChild.
-  const getGoverningHeadingGroupInParent = (parent, targetChild) => {
-    const result = { headings: [], crossedGrid: false, crossedClosedSection: false };
-    if (!parent || !parent.children) return result;
-    let activeHeadings = [];
-    let lastWasHeading = false;
-    let crossedGrid = false;
-    let crossedClosedSection = false;
-    for (const child of Array.from(parent.children)) {
-      if (child === targetChild) {
-        return {
-          headings: activeHeadings,
-          crossedGrid,
-          crossedClosedSection,
-        };
+  const isSectionBoundaryTag = (el) => {
+    if (!el) return false;
+    const t = el.tagName;
+    return (
+      t === 'SECTION' ||
+      t === 'ARTICLE' ||
+      t === 'ASIDE' ||
+      t === 'NAV' ||
+      t === 'FOOTER' ||
+      t === 'HEADER' ||
+      t === 'SEARCH' ||
+      t === 'FORM' ||
+      t === 'DIALOG'
+    );
+  };
+
+  const isHeadingUnenclosedInSpotifyWrapper = (hEl, wrapperEl) => {
+    let cur = hEl ? hEl.parentElement : null;
+    while (cur && cur !== wrapperEl && cur !== document.body) {
+      if (isDisallowedLandmarkNode(cur) || isSectionBoundaryTag(cur) || isGridLikeNode(cur)) {
+        return false;
       }
-      const childTag = child.tagName;
-      const childIsGrid = isGridLikeNode(child);
-      const isSectionTag =
-        childTag === 'SECTION' ||
-        childTag === 'ARTICLE' ||
-        childTag === 'ASIDE' ||
-        childTag === 'NAV';
-      if (!childIsGrid && !isSectionTag && !containsGridOrShowLink(child)) {
-        const hTexts = isRegionHeadingElement(child)
-          ? extractHeadingTexts(child)
-          : findRegionHeadingsInsideHeaderWrapper(child);
-        if (hTexts.length > 0) {
-          if (!lastWasHeading) {
-            activeHeadings = [];
-            crossedGrid = false;
-          }
-          for (const t of hTexts) {
-            if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
-          }
-          lastWasHeading = true;
-          continue;
+      const rawTid = ((cur.getAttribute && cur.getAttribute('data-testid')) || '').trim();
+      if (isNegativeTestId(rawTid)) {
+        return false;
+      }
+      if (!isRegionHeadingElement(cur) && extractElementAccessibleLabels(cur).length > 0) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+
+  const findUnenclosedHeaderWrapperHeadings = (wrapperEl) => {
+    const out = [];
+    if (!wrapperEl || !wrapperEl.querySelectorAll) return out;
+    for (const h of Array.from(wrapperEl.querySelectorAll(HEADING_SEL))) {
+      if (isRegionHeadingElement(h) && isHeadingUnenclosedInSpotifyWrapper(h, wrapperEl)) {
+        for (const t of extractHeadingTexts(h)) {
+          if (t && !out.includes(t)) out.push(t);
         }
       }
-      lastWasHeading = false;
-      const isClosedSectionBoundary =
-        !childIsGrid &&
-        (isSectionTag ||
-          extractElementAccessibleLabels(child).length > 0 ||
-          findRegionHeadingsInsideHeaderWrapper(child).length > 0);
-      if (isClosedSectionBoundary) {
-        activeHeadings = [];
-        crossedGrid = false;
-        crossedClosedSection = true;
-        continue;
-      }
-      if (containsGridOrShowLink(child) && activeHeadings.length > 0) {
-        crossedGrid = true;
+    }
+    return out;
+  };
+
+  const containsDescendantClosedSectionBoundary = (wrapperEl) => {
+    if (!wrapperEl || !wrapperEl.querySelectorAll) return false;
+    if (
+      wrapperEl.querySelector(
+        'section, article, aside, nav, footer, header, search, form, dialog, [role="region"]'
+      )
+    ) {
+      return true;
+    }
+    for (const sub of Array.from(
+      wrapperEl.querySelectorAll('[aria-label], [aria-labelledby], [data-testid]')
+    )) {
+      if (isSingleShowCardNode(sub) || isRegionHeadingElement(sub)) continue;
+      const subTid = ((sub.getAttribute && sub.getAttribute('data-testid')) || '').trim();
+      if (isNegativeTestId(subTid)) return true;
+      if (!isGridLikeNode(sub) && extractElementAccessibleLabels(sub).length > 0) {
+        return true;
       }
     }
-    return result;
+    return false;
+  };
+
+  // Memoized per-harvest top-to-bottom section-heading state machine inside parent.children (P1-11-B):
+  // - Evaluates genuine heading elements BEFORE closed-container classification;
+  // - Propagates active section headings across sibling grids sharing the same section;
+  // - Terminates active headings whenever a direct or wrapper-nested closed non-grid section boundary closes before targetChild.
+  let spParentGovCache = new WeakMap();
+  const getGoverningHeadingGroupInParent = (parent, targetChild) => {
+    const emptyRes = { headings: [], crossedGrid: false, crossedClosedSection: false };
+    if (!parent || !parent.children) return emptyRes;
+    let childMap = spParentGovCache.get(parent);
+    if (!childMap) {
+      childMap = new Map();
+      let activeHeadings = [];
+      let lastWasHeading = false;
+      let crossedGrid = false;
+      let crossedClosedSection = false;
+      for (const child of Array.from(parent.children)) {
+        childMap.set(child, {
+          headings: activeHeadings.slice(),
+          crossedGrid,
+          crossedClosedSection,
+        });
+        if (isDisallowedLandmarkNode(child)) {
+          continue;
+        }
+        const childIsGrid = isGridLikeNode(child);
+        const isDirectHeading = !childIsGrid && !containsGridOrShowLink(child) && isRegionHeadingElement(child);
+        if (isDirectHeading) {
+          const hTexts = extractHeadingTexts(child);
+          if (hTexts.length > 0) {
+            if (!lastWasHeading) {
+              activeHeadings = [];
+              crossedGrid = false;
+            }
+            for (const t of hTexts) {
+              if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
+            }
+            lastWasHeading = true;
+            continue;
+          }
+        }
+
+        const isSectionTag = isSectionBoundaryTag(child);
+        const hasDescendantBoundary = !childIsGrid && !isSectionTag && containsDescendantClosedSectionBoundary(child);
+        if (!childIsGrid && !isSectionTag && !hasDescendantBoundary && !containsGridOrShowLink(child)) {
+          const wrapperHTexts = findUnenclosedHeaderWrapperHeadings(child);
+          if (wrapperHTexts.length > 0) {
+            if (!lastWasHeading) {
+              activeHeadings = [];
+              crossedGrid = false;
+            }
+            for (const t of wrapperHTexts) {
+              if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
+            }
+            lastWasHeading = true;
+            continue;
+          }
+        }
+
+        lastWasHeading = false;
+        const isClosedSectionBoundary =
+          !childIsGrid &&
+          (isSectionTag ||
+            hasDescendantBoundary ||
+            extractElementAccessibleLabels(child).length > 0 ||
+            findRegionHeadingsInsideHeaderWrapper(child).length > 0);
+        if (isClosedSectionBoundary) {
+          activeHeadings = [];
+          crossedGrid = false;
+          crossedClosedSection = true;
+          continue;
+        }
+        if (containsGridOrShowLink(child) && activeHeadings.length > 0) {
+          crossedGrid = true;
+        }
+      }
+      spParentGovCache.set(parent, childMap);
+    }
+    return childMap.get(targetChild) || emptyRes;
   };
 
   // Used inside an accepted collection grid to detect inline sub-section headings placed among show links or cards (P1-11).
@@ -1509,16 +1597,15 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         if (ownGridHeadings.some(isNonLibraryLabel)) {
           return false;
         }
+        // Positive attributes/headings on or inside the grid element itself provide positive evidence when uncontradicted,
+        // but NEVER establish an enclosing section boundary that could bypass a shared negative heading over sibling grids!
         if (ownGridHeadings.length > 0 && ownGridHeadings.every(isPositiveLibraryLabel)) {
           foundPositiveEvidence = true;
-          establishedIndependentSection = true;
         }
         if (isPositiveLibraryTestId(rawTid)) {
           foundPositiveEvidence = true;
         }
         if (regionLabels.length > 0 && regionLabels.every(isPositiveLibraryLabel)) {
-          // A grid's own ARIA label provides positive evidence when uncontradicted, but does NOT establish
-          // an enclosing section boundary that can ignore a shared negative heading over sibling grids!
           foundPositiveEvidence = true;
         }
       } else if (!isMainRoot && !isGridLikeNode(cur)) {
@@ -1577,44 +1664,71 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return reachedMain && foundPositiveEvidence;
   };
 
-  const collected = new Map();
-  const rejectedShowIds = new Set();
-  const discoverLiveContainers = () => {
-    const allGrids = Array.from(
-      document.querySelectorAll('main [role="grid"], main [data-testid]')
-    ).filter(isGridLikeNode);
-    const accepted = [];
-    const rejected = [];
-    for (const g of allGrids) {
-      if (isPositivelyIdentifiedSavedLibraryContainer(g)) {
-        accepted.push(g);
-      } else {
-        rejected.push(g);
+  // Track observations per originating container (Map<Element, Map<showId, Entry>>) and track all seen containers
+  // (knownContainers) so invalidated/mutated containers (even those losing grid identity) have their contributions
+  // revoked cleanly without suppressing independently verified saved-library observations of the same show!
+  const contributionsByContainer = new Map();
+  const knownContainers = new Set();
+  let latestValidContainers = [];
+
+  const countDistinctCollectedShows = () => {
+    const ids = new Set();
+    for (const cMap of contributionsByContainer.values()) {
+      for (const sid of cMap.keys()) {
+        ids.add(sid);
       }
     }
-    return { accepted, rejected };
+    return ids.size;
   };
 
-  let latestValidContainers = [];
-  const collectNow = () => {
-    const { accepted, rejected } = discoverLiveContainers();
-    latestValidContainers = accepted;
-    const acceptedSet = new Set(accepted);
-
-    // Record and evict any show observed inside a rejected/mutated recommendation grid
-    for (const badGrid of rejected) {
-      for (const badAnchor of Array.from(badGrid.querySelectorAll('a[href*="/show/"]'))) {
-        if (findNearestEnclosingGrid(badAnchor) !== badGrid) continue;
-        const badHref = badAnchor.getAttribute('href') || '';
-        const badMatch = badHref.match(/\\/show\\/([A-Za-z0-9]{12,40})(?:[/?#]|$)/);
-        if (badMatch) {
-          rejectedShowIds.add(badMatch[1]);
-          collected.delete(badMatch[1]);
+  const buildDeduplicatedEntries = () => {
+    const merged = new Map();
+    for (const cMap of contributionsByContainer.values()) {
+      for (const [sid, entry] of cMap.entries()) {
+        if (!merged.has(sid) && merged.size < 250) {
+          merged.set(sid, entry);
         }
       }
     }
+    return Array.from(merged.values());
+  };
 
-    for (const root of accepted) {
+  const collectNow = () => {
+    spParentGovCache = new WeakMap();
+    const liveGrids = Array.from(
+      document.querySelectorAll('main [role="grid"], main [data-testid]')
+    ).filter(isGridLikeNode);
+    for (const g of liveGrids) {
+      knownContainers.add(g);
+    }
+
+    const acceptedNow = [];
+    for (const cand of Array.from(knownContainers)) {
+      const stillConnected = Boolean(
+        document.documentElement && document.documentElement.contains(cand)
+      );
+      if (
+        stillConnected &&
+        isGridLikeNode(cand) &&
+        isPositivelyIdentifiedSavedLibraryContainer(cand)
+      ) {
+        acceptedNow.push(cand);
+      } else {
+        // Container lost its grid identity, disconnected, or mutated into a non-library/promotional region:
+        // revoke all shows previously attributed to this container!
+        contributionsByContainer.delete(cand);
+      }
+    }
+
+    latestValidContainers = acceptedNow;
+    const acceptedSet = new Set(acceptedNow);
+
+    for (const root of acceptedNow) {
+      let containerMap = contributionsByContainer.get(root);
+      if (!containerMap) {
+        containerMap = new Map();
+        contributionsByContainer.set(root, containerMap);
+      }
       const showAnchors = Array.from(root.querySelectorAll('a[href*="/show/"]'));
       for (const anchor of showAnchors) {
         // Bind each anchor strictly to its nearest enclosing candidate grid so an accepted outer
@@ -1626,20 +1740,17 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         const href = anchor.getAttribute('href') || '';
         const idMatch = href.match(/\\/show\\/([A-Za-z0-9]{12,40})(?:[/?#]|$)/);
         const showId = idMatch ? idMatch[1] : '';
+        if (!showId) continue;
         if (isExcludedSubRegionInsideRoot(anchor, nearestGrid)) {
-          if (showId) {
-            rejectedShowIds.add(showId);
-            collected.delete(showId);
-          }
+          containerMap.delete(showId);
           continue;
         }
-        if (!showId || rejectedShowIds.has(showId)) continue;
         const card = anchor.closest('[data-encore-id="card"], [role="row"], [role="gridcell"], li, article') || anchor.parentElement;
         const rawTitle = (anchor.textContent || '').trim();
         const subtitleNode = card ? card.querySelector('p:nth-of-type(2), span[data-encore-id="text"]:nth-of-type(2), [data-testid*="subtitle"]') : null;
         const publisher = subtitleNode ? (subtitleNode.textContent || '').trim() : '';
-        if (rawTitle && rawTitle.length <= 240 && !collected.has(showId) && collected.size < 250) {
-          collected.set(showId, {
+        if (rawTitle && rawTitle.length <= 240 && !containerMap.has(showId) && countDistinctCollectedShows() < 250) {
+          containerMap.set(showId, {
             showId,
             title: rawTitle,
             publisher: publisher !== rawTitle ? publisher.slice(0, 240) : '',
@@ -1667,10 +1778,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     collectNow();
     if (scroller.scrollTop === prevTop) break;
   }
-  if (collected.size === 0 && latestValidContainers.length === 0) {
+  const finalEntries = buildDeduplicatedEntries();
+  if (finalEntries.length === 0 && latestValidContainers.length === 0) {
     return { signedOut: false, invalidDocument: true, entries: [] };
   }
-  return { signedOut: false, invalidDocument: false, entries: Array.from(collected.values()) };
+  return { signedOut: false, invalidDocument: false, entries: finalEntries };
 })();
 `;
 
@@ -1785,86 +1897,173 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
           (el.querySelector && el.querySelector('ytd-channel-renderer, ytd-grid-channel-renderer')))
     );
 
-  // Scopes headings strictly to parent.children preceding targetChild, ignoring independent semantic landmarks
-  // (<nav>, <footer>, <header>, <aside>, [role="search"], etc.) and terminating headings at closed section/renderer boundaries.
-  const getYtGoverningHeadingsInParent = (parent, targetChild) => {
-    const result = { headings: [], crossedRenderer: false };
-    if (!parent || !parent.children) return result;
-    let activeHeadings = [];
-    let lastWasHeading = false;
-    let crossedRenderer = false;
-    for (const child of Array.from(parent.children)) {
-      if (child === targetChild) {
-        return { headings: activeHeadings, crossedRenderer };
-      }
-      if (
-        isYtDisallowedLandmark(child) ||
-        (child.matches && child.matches(YT_DISALLOWED_LANDMARK_SEL))
-      ) {
-        // Independent semantic landmarks never leak their headings into sibling subscription containers
-        continue;
-      }
-      const childTag = (child.tagName || '').toLowerCase();
-      const childIsChannelItem =
-        childTag === 'ytd-channel-renderer' || childTag === 'ytd-grid-channel-renderer';
-      const childIsClosedContainer =
-        !childIsChannelItem &&
-        (childTag === 'section' ||
-          childTag === 'article' ||
-          childTag.startsWith('ytd-') ||
-          Boolean(
-            child.getAttribute &&
-              ((child.getAttribute('aria-label') || '').trim() ||
-                (child.getAttribute('aria-labelledby') || '').trim())
-          ));
+  const isYtHeadingElement = (el) =>
+    Boolean(
+      el &&
+        el.matches &&
+        el.matches(YT_HEADING_QUERY_SEL) &&
+        !containsYtChannelRenderer(el)
+    );
 
-      if (!childIsClosedContainer && !containsYtChannelRenderer(child)) {
-        const extracted = [];
-        if (child.matches && child.matches(YT_HEADING_QUERY_SEL)) {
-          extracted.push(...collectYtHeadingTexts(child));
-        } else if (child.querySelectorAll) {
-          for (const nh of Array.from(child.querySelectorAll(YT_HEADING_QUERY_SEL))) {
-            if (nh.closest && nh.closest(YT_DISALLOWED_LANDMARK_SEL)) continue;
-            extracted.push(...collectYtHeadingTexts(nh));
-          }
-        }
-        if (extracted.length > 0) {
-          if (!lastWasHeading) {
-            activeHeadings = [];
-            crossedRenderer = false;
-          }
-          for (const t of extracted) {
-            if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
-          }
-          lastWasHeading = true;
-          continue;
-        }
-      }
+  const isYtStructuralBoundaryElement = (el) => {
+    if (!el) return false;
+    const t = (el.tagName || '').toLowerCase();
+    if (t === 'ytd-channel-renderer' || t === 'ytd-grid-channel-renderer') {
+      return false;
+    }
+    if (isYtHeadingElement(el)) {
+      return false;
+    }
+    if (
+      t === 'section' ||
+      t === 'article' ||
+      t.startsWith('ytd-') ||
+      isYtDisallowedLandmark(el) ||
+      (el.matches && el.matches(YT_DISALLOWED_LANDMARK_SEL))
+    ) {
+      return true;
+    }
+    const role = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+    if (role === 'region') {
+      return true;
+    }
+    return Boolean(
+      el.getAttribute &&
+        ((el.getAttribute('aria-label') || '').trim() ||
+          (el.getAttribute('aria-labelledby') || '').trim())
+    );
+  };
 
-      lastWasHeading = false;
-      if (
-        childIsClosedContainer &&
-        (childTag === 'section' ||
-          childTag === 'article' ||
-          Boolean(
-            child.querySelector &&
-              child.querySelector(YT_HEADING_QUERY_SEL)
-          ) ||
-          Boolean(
-            child.getAttribute &&
-              ((child.getAttribute('aria-label') || '').trim() ||
-                (child.getAttribute('aria-labelledby') || '').trim())
-          ))
-      ) {
-        activeHeadings = [];
-        crossedRenderer = false;
-        continue;
+  const isYtHeadingUnenclosedInWrapper = (hEl, wrapperEl) => {
+    let cur = hEl ? hEl.parentElement : null;
+    while (cur && cur !== wrapperEl && cur !== document.body) {
+      if (isYtStructuralBoundaryElement(cur)) {
+        return false;
       }
-      if (containsYtChannelRenderer(child) && activeHeadings.length > 0) {
-        crossedRenderer = true;
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+
+  const wrapperContainsYtClosedBoundary = (wrapperEl) => {
+    if (!wrapperEl || !wrapperEl.querySelectorAll) return false;
+    for (const sub of Array.from(wrapperEl.querySelectorAll('*'))) {
+      ytTraversalOps += 1;
+      if (ytTraversalOps > MAX_YT_DOM_TRAVERSAL_OPS) {
+        exclusionBudgetExhausted = true;
+        return true;
+      }
+      if (isYtStructuralBoundaryElement(sub)) {
+        return true;
       }
     }
-    return result;
+    return false;
+  };
+
+  const MAX_YT_DOM_TRAVERSAL_OPS = 100000;
+  let ytTraversalOps = 0;
+  let ytParentGovCache = new WeakMap();
+
+  // Memoized O(deg(parent)) heading state machine:
+  // - Evaluates genuine heading elements (including <h2 aria-label>, <h2 aria-labelledby>, <div role="heading">) BEFORE closed-container classification;
+  // - Prevents descendant heading extraction from crossing closed <section>/<article>/ytd-* boundaries inside generic wrappers;
+  // - Precomputes child state once per parent per harvest to eliminate O(N^2) sibling scans (P2).
+  const getYtGoverningHeadingsInParent = (parent, targetChild) => {
+    const emptyRes = { headings: [], crossedRenderer: false };
+    if (!parent || !parent.children) return emptyRes;
+    let childMap = ytParentGovCache.get(parent);
+    if (!childMap) {
+      childMap = new Map();
+      let activeHeadings = [];
+      let lastWasHeading = false;
+      let crossedRenderer = false;
+      for (const child of Array.from(parent.children)) {
+        ytTraversalOps += 1;
+        if (ytTraversalOps > MAX_YT_DOM_TRAVERSAL_OPS) {
+          exclusionBudgetExhausted = true;
+          break;
+        }
+        childMap.set(child, {
+          headings: activeHeadings.slice(),
+          crossedRenderer,
+        });
+        if (
+          isYtDisallowedLandmark(child) ||
+          (child.matches && child.matches(YT_DISALLOWED_LANDMARK_SEL))
+        ) {
+          continue;
+        }
+
+        // 1. Genuine heading element MUST be evaluated BEFORE closed-container classification (P1-10-B)
+        if (isYtHeadingElement(child)) {
+          const hTexts = collectYtHeadingTexts(child);
+          if (hTexts.length > 0) {
+            if (!lastWasHeading) {
+              activeHeadings = [];
+              crossedRenderer = false;
+            }
+            for (const t of hTexts) {
+              if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
+            }
+            lastWasHeading = true;
+            continue;
+          }
+        }
+
+        const childTag = (child.tagName || '').toLowerCase();
+        const childIsClosedContainer = isYtStructuralBoundaryElement(child);
+        const childHasRenderers = containsYtChannelRenderer(child);
+        const hasNestedClosedBoundary =
+          !childIsClosedContainer &&
+          !childHasRenderers &&
+          wrapperContainsYtClosedBoundary(child);
+
+        if (!childIsClosedContainer && !hasNestedClosedBoundary && !childHasRenderers) {
+          const extracted = [];
+          if (child.querySelectorAll) {
+            for (const nh of Array.from(child.querySelectorAll(YT_HEADING_QUERY_SEL))) {
+              if (nh.closest && nh.closest(YT_DISALLOWED_LANDMARK_SEL)) continue;
+              if (!isYtHeadingUnenclosedInWrapper(nh, child)) continue;
+              extracted.push(...collectYtHeadingTexts(nh));
+            }
+          }
+          if (extracted.length > 0) {
+            if (!lastWasHeading) {
+              activeHeadings = [];
+              crossedRenderer = false;
+            }
+            for (const t of extracted) {
+              if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
+            }
+            lastWasHeading = true;
+            continue;
+          }
+        }
+
+        lastWasHeading = false;
+        if (
+          hasNestedClosedBoundary ||
+          (childIsClosedContainer &&
+            (childTag === 'section' ||
+              childTag === 'article' ||
+              Boolean(child.querySelector && child.querySelector(YT_HEADING_QUERY_SEL)) ||
+              Boolean(
+                child.getAttribute &&
+                  ((child.getAttribute('aria-label') || '').trim() ||
+                    (child.getAttribute('aria-labelledby') || '').trim())
+              )))
+        ) {
+          activeHeadings = [];
+          crossedRenderer = false;
+          continue;
+        }
+        if (childHasRenderers && activeHeadings.length > 0) {
+          crossedRenderer = true;
+        }
+      }
+      ytParentGovCache.set(parent, childMap);
+    }
+    return childMap.get(targetChild) || emptyRes;
   };
 
   const hasDisallowedShelfAncestor = (channelNode) => {
@@ -1926,6 +2125,7 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
           }
         }
         if (
+          (!gov.crossedRenderer || anc !== channelNode) &&
           gov.headings.length > 0 &&
           gov.headings.every((ht) => POSITIVE_SUBS_HEADING_RE.test(ht))
         ) {
@@ -1936,11 +2136,17 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         break;
       }
       anc = anc.parentElement;
+      ytTraversalOps += 1;
+      if (ytTraversalOps > MAX_YT_DOM_TRAVERSAL_OPS) {
+        exclusionBudgetExhausted = true;
+        return true;
+      }
     }
     return false;
   };
   const MAX_DOM_RENDERER_INSPECT_BUDGET = 10000;
   const harvest = () => {
+    ytParentGovCache = new WeakMap();
     const renderers = Array.from(document.querySelectorAll('ytd-channel-renderer, ytd-grid-channel-renderer'));
     if (renderers.length > MAX_DOM_RENDERER_INSPECT_BUDGET) {
       exclusionBudgetExhausted = true;

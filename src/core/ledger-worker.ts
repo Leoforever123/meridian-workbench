@@ -45,15 +45,18 @@ const initData = (workerData ?? {}) as {
   maintenanceIntervalMs?: number;
 };
 
-// Enforce canonical visual-gate ledger isolation UNCONDITIONALLY BEFORE opening SQLite for any file-backed worker
-// whenever visual-gate mode is active! Require durable `userData` root metadata so incomplete initialization fails closed.
+const effectiveDbFilename = initData.dbFilename ?? 'meridian.sqlite';
+const isMemoryLedger = effectiveDbFilename === ':memory:';
+
+// Enforce canonical visual-gate ledger isolation UNCONDITIONALLY BEFORE opening SQLite for every file-backed worker
+// (`effectiveDbFilename !== ':memory:'`) whenever visual-gate mode is active!
+// Preserve the exact untrimmed `durableUserDataDir` path (using `.trim()` only to detect blank metadata).
 if (
   resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) !== null &&
-  initData.dataDir !== ':memory:'
+  !isMemoryLedger
 ) {
-  const rawDurableUserData =
-    typeof initData.durableUserDataDir === 'string' ? initData.durableUserDataDir.trim() : '';
-  if (rawDurableUserData.length === 0) {
+  const rawDurableUserData = initData.durableUserDataDir;
+  if (typeof rawDurableUserData !== 'string' || rawDurableUserData.trim().length === 0) {
     throw new Error(
       'Refusing to open file-backed ledger database in visual-gate mode without durableUserDataDir isolation metadata'
     );
@@ -61,7 +64,7 @@ if (
   const preOpenVerify = verifyCanonicalDisposableVisualGateDir({
     candidateDir: initData.dataDir,
     durableRoots: [rawDurableUserData, path.join(rawDurableUserData, 'ledger')],
-    dbFilename: initData.dbFilename ?? 'meridian.sqlite',
+    dbFilename: effectiveDbFilename,
   });
   if (!preOpenVerify.ok) {
     throw new Error(
@@ -70,7 +73,7 @@ if (
   }
 }
 
-const db = new MeridianDatabase(initData.dataDir, initData.dbFilename ?? 'meridian.sqlite');
+const db = new MeridianDatabase(initData.dataDir, effectiveDbFilename);
 
 // Periodic background 30-day Copilot retention enforcement during long-running sessions
 const maintenanceInterval = setInterval(
@@ -669,13 +672,22 @@ async function dispatch(
       if (resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) === null) {
         throw new Error('seedVisualGateFixtures is disabled outside MERIDIAN_VISUAL_GATE_OUT_DIR');
       }
-      const durableRoots = initData.durableUserDataDir
-        ? [initData.durableUserDataDir, path.join(initData.durableUserDataDir, 'ledger')]
-        : [];
+      if (isMemoryLedger) {
+        throw new Error(
+          'seedVisualGateFixtures refused: active ledger is in-memory rather than a verified disposable visual-gate directory'
+        );
+      }
+      const rawDurableRoot = initData.durableUserDataDir;
+      if (typeof rawDurableRoot !== 'string' || rawDurableRoot.trim().length === 0) {
+        throw new Error(
+          'seedVisualGateFixtures refused: missing durableUserDataDir isolation metadata'
+        );
+      }
+      const durableRoots = [rawDurableRoot, path.join(rawDurableRoot, 'ledger')];
       const dirVerification = verifyCanonicalDisposableVisualGateDir({
         candidateDir: initData.dataDir,
         durableRoots,
-        dbFilename: initData.dbFilename ?? 'meridian.sqlite',
+        dbFilename: effectiveDbFilename,
       });
       if (!dirVerification.ok) {
         throw new Error(

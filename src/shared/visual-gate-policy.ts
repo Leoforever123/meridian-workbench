@@ -5,6 +5,23 @@ export const VISUAL_GATE_DISPOSABLE_SENTINEL = '.meridian-disposable-visual-gate
 export const VISUAL_GATE_DIR_PREFIX = 'meridian-visual-gate-ledger-';
 
 /**
+ * Validates that a SQLite database filename is strictly a single path component within its parent directory
+ * (never `.`, `..`, absolute, or containing `/` / `\` / NUL separators).
+ */
+export function isValidSingleDatabaseFilename(filename: string): boolean {
+  if (typeof filename !== 'string' || filename.trim().length === 0) {
+    return false;
+  }
+  if (filename === '.' || filename === '..' || filename === ':memory:') {
+    return false;
+  }
+  if (filename.includes('/') || filename.includes('\\') || filename.includes('\0')) {
+    return false;
+  }
+  return path.basename(filename) === filename;
+}
+
+/**
  * Single authoritative predicate determining whether visual-gate mode is active (`MERIDIAN_VISUAL_GATE_OUT_DIR`).
  * Whitespace-only values evaluate to `null` (inactive) identically across Main startup, directory resolution,
  * and Ledger worker authorization.
@@ -55,8 +72,17 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
   dbFilename?: string;
 }): { ok: boolean; canonicalDir: string | null; reason?: string } {
   const rawCandidate = options.candidateDir;
-  if (!rawCandidate || rawCandidate === ':memory:' || rawCandidate.trim().length === 0) {
-    return { ok: false, canonicalDir: null, reason: 'missing or in-memory candidate directory' };
+  if (typeof rawCandidate !== 'string' || rawCandidate.trim().length === 0) {
+    return { ok: false, canonicalDir: null, reason: 'missing or blank candidate directory' };
+  }
+
+  const dbFilename = options.dbFilename ?? 'meridian.sqlite';
+  if (!isValidSingleDatabaseFilename(dbFilename)) {
+    return {
+      ok: false,
+      canonicalDir: null,
+      reason: 'dbFilename must be a valid single filename component within candidateDir',
+    };
   }
 
   const resolvedCandidate = path.resolve(rawCandidate);
@@ -133,7 +159,6 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     }
   }
 
-  const dbFilename = options.dbFilename ?? 'meridian.sqlite';
   const candidateDbFiles = [
     dbFilename,
     `${dbFilename}-wal`,
@@ -162,7 +187,8 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
   }
 
   for (const rawDurable of options.durableRoots ?? []) {
-    if (!rawDurable || rawDurable.trim().length === 0) continue;
+    // Use `.trim()` strictly to detect blank strings; preserve exact path characters (including trailing spaces) for resolution!
+    if (typeof rawDurable !== 'string' || rawDurable.trim().length === 0) continue;
     const canonicalDurable = resolveCanonicalPathAllowingNonExistentLeaf(rawDurable);
     if (
       canonicalDir === canonicalDurable ||

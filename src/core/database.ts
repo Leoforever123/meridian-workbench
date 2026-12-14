@@ -24,6 +24,7 @@ import {
   WorkbenchSettingsSchema,
 } from '../shared/types.js';
 import { validateWhatsAppSidecarUrl } from '../bridges/whatsapp-sidecar.js';
+import { isValidSingleDatabaseFilename } from '../shared/visual-gate-policy.js';
 import {
   initializeDatabaseSchema,
   normalizeOrRecoverThreadMessages,
@@ -215,8 +216,13 @@ export class MeridianDatabase {
   private lastAutoPruneAtMs = 0;
 
   constructor(dataDir: string, filename = 'meridian.sqlite') {
-    this.dataDir = path.resolve(dataDir);
     const isMemory = filename === ':memory:';
+    if (!isMemory && !isValidSingleDatabaseFilename(filename)) {
+      throw new Error(
+        `Invalid SQLite database filename "${filename}": must be ":memory:" or a single filename component`
+      );
+    }
+    this.dataDir = isMemory ? ':memory:' : path.resolve(dataDir);
     if (!isMemory) {
       fs.mkdirSync(this.dataDir, { recursive: true });
       fs.mkdirSync(path.join(this.dataDir, 'pdfs'), { recursive: true });
