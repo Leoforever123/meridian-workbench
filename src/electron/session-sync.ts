@@ -3646,15 +3646,15 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           if (!sharedAny) {
             if (persistentMaxH === 0 || !allMeasured || ch <= 0) {
               unverifiedCoverageScrollers.add(sc);
-            } else if (prevWin.hasExactDocBounds && hasExactDocBounds) {
-              if (!isDocIntervalCoveredByInspectedRanges(inspectedRanges, prevWin.winDocEnd, winDocStart)) {
-                unverifiedCoverageScrollers.add(sc);
-              }
             } else {
-              // Any hypothetical unmounted row between prevWin and curWin must lie inside
-              // [prevWin.top + prevWin.minSpan, st + ch - minSpan]; verify an observed viewport covered it!
-              const gapLo = prevWin.top + prevWin.minSpan;
-              const gapHi = st + ch - minSpan;
+              // Select each side of the intermediate gap independently according to whether that window
+              // carried exact document coordinates (P2-05):
+              const gapLo = prevWin.hasExactDocBounds
+                ? prevWin.winDocEnd
+                : prevWin.top + prevWin.minSpan;
+              const gapHi = hasExactDocBounds
+                ? winDocStart
+                : st + ch - minSpan;
               if (!isDocIntervalCoveredByInspectedRanges(inspectedRanges, gapLo, gapHi)) {
                 unverifiedCoverageScrollers.add(sc);
               }

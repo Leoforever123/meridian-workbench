@@ -11228,6 +11228,17 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 origChmod(airlockPath, 0o000);
               }
             }
+            if (
+              what === 'remove-rename-hook' &&
+              !publishInjected &&
+              cmd === '/usr/bin/mv' &&
+              Array.isArray(args) &&
+              args.includes('-n') &&
+              args.some((a) => String(a).endsWith('/test.pdf'))
+            ) {
+              publishInjected = true;
+              replaceEntry(target);
+            }
             return origSpawnSync(cmd, args as never, options as never);
           }) as typeof cpMod.spawnSync);
           const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(((
@@ -14312,8 +14323,9 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 } catch (e) {
                   if ((e as NodeJS.ErrnoException)?.code === 'EACCES') {
                     mkdirOpenBlocked = true;
+                  } else {
+                    throw e;
                   }
-                  throw e;
                 }
               }
             }
@@ -14441,6 +14453,305 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           }
           if (qfd >= 0) fs.closeSync(qfd);
           if (extFd >= 0) fs.closeSync(extFd);
+        }
+
+        // Round 34 P1-01 regressions:
+        // (a) Cross-process `O_PATH` directory descriptor held on `/q` or `/stage` across `new`, `existing`, and `remove`
+        //     (via a real `/usr/bin/python3` child process opening `os.O_DIRECTORY | os.O_PATH` at directory creation time
+        //      and replacing the slot right before `/usr/bin/unlink`): concurrent writer's `st_nlink` MUST remain `1`!
+        // (b) Pre-existing mode-`0o000` directory (`EEXIST` on `/q` or `/stage`): MUST NOT adopt or remove the foreign directory!
+        // (c) Late quarantine-slot collisions right before `mv -n -T` on `new` and `remove`: `new` retries with a fresh slot
+        //     (`target` absent, concurrent `nlink === 1`), and `remove` uses no-clobber movement (`target` absent, concurrent `nlink === 1`)!
+        {
+          const pyChildCode = [
+            'import os,sys,time',
+            'p,inner=sys.argv[1:]',
+            'def wait_for(fn):',
+            '  for _ in range(4000):',
+            '    if os.path.exists(p+fn): return',
+            '    time.sleep(0.001)',
+            '  raise TimeoutError(fn)',
+            'fd=os.open(inner,os.O_DIRECTORY|os.O_PATH)',
+            'open(p+"/held","w").write(oct(os.fstat(fd).st_mode&511))',
+            'wait_for("/slot")',
+            'slot=open(p+"/slot").read()',
+            'f=open(p+"/other","w")',
+            'f.write("concurrent")',
+            'f.flush()',
+            'os.rename(p+"/other",slot,dst_dir_fd=fd)',
+            'open(p+"/placed","w").close()',
+            'wait_for("/done")',
+            'open(p+"/links","w").write(str(os.fstat(f.fileno()).st_nlink))',
+          ].join('\n');
+
+          for (const opKind of ['new', 'existing', 'remove'] as const) {
+            const arena = fs.mkdtempSync(path.join(tmpRoot, 'r34-xproc-'));
+            const disp = fs.mkdtempSync(path.join(arena, 'meridian-visual-gate-ledger-'));
+            const sentinel = '.meridian-disposable-visual-gate';
+            fs.writeFileSync(path.join(disp, sentinel), 'disposable-visual-gate\n', {
+              mode: 0o600,
+            });
+            const target = path.join(disp, 'sample.pdf');
+            if (opKind !== 'new') {
+              fs.writeFileSync(target, 'previous', { mode: 0o600 });
+            }
+            const waitFile = (leaf: string): string => {
+              for (let i = 0; i < 3000; i++) {
+                if (fs.existsSync(arena + leaf)) {
+                  return fs.readFileSync(arena + leaf, 'utf8');
+                }
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+              }
+              throw new Error(`timeout waiting for ${leaf}`);
+            };
+            let outerDir = '';
+            let outerModeDuringUnlink = -1;
+            let childLinks = '';
+            const origMkR34 = fs.mkdirSync.bind(fs);
+            const mkXproc = vi.spyOn(fs, 'mkdirSync').mockImplementation(((
+              p: fs.PathLike,
+              ...args: unknown[]
+            ) => {
+              const r = (origMkR34 as (...a: unknown[]) => unknown)(p, ...args);
+              if (/\/(q|stage)$/.test(String(p))) {
+                const innerReal = fs.realpathSync(p);
+                outerDir = path.dirname(innerReal);
+                cp.spawn('/usr/bin/python3', ['-B', '-c', pyChildCode, arena, innerReal], {
+                  stdio: ['ignore', 'ignore', 'inherit'],
+                });
+                expect(waitFile('/held')).toBe('0o0');
+              }
+              return r as string | undefined;
+            }) as typeof fs.mkdirSync);
+
+            const spXproc = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+              bin: string,
+              args?: readonly string[],
+              opts?: unknown
+            ) => {
+              if (bin.endsWith('/unlink')) {
+                outerModeDuringUnlink = fs.statSync(outerDir).mode & 0o777;
+                const slotName = path.basename(String(args?.[args.length - 1] ?? ''));
+                fs.writeFileSync(arena + '/slot', slotName);
+                waitFile('/placed');
+              }
+              const res = origSpawnSync(bin, args as never, opts as never);
+              if (bin.endsWith('/unlink')) {
+                fs.writeFileSync(arena + '/done', '');
+                childLinks = waitFile('/links');
+              }
+              if (opKind === 'new' && bin.endsWith('/ln')) {
+                throw new Error('after ln');
+              }
+              return res;
+            }) as typeof cp.spawnSync);
+
+            let threwErr = false;
+            try {
+              if (opKind === 'remove') {
+                const { removeDisposableVisualGateFixtureFileSync } = await import(
+                  '../src/shared/visual-gate-policy.js'
+                );
+                removeDisposableVisualGateFixtureFileSync({
+                  targetPath: target,
+                  disposableRootDir: disp,
+                  durableRoots: [path.join(arena, 'dur')],
+                });
+              } else {
+                writeDisposableVisualGateFixtureFileSync({
+                  targetPath: target,
+                  content: 'ours',
+                  disposableRootDir: disp,
+                  durableRoots: [path.join(arena, 'dur')],
+                });
+              }
+            } catch {
+              threwErr = true;
+            } finally {
+              spXproc.mockRestore();
+              mkXproc.mockRestore();
+            }
+
+            expect(outerModeDuringUnlink, `outer mode ${opKind}`).toBe(0);
+            expect(childLinks, `cross-process nlink ${opKind}`).toBe('1');
+            if (opKind === 'new') {
+              expect(threwErr).toBe(true);
+              expect(fs.existsSync(target)).toBe(false);
+            } else if (opKind === 'existing') {
+              expect(threwErr).toBe(false);
+              expect(fs.readFileSync(target, 'utf8')).toBe('ours');
+            } else {
+              expect(threwErr).toBe(false);
+              expect(fs.existsSync(target)).toBe(false);
+            }
+          }
+
+          // Pre-existing mode-`0o000` directory (`EEXIST`): foreign directory MUST remain intact (`mode === 0o000`)!
+          const { removeDisposableVisualGateFixtureFileSync } = await import(
+            '../src/shared/visual-gate-policy.js'
+          );
+          for (const eexistKind of ['new', 'existing', 'remove'] as const) {
+            const arena = fs.mkdtempSync(path.join(tmpRoot, 'r34-eexist-'));
+            const disp = fs.mkdtempSync(path.join(arena, 'meridian-visual-gate-ledger-'));
+            fs.writeFileSync(
+              path.join(disp, '.meridian-disposable-visual-gate'),
+              'disposable-visual-gate\n',
+              { mode: 0o600 }
+            );
+            const target = path.join(disp, 'sample.pdf');
+            if (eexistKind !== 'new') {
+              fs.writeFileSync(target, 'previous', { mode: 0o600 });
+            }
+            let foreignDirPath = '';
+            const origMkEexist = fs.mkdirSync.bind(fs);
+            const mkEexistSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(((
+              p: fs.PathLike,
+              ...args: unknown[]
+            ) => {
+              if (!foreignDirPath && /\/(q|stage)$/.test(String(p))) {
+                origMkEexist(p, { mode: 0o000 });
+                foreignDirPath = fs.realpathSync(p);
+              }
+              return (origMkEexist as (...a: unknown[]) => unknown)(p, ...args) as
+                | string
+                | undefined;
+            }) as typeof fs.mkdirSync);
+            const spEexistSpy = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+              bin: string,
+              args?: readonly string[],
+              opts?: unknown
+            ) => {
+              const r = origSpawnSync(bin, args as never, opts as never);
+              if (eexistKind === 'new' && bin.endsWith('/ln')) {
+                throw new Error('after ln');
+              }
+              return r;
+            }) as typeof cp.spawnSync);
+
+            let eexistThrew = false;
+            try {
+              if (eexistKind === 'remove') {
+                removeDisposableVisualGateFixtureFileSync({
+                  targetPath: target,
+                  disposableRootDir: disp,
+                  durableRoots: [path.join(arena, 'dur')],
+                });
+              } else {
+                writeDisposableVisualGateFixtureFileSync({
+                  targetPath: target,
+                  content: 'ours',
+                  disposableRootDir: disp,
+                  durableRoots: [path.join(arena, 'dur')],
+                });
+              }
+            } catch {
+              eexistThrew = true;
+            } finally {
+              spEexistSpy.mockRestore();
+              mkEexistSpy.mockRestore();
+            }
+
+            expect(eexistThrew, `eexist threw ${eexistKind}`).toBe(true);
+            expect(fs.existsSync(foreignDirPath), `foreign preserved ${eexistKind}`).toBe(true);
+            expect(fs.lstatSync(foreignDirPath).mode & 0o777, `foreign mode ${eexistKind}`).toBe(
+              0o000
+            );
+            if (eexistKind === 'new') {
+              expect(fs.existsSync(target)).toBe(false);
+            } else {
+              expect(fs.readFileSync(target, 'utf8')).toBe('previous');
+            }
+            // Restore permissions for test arena cleanup:
+            fs.chmodSync(path.dirname(foreignDirPath), 0o700);
+            fs.chmodSync(foreignDirPath, 0o700);
+          }
+
+          // Late quarantine-slot collisions right before `mv -n -T` on `new` and `remove`!
+          for (const lateKind of ['new', 'remove'] as const) {
+            const arena = fs.mkdtempSync(path.join(tmpRoot, 'r34-late-'));
+            const disp = fs.mkdtempSync(path.join(arena, 'meridian-visual-gate-ledger-'));
+            fs.writeFileSync(
+              path.join(disp, '.meridian-disposable-visual-gate'),
+              'disposable-visual-gate\n',
+              { mode: 0o600 }
+            );
+            const target = path.join(disp, 'sample.pdf');
+            if (lateKind === 'remove') {
+              fs.writeFileSync(target, 'previous', { mode: 0o600 });
+            }
+            let heldQFd = -1;
+            let lateWriterFd = -1;
+            const origOpenLate = fs.openSync.bind(fs);
+            const openLateSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+              p: fs.PathLike,
+              flags: fs.OpenMode,
+              mode?: fs.Mode
+            ) => {
+              const fd = origOpenLate(p, flags, mode);
+              if (
+                heldQFd < 0 &&
+                /^\/proc\/self\/fd\/\d+$/.test(String(p)) &&
+                typeof flags === 'number' &&
+                (flags & fs.constants.O_DIRECTORY) !== 0 &&
+                (flags & (0o10000000 | 0o20000000)) === 0 &&
+                /\/q$/.test(fs.readlinkSync(`/proc/self/fd/${fd}`))
+              ) {
+                heldQFd = origOpenLate(p, fs.constants.O_DIRECTORY | fs.constants.O_RDONLY);
+              }
+              return fd;
+            }) as typeof fs.openSync);
+            const spLateSpy = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+              bin: string,
+              args?: readonly string[],
+              opts?: unknown
+            ) => {
+              const lastArg = String(args?.[args.length - 1] ?? '');
+              if (
+                bin.endsWith('/mv') &&
+                lateWriterFd < 0 &&
+                heldQFd >= 0 &&
+                (lastArg.endsWith('/.quarantine-slot') || lastArg.endsWith('/.vg-qslot'))
+              ) {
+                const wFile = path.join(arena, 'late-writer');
+                fs.writeFileSync(wFile, 'concurrent', { mode: 0o600 });
+                lateWriterFd = origOpenLate(wFile, 'r');
+                fs.renameSync(wFile, `/proc/self/fd/${heldQFd}/${path.basename(lastArg)}`);
+              }
+              const r = origSpawnSync(bin, args as never, opts as never);
+              if (lateKind === 'new' && bin.endsWith('/ln')) {
+                throw new Error('after ln');
+              }
+              return r;
+            }) as typeof cp.spawnSync);
+
+            try {
+              if (lateKind === 'remove') {
+                removeDisposableVisualGateFixtureFileSync({
+                  targetPath: target,
+                  disposableRootDir: disp,
+                  durableRoots: [path.join(arena, 'dur')],
+                });
+              } else {
+                expect(() =>
+                  writeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    content: 'ours',
+                    disposableRootDir: disp,
+                    durableRoots: [path.join(arena, 'dur')],
+                  })
+                ).toThrow('after ln');
+              }
+            } finally {
+              spLateSpy.mockRestore();
+              openLateSpy.mockRestore();
+            }
+
+            expect(fs.existsSync(target), `late target absent ${lateKind}`).toBe(false);
+            expect(lateWriterFd, `late writer injected ${lateKind}`).toBeGreaterThanOrEqual(0);
+            expect(fs.fstatSync(lateWriterFd).nlink, `late writer nlink ${lateKind}`).toBe(1);
+            fs.closeSync(lateWriterFd);
+            if (heldQFd >= 0) fs.closeSync(heldQFd);
+          }
         }
       }
 
@@ -15218,6 +15529,144 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         const rMix601 = await runMixedWrapperR33([200, 300, 601], [true, false, false]);
         expect(rMix601.titles).toHaveLength(4);
         expect(rMix601.warnings).toHaveLength(1);
+
+        // Mixed coordinate availability across windows (row 0 wrapped, unequal-height columns `skew = 20`,
+        // coordinates available ONLY on the final two rows `coordMask = 0b1100` or final row `coordMask = 0b1000`)!
+        const runMixedCoordsR34 = async (
+          heights: number[],
+          wrapMask: boolean[],
+          coordMask: boolean[]
+        ) => {
+          const cols = 2;
+          const skew = 20;
+          const vh = 600;
+          const border = 1;
+          const total = heights.reduce((a, b) => a + b, 0);
+          let top = 0;
+          const mcDom = parseHTML(`<!doctype html><html><body>
+            <main>
+              <div id="v34-vp" data-overlayscrollbars-viewport="true">
+                <div id="v34-grid" data-testid="showsGrid"></div>
+              </div>
+            </main>
+          </body></html>`);
+          const vpEl = mcDom.document.getElementById('v34-vp')!;
+          (vpEl as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect =
+            () => ({
+              top: 10,
+              height: vh + 2 * border,
+            });
+          const render = () => {
+            const g = mcDom.document.getElementById('v34-grid')!;
+            let y = 0;
+            const rects: Array<{ rIdx: number; t: number; h: number }> = [];
+            g.innerHTML = heights
+              .map((h, rIdx) => {
+                const t = y;
+                y += h;
+                if (t < top || y > top + vh) return '';
+                const cardsHtml = Array.from({ length: cols }, (_, cIdx) => {
+                  const idNum = rIdx * cols + cIdx;
+                  rects.push({ rIdx, t, h: Math.max(1, h - skew * cIdx) });
+                  return `<article><a href="/show/showR34MC${String(idNum).padStart(6, '0')}">Row${idNum}</a></article>`;
+                }).join('');
+                return wrapMask[rIdx] ? `<div role="row">${cardsHtml}</div>` : cardsHtml;
+              })
+              .join('');
+            Array.from(g.querySelectorAll('article')).forEach((el, k) => {
+              const info = rects[k]!;
+              (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect =
+                () =>
+                  coordMask[info.rIdx]
+                    ? {
+                        height: info.h,
+                        top: info.t - top + border + 10,
+                        bottom: info.t - top + border + 10 + info.h,
+                      }
+                    : { height: info.h };
+            });
+          };
+          render();
+          Object.defineProperties(vpEl, {
+            clientTop: { configurable: true, get: () => border },
+            clientHeight: { configurable: true, get: () => vh },
+            scrollHeight: { configurable: true, get: () => total },
+            scrollTop: {
+              configurable: true,
+              get: () => top,
+              set: (v: number) => {
+                const clamped = Math.min(Math.max(0, total - vh), Math.max(0, v));
+                if (clamped !== top) {
+                  top = clamped;
+                  render();
+                }
+              },
+            },
+          });
+          let importedTitles: string[] = [];
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({ committed: true }) as never,
+              withBackgroundMediaDocument: async (_url, cb) =>
+                cb({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (code: string) => {
+                    const runner = new Function(
+                      'location',
+                      'document',
+                      `return (${code.trim().replace(/;$/, '')});`
+                    );
+                    return runner(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      mcDom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async (_op: string, param: unknown) => {
+                importedTitles = (
+                  (param as { entries: Array<{ title: string }> })?.entries ?? []
+                ).map((e) => e.title);
+                return {
+                  platform: 'spotify',
+                  authenticated: true,
+                  imported: importedTitles.length,
+                  updated: 0,
+                  skipped: 0,
+                  ambiguous: [],
+                  warnings: [],
+                } as never;
+              },
+            }
+          );
+          return { titles: importedTitles, warnings: rep.warnings };
+        };
+
+        const rMcLastTwo650 = await runMixedCoordsR34(
+          [100, 200, 650, 100],
+          [true, false, false, false],
+          [false, false, true, true]
+        );
+        expect(rMcLastTwo650.titles).toHaveLength(6);
+        expect(rMcLastTwo650.warnings).toHaveLength(1);
+
+        const rMcLastOne650 = await runMixedCoordsR34(
+          [100, 200, 650, 100],
+          [true, false, false, false],
+          [false, false, false, true]
+        );
+        expect(rMcLastOne650.titles).toHaveLength(6);
+        expect(rMcLastOne650.warnings).toHaveLength(1);
+
+        const rMcReachable = await runMixedCoordsR34(
+          [150, 150, 350, 300],
+          [true, false, false, false],
+          [false, false, true, true]
+        );
+        expect(rMcReachable.titles).toEqual(Array.from({ length: 8 }, (_, i) => `Row${i}`));
+        expect(rMcReachable.warnings).toEqual([]);
 
         // Automated O(N) grouping complexity assertions across 1,280 non-uniform shuffled cards
         // AND active candidate-enumeration boundaries at 63, 64, and 65 coordinate-free cards!

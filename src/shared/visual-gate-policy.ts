@@ -651,23 +651,68 @@ function boundedAirlockPrefix(leafName: string): string {
   return truncated.length > 0 ? truncated : 'fixture';
 }
 
-function mkdirZeroModeVerifiedSync(boundDirPath: string): void {
+type MinimalRollbackStat = {
+  dev: number;
+  ino: number;
+  nlink: number;
+  isFile: () => boolean;
+  isSymbolicLink: () => boolean;
+};
+
+function inspectRollbackStatSync(
+  p: string,
+  relFd?: number,
+  relLeaf?: string
+): MinimalRollbackStat | null {
   try {
-    fs.mkdirSync(boundDirPath, { mode: 0o000 });
-  } catch (mkErr) {
-    let createdZeroModeDir = false;
+    return fs.lstatSync(p);
+  } catch {
+    let pfd = -1;
     try {
-      const checkSt = fs.lstatSync(boundDirPath);
-      createdZeroModeDir =
-        !checkSt.isSymbolicLink() &&
-        checkSt.isDirectory() &&
-        checkSt.nlink === 2 &&
-        (checkSt.mode & 0o777) === 0o000;
+      pfd = fs.openSync(p, fs.constants.O_RDONLY | noFollowFlagDefault);
+      return fs.fstatSync(pfd);
     } catch {
-      createdZeroModeDir = false;
-    }
-    if (!createdZeroModeDir) {
-      throw mkErr;
+      if (typeof relFd === 'number' && relFd >= 0 && relLeaf) {
+        try {
+          const stRes = cp.spawnSync(
+            '/usr/bin/stat',
+            ['-c', '%d|%i|%h|%F', `/proc/self/fd/3/${relLeaf}`],
+            {
+              stdio: ['ignore', 'pipe', 'pipe', relFd],
+              encoding: 'utf8',
+            }
+          );
+          if (stRes.status === 0 && typeof stRes.stdout === 'string') {
+            const [devStr, inoStr, nlinkStr, kindRaw] = stRes.stdout.trim().split('|');
+            const dev = Number(devStr);
+            const ino = Number(inoStr);
+            const nlink = Number(nlinkStr);
+            const kind = (kindRaw ?? '').toLowerCase();
+            if (Number.isFinite(dev) && Number.isFinite(ino) && Number.isFinite(nlink)) {
+              const isSym = kind.includes('symbolic link');
+              const isReg = !isSym && kind.includes('regular');
+              return {
+                dev,
+                ino,
+                nlink,
+                isFile: () => isReg,
+                isSymbolicLink: () => isSym,
+              };
+            }
+          }
+        } catch {
+          // ignore kernel stat helper failure
+        }
+      }
+      return null;
+    } finally {
+      if (pfd >= 0) {
+        try {
+          fs.closeSync(pfd);
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 }
@@ -703,6 +748,260 @@ function hasExclusiveDirectoryDescriptorSync(
     }
   }
   return true;
+}
+
+function moveNoClobberBetweenDirsSync(
+  srcFd: number,
+  srcLeaf: string,
+  dstFd: number,
+  dstLeaf: string
+): { helperExitedZero: boolean } {
+  try {
+    const mvRes = cp.spawnSync(
+      '/usr/bin/mv',
+      ['-n', '-T', `/proc/self/fd/3/${srcLeaf}`, `/proc/self/fd/4/${dstLeaf}`],
+      {
+        stdio: ['ignore', 'pipe', 'pipe', srcFd, dstFd],
+        encoding: 'utf8',
+      }
+    );
+    if (mvRes && mvRes.status === 0) {
+      return { helperExitedZero: true };
+    }
+  } catch {
+    // reconcile destination occupancy below before Python `renameat2(..., RENAME_NOREPLACE)`
+  }
+  if (inspectRollbackStatSync(`/proc/self/fd/${dstFd}/${dstLeaf}`, dstFd, dstLeaf) !== null) {
+    return { helperExitedZero: false };
+  }
+  try {
+    const pyRes = cp.spawnSync(
+      '/usr/bin/python3',
+      [
+        '-c',
+        'import ctypes,os,sys;libc=ctypes.CDLL(None,use_errno=True);rc=libc.renameat2(3,os.fsencode(sys.argv[1]),4,os.fsencode(sys.argv[2]),1);sys.exit(0 if rc==0 else 1)',
+        srcLeaf,
+        dstLeaf,
+      ],
+      {
+        stdio: ['ignore', 'pipe', 'pipe', srcFd, dstFd],
+        encoding: 'utf8',
+      }
+    );
+    if (pyRes && pyRes.status === 0) {
+      return { helperExitedZero: true };
+    }
+  } catch {
+    // reconcile below
+  }
+  return { helperExitedZero: false };
+}
+
+/**
+ * Unlinks a verified retirable file from `containerDirFd` by first moving it via `RENAME_NOREPLACE`
+ * into a freshly created two-level sealed sub-chamber (`gate` `0o000` -> `vsub` `0o700`) created AFTER
+ * the outer airlock is already `0o000`. Even if another process previously acquired an `O_PATH`
+ * descriptor to `containerDirFd` (`q` or `stage`), that process cannot traverse `outer` (`0o000`) or
+ * `gate` (`0o000`) to reach `vsub`, so any concurrent replacement placed into `containerDirFd` is never
+ * unlinked (`nlink === 1`)!
+ */
+function unlinkEntryViaSealedVaultSync(options: {
+  containerDirFd: number;
+  containerDev: number;
+  containerIno: number;
+  entryLeaf: string;
+  isAllowedInode: (dev: number, ino: number) => boolean;
+  isOuterSealedSync: () => boolean;
+}): boolean {
+  const {
+    containerDirFd,
+    containerDev,
+    containerIno,
+    entryLeaf,
+    isAllowedInode,
+    isOuterSealedSync,
+  } = options;
+  const entryPath = `/proc/self/fd/${containerDirFd}/${entryLeaf}`;
+  const preSt = inspectRollbackStatSync(entryPath, containerDirFd, entryLeaf);
+  if (
+    !preSt ||
+    preSt.isSymbolicLink() ||
+    !preSt.isFile() ||
+    !isAllowedInode(preSt.dev, preSt.ino) ||
+    !isOuterSealedSync() ||
+    !hasExclusiveDirectoryDescriptorSync(containerDirFd, containerDev, containerIno)
+  ) {
+    return false;
+  }
+
+  const gateLeaf = `.vg-vgate-${crypto.randomBytes(12).toString('hex')}`;
+  const gateBound = `/proc/self/fd/${containerDirFd}/${gateLeaf}`;
+  fs.mkdirSync(gateBound, { mode: 0o000 });
+  let gatePathFd = -1;
+  let vsubCreated = false;
+  const vsubLeaf = `.vg-vsub-${crypto.randomBytes(12).toString('hex')}`;
+  let vaultFd = -1;
+  try {
+    const gateSt = fs.lstatSync(gateBound);
+    if (
+      gateSt.isSymbolicLink() ||
+      !gateSt.isDirectory() ||
+      gateSt.nlink !== 2 ||
+      (gateSt.mode & 0o777) !== 0o000
+    ) {
+      return false;
+    }
+    gatePathFd = fs.openSync(
+      gateBound,
+      linuxOPathFlag | directoryFlagDefault | noFollowFlagDefault
+    );
+    fs.chmodSync(`/proc/self/fd/${gatePathFd}`, 0o300);
+    const vsubBoundViaGate = `/proc/self/fd/${gatePathFd}/${vsubLeaf}`;
+    fs.mkdirSync(vsubBoundViaGate, { mode: 0o000 });
+    vsubCreated = true;
+    const vsubZeroSt = fs.lstatSync(vsubBoundViaGate);
+    if (
+      vsubZeroSt.isSymbolicLink() ||
+      !vsubZeroSt.isDirectory() ||
+      vsubZeroSt.nlink !== 2 ||
+      (vsubZeroSt.mode & 0o777) !== 0o000
+    ) {
+      return false;
+    }
+    let vsubPathFd = fs.openSync(
+      vsubBoundViaGate,
+      linuxOPathFlag | directoryFlagDefault | noFollowFlagDefault
+    );
+    try {
+      fs.chmodSync(`/proc/self/fd/${gatePathFd}`, 0o000);
+      fs.chmodSync(`/proc/self/fd/${vsubPathFd}`, 0o700);
+      vaultFd = fs.openSync(
+        `/proc/self/fd/${vsubPathFd}`,
+        fs.constants.O_RDONLY | directoryFlagDefault
+      );
+    } finally {
+      if (vsubPathFd >= 0) {
+        if (vaultFd < 0) {
+          try {
+            fs.chmodSync(`/proc/self/fd/${vsubPathFd}`, 0o000);
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          fs.closeSync(vsubPathFd);
+        } catch {
+          // ignore
+        }
+        vsubPathFd = -1;
+      }
+    }
+
+    const vaultDirSt = fs.fstatSync(vaultFd);
+    if (
+      !vaultDirSt.isDirectory() ||
+      vaultDirSt.nlink !== 2 ||
+      vaultDirSt.dev !== vsubZeroSt.dev ||
+      vaultDirSt.ino !== vsubZeroSt.ino ||
+      !hasExclusiveDirectoryDescriptorSync(vaultFd, vaultDirSt.dev, vaultDirSt.ino)
+    ) {
+      return false;
+    }
+
+    const vaultEntryPath = `/proc/self/fd/${vaultFd}/${entryLeaf}`;
+    moveNoClobberBetweenDirsSync(containerDirFd, entryLeaf, vaultFd, entryLeaf);
+    const movedSt = inspectRollbackStatSync(vaultEntryPath, vaultFd, entryLeaf);
+    if (!movedSt) {
+      return false;
+    }
+    if (
+      movedSt.isSymbolicLink() ||
+      !movedSt.isFile() ||
+      !isAllowedInode(movedSt.dev, movedSt.ino) ||
+      !isOuterSealedSync() ||
+      !hasExclusiveDirectoryDescriptorSync(vaultFd, vaultDirSt.dev, vaultDirSt.ino)
+    ) {
+      // A concurrent writer replaced `containerDirFd/entryLeaf` right before our move into `vaultFd`:
+      // restore that concurrent entry back to `containerDirFd/entryLeaf` without unlinking!
+      moveNoClobberBetweenDirsSync(vaultFd, entryLeaf, containerDirFd, entryLeaf);
+      return false;
+    }
+
+    try {
+      const uRes = cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${entryLeaf}`], {
+        stdio: ['ignore', 'pipe', 'pipe', vaultFd],
+      });
+      if (uRes && uRes.status === 0) {
+        return true;
+      }
+    } catch {
+      // reconcile actual vault entry state below before retrying
+    }
+
+    const postVaultSt = inspectRollbackStatSync(vaultEntryPath, vaultFd, entryLeaf);
+    if (!postVaultSt) {
+      return true;
+    }
+    if (
+      postVaultSt.isSymbolicLink() ||
+      !postVaultSt.isFile() ||
+      !isAllowedInode(postVaultSt.dev, postVaultSt.ino) ||
+      !isOuterSealedSync() ||
+      !hasExclusiveDirectoryDescriptorSync(vaultFd, vaultDirSt.dev, vaultDirSt.ino)
+    ) {
+      return false;
+    }
+    try {
+      fs.unlinkSync(vaultEntryPath);
+      return true;
+    } catch {
+      return inspectRollbackStatSync(vaultEntryPath, vaultFd, entryLeaf) === null;
+    }
+  } finally {
+    let vaultEmpty = false;
+    if (vaultFd >= 0) {
+      try {
+        vaultEmpty = fs.readdirSync(`/proc/self/fd/${vaultFd}`).length === 0;
+        if (vaultEmpty) {
+          fs.fchmodSync(vaultFd, 0o000);
+        }
+      } catch {
+        vaultEmpty = false;
+      }
+      try {
+        fs.closeSync(vaultFd);
+      } catch {
+        // ignore
+      }
+      vaultFd = -1;
+    }
+    if (gatePathFd >= 0) {
+      if (vsubCreated && (vaultEmpty || vaultFd < 0)) {
+        try {
+          fs.chmodSync(`/proc/self/fd/${gatePathFd}`, 0o700);
+          fs.rmdirSync(`/proc/self/fd/${gatePathFd}/${vsubLeaf}`);
+        } catch {
+          // preserve non-empty vsub
+        }
+        try {
+          fs.chmodSync(`/proc/self/fd/${gatePathFd}`, 0o000);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        fs.closeSync(gatePathFd);
+      } catch {
+        // ignore
+      }
+      gatePathFd = -1;
+    }
+    try {
+      fs.rmdirSync(gateBound);
+    } catch {
+      // preserve non-empty gate if an unrestored entry remained
+    }
+  }
 }
 
 export function writeDisposableVisualGateFixtureFileSync(options: {
@@ -758,71 +1057,6 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
           return fs.statSync(`/proc/self/fd/${fd}`);
         } catch {
           return null;
-        }
-      }
-    };
-
-    type MinimalRollbackStat = {
-      dev: number;
-      ino: number;
-      nlink: number;
-      isFile: () => boolean;
-      isSymbolicLink: () => boolean;
-    };
-    const inspectRollbackStatSync = (
-      p: string,
-      relFd?: number,
-      relLeaf?: string
-    ): MinimalRollbackStat | null => {
-      try {
-        return fs.lstatSync(p);
-      } catch {
-        let pfd = -1;
-        try {
-          pfd = fs.openSync(p, fs.constants.O_RDONLY | noFollowFlagDefault);
-          return fs.fstatSync(pfd);
-        } catch {
-          if (typeof relFd === 'number' && relFd >= 0 && relLeaf) {
-            try {
-              const stRes = cp.spawnSync(
-                '/usr/bin/stat',
-                ['-c', '%d|%i|%h|%F', `/proc/self/fd/3/${relLeaf}`],
-                {
-                  stdio: ['ignore', 'pipe', 'pipe', relFd],
-                  encoding: 'utf8',
-                }
-              );
-              if (stRes.status === 0 && typeof stRes.stdout === 'string') {
-                const [devStr, inoStr, nlinkStr, kindRaw] = stRes.stdout.trim().split('|');
-                const dev = Number(devStr);
-                const ino = Number(inoStr);
-                const nlink = Number(nlinkStr);
-                const kind = (kindRaw ?? '').toLowerCase();
-                if (Number.isFinite(dev) && Number.isFinite(ino) && Number.isFinite(nlink)) {
-                  const isSym = kind.includes('symbolic link');
-                  const isReg = !isSym && kind.includes('regular');
-                  return {
-                    dev,
-                    ino,
-                    nlink,
-                    isFile: () => isReg,
-                    isSymbolicLink: () => isSym,
-                  };
-                }
-              }
-            } catch {
-              // ignore kernel stat helper failure
-            }
-          }
-          return null;
-        } finally {
-          if (pfd >= 0) {
-            try {
-              fs.closeSync(pfd);
-            } catch {
-              // ignore
-            }
-          }
         }
       }
     };
@@ -986,313 +1220,313 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
         if (!initialDestExisted) {
           const shortLeaf = boundedAirlockPrefix(leafName);
           const quarantineAndRemoveOwnDirectLinkSync = (): void => {
-            const curSt = inspectRollbackStatSync(
-              boundFinalPath,
-              dirHandle.parentDirFd,
-              leafName
-            );
-            if (
-              !curSt ||
-              curSt.isSymbolicLink() ||
-              !curSt.isFile() ||
-              curSt.dev !== origTmpDev ||
-              curSt.ino !== origTmpIno
-            ) {
-              return;
-            }
-            const cleanAirlockName = `.${shortLeaf}.vg-newclean-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-            const boundCleanAirlock = dirHandle.boundPath(cleanAirlockName);
-            fs.mkdirSync(boundCleanAirlock, { mode: 0o700 });
-            let cleanAirFd = -1;
-            let cleanAirLocked = false;
-            let cleanInnerCreated = false;
-            let boundCleanDir = `${boundCleanAirlock}/q`;
-            try {
-              const airSt = fs.lstatSync(boundCleanAirlock);
-              if (airSt.isSymbolicLink() || !airSt.isDirectory()) {
-                return;
-              }
-              cleanAirFd = fs.openSync(
-                boundCleanAirlock,
-                fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
+            for (let cleanAttempt = 0; cleanAttempt < 3; cleanAttempt++) {
+              const curSt = inspectRollbackStatSync(
+                boundFinalPath,
+                dirHandle.parentDirFd,
+                leafName
               );
-              const airFdSt = fs.fstatSync(cleanAirFd);
               if (
-                !airFdSt.isDirectory() ||
-                airFdSt.nlink !== 2 ||
-                (airFdSt.mode & 0o777) !== 0o700 ||
-                airFdSt.dev !== airSt.dev ||
-                airFdSt.ino !== airSt.ino
+                !curSt ||
+                curSt.isSymbolicLink() ||
+                !curSt.isFile() ||
+                curSt.dev !== origTmpDev ||
+                curSt.ino !== origTmpIno
               ) {
                 return;
               }
-              boundCleanDir = `/proc/self/fd/${cleanAirFd}/q`;
-              // Create `q` with mode `0o000` FIRST, acquire an `O_PATH` descriptor to `q`, and seal `cleanAirFd` (`0o000`)
-              // BEFORE unlocking `q` (`0o700`) so `min(mode(outer), mode(q)) === 0o000` at every nanosecond (`P1-01`)!
-              mkdirZeroModeVerifiedSync(boundCleanDir);
-              cleanInnerCreated = true;
-              const innerZeroSt = fs.lstatSync(boundCleanDir);
-              if (
-                innerZeroSt.isSymbolicLink() ||
-                !innerZeroSt.isDirectory() ||
-                innerZeroSt.nlink !== 2 ||
-                (innerZeroSt.mode & 0o777) !== 0o000
-              ) {
-                return;
-              }
-              let cleanPathFd = fs.openSync(
-                boundCleanDir,
-                linuxOPathFlag | directoryFlagDefault | noFollowFlagDefault
-              );
-              let cleanDirFd = -1;
+              const cleanAirlockName = `.${shortLeaf}.vg-newclean-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+              const boundCleanAirlock = dirHandle.boundPath(cleanAirlockName);
+              const innerDirName =
+                cleanAttempt === 0 ? 'q' : `q-${crypto.randomBytes(4).toString('hex')}`;
+              let cleanOuterCreated = false;
+              let cleanAirFd = -1;
+              let cleanAirLocked = false;
+              let cleanInnerCreated = false;
+              let cleanInnerEmptyAtExit = false;
+              let boundCleanDir = `${boundCleanAirlock}/${innerDirName}`;
               try {
-                fs.fchmodSync(cleanAirFd, 0o000);
-                cleanAirLocked = true;
-                fs.chmodSync(`/proc/self/fd/${cleanPathFd}`, 0o700);
-                cleanDirFd = fs.openSync(
-                  `/proc/self/fd/${cleanPathFd}`,
-                  fs.constants.O_RDONLY | directoryFlagDefault
+                fs.mkdirSync(boundCleanAirlock, { mode: 0o700 });
+                cleanOuterCreated = true;
+                const airSt = fs.lstatSync(boundCleanAirlock);
+                if (airSt.isSymbolicLink() || !airSt.isDirectory()) {
+                  return;
+                }
+                cleanAirFd = fs.openSync(
+                  boundCleanAirlock,
+                  fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
                 );
-              } finally {
-                if (cleanPathFd >= 0) {
-                  if (cleanDirFd < 0) {
+                const airFdSt = fs.fstatSync(cleanAirFd);
+                if (
+                  !airFdSt.isDirectory() ||
+                  airFdSt.nlink !== 2 ||
+                  (airFdSt.mode & 0o777) !== 0o700 ||
+                  airFdSt.dev !== airSt.dev ||
+                  airFdSt.ino !== airSt.ino
+                ) {
+                  return;
+                }
+                boundCleanDir = `/proc/self/fd/${cleanAirFd}/${innerDirName}`;
+                // Strictly require fresh `mkdirSync` without catching `EEXIST` so independently created
+                // directories are NEVER adopted or removed (`P1-01`)!
+                fs.mkdirSync(boundCleanDir, { mode: 0o000 });
+                cleanInnerCreated = true;
+                const innerZeroSt = fs.lstatSync(boundCleanDir);
+                if (
+                  innerZeroSt.isSymbolicLink() ||
+                  !innerZeroSt.isDirectory() ||
+                  innerZeroSt.nlink !== 2 ||
+                  (innerZeroSt.mode & 0o777) !== 0o000
+                ) {
+                  return;
+                }
+                let cleanPathFd = fs.openSync(
+                  boundCleanDir,
+                  linuxOPathFlag | directoryFlagDefault | noFollowFlagDefault
+                );
+                let cleanDirFd = -1;
+                try {
+                  fs.fchmodSync(cleanAirFd, 0o000);
+                  cleanAirLocked = true;
+                  fs.chmodSync(`/proc/self/fd/${cleanPathFd}`, 0o700);
+                  cleanDirFd = fs.openSync(
+                    `/proc/self/fd/${cleanPathFd}`,
+                    fs.constants.O_RDONLY | directoryFlagDefault
+                  );
+                } finally {
+                  if (cleanPathFd >= 0) {
+                    if (cleanDirFd < 0) {
+                      try {
+                        fs.chmodSync(`/proc/self/fd/${cleanPathFd}`, 0o000);
+                      } catch {
+                        // ignore
+                      }
+                    }
                     try {
-                      fs.chmodSync(`/proc/self/fd/${cleanPathFd}`, 0o700);
+                      fs.closeSync(cleanPathFd);
                     } catch {
                       // ignore
                     }
+                    cleanPathFd = -1;
                   }
-                  try {
-                    fs.closeSync(cleanPathFd);
-                  } catch {
-                    // ignore
-                  }
-                  cleanPathFd = -1;
                 }
-              }
-              try {
-                const cleanFdSt = fs.fstatSync(cleanDirFd);
-                let procCleanSt: fs.Stats | null = null;
                 try {
-                  procCleanSt = fs.statSync(`/proc/self/fd/${cleanDirFd}`);
-                } catch {
-                  procCleanSt = null;
-                }
-                if (
-                  !cleanFdSt.isDirectory() ||
-                  cleanFdSt.nlink !== 2 ||
-                  (cleanFdSt.mode & 0o777) !== 0o700 ||
-                  cleanFdSt.dev !== innerZeroSt.dev ||
-                  cleanFdSt.ino !== innerZeroSt.ino ||
-                  !procCleanSt ||
-                  !procCleanSt.isDirectory() ||
-                  procCleanSt.dev !== cleanFdSt.dev ||
-                  procCleanSt.ino !== cleanFdSt.ino
-                ) {
-                  return;
-                }
-                const cleanLockedCtimeNs = fs.fstatSync(cleanAirFd, { bigint: true }).ctimeNs;
-                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6);
-
-                const isCleanAirlockUntouchedSync = (): boolean => {
+                  const cleanFdSt = fs.fstatSync(cleanDirFd);
+                  let procCleanSt: fs.Stats | null = null;
                   try {
-                    const liveAirFdSt = fs.fstatSync(cleanAirFd, { bigint: true });
-                    return (
-                      (Number(liveAirFdSt.mode) & 0o777) === 0o000 &&
-                      liveAirFdSt.ctimeNs === cleanLockedCtimeNs
-                    );
+                    procCleanSt = fs.statSync(`/proc/self/fd/${cleanDirFd}`);
                   } catch {
-                    return false;
+                    procCleanSt = null;
                   }
-                };
+                  if (
+                    !cleanFdSt.isDirectory() ||
+                    cleanFdSt.nlink !== 2 ||
+                    (cleanFdSt.mode & 0o777) !== 0o700 ||
+                    cleanFdSt.dev !== innerZeroSt.dev ||
+                    cleanFdSt.ino !== innerZeroSt.ino ||
+                    !procCleanSt ||
+                    !procCleanSt.isDirectory() ||
+                    procCleanSt.dev !== cleanFdSt.dev ||
+                    procCleanSt.ino !== cleanFdSt.ino
+                  ) {
+                    return;
+                  }
+                  const cleanLockedCtimeNs = fs.fstatSync(cleanAirFd, { bigint: true }).ctimeNs;
+                  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6);
 
-                let slotLeaf = '.quarantine-slot';
-                if (
-                  inspectRollbackStatSync(
-                    `/proc/self/fd/${cleanDirFd}/${slotLeaf}`,
-                    cleanDirFd,
-                    slotLeaf
-                  ) !== null
-                ) {
-                  slotLeaf = `.quarantine-slot-${crypto.randomBytes(8).toString('hex')}`;
-                }
-                const boundSlotPath = `/proc/self/fd/${cleanDirFd}/${slotLeaf}`;
-                const moveNoClobberSync = (
-                  srcFd: number,
-                  srcLeaf: string,
-                  dstFd: number,
-                  dstLeaf: string,
-                  checkMovedToDst: () => boolean
-                ): boolean => {
-                  try {
-                    const mvRes = cp.spawnSync(
-                      '/usr/bin/mv',
-                      ['-n', '-T', `/proc/self/fd/3/${srcLeaf}`, `/proc/self/fd/4/${dstLeaf}`],
-                      {
-                        stdio: ['ignore', 'pipe', 'pipe', srcFd, dstFd],
-                        encoding: 'utf8',
-                      }
+                  const isCleanAirlockUntouchedSync = (): boolean => {
+                    try {
+                      const liveAirFdSt = fs.fstatSync(cleanAirFd, { bigint: true });
+                      return (
+                        (Number(liveAirFdSt.mode) & 0o777) === 0o000 &&
+                        liveAirFdSt.ctimeNs === cleanLockedCtimeNs
+                      );
+                    } catch {
+                      return false;
+                    }
+                  };
+
+                  // Retry with fresh collision-free slot names if a late slot collision prevented `leafName` from moving!
+                  for (let slotAttempt = 0; slotAttempt < 8; slotAttempt++) {
+                    const liveSrcBeforeMove = inspectRollbackStatSync(
+                      boundFinalPath,
+                      dirHandle.parentDirFd,
+                      leafName
                     );
-                    if (mvRes && mvRes.status === 0 && checkMovedToDst()) {
-                      return true;
+                    if (!liveSrcBeforeMove) {
+                      return;
+                    }
+                    if (
+                      liveSrcBeforeMove.isSymbolicLink() ||
+                      !liveSrcBeforeMove.isFile() ||
+                      liveSrcBeforeMove.dev !== origTmpDev ||
+                      liveSrcBeforeMove.ino !== origTmpIno
+                    ) {
+                      return;
+                    }
+
+                    let slotLeaf =
+                      slotAttempt === 0
+                        ? '.quarantine-slot'
+                        : `.quarantine-slot-${crypto.randomBytes(8).toString('hex')}`;
+                    if (
+                      inspectRollbackStatSync(
+                        `/proc/self/fd/${cleanDirFd}/${slotLeaf}`,
+                        cleanDirFd,
+                        slotLeaf
+                      ) !== null
+                    ) {
+                      slotLeaf = `.quarantine-slot-${crypto.randomBytes(8).toString('hex')}`;
+                    }
+                    const boundSlotPath = `/proc/self/fd/${cleanDirFd}/${slotLeaf}`;
+                    const mvOut = moveNoClobberBetweenDirsSync(
+                      dirHandle.parentDirFd,
+                      leafName,
+                      cleanDirFd,
+                      slotLeaf
+                    );
+                    const slotSt = inspectRollbackStatSync(boundSlotPath, cleanDirFd, slotLeaf);
+                    const postSrcSt = inspectRollbackStatSync(
+                      boundFinalPath,
+                      dirHandle.parentDirFd,
+                      leafName
+                    );
+                    if (!slotSt) {
+                      if (
+                        postSrcSt &&
+                        postSrcSt.dev === origTmpDev &&
+                        postSrcSt.ino === origTmpIno
+                      ) {
+                        continue;
+                      }
+                      return;
+                    }
+                    if (slotSt.dev === origTmpDev && slotSt.ino === origTmpIno) {
+                      unlinkEntryViaSealedVaultSync({
+                        containerDirFd: cleanDirFd,
+                        containerDev: cleanFdSt.dev,
+                        containerIno: cleanFdSt.ino,
+                        entryLeaf: slotLeaf,
+                        isAllowedInode: (d, i) => d === origTmpDev && i === origTmpIno,
+                        isOuterSealedSync: isCleanAirlockUntouchedSync,
+                      });
+                      return;
+                    }
+                    // If `boundFinalPath` STILL holds `(origTmpDev, origTmpIno)`, `slotLeaf` collided with a late
+                    // external entry placed inside `cleanDirFd` — leave `slotLeaf` untouched and retry with a new slot!
+                    if (
+                      postSrcSt &&
+                      postSrcSt.dev === origTmpDev &&
+                      postSrcSt.ino === origTmpIno
+                    ) {
+                      continue;
+                    }
+                    // Only treat `slotSt` as displaced from `boundFinalPath` when our no-clobber move actually moved it
+                    // (or `postSrcSt` disappeared); restore `slotSt` back onto `parentDirFd/leafName` with `RENAME_NOREPLACE`!
+                    moveNoClobberBetweenDirsSync(
+                      cleanDirFd,
+                      slotLeaf,
+                      dirHandle.parentDirFd,
+                      leafName
+                    );
+                    const stillInSlot = inspectRollbackStatSync(
+                      boundSlotPath,
+                      cleanDirFd,
+                      slotLeaf
+                    );
+                    if (!stillInSlot) {
+                      return;
+                    }
+                    const nowFinal = inspectRollbackStatSync(
+                      boundFinalPath,
+                      dirHandle.parentDirFd,
+                      leafName
+                    );
+                    if (
+                      mvOut.helperExitedZero &&
+                      nowFinal &&
+                      !nowFinal.isSymbolicLink() &&
+                      nowFinal.isFile() &&
+                      (nowFinal.dev !== origTmpDev || nowFinal.ino !== origTmpIno) &&
+                      (nowFinal.dev !== stillInSlot.dev || nowFinal.ino !== stillInSlot.ino)
+                    ) {
+                      unlinkEntryViaSealedVaultSync({
+                        containerDirFd: cleanDirFd,
+                        containerDev: cleanFdSt.dev,
+                        containerIno: cleanFdSt.ino,
+                        entryLeaf: slotLeaf,
+                        isAllowedInode: (d, i) => d === stillInSlot.dev && i === stillInSlot.ino,
+                        isOuterSealedSync: isCleanAirlockUntouchedSync,
+                      });
+                    }
+                    return;
+                  }
+                  return;
+                } finally {
+                  try {
+                    cleanInnerEmptyAtExit =
+                      fs.readdirSync(`/proc/self/fd/${cleanDirFd}`).length === 0;
+                    // Seal `q` back to `0o000` BEFORE unlocking `cleanAirFd` (`0o700`) so `min(mode(outer), mode(q)) === 0o000`
+                    // holds continuously throughout teardown as well as creation (`P1-01`)!
+                    if (cleanInnerEmptyAtExit) {
+                      fs.fchmodSync(cleanDirFd, 0o000);
                     }
                   } catch {
-                    // reconcile below before invoking Python `renameat2(..., RENAME_NOREPLACE)`
+                    cleanInnerEmptyAtExit = false;
                   }
-                  if (checkMovedToDst()) {
-                    return true;
-                  }
+                  fs.closeSync(cleanDirFd);
+                }
+              } catch (cleanErr) {
+                if (
+                  (cleanErr as NodeJS.ErrnoException)?.code === 'EEXIST' &&
+                  cleanAttempt < 2
+                ) {
+                  continue;
+                }
+                return;
+              } finally {
+                if (cleanAirLocked && cleanAirFd >= 0) {
+                  cleanAirLocked = false;
                   try {
-                    cp.spawnSync(
-                      '/usr/bin/python3',
-                      [
-                        '-c',
-                        'import ctypes,os,sys;libc=ctypes.CDLL(None,use_errno=True);rc=libc.renameat2(3,os.fsencode(sys.argv[1]),4,os.fsencode(sys.argv[2]),1);sys.exit(0 if rc==0 else 1)',
-                        srcLeaf,
-                        dstLeaf,
-                      ],
-                      {
-                        stdio: ['ignore', 'pipe', 'pipe', srcFd, dstFd],
-                        encoding: 'utf8',
-                      }
-                    );
+                    fs.fchmodSync(cleanAirFd, 0o700);
                   } catch {
-                    // reconcile below
+                    // ignore chmod restore error
                   }
-                  return checkMovedToDst();
-                };
-
-                const unlinkCleanSlotVerifiedSync = (
-                  expectedDev: number,
-                  expectedIno: number
-                ): void => {
-                  const preSt = inspectRollbackStatSync(boundSlotPath, cleanDirFd, slotLeaf);
-                  if (
-                    !preSt ||
-                    preSt.isSymbolicLink() ||
-                    !preSt.isFile() ||
-                    preSt.dev !== expectedDev ||
-                    preSt.ino !== expectedIno ||
-                    !isCleanAirlockUntouchedSync() ||
-                    !hasExclusiveDirectoryDescriptorSync(
-                      cleanDirFd,
-                      cleanFdSt.dev,
-                      cleanFdSt.ino
-                    )
-                  ) {
-                    return;
-                  }
+                }
+                if (cleanInnerCreated && cleanInnerEmptyAtExit && cleanAirFd >= 0) {
                   try {
-                    const uRes = cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${slotLeaf}`], {
-                      stdio: ['ignore', 'pipe', 'pipe', cleanDirFd],
-                    });
-                    if (uRes && uRes.status === 0) return;
+                    fs.rmdirSync(`/proc/self/fd/${cleanAirFd}/${innerDirName}`);
                   } catch {
-                    // reconcile actual slot state before retrying deletion
+                    // preserve non-empty directory if an unrecovered external writer had to remain staged
                   }
-                  const postSt = inspectRollbackStatSync(boundSlotPath, cleanDirFd, slotLeaf);
-                  if (
-                    !postSt ||
-                    postSt.isSymbolicLink() ||
-                    !postSt.isFile() ||
-                    postSt.dev !== expectedDev ||
-                    postSt.ino !== expectedIno ||
-                    !isCleanAirlockUntouchedSync() ||
-                    !hasExclusiveDirectoryDescriptorSync(
-                      cleanDirFd,
-                      cleanFdSt.dev,
-                      cleanFdSt.ino
-                    )
-                  ) {
-                    return;
-                  }
+                } else if (cleanInnerCreated && cleanAirFd >= 0) {
                   try {
-                    fs.unlinkSync(boundSlotPath);
+                    if (
+                      fs.readdirSync(`/proc/self/fd/${cleanAirFd}/${innerDirName}`).length === 0
+                    ) {
+                      fs.rmdirSync(`/proc/self/fd/${cleanAirFd}/${innerDirName}`);
+                    }
+                  } catch {
+                    // preserve non-empty directory
+                  }
+                }
+                if (cleanAirFd >= 0) {
+                  try {
+                    fs.closeSync(cleanAirFd);
                   } catch {
                     // ignore
                   }
-                };
-
-                // Step 1: Atomically move `parentDirFd/leafName` -> `cleanDirFd/slotLeaf` with `RENAME_NOREPLACE`
-                // (`unlink` is NEVER called on `boundFinalPath`, eliminating check-then-unlink writer loss!).
-                moveNoClobberSync(
-                  dirHandle.parentDirFd,
-                  leafName,
-                  cleanDirFd,
-                  slotLeaf,
-                  () => inspectRollbackStatSync(boundSlotPath, cleanDirFd, slotLeaf) !== null
-                );
-                const slotSt = inspectRollbackStatSync(boundSlotPath, cleanDirFd, slotLeaf);
-                if (!slotSt) {
-                  return;
+                  cleanAirFd = -1;
                 }
-                if (slotSt.dev === origTmpDev && slotSt.ino === origTmpIno) {
-                  unlinkCleanSlotVerifiedSync(origTmpDev, origTmpIno);
-                  return;
-                }
-                // A concurrent external writer `W_1` replaced `boundFinalPath` right before Step 1:
-                // restore `W_1` back onto `parentDirFd/leafName` with `RENAME_NOREPLACE` so an even-newer writer `W_2`
-                // (`new-double`) is NEVER overwritten!
-                moveNoClobberSync(
-                  cleanDirFd,
-                  slotLeaf,
-                  dirHandle.parentDirFd,
-                  leafName,
-                  () => inspectRollbackStatSync(boundSlotPath, cleanDirFd, slotLeaf) === null
-                );
-                const stillInSlot = inspectRollbackStatSync(boundSlotPath, cleanDirFd, slotLeaf);
-                if (!stillInSlot) {
-                  return;
-                }
-                const nowFinal = inspectRollbackStatSync(
-                  boundFinalPath,
-                  dirHandle.parentDirFd,
-                  leafName
-                );
-                if (
-                  nowFinal &&
-                  !nowFinal.isSymbolicLink() &&
-                  nowFinal.isFile() &&
-                  (nowFinal.dev !== origTmpDev || nowFinal.ino !== origTmpIno) &&
-                  (nowFinal.dev !== stillInSlot.dev || nowFinal.ino !== stillInSlot.ino)
-                ) {
-                  unlinkCleanSlotVerifiedSync(stillInSlot.dev, stillInSlot.ino);
-                }
-              } finally {
-                fs.closeSync(cleanDirFd);
-              }
-            } finally {
-              if (cleanAirLocked && cleanAirFd >= 0) {
-                cleanAirLocked = false;
-                try {
-                  fs.fchmodSync(cleanAirFd, 0o700);
-                } catch {
-                  // ignore chmod restore error
-                }
-              }
-              if (cleanInnerCreated) {
-                try {
-                  if (fs.readdirSync(boundCleanDir).length === 0) {
-                    fs.rmdirSync(boundCleanDir);
+                if (cleanOuterCreated) {
+                  try {
+                    if (fs.readdirSync(boundCleanAirlock).length === 0) {
+                      fs.rmdirSync(boundCleanAirlock);
+                    }
+                  } catch {
+                    // preserve non-empty outer airlock directory
                   }
-                } catch {
-                  // preserve non-empty directory if an unrecovered external writer had to remain staged
                 }
-              }
-              if (cleanAirFd >= 0) {
-                try {
-                  fs.closeSync(cleanAirFd);
-                } catch {
-                  // ignore
-                }
-                cleanAirFd = -1;
-              }
-              try {
-                if (fs.readdirSync(boundCleanAirlock).length === 0) {
-                  fs.rmdirSync(boundCleanAirlock);
-                }
-              } catch {
-                // preserve non-empty outer airlock directory
               }
             }
           };
@@ -1363,16 +1597,31 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
           const boundInnerStageDir = `${boundAirlockDir}/stage`;
           dirHandle.assertChainIntact();
           fs.mkdirSync(boundAirlockDir, { mode: 0o700 });
+          let stageAirFd = -1;
           let airlockLocked = false;
           let stageCreated = false;
+          let stageEmptyAtExit = false;
           try {
             const airEntrySt = fs.lstatSync(boundAirlockDir);
             if (airEntrySt.isSymbolicLink() || !airEntrySt.isDirectory()) {
               throw new Error(`Airlock staging entry invalid at ${displayFinalPath}`);
             }
-            // Create `stage` with mode `0o000` FIRST, open via `O_PATH`, and lock `boundAirlockDir` (`0o000`)
-            // BEFORE unlocking `stage` (`0o700`) so `stage` is never open while `boundAirlockDir` is unlocked (`P1-01`)!
-            mkdirZeroModeVerifiedSync(boundInnerStageDir);
+            stageAirFd = fs.openSync(
+              boundAirlockDir,
+              fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
+            );
+            const stageAirFdSt = fs.fstatSync(stageAirFd);
+            if (
+              !stageAirFdSt.isDirectory() ||
+              stageAirFdSt.nlink !== 2 ||
+              (stageAirFdSt.mode & 0o777) !== 0o700 ||
+              stageAirFdSt.dev !== airEntrySt.dev ||
+              stageAirFdSt.ino !== airEntrySt.ino
+            ) {
+              throw new Error(`Airlock staging descriptor invalid at ${displayFinalPath}`);
+            }
+            // Strictly require fresh `mkdirSync(..., { mode: 0o000 })` without catching `EEXIST`!
+            fs.mkdirSync(boundInnerStageDir, { mode: 0o000 });
             stageCreated = true;
             const innerEntrySt = fs.lstatSync(boundInnerStageDir);
             if (
@@ -1407,7 +1656,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
               );
             } finally {
               if (stagePathFd >= 0) {
-                if (stageDirFd < 0) {
+                if (stageDirFd < 0 && !airlockLocked) {
                   try {
                     fs.chmodSync(`/proc/self/fd/${stagePathFd}`, 0o700);
                   } catch {
@@ -1450,53 +1699,23 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
               const tmpLeafName = `.${shortLeaf}.vg-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
               const boundTmpPath = `/proc/self/fd/${stageDirFd}/${tmpLeafName}`;
               const inodeKey = (dev: number, ino: number): string => `${dev}:${ino}`;
-              // Track causal stage-retirement ownership persistently across all staged-link, rollback, and cleanup phases (`P1-01`):
-              // ONLY our own `O_TMPFILE` and inodes provably superseded by a strictly newer destination writer
-              // are ever eligible for stage unlinking; an unrecovered newer writer in staging is NEVER unlinked!
+              const isStageOuterSealedSync = (): boolean => {
+                try {
+                  return (Number(fs.fstatSync(stageAirFd).mode) & 0o777) === 0o000;
+                } catch {
+                  return true;
+                }
+              };
               const retirableStageInodes = new Set<string>([inodeKey(origTmpDev, origTmpIno)]);
               const unlinkStageLeafBestEffortSync = (entryName: string): void => {
-                const entryPath = `/proc/self/fd/${stageDirFd}/${entryName}`;
-                const preSt = inspectRollbackStatSync(entryPath, stageDirFd, entryName);
-                if (
-                  !preSt ||
-                  preSt.isSymbolicLink() ||
-                  !preSt.isFile() ||
-                  !retirableStageInodes.has(inodeKey(preSt.dev, preSt.ino)) ||
-                  !hasExclusiveDirectoryDescriptorSync(
-                    stageDirFd,
-                    stageDirStat.dev,
-                    stageDirStat.ino
-                  )
-                ) {
-                  return;
-                }
-                try {
-                  const uRes = cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${entryName}`], {
-                    stdio: ['ignore', 'pipe', 'pipe', stageDirFd],
-                  });
-                  if (uRes && uRes.status === 0) return;
-                } catch {
-                  // reconcile post-helper state before retrying deletion
-                }
-                const postSt = inspectRollbackStatSync(entryPath, stageDirFd, entryName);
-                if (
-                  !postSt ||
-                  postSt.isSymbolicLink() ||
-                  !postSt.isFile() ||
-                  !retirableStageInodes.has(inodeKey(postSt.dev, postSt.ino)) ||
-                  !hasExclusiveDirectoryDescriptorSync(
-                    stageDirFd,
-                    stageDirStat.dev,
-                    stageDirStat.ino
-                  )
-                ) {
-                  return;
-                }
-                try {
-                  fs.unlinkSync(entryPath);
-                } catch {
-                  // ignore
-                }
+                unlinkEntryViaSealedVaultSync({
+                  containerDirFd: stageDirFd,
+                  containerDev: stageDirStat.dev,
+                  containerIno: stageDirStat.ino,
+                  entryLeaf: entryName,
+                  isAllowedInode: (d, i) => retirableStageInodes.has(inodeKey(d, i)),
+                  isOuterSealedSync: isStageOuterSealedSync,
+                });
               };
 
               try {
@@ -1924,32 +2143,86 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                 }
               }
             } finally {
+              try {
+                stageEmptyAtExit = fs.readdirSync(`/proc/self/fd/${stageDirFd}`).length === 0;
+                // Lock `stage` back to `0o000` BEFORE unlocking `stageAirFd` (`0o700`) so `min(mode(outer), mode(stage)) === 0o000`
+                // holds continuously during teardown whenever `stage` is empty!
+                if (stageEmptyAtExit) {
+                  fs.fchmodSync(stageDirFd, 0o000);
+                }
+              } catch {
+                stageEmptyAtExit = false;
+              }
               fs.closeSync(stageDirFd);
             }
           } finally {
-            if (airlockLocked) {
-              airlockLocked = false;
+            let outerStillSameInode = false;
+            if (stageAirFd >= 0) {
               try {
-                fs.chmodSync(boundAirlockDir, 0o700);
+                const curOuterSt = fs.lstatSync(boundAirlockDir);
+                const pinnedOuterSt = fs.fstatSync(stageAirFd);
+                outerStillSameInode =
+                  !curOuterSt.isSymbolicLink() &&
+                  curOuterSt.isDirectory() &&
+                  curOuterSt.dev === pinnedOuterSt.dev &&
+                  curOuterSt.ino === pinnedOuterSt.ino;
               } catch {
-                // ignore restore chmod error
+                outerStillSameInode = false;
               }
             }
-            if (stageCreated) {
+            if (airlockLocked) {
+              airlockLocked = false;
+              if (stageAirFd >= 0 && outerStillSameInode) {
+                try {
+                  fs.fchmodSync(stageAirFd, 0o700);
+                } catch {
+                  // ignore restore chmod error
+                }
+              } else if (stageCreated && stageEmptyAtExit && stageAirFd >= 0) {
+                // `boundAirlockDir` was moved aside (Round 23 impostor test): remove empty `stage` inside moved-aside outer dir
+                // and re-seal `stageAirFd` back to `0o000` without touching the impostor at `boundAirlockDir`!
+                try {
+                  fs.fchmodSync(stageAirFd, 0o700);
+                  fs.rmdirSync(`/proc/self/fd/${stageAirFd}/stage`);
+                  stageCreated = false;
+                } catch {
+                  // ignore
+                }
+                try {
+                  fs.fchmodSync(stageAirFd, 0o000);
+                } catch {
+                  // ignore
+                }
+              }
+            }
+            if (stageCreated && stageAirFd >= 0 && outerStillSameInode) {
               try {
-                if (fs.readdirSync(boundInnerStageDir).length === 0) {
-                  fs.rmdirSync(boundInnerStageDir);
+                if (
+                  stageEmptyAtExit ||
+                  fs.readdirSync(`/proc/self/fd/${stageAirFd}/stage`).length === 0
+                ) {
+                  fs.rmdirSync(`/proc/self/fd/${stageAirFd}/stage`);
                 }
               } catch {
                 // preserve non-empty inner stage dir when it holds an untouched external replacement
               }
             }
-            try {
-              if (fs.readdirSync(boundAirlockDir).length === 0) {
-                fs.rmdirSync(boundAirlockDir);
+            if (stageAirFd >= 0) {
+              try {
+                fs.closeSync(stageAirFd);
+              } catch {
+                // ignore
               }
-            } catch {
-              // preserve non-empty airlock dir
+              stageAirFd = -1;
+            }
+            if (outerStillSameInode) {
+              try {
+                if (fs.readdirSync(boundAirlockDir).length === 0) {
+                  fs.rmdirSync(boundAirlockDir);
+                }
+              } catch {
+                // preserve non-empty airlock dir
+              }
             }
           }
         }
@@ -2055,18 +2328,38 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
         const boundQAirlock = dirHandle.boundPath(qAirlockName);
         const boundQuarantineDir = `${boundQAirlock}/q`;
         fs.mkdirSync(boundQAirlock, { mode: 0o700 });
+        let qAirFd = -1;
         let qAirLocked = false;
         let qCreated = false;
+        let qEmptyAtExit = false;
         try {
-          mkdirZeroModeVerifiedSync(boundQuarantineDir);
+          const qOuterSt = fs.lstatSync(boundQAirlock);
+          if (qOuterSt.isSymbolicLink() || !qOuterSt.isDirectory()) {
+            throw new Error(`Invalid quarantine outer directory at ${displayFinalPath}`);
+          }
+          qAirFd = fs.openSync(
+            boundQAirlock,
+            fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
+          );
+          // Strictly require fresh `mkdirSync(..., { mode: 0o000 })` without catching `EEXIST`!
+          fs.mkdirSync(boundQuarantineDir, { mode: 0o000 });
           qCreated = true;
+          const qInnerZeroSt = fs.lstatSync(boundQuarantineDir);
+          if (
+            qInnerZeroSt.isSymbolicLink() ||
+            !qInnerZeroSt.isDirectory() ||
+            qInnerZeroSt.nlink !== 2 ||
+            (qInnerZeroSt.mode & 0o777) !== 0o000
+          ) {
+            throw new Error(`Invalid quarantine inner directory at ${displayFinalPath}`);
+          }
           let qPathFd = fs.openSync(
             boundQuarantineDir,
             linuxOPathFlag | directoryFlagDefault | noFollowFlagDefault
           );
           let qDirFd = -1;
           try {
-            fs.chmodSync(boundQAirlock, 0o000);
+            fs.fchmodSync(qAirFd, 0o000);
             qAirLocked = true;
             fs.chmodSync(`/proc/self/fd/${qPathFd}`, 0o700);
             qDirFd = fs.openSync(
@@ -2075,7 +2368,7 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
             );
           } finally {
             if (qPathFd >= 0) {
-              if (qDirFd < 0) {
+              if (qDirFd < 0 && !qAirLocked) {
                 try {
                   fs.chmodSync(`/proc/self/fd/${qPathFd}`, 0o700);
                 } catch {
@@ -2092,78 +2385,116 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
           }
           try {
             const qDirSt = fs.fstatSync(qDirFd);
-            let qSlotName = '.vg-qslot';
-            let slotPreOccupied = false;
-            try {
-              fs.lstatSync(`/proc/self/fd/${qDirFd}/${qSlotName}`);
-              slotPreOccupied = true;
-            } catch {
-              slotPreOccupied = false;
-            }
-            if (slotPreOccupied) {
-              qSlotName = `.vg-qslot-${crypto.randomBytes(8).toString('hex')}`;
-            }
-            const boundQSlot = `/proc/self/fd/${qDirFd}/${qSlotName}`;
-            fs.renameSync(boundFinalPath, boundQSlot);
-
-            const qSt = fs.lstatSync(boundQSlot);
-            if (
-              qSt.isSymbolicLink() ||
-              !qSt.isFile() ||
-              qSt.dev !== st.dev ||
-              qSt.ino !== st.ino
-            ) {
-              // Restore the replacement file back to `boundFinalPath` untouched!
+            const qLockedCtimeNs = fs.fstatSync(qAirFd, { bigint: true }).ctimeNs;
+            const isQAirlockSealedSync = (): boolean => {
               try {
-                fs.linkSync(boundQSlot, boundFinalPath);
-                if (hasExclusiveDirectoryDescriptorSync(qDirFd, qDirSt.dev, qDirSt.ino)) {
-                  cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
-                    stdio: ['ignore', 'pipe', 'pipe', qDirFd],
-                  });
-                }
-              } catch {
-                cp.spawnSync(
-                  '/usr/bin/mv',
-                  ['-n', `/proc/self/fd/3/${qSlotName}`, `/proc/self/fd/4/${leafName}`],
-                  { stdio: ['ignore', 'pipe', 'pipe', qDirFd, dirHandle.parentDirFd] }
+                const liveQAirSt = fs.fstatSync(qAirFd, { bigint: true });
+                return (
+                  (Number(liveQAirSt.mode) & 0o777) === 0o000 &&
+                  liveQAirSt.ctimeNs === qLockedCtimeNs
                 );
+              } catch {
+                return false;
               }
+            };
+
+            let movedTargetToQ = false;
+            for (let slotAttempt = 0; slotAttempt < 8; slotAttempt++) {
+              let qSlotName =
+                slotAttempt === 0
+                  ? '.vg-qslot'
+                  : `.vg-qslot-${crypto.randomBytes(8).toString('hex')}`;
+              if (
+                inspectRollbackStatSync(
+                  `/proc/self/fd/${qDirFd}/${qSlotName}`,
+                  qDirFd,
+                  qSlotName
+                ) !== null
+              ) {
+                qSlotName = `.vg-qslot-${crypto.randomBytes(8).toString('hex')}`;
+              }
+              const boundQSlot = `/proc/self/fd/${qDirFd}/${qSlotName}`;
+              // Atomic non-clobber move (`RENAME_NOREPLACE`): NEVER overwrites a late slot collision inside `qDirFd`!
+              moveNoClobberBetweenDirsSync(
+                dirHandle.parentDirFd,
+                leafName,
+                qDirFd,
+                qSlotName
+              );
+              const qSt = inspectRollbackStatSync(boundQSlot, qDirFd, qSlotName);
+              const postTargetSt = inspectRollbackStatSync(
+                boundFinalPath,
+                dirHandle.parentDirFd,
+                leafName
+              );
+              if (!qSt) {
+                if (!postTargetSt) {
+                  return;
+                }
+                continue;
+              }
+              if (!qSt.isSymbolicLink() && qSt.isFile() && qSt.dev === st.dev && qSt.ino === st.ino) {
+                movedTargetToQ = true;
+                unlinkEntryViaSealedVaultSync({
+                  containerDirFd: qDirFd,
+                  containerDev: qDirSt.dev,
+                  containerIno: qDirSt.ino,
+                  entryLeaf: qSlotName,
+                  isAllowedInode: (d, i) => d === st.dev && i === st.ino,
+                  isOuterSealedSync: isQAirlockSealedSync,
+                });
+                break;
+              }
+              // If `boundFinalPath` still holds `(st.dev, st.ino)`, `qSlotName` collided with a late external entry
+              // inside `qDirFd` — preserve `qSlotName` (`nlink === 1`) and retry with a fresh slot!
+              if (postTargetSt && postTargetSt.dev === st.dev && postTargetSt.ino === st.ino) {
+                continue;
+              }
+              // Otherwise a concurrent writer replaced `boundFinalPath` right before our move: restore it intact!
+              moveNoClobberBetweenDirsSync(qDirFd, qSlotName, dirHandle.parentDirFd, leafName);
               throw new Error(
                 `Fixture target changed identity before unlink at ${displayFinalPath}`
               );
             }
-
-            if (hasExclusiveDirectoryDescriptorSync(qDirFd, qDirSt.dev, qDirSt.ino)) {
-              const ulRes = cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
-                stdio: ['ignore', 'pipe', 'pipe', qDirFd],
-                encoding: 'utf8',
-              });
-              if (!ulRes || ulRes.status !== 0) {
-                throw new Error(
-                  `Quarantine unlink failed at ${displayFinalPath}: ${(ulRes?.stderr || '').trim()}`
-                );
-              }
+            if (!movedTargetToQ) {
+              throw new Error(`Failed to quarantine fixture target at ${displayFinalPath}`);
             }
           } finally {
+            try {
+              qEmptyAtExit = fs.readdirSync(`/proc/self/fd/${qDirFd}`).length === 0;
+              if (qEmptyAtExit) {
+                fs.fchmodSync(qDirFd, 0o000);
+              }
+            } catch {
+              qEmptyAtExit = false;
+            }
             fs.closeSync(qDirFd);
           }
         } finally {
-          if (qAirLocked) {
+          if (qAirLocked && qAirFd >= 0) {
             qAirLocked = false;
             try {
-              fs.chmodSync(boundQAirlock, 0o700);
+              fs.fchmodSync(qAirFd, 0o700);
             } catch {
               // ignore restore chmod error
             }
           }
-          if (qCreated) {
+          if (qCreated && qAirFd >= 0) {
             try {
-              if (fs.readdirSync(boundQuarantineDir).length === 0) {
-                fs.rmdirSync(boundQuarantineDir);
+              if (qEmptyAtExit || fs.readdirSync(`/proc/self/fd/${qAirFd}/q`).length === 0) {
+                fs.rmdirSync(`/proc/self/fd/${qAirFd}/q`);
               }
             } catch {
               // ignore non-empty quarantine dir
             }
+          }
+          if (qAirFd >= 0) {
+            try {
+              fs.closeSync(qAirFd);
+            } catch {
+              // ignore
+            }
+            qAirFd = -1;
           }
           try {
             if (fs.readdirSync(boundQAirlock).length === 0) {
