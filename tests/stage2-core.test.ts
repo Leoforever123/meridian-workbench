@@ -2438,6 +2438,66 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
           .split('\n')
           .filter(Boolean);
         expect(launchLines).toHaveLength(1);
+
+        // Round 27: Verify literal empty working-directory contract (`ARCHITECTURE.md:87` — `fs.readdirSync(process.cwd()) === []`
+        // across `--version`, `--dump-config`, AND `--json` prompt execution even when `HOME` is read-only!)
+        // AND single-launch `--version` (zero Node-carrier retry) when a `.mjs` executable exits 0 with empty stdout!
+        const cwdAuditLog = path.join(fakeBinDir, 'cwd-audit.jsonl');
+        const cwdAuditDsh = path.join(fakeBinDir, 'audit-cwd-dsh.mjs');
+        fs.writeFileSync(
+          cwdAuditDsh,
+          [
+            `#!${process.execPath}`,
+            `import fs from 'node:fs';`,
+            `const args = process.argv.slice(2);`,
+            `const entries = fs.readdirSync(process.cwd());`,
+            `fs.appendFileSync(${JSON.stringify(cwdAuditLog)}, JSON.stringify({ args, entries }) + '\\n');`,
+            `if (args.includes('--version')) { process.stdout.write('0.2.2-rc.5\\n'); process.exit(0); }`,
+            `if (args.includes('--dump-config')) { process.stdout.write(fs.readFileSync(${JSON.stringify(dumpFixture)}, 'utf8')); process.exit(0); }`,
+            `process.stdout.write(JSON.stringify({ type: 'final', reason: { kind: 'completed' }, text: 'ok-empty-cwd' }) + '\\n');`,
+            `process.exit(0);`,
+          ].join('\n'),
+          { mode: 0o755 }
+        );
+        process.env.MERIDIAN_DSH_BIN = cwdAuditDsh;
+        const okPromptRes = await executeZeroToolDshPrompt({
+          instruction: 'Verify empty working directory',
+          untrustedContent: 'Data block',
+          settings: DEFAULT_WORKBENCH_SETTINGS,
+        });
+        expect(okPromptRes.ok).toBe(true);
+        const cwdRecords = fs
+          .readFileSync(cwdAuditLog, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as { args: string[]; entries: string[] });
+        expect(cwdRecords).toHaveLength(3); // --version, --dump-config, and --json prompt
+        for (const rec of cwdRecords) {
+          expect(rec.entries).toEqual([]);
+        }
+
+        const verCounterFile = path.join(fakeBinDir, 'ver-empty.log');
+        const emptyVerScript = path.join(fakeBinDir, 'empty-ver-dsh.mjs');
+        fs.writeFileSync(
+          emptyVerScript,
+          [
+            `#!${process.execPath}`,
+            `import fs from 'node:fs';`,
+            `fs.appendFileSync(${JSON.stringify(verCounterFile)}, 'ver\\n');`,
+            `process.exit(0);`,
+          ].join('\n'),
+          { mode: 0o755 }
+        );
+        process.env.MERIDIAN_DSH_BIN = emptyVerScript;
+        const emptyVerPre = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS);
+        expect(emptyVerPre.ok).toBe(false);
+        expect(emptyVerPre.detail).toContain('exited 0 with empty stdout');
+        expect(
+          fs
+            .readFileSync(verCounterFile, 'utf8')
+            .split('\n')
+            .filter(Boolean)
+        ).toHaveLength(1);
       } finally {
         if (prevDshBin === undefined) {
           delete process.env.MERIDIAN_DSH_BIN;

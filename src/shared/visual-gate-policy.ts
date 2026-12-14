@@ -955,34 +955,174 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
 
               let publicationCommitted = false;
               let exchangeRolledBack = false;
+              const inspectRollbackStatSync = (p: string): fs.Stats | null => {
+                try {
+                  return fs.lstatSync(p);
+                } catch {
+                  let pfd = -1;
+                  try {
+                    pfd = fs.openSync(p, fs.constants.O_RDONLY | noFollowFlagDefault);
+                    return fs.fstatSync(pfd);
+                  } catch {
+                    return null;
+                  } finally {
+                    if (pfd >= 0) {
+                      try {
+                        fs.closeSync(pfd);
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }
+                }
+              };
+              const isAirlockUntouchedSinceLockSync = (): boolean => {
+                try {
+                  return fs.lstatSync(boundAirlockDir, { bigint: true }).ctimeNs === airlockLockedCtimeNs;
+                } catch {
+                  try {
+                    return fs.statSync(boundAirlockDir, { bigint: true }).ctimeNs === airlockLockedCtimeNs;
+                  } catch {
+                    return false;
+                  }
+                }
+              };
+              const unlinkStageLeafBestEffortSync = (entryName: string): void => {
+                try {
+                  const uRes = cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${entryName}`], {
+                    stdio: ['ignore', 'pipe', 'pipe', stageDirFd],
+                  });
+                  if (uRes.status === 0) return;
+                } catch {
+                  // fall back to descriptor-bound fs.unlinkSync below
+                }
+                try {
+                  fs.unlinkSync(`/proc/self/fd/${stageDirFd}/${entryName}`);
+                } catch {
+                  // ignore
+                }
+              };
+
               const rollbackExchangeSync = (): void => {
                 if (exchangeRolledBack) {
                   return;
                 }
-                exchangeRolledBack = true;
-                const rb = cp.spawnSync(
-                  '/usr/bin/mv',
-                  ['--exchange', '-T', `/proc/self/fd/3/${tmpLeafName}`, `/proc/self/fd/4/${leafName}`],
-                  {
-                    stdio: ['ignore', 'pipe', 'pipe', stageDirFd, dirHandle.parentDirFd],
-                    encoding: 'utf8',
-                  }
-                );
-                if (rb.status !== 0) {
-                  // Direct descriptor `renameSync` fallback if child rollback helper fails (`existing-failed-rollback`):
-                  // restore `boundTmpPath` onto `boundFinalPath` ONLY when `boundFinalPath` still points to our own `(origTmpDev, origTmpIno)`!
-                  const curFinalSt = fs.lstatSync(boundFinalPath);
-                  const curDisplacedSt = fs.lstatSync(boundTmpPath);
+                const airlockUntouched = isAirlockUntouchedSinceLockSync();
+                const preRbFinalSt = inspectRollbackStatSync(boundFinalPath);
+                const preRbStageSt = inspectRollbackStatSync(boundTmpPath);
+
+                // Ownership check BEFORE rolling back (`P1-01`):
+                // If `airlockUntouched` holds (so `boundTmpPath` was NOT swapped prior to our 1st exchange) and
+                // `boundFinalPath` no longer points to our `(origTmpDev, origTmpIno)`, a newer concurrent writer
+                // has ALREADY superseded our published inode at `boundFinalPath` (e.g. post-exchange replacement
+                // followed by a post-stat failure, or a third writer arriving immediately before rollback).
+                // Never displace the newer writer!
+                if (
+                  airlockUntouched &&
+                  preRbFinalSt &&
+                  !preRbFinalSt.isSymbolicLink() &&
+                  preRbFinalSt.isFile() &&
+                  (preRbFinalSt.dev !== origTmpDev || preRbFinalSt.ino !== origTmpIno)
+                ) {
                   if (
-                    !curFinalSt.isSymbolicLink() &&
-                    curFinalSt.isFile() &&
-                    curFinalSt.dev === origTmpDev &&
-                    curFinalSt.ino === origTmpIno &&
-                    !curDisplacedSt.isSymbolicLink() &&
-                    curDisplacedSt.isFile()
+                    preRbStageSt &&
+                    !preRbStageSt.isSymbolicLink() &&
+                    preRbStageSt.isFile()
+                  ) {
+                    if (
+                      preRbStageSt.dev === prevDestSt.dev &&
+                      preRbStageSt.ino === prevDestSt.ino
+                    ) {
+                      publicationCommitted = true;
+                    } else if (
+                      preRbStageSt.dev !== origTmpDev ||
+                      preRbStageSt.ino !== origTmpIno
+                    ) {
+                      unlinkStageLeafBestEffortSync(tmpLeafName);
+                    }
+                  }
+                  exchangeRolledBack = true;
+                  return;
+                }
+
+                let rbStatus = -1;
+                try {
+                  const rb = cp.spawnSync(
+                    '/usr/bin/mv',
+                    ['--exchange', '-T', `/proc/self/fd/3/${tmpLeafName}`, `/proc/self/fd/4/${leafName}`],
+                    {
+                      stdio: ['ignore', 'pipe', 'pipe', stageDirFd, dirHandle.parentDirFd],
+                      encoding: 'utf8',
+                    }
+                  );
+                  rbStatus = typeof rb?.status === 'number' ? rb.status : -1;
+                } catch {
+                  rbStatus = -1;
+                }
+
+                if (rbStatus === 0) {
+                  const afterRbStageSt = inspectRollbackStatSync(boundTmpPath);
+                  if (
+                    afterRbStageSt &&
+                    !afterRbStageSt.isSymbolicLink() &&
+                    afterRbStageSt.isFile() &&
+                    afterRbStageSt.dev === origTmpDev &&
+                    afterRbStageSt.ino === origTmpIno
+                  ) {
+                    exchangeRolledBack = true;
+                    return;
+                  }
+                  // If `airlockUntouched` holds and `boundTmpPath` after the 2nd exchange does NOT hold our `origTmpIno`,
+                  // a newer writer replaced `boundFinalPath` right at the rollback boundary and got pulled into `boundTmpPath`:
+                  // restore that newer writer back onto `boundFinalPath` immediately!
+                  if (
+                    airlockUntouched &&
+                    afterRbStageSt &&
+                    !afterRbStageSt.isSymbolicLink() &&
+                    afterRbStageSt.isFile()
                   ) {
                     fs.renameSync(boundTmpPath, boundFinalPath);
+                    publicationCommitted = true;
                   }
+                  exchangeRolledBack = true;
+                  return;
+                }
+
+                // Fallback when child rollback helper returned nonzero status OR threw an exception (`P1-01`):
+                const curFinalSt = inspectRollbackStatSync(boundFinalPath);
+                const curDisplacedSt = inspectRollbackStatSync(boundTmpPath);
+                if (
+                  curFinalSt &&
+                  !curFinalSt.isSymbolicLink() &&
+                  curFinalSt.isFile() &&
+                  curFinalSt.dev === origTmpDev &&
+                  curFinalSt.ino === origTmpIno &&
+                  curDisplacedSt &&
+                  !curDisplacedSt.isSymbolicLink() &&
+                  curDisplacedSt.isFile()
+                ) {
+                  fs.renameSync(boundTmpPath, boundFinalPath);
+                  exchangeRolledBack = true;
+                } else if (
+                  airlockUntouched &&
+                  curFinalSt &&
+                  !curFinalSt.isSymbolicLink() &&
+                  curFinalSt.isFile() &&
+                  (curFinalSt.dev !== origTmpDev || curFinalSt.ino !== origTmpIno)
+                ) {
+                  if (
+                    curDisplacedSt &&
+                    curDisplacedSt.dev === prevDestSt.dev &&
+                    curDisplacedSt.ino === prevDestSt.ino
+                  ) {
+                    publicationCommitted = true;
+                  } else if (
+                    curDisplacedSt &&
+                    (curDisplacedSt.dev !== origTmpDev || curDisplacedSt.ino !== origTmpIno)
+                  ) {
+                    unlinkStageLeafBestEffortSync(tmpLeafName);
+                  }
+                  exchangeRolledBack = true;
                 }
               };
 
@@ -1043,11 +1183,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     publicationCommitted = true;
                   } else {
                     let supersededAfterExchange = false;
-                    if (
-                      displacedMatchesVerifiedPrev &&
-                      postTmpFdSt !== null &&
-                      postTmpFdSt.nlink === 0
-                    ) {
+                    if (displacedMatchesVerifiedPrev && !publishedMatchesOurTmp) {
                       let stageStillHasOrigTmp = false;
                       for (const se of fs.readdirSync(`/proc/self/fd/${stageDirFd}`)) {
                         const sst = fs.lstatSync(`/proc/self/fd/${stageDirFd}/${se}`);
@@ -1060,9 +1196,12 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                         const airlockNowBig = fs.lstatSync(boundAirlockDir, { bigint: true });
                         const tmpBig = fs.fstatSync(tmpFd, { bigint: true });
                         const prevBig = fs.fstatSync(initialDestFd, { bigint: true });
+                        // Covers BOTH ordinary post-exchange `rename` (`nlink === 0`, `tmpCtimeNs >= prevCtimeNs`)
+                        // AND a second writer using atomic `RENAME_EXCHANGE` (`nlink >= 1` outside our stageDirFd)!
                         if (
                           airlockNowBig.ctimeNs === airlockLockedCtimeNs &&
-                          tmpBig.ctimeNs >= prevBig.ctimeNs
+                          ((postTmpFdSt !== null && postTmpFdSt.nlink >= 1) ||
+                            tmpBig.ctimeNs >= prevBig.ctimeNs)
                         ) {
                           supersededAfterExchange = true;
                         }

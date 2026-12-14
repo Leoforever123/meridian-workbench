@@ -282,6 +282,7 @@ function runProcessCaptureViaTempFiles(
   args: string[],
   opts: {
     cwd: string;
+    captureDir?: string;
     env: NodeJS.ProcessEnv;
     stdinText?: string;
     timeoutMs: number;
@@ -309,12 +310,13 @@ function runProcessCaptureViaTempFiles(
       return;
     }
 
+    const ioDir = opts.captureDir ?? opts.cwd;
     const nonce = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
     const noFollow = fs.constants.O_NOFOLLOW ?? 0;
     const createFlags =
       fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR | noFollow;
-    const outPath = path.join(opts.cwd, `.dsh-stdout-${nonce}`);
-    const errPath = path.join(opts.cwd, `.dsh-stderr-${nonce}`);
+    const outPath = path.join(ioDir, `.dsh-stdout-${nonce}`);
+    const errPath = path.join(ioDir, `.dsh-stderr-${nonce}`);
     let inPath: string | null = null;
     let outFd = -1;
     let errFd = -1;
@@ -410,7 +412,7 @@ function runProcessCaptureViaTempFiles(
       }
       let stdinSpec: 'ignore' | number = 'ignore';
       if (opts.stdinText !== undefined) {
-        inPath = path.join(opts.cwd, `.dsh-stdin-${nonce}`);
+        inPath = path.join(ioDir, `.dsh-stdin-${nonce}`);
         const wFd = fs.openSync(inPath, createFlags, 0o600);
         try {
           const buf = Buffer.from(opts.stdinText, 'utf8');
@@ -526,6 +528,7 @@ async function runProcessCapture(
   args: string[],
   opts: {
     cwd: string;
+    captureDir?: string;
     env: NodeJS.ProcessEnv;
     stdinText?: string;
     timeoutMs: number;
@@ -1101,6 +1104,7 @@ export async function verifyDshZeroToolPreflight(
   } = {}
 ): Promise<{ ok: boolean; detail: string; version: string | null; cacheKey?: string }> {
   let workspace: ReturnType<typeof createIsolatedTempWorkspace> | null = null;
+  let ioWorkspace: ReturnType<typeof createIsolatedTempWorkspace> | null = null;
   try {
     if (options.signal?.aborted || (options.beforeStepCheck && !options.beforeStepCheck())) {
       return {
@@ -1127,12 +1131,18 @@ export async function verifyDshZeroToolPreflight(
       options.extraConfigPaths
     );
 
+    // Keep `workspace.dir` (child `process.cwd()`) strictly empty (`ARCHITECTURE.md:87`), storing patch files,
+    // isolated `dsh-home`, and descriptor-backed stdio capture files in sibling `ioWorkspace.dir`!
     workspace = createIsolatedTempWorkspace(
       'meridian-dsh-preflight-',
       Boolean(options.spawnImpl)
     );
+    ioWorkspace = createIsolatedTempWorkspace(
+      'meridian-dsh-preflight-io-',
+      Boolean(options.spawnImpl)
+    );
     const env = prepareWorkspaceHardenedDshEnv(
-      workspace.dir,
+      ioWorkspace.dir,
       Boolean(options.spawnImpl),
       true
     );
@@ -1149,19 +1159,49 @@ export async function verifyDshZeroToolPreflight(
       ({ execBin, execPrefixArgs, execEnv } = buildNodeCarrierInvocation(bin, env));
     }
 
-    let verRes = await runProcessCapture(execBin, [...execPrefixArgs, '--version'], {
-      cwd: workspace.dir,
-      env: execEnv,
-      timeoutMs: options.timeoutMs ?? 5000,
-      signal: options.signal,
-      spawnImpl: options.spawnImpl,
-    });
+    let verRes: Awaited<ReturnType<typeof runProcessCapture>>;
+    try {
+      verRes = await runProcessCapture(execBin, [...execPrefixArgs, '--version'], {
+        cwd: workspace.dir,
+        captureDir: ioWorkspace.dir,
+        env: execEnv,
+        timeoutMs: options.timeoutMs ?? 5000,
+        signal: options.signal,
+        spawnImpl: options.spawnImpl,
+      });
+    } catch (verSpawnErr) {
+      const errCode = (verSpawnErr as NodeJS.ErrnoException)?.code;
+      if (
+        !options.spawnImpl &&
+        execPrefixArgs.length === 0 &&
+        (errCode === 'EACCES' || errCode === 'ENOEXEC') &&
+        /\.(?:m|c)?js$/i.test(bin) &&
+        fs.existsSync(bin)
+      ) {
+        const carrier = buildNodeCarrierInvocation(bin, env);
+        verRes = await runProcessCapture(carrier.execBin, [...carrier.execPrefixArgs, '--version'], {
+          cwd: workspace.dir,
+          captureDir: ioWorkspace.dir,
+          env: carrier.execEnv,
+          timeoutMs: options.timeoutMs ?? 5000,
+          signal: options.signal,
+        });
+        if (!verRes.aborted && !verRes.timedOut && verRes.code === 0 && verRes.stdout.trim()) {
+          dshRequiresNodeCarrier = true;
+          execBin = carrier.execBin;
+          execPrefixArgs = carrier.execPrefixArgs;
+          execEnv = carrier.execEnv;
+        }
+      } else {
+        throw verSpawnErr;
+      }
+    }
     if (
       !options.spawnImpl &&
       execPrefixArgs.length === 0 &&
       !verRes.aborted &&
       !verRes.timedOut &&
-      (verRes.code !== 0 || !verRes.stdout.trim()) &&
+      verRes.code !== 0 &&
       /\.(?:m|c)?js$/i.test(bin) &&
       fs.existsSync(bin)
     ) {
@@ -1171,6 +1211,7 @@ export async function verifyDshZeroToolPreflight(
         [...carrier.execPrefixArgs, '--version'],
         {
           cwd: workspace.dir,
+          captureDir: ioWorkspace.dir,
           env: carrier.execEnv,
           timeoutMs: options.timeoutMs ?? 5000,
           signal: options.signal,
@@ -1224,13 +1265,14 @@ export async function verifyDshZeroToolPreflight(
       };
     }
 
-    const patchPath = workspace.writeFile('meridian-safe.patch.yml', yamlText);
+    const patchPath = ioWorkspace.writeFile('meridian-safe.patch.yml', yamlText);
 
     const dump = await runProcessCapture(
       execBin,
       [...execPrefixArgs, '--profile', 'headless', '--patch', patchPath, '--dump-config'],
       {
         cwd: workspace.dir,
+        captureDir: ioWorkspace.dir,
         env: execEnv,
         timeoutMs: options.timeoutMs ?? 8000,
         signal: options.signal,
@@ -1279,6 +1321,7 @@ export async function verifyDshZeroToolPreflight(
     };
   } finally {
     workspace?.cleanup();
+    ioWorkspace?.cleanup();
   }
 }
 
@@ -1378,8 +1421,10 @@ export async function executeZeroToolDshPrompt(options: {
     let lastCommittedText = '';
 
     const resolvedRunBin = resolveDshBinary();
+    // Keep `runWorkspace.dir` (child `process.cwd()`) strictly empty (`ARCHITECTURE.md:87`), hosting
+    // isolated `dsh-home` and descriptor-backed stdio capture files in sibling `patchWorkspace.dir`!
     const baseRunEnv = prepareWorkspaceHardenedDshEnv(
-      runWorkspace.dir,
+      patchWorkspace.dir,
       Boolean(options.spawnImpl)
     );
     const runInvocation =
@@ -1407,6 +1452,7 @@ export async function executeZeroToolDshPrompt(options: {
       ],
       {
         cwd: runWorkspace.dir,
+        captureDir: patchWorkspace.dir,
         env: runInvocation.execEnv,
         stdinText: framedPrompt,
         timeoutMs: options.timeoutMs ?? 45_000,
