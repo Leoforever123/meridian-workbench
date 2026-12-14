@@ -1002,6 +1002,75 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(manager.getSnapshot().activeTarget).toBeNull();
     expect(manager.mediaView.getVisible()).toBe(false);
 
+    // 8h. `P1-06` Rejected superseded load (`ERR_ABORTED` when `stop()`/reader transition cancels in-flight login):
+    //     Bilibili, YouTube, AND Spotify MUST classify as `superseded: true`, `failureKind: 'unauthenticated'`, `warnings: []`!
+    for (const provider of ['bilibili', 'youtube', 'spotify'] as const) {
+      manager.closeEmbeddedStage();
+      let loginLoadEntered!: () => void;
+      const waitLoginLoad = new Promise<void>((r) => {
+        loginLoadEntered = r;
+      });
+      let abortLoginLoad!: (err: Error) => void;
+      mediaWc.loadHook = async () => {
+        loginLoadEntered();
+        await new Promise<void>((_resolve, reject) => {
+          abortLoginLoad = reject;
+        });
+      };
+
+      const syncPromise =
+        provider === 'bilibili'
+          ? syncBilibiliFollowings(
+              {
+                mediaSession: {
+                  fetch: async () =>
+                    new Response(JSON.stringify({ code: -101, data: null }), { status: 200 }),
+                } as never,
+                safeLoadMediaURL: manager.safeLoadMediaURL.bind(manager),
+                getNavigationEpoch: manager.getNavigationEpoch.bind(manager),
+              },
+              { call: async () => ({}) as never }
+            )
+          : provider === 'youtube'
+            ? syncYouTubeSubscriptions(
+                {
+                  mediaSession: {
+                    fetch: async () => new Response('', { status: 403 }),
+                  } as never,
+                  mediaView: manager.mediaView,
+                  safeLoadMediaURL: manager.safeLoadMediaURL.bind(manager),
+                  getNavigationEpoch: manager.getNavigationEpoch.bind(manager),
+                },
+                { call: async () => ({}) as never }
+              )
+            : syncSpotifySavedPodcasts(
+                {
+                  mediaView: manager.mediaView,
+                  safeLoadMediaURL: manager.safeLoadMediaURL.bind(manager),
+                  getNavigationEpoch: manager.getNavigationEpoch.bind(manager),
+                  withBackgroundMediaDocument: async (_url, fn) =>
+                    fn({
+                      getURL: () => 'https://accounts.spotify.com/en/login',
+                      executeJavaScript: async () => ({}),
+                    } as never),
+                },
+                { call: async () => ({}) as never }
+              );
+
+      await waitLoginLoad;
+      // User transitions stage in reader mode (calling `stop()` and bumping `navigationSeq`), causing `loadURL` to reject `ERR_ABORTED (-3)`!
+      manager.closeEmbeddedStage();
+      abortLoginLoad(new Error('ERR_ABORTED (-3) loading login URL'));
+      mediaWc.loadHook = undefined;
+      const abortedRes = await syncPromise;
+      expect(abortedRes.loginStageOpened, `${provider} aborted superseded opened`).toBe(false);
+      expect(abortedRes.superseded, `${provider} aborted superseded flag`).toBe(true);
+      expect(abortedRes.failureKind, `${provider} aborted superseded failureKind`).toBe(
+        'unauthenticated'
+      );
+      expect(abortedRes.warnings, `${provider} aborted superseded warnings`).toEqual([]);
+    }
+
     // 9. `P1-13`: `safeLoadMediaURL` enforces bounded `timeoutMs` and resets to `null` when no PDF was active
     manager.closeEmbeddedStage();
     mediaWc.loadHook = () =>
@@ -1016,7 +1085,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     mediaWc.loadHook = undefined;
 
     manager.destroy();
-  });
+  }, 20_000);
 
   it('exercises Main bootMeridianApp directly: rejects untrusted dev origin before loadURL, serves early IPC during pending loadFile, gates outbound push events, enforces verified Telegram Bot reply destination, and resets Bot offset on credential rotation (P0-01, P0-02, P1-02, P1-31)', async () => {
     process.env.MERIDIAN_IMPORT_ONLY = '1';

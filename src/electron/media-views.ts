@@ -533,6 +533,7 @@ export class MediaViewsManager {
       }
     };
 
+    let timedOutBySelf = false;
     const loadPromise = this.mediaView.webContents.loadURL(normalized);
     try {
       if (options.timeoutMs && options.timeoutMs > 0) {
@@ -542,7 +543,10 @@ export class MediaViewsManager {
             loadPromise,
             new Promise<never>((_resolve, reject) => {
               timer = setTimeout(() => {
-                rollbackOrResetFailedMediaLoad();
+                if (!this.destroyed && this.navigationSeq === seq) {
+                  timedOutBySelf = true;
+                  rollbackOrResetFailedMediaLoad();
+                }
                 reject(new Error(`媒体视图导航超时 (${options.timeoutMs}ms): ${normalized}`));
               }, options.timeoutMs);
             }),
@@ -554,6 +558,13 @@ export class MediaViewsManager {
         await loadPromise;
       }
     } catch (err) {
+      // If `loadURL` rejected (e.g. `ERR_ABORTED`) because a newer stage transition incremented
+      // `this.navigationSeq` (and called `stop()`), classify cleanly as superseded (`committed: false`)
+      // rather than an actionable navigation error (`P1-06`).
+      if (this.destroyed || (!timedOutBySelf && this.navigationSeq !== seq)) {
+        this.recomputeAndApplyBounds();
+        return { ...this.getSnapshot(), committed: false };
+      }
       rollbackOrResetFailedMediaLoad();
       if (err && typeof err === 'object') {
         (err as Error & { stageResetToReader?: boolean }).stageResetToReader =

@@ -166,6 +166,7 @@ function createBaseMockBridge() {
     activeTarget: 'media' | 'pdf' | null;
     occlusionCount: number;
     visible: boolean;
+    navigationSeq?: number;
   }> = [];
 
   const itemsByPartition: Record<string, FeedItem[]> = {
@@ -388,6 +389,7 @@ function createBaseMockBridge() {
         activeTarget: payload.activeTarget,
         occlusionCount: payload.occlusionCount,
         visible: payload.rect.visible && payload.stageMode === 'embed' && payload.occlusionCount === 0,
+        navigationSeq: payload.navigationSeq,
       });
       currentStage = {
         ...currentStage,
@@ -1873,7 +1875,7 @@ process.exit(0);
     });
   });
 
-  it('verifies Round-5 adversarial regressions: 24k prompt-budget page coverage & count-only historical freeze (P0-03), pending PDF extraction item-switch & delayed auth completion (P1-04), source-scoped retry & login diagnostic clearing (P1-17), context-scoped Copilot busy state (P1-18), and 1280px lower-drawer unmount focus restoration (P1-24)', async () => {
+  it('verifies Round-5 regression cases: 24k prompt-budget page coverage & count-only historical freeze (P0-03), pending PDF extraction item-switch & delayed auth completion (P1-04), source-scoped retry & login diagnostic clearing (P1-17), context-scoped Copilot busy state (P1-18), and 1280px lower-drawer unmount focus restoration (P1-24)', async () => {
     const { win } = setupLinkedomGlobals(1280);
 
     // 1. `P0-03` Bug A: 20-page PDF with 2,480 chars/page + long author `'Systems Lab, '.repeat(150)` exceeding 24,000-char prompt budget!
@@ -3139,5 +3141,409 @@ process.exit(0);
     });
     expect(syncedBatches).toHaveLength(3);
     expect(syncedBatches[2]).toEqual(['src_fail_250', 'src_fail_251']);
+
+    // 6. Round-8 `P0-03` A & B: Unicode layout whitespace (`\u3000`, `\u00a0`) + literal `beta\n...[TRUNCATED]` on page 2!
+    const r8PdfDir = makeTempDir('meridian-r8-unicode-trunc-');
+    cleanupDirs.push(r8PdfDir);
+    const mockDshR8 = path.join(r8PdfDir, 'mock-dsh-r8.mjs');
+    const r8StdinLog = path.join(r8PdfDir, 'r8-stdin.jsonl');
+    fs.writeFileSync(
+      mockDshR8,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('--version')) { fs.writeSync(1, '0.2.2-rc.5\\n'); process.exit(0); }
+if (args.includes('--dump-config')) {
+  const patchIdx = args.indexOf('--patch');
+  fs.writeSync(1, fs.readFileSync(args[patchIdx + 1], 'utf8'));
+  process.exit(0);
+}
+const stdinText = fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(r8StdinLog)}, JSON.stringify({
+  hasDelta: stdinText.includes('delta'),
+  hasEpsilon: stdinText.includes('epsilon'),
+  hasZeta: stdinText.includes('zeta'),
+}) + '\\n');
+const reply = 'Verified [p. 4], [p. 5], and [p. 6].';
+fs.writeSync(1, JSON.stringify({ type: 'text', text: reply }) + '\\n');
+fs.writeSync(1, JSON.stringify({ type: 'final', reason: { kind: 'completed' }, text: reply }) + '\\n');
+process.exit(0);
+`,
+      { mode: 0o755 }
+    );
+    const dbR8Pdf = new MeridianDatabase(r8PdfDir);
+    const r8Paper = dbR8Pdf.upsertItem({
+      sourceId: null,
+      platform: 'arxiv',
+      canonicalExternalId: 'arxiv:2612.99998',
+      partition: 'paper',
+      venue: 'NSDI',
+      title: 'Unicode Layout Whitespace and Literal Truncation Marker Paper',
+      author: 'Systems Author',
+      url: 'https://arxiv.org/abs/2612.99998',
+      pdfUrl: 'https://arxiv.org/pdf/2612.99998.pdf',
+      publishedAt: '2026-12-14T00:00:00.000Z',
+      summaryText: 'Abstract',
+      contentMd: 'Abstract',
+    });
+    const r8PdfFile = path.join(r8PdfDir, 'pdfs', `${'f'.repeat(64)}.pdf`);
+    fs.mkdirSync(path.dirname(r8PdfFile), { recursive: true });
+    fs.writeFileSync(r8PdfFile, '%PDF-1.4\n%%EOF\n');
+    dbR8Pdf.savePaperExtraction(r8Paper.id, r8PdfFile, [
+      { page: 1, text: 'alpha' },
+      { page: 2, text: 'beta\n...[TRUNCATED]' },
+      { page: 3, text: `${' '.repeat(1800)}gamma` },
+      { page: 4, text: `${'\u3000'.repeat(1800)}delta` },
+      { page: 5, text: `${'\u00a0'.repeat(1800)}epsilon` },
+      { page: 6, text: 'zeta' },
+    ]);
+    dbR8Pdf.close();
+
+    const prevBin8 = process.env.MERIDIAN_DSH_BIN;
+    const prevHome8 = process.env.MERIDIAN_DSH_AUTH_HOME;
+    const fakeHome8 = path.join(r8PdfDir, 'fake-home');
+    fs.mkdirSync(path.join(fakeHome8, '.dsh'), { recursive: true });
+    fs.writeFileSync(path.join(fakeHome8, '.dsh', 'auth.json'), '{"token":"mock"}');
+    process.env.MERIDIAN_DSH_BIN = mockDshR8;
+    process.env.MERIDIAN_DSH_AUTH_HOME = fakeHome8;
+    const r8Worker = new LedgerWorkerClient(workerEntry, r8PdfDir);
+    try {
+      const r8Sum = await r8Worker.call<{ item: FeedItem }>('summarizeItem', {
+        itemId: r8Paper.id,
+      });
+      expect(r8Sum.item.aiGrounding?.suppliedPageNumbers).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(r8Sum.item.aiDigestMd).toContain('[p. 4]');
+      expect(r8Sum.item.aiDigestMd).toContain('[p. 5]');
+      expect(r8Sum.item.aiDigestMd).toContain('[p. 6]');
+      const r8Log = JSON.parse(fs.readFileSync(r8StdinLog, 'utf8').trim()) as {
+        hasDelta: boolean;
+        hasEpsilon: boolean;
+        hasZeta: boolean;
+      };
+      expect(r8Log).toEqual({ hasDelta: true, hasEpsilon: true, hasZeta: true });
+    } finally {
+      await r8Worker.shutdown();
+      if (prevBin8 === undefined) delete process.env.MERIDIAN_DSH_BIN;
+      else process.env.MERIDIAN_DSH_BIN = prevBin8;
+      if (prevHome8 === undefined) delete process.env.MERIDIAN_DSH_AUTH_HOME;
+      else process.env.MERIDIAN_DSH_AUTH_HOME = prevHome8;
+    }
+
+    // 7. Round-8 `P1-04` (filter-driven reader transition) & `P1-17` A & B (immediate initial import commit + generation-guarded refresh):
+    // Close current video stage back to reader mode, ensure `videoItem` is starred while `groundedPaperAfterDigest` is unstarred (first in `all`):
+    const closeBackBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => (b.textContent ?? '').includes('AI 摘要与笔记') || (b.textContent ?? '').includes('返回阅读器')
+    );
+    if (closeBackBtn) {
+      await act(async () => {
+        closeBackBtn.click();
+        await new Promise((r) => setTimeout(r, 15));
+      });
+    }
+    const starredVideoB: FeedItem = {
+      ...videoItem,
+      id: 'yt_starred_video_b',
+      title: 'Starred Video B',
+      isStarred: true,
+    };
+    harness.itemsByPartition.all = [groundedPaperAfterDigest, starredVideoB];
+    harness.api.listItems = async (filter) => {
+      let rows = harness.itemsByPartition[filter.partition ?? 'all'] ?? [];
+      if (filter.starredOnly) {
+        rows = rows.filter((r) => r.isStarred);
+      }
+      return rows;
+    };
+    // Select first item (`groundedPaperAfterDigest`) in reader mode
+    const firstCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card'))[0]!;
+    await act(async () => {
+      firstCard.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    const navSeqBeforeFilter =
+      (harness.geometryCalls[harness.geometryCalls.length - 1] as { navigationSeq?: number })
+        ?.navigationSeq ?? 0;
+
+    // Defer YouTube session sync, then toggle `星标` filter (`starredOnly`) so effective reader item changes to `Starred Video B`!
+    let resolveDeferredYtSync!: () => void;
+    harness.api.syncSessionSubscriptions = () =>
+      new Promise((resolve) => {
+        resolveDeferredYtSync = () =>
+          resolve({
+            platform: 'youtube',
+            authenticated: false,
+            loginStageOpened: true,
+            failureKind: 'unauthenticated',
+            imported: 0,
+            updated: 0,
+            skipped: 0,
+            ambiguous: [],
+            warnings: ['Please sign in'],
+          });
+      });
+
+    // Start deferred session sync via Command Palette (`sync-bili` or `sync-spotify`)
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const biliOpt = Array.from(document.querySelectorAll<HTMLElement>('.palette-item')).find((el) =>
+      (el.textContent ?? '').includes('B 站')
+    )!;
+    await act(async () => {
+      biliOpt.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    // Click `仅星标` filter pill -> effective reader item transitions to `Starred Video B` -> `navigationSeq` MUST advance!
+    const starredFilterBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.filter-pill')
+    ).find((b) => (b.textContent ?? '').includes('星标'))!;
+    await act(async () => {
+      starredFilterBtn.click();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    const navSeqAfterFilter =
+      (harness.geometryCalls[harness.geometryCalls.length - 1] as { navigationSeq?: number })
+        ?.navigationSeq ?? 0;
+    expect(navSeqAfterFilter).toBeGreaterThan(navSeqBeforeFilter);
+
+    // Resolve deferred sync -> MUST NOT open `#stage-embed-slot` over `Starred Video B`!
+    await act(async () => {
+      resolveDeferredYtSync();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(document.getElementById('stage-embed-slot')).toBeNull();
+
+    // `P1-17-A`: Initial `onImportOpmlOrCsv` commits narrowed `[B]` BEFORE `listSources(false)` resolves!
+    let releaseSlowListSources!: () => void;
+    harness.api.listSources = () =>
+      new Promise((resolve) => {
+        releaseSlowListSources = () => resolve([]);
+      });
+    harness.api.importOpmlOrCsv = async () => ({
+      imported: 1,
+      updated: 0,
+      skipped: 0,
+      totalParsed: 1,
+      syncedOk: 0,
+      syncFailed: 1,
+      syncErrors: ['Immediate commit diagnostic before listSources resolves'],
+      failedSourceIds: ['src_immediate_B'],
+      unreadCounts: {
+        all: 2,
+        video: 1,
+        podcast: 0,
+        newsletter: 0,
+        paper: 1,
+        discovery: 0,
+        messages: 0,
+      },
+    });
+    await act(async () => {
+      openSourcesBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const opmlTa3 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
+    const opmlTa3Key = Object.keys(opmlTa3).find((k) => k.startsWith('__reactProps$'))!;
+    await act(async () => {
+      opmlTa3.value = '<opml version="2.0"><body><outline xmlUrl="https://b.example/rss"/></body></opml>';
+      (opmlTa3 as unknown as Record<string, { onChange?: (e: unknown) => void }>)[
+        opmlTa3Key
+      ]?.onChange?.({ target: opmlTa3, currentTarget: opmlTa3 });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      (document.getElementById('sources-batch-import-btn') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    // While `listSources` is STILL pending, `'Immediate commit diagnostic before listSources resolves'` MUST already be visible!
+    expect(document.body.textContent).toContain(
+      'Immediate commit diagnostic before listSources resolves'
+    );
+    await act(async () => {
+      releaseSlowListSources();
+      await new Promise((r) => setTimeout(r, 20));
+      dispatchDomKeyDown(win, { key: 'Escape' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    // `P1-17-B`:
+    // (a) Reference-counted `isSyncing`: clicking `重试同步` fans out BOTH `syncSources(['src_immediate_B'])` AND `sessionSync('spotify')`
+    //     in parallel; when `sessionSync('spotify')` finishes first while `syncSources`'s `listSources` is still pending,
+    //     `#rail-sync-all-btn` (`disabled={isSyncing}`) MUST stay `disabled === true` until `syncSources` also finishes!
+    let resolveSlowRetryListSources!: () => void;
+    let listSourcesCallIdx = 0;
+    harness.api.listSources = () => {
+      listSourcesCallIdx += 1;
+      if (listSourcesCallIdx === 1) {
+        return new Promise((resolve) => {
+          resolveSlowRetryListSources = () => resolve([]);
+        });
+      }
+      return Promise.resolve([]);
+    };
+    harness.api.syncSources = async (ids) => ({
+      requested: ids.length,
+      syncedOk: ids.length,
+      syncFailed: 0,
+      syncErrors: [],
+      failedSourceIds: [],
+      unreadCounts: {
+        all: 2,
+        video: 1,
+        podcast: 0,
+        newsletter: 0,
+        paper: 1,
+        discovery: 0,
+        messages: 0,
+      },
+    });
+    harness.api.syncSessionSubscriptions = async (plat) => ({
+      platform: plat,
+      authenticated: true,
+      imported: 0,
+      updated: 0,
+      skipped: 0,
+      ambiguous: [],
+      warnings: [],
+    });
+
+    if (!findImportRetryBtn()) {
+      const pill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
+        (b) => (b.textContent ?? '').includes('条同步提示')
+      )!;
+      await act(async () => {
+        pill.click();
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    }
+    const railSyncBtn = document.getElementById('rail-sync-all-btn') as HTMLButtonElement;
+    expect(railSyncBtn.disabled).toBe(false);
+
+    // Click `重试同步`: `sessionSync('spotify')` finishes in ~5ms (`listSourcesCallIdx === 2`), while `syncSources` is still awaiting `listSourcesCallIdx === 1`!
+    await act(async () => {
+      findImportRetryBtn()!.click();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(railSyncBtn.disabled).toBe(true);
+
+    // Now finish `syncSources`'s pending `listSourcesCallIdx === 1` -> `activeSyncOpsCountRef` reaches 0 -> `railSyncBtn.disabled === false`!
+    await act(async () => {
+      resolveSlowRetryListSources();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(railSyncBtn.disabled).toBe(false);
+
+    // (b) Per-group `opGen` supersession: launch Command Palette `sync-bili` #1 (held pending), then launch `sync-bili` #2 (`opGen 2`, clean `warnings: []`);
+    //     when stale `sync-bili` #1 (`opGen 1`) later resolves with `'Stale Bilibili opGen 1 warning'`, it MUST NOT overwrite `opGen 2`!
+    let resolveStaleBiliOp1!: () => void;
+    let biliCallIdx = 0;
+    harness.api.syncSessionSubscriptions = (plat) => {
+      biliCallIdx += 1;
+      if (biliCallIdx === 1) {
+        return new Promise((resolve) => {
+          resolveStaleBiliOp1 = () =>
+            resolve({
+              platform: plat,
+              authenticated: true,
+              imported: 0,
+              updated: 0,
+              skipped: 0,
+              ambiguous: [],
+              warnings: ['Stale Bilibili opGen 1 warning'],
+            });
+        });
+      }
+      return Promise.resolve({
+        platform: plat,
+        authenticated: true,
+        imported: 1,
+        updated: 0,
+        skipped: 0,
+        ambiguous: [],
+        warnings: [],
+      });
+    };
+
+    const triggerPaletteBili = async () => {
+      await act(async () => {
+        dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+        await new Promise((r) => setTimeout(r, 15));
+      });
+      const opt = Array.from(document.querySelectorAll<HTMLElement>('.palette-item')).find((el) =>
+        (el.textContent ?? '').includes('B 站')
+      )!;
+      await act(async () => {
+        opt.click();
+        await new Promise((r) => setTimeout(r, 15));
+      });
+    };
+
+    await triggerPaletteBili(); // Starts opGen 1 (held pending)
+    expect(railSyncBtn.disabled).toBe(true);
+    await triggerPaletteBili(); // Starts & finishes opGen 2 (`warnings: []`) while opGen 1 is still pending!
+    expect(railSyncBtn.disabled).toBe(true);
+
+    await act(async () => {
+      resolveStaleBiliOp1();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(railSyncBtn.disabled).toBe(false);
+    expect(document.body.textContent).not.toContain('Stale Bilibili opGen 1 warning');
+
+    // `P1-04` Message platform filter transition in `messages` partition ALSO advances `navigationSeq`!
+    harness.setMessages([
+      {
+        id: 'msg_wx_1',
+        platform: 'wechat',
+        bridgeType: 'dbus_passive',
+        threadName: 'Arch Club',
+        senderName: 'WeChat Alice',
+        body: 'Hello from WeChat',
+        isRedacted: false,
+        receivedAt: '2026-12-14T06:00:00.000Z',
+        isUnread: true,
+        priority: 'normal',
+        aiSummary: null,
+        aiDraftReply: null,
+        aiProvenance: 'none',
+        dedupeKey: 'wx:1',
+        meta: {},
+      },
+      {
+        id: 'msg_tg_2',
+        platform: 'telegram',
+        bridgeType: 'telegram_public_web',
+        threadName: 'Systems Digest',
+        senderName: 'Telegram Bob',
+        body: 'Hello from Telegram',
+        isRedacted: false,
+        receivedAt: '2026-12-14T05:59:00.000Z',
+        isUnread: true,
+        priority: 'normal',
+        aiSummary: null,
+        aiDraftReply: null,
+        aiProvenance: 'none',
+        dedupeKey: 'tg:2',
+        meta: {},
+      },
+    ]);
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: '7' });
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    const navSeqBeforeMsgFilter =
+      harness.geometryCalls[harness.geometryCalls.length - 1]?.navigationSeq ?? 0;
+    const tgFilterPill = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.filter-pill')
+    ).find((b) => (b.textContent ?? '').includes('Telegram'))!;
+    await act(async () => {
+      tgFilterPill.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    const navSeqAfterMsgFilter =
+      harness.geometryCalls[harness.geometryCalls.length - 1]?.navigationSeq ?? 0;
+    expect(navSeqAfterMsgFilter).toBeGreaterThan(navSeqBeforeMsgFilter);
   });
 });

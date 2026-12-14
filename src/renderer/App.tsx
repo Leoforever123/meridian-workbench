@@ -230,13 +230,38 @@ export const App: React.FC = () => {
     botId: null,
   });
 
-  // Sync freshness & per-operation diagnostic ledger (`P1-17`)
+  // Sync freshness & per-operation generation-guarded diagnostic ledger (`P1-17`)
   const [lastSyncedAt, setLastSyncedAt] = React.useState<string | null>(null);
   const [syncDiagnosticGroups, setSyncDiagnosticGroups] = React.useState<SyncDiagnosticGroup[]>([]);
   const [showIssuesDetail, setShowIssuesDetail] = React.useState(false);
+  const diagnosticGroupGenRef = React.useRef<Record<string, number>>({});
+
+  const advanceDiagnosticGroupGen = React.useCallback((key: string): number => {
+    const next = (diagnosticGroupGenRef.current[key] ?? 0) + 1;
+    diagnosticGroupGenRef.current[key] = next;
+    return next;
+  }, []);
+
+  const isDiagnosticGroupCurrent = React.useCallback(
+    (key: string, expectedGen: number): boolean =>
+      (diagnosticGroupGenRef.current[key] ?? 0) === expectedGen,
+    []
+  );
 
   const updateSyncDiagnosticGroup = React.useCallback(
-    (key: string, messages: string[], retryTarget: SyncRetryTarget) => {
+    (
+      key: string,
+      messages: string[],
+      retryTarget: SyncRetryTarget,
+      expectedGen?: number
+    ) => {
+      if (expectedGen !== undefined) {
+        if ((diagnosticGroupGenRef.current[key] ?? 0) !== expectedGen) {
+          return;
+        }
+      } else {
+        diagnosticGroupGenRef.current[key] = (diagnosticGroupGenRef.current[key] ?? 0) + 1;
+      }
       const cleaned = messages.map((m) => m.trim()).filter((m) => m.length > 0);
       setSyncDiagnosticGroups((prev) => {
         const rest = prev.filter((g) => g.key !== key);
@@ -344,8 +369,17 @@ export const App: React.FC = () => {
   const copilotPurgeGenRef = React.useRef(0);
   const stageNavSeqRef = React.useRef(0);
 
-  // Busy & Toast states (`P1-18` item-scoped digest busy tracking)
+  // Busy & Toast states (`P1-17` reference-counted concurrent sync busy tracking; `P1-18` item-scoped digest busy tracking)
   const [isSyncing, setIsSyncing] = React.useState(false);
+  const activeSyncOpsCountRef = React.useRef(0);
+  const beginSyncActivity = React.useCallback(() => {
+    activeSyncOpsCountRef.current += 1;
+    setIsSyncing(true);
+  }, []);
+  const endSyncActivity = React.useCallback(() => {
+    activeSyncOpsCountRef.current = Math.max(0, activeSyncOpsCountRef.current - 1);
+    setIsSyncing(activeSyncOpsCountRef.current > 0);
+  }, []);
   const [summarizingItemIds, setSummarizingItemIds] = React.useState<Record<string, boolean>>({});
   const [fetchingPdfItemIds, setFetchingPdfItemIds] = React.useState<Record<string, boolean>>({});
   const [isRefreshingDiscovery, setIsRefreshingDiscovery] = React.useState(false);
@@ -431,14 +465,6 @@ export const App: React.FC = () => {
   const selectedItemIdLiveRef = React.useRef<string | null>(null);
   selectedItemIdLiveRef.current = selectedItem?.id ?? null;
 
-  // Synchronously advance `stageNavSeqRef` BEFORE `useLayoutEffect(pushStageGeometry)` whenever
-  // `activePartition` changes so reader-to-reader partition transitions immediately bump Main's epoch (`P1-04`).
-  const prevPartitionForNavRef = React.useRef<PartitionId>(activePartition);
-  if (prevPartitionForNavRef.current !== activePartition) {
-    prevPartitionForNavRef.current = activePartition;
-    stageNavSeqRef.current += 1;
-  }
-
   React.useEffect(() => {
     setIsDigestCollapsed(false);
   }, [selectedItem?.id]);
@@ -456,6 +482,19 @@ export const App: React.FC = () => {
     () => visibleMessages.find((m) => m.id === selectedMessageId) ?? visibleMessages[0] ?? null,
     [selectedMessageId, visibleMessages]
   );
+
+  // Synchronously advance `stageNavSeqRef` BEFORE `useLayoutEffect(pushStageGeometry)` whenever
+  // the effective reader partition, effective `selectedItem?.id`, or effective `selectedMessage?.id`
+  // changes (including filter-driven and reload-driven transitions) so Main's epoch advances (`P1-04`).
+  const effectiveReaderEntityKey =
+    activePartition === 'messages'
+      ? `messages:${selectedMessage?.id ?? ''}`
+      : `${activePartition}:${selectedItem?.id ?? ''}`;
+  const prevEffectiveReaderEntityKeyRef = React.useRef<string>(effectiveReaderEntityKey);
+  if (prevEffectiveReaderEntityKeyRef.current !== effectiveReaderEntityKey) {
+    prevEffectiveReaderEntityKeyRef.current = effectiveReaderEntityKey;
+    stageNavSeqRef.current += 1;
+  }
 
   // Current pinned Copilot context identity (`P1-18`)
   const effectiveCopilotItem = activePartition === 'messages' ? null : selectedItem;
@@ -781,6 +820,7 @@ export const App: React.FC = () => {
   }, [
     activePartition,
     api,
+    effectiveReaderEntityKey,
     embedSlotEl,
     occlusionCount,
     selectedItemId,
@@ -1121,52 +1161,104 @@ export const App: React.FC = () => {
   }, [api, handleCloseEmbeddedStage, handleOpenEmbeddedStage, selectedItem, stageSession.mode]);
 
   const handleSyncAllSources = React.useCallback(async () => {
-    if (isSyncing) return;
-    setIsSyncing(true);
+    if (activeSyncOpsCountRef.current > 0) return;
+    const opGen = advanceDiagnosticGroupGen('syncAll');
+    beginSyncActivity();
     showToast('正在同步订阅源与学术会议流…');
     try {
       const res = await api.syncAllSources();
+      if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
+        return;
+      }
       setUnreadCounts(res.unreadCounts);
-      const srcList = await api.listSources(false);
-      setSources(srcList);
-      setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
+      for (const g of syncDiagnosticGroups) {
+        if (g.key === 'import' || g.key.startsWith('addSource:')) {
+          advanceDiagnosticGroupGen(g.key);
+        }
+      }
       setSyncDiagnosticGroups((prev) =>
         prev.filter((g) => g.key !== 'import' && !g.key.startsWith('addSource:'))
       );
-      updateSyncDiagnosticGroup('syncAll', res.report.errors, { kind: 'syncAll' });
-      await reloadItems();
+      updateSyncDiagnosticGroup('syncAll', res.report.errors, { kind: 'syncAll' }, opGen);
+      try {
+        const srcList = await api.listSources(false);
+        if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
+          return;
+        }
+        setSources(srcList);
+        setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
+        await reloadItems();
+      } catch {
+        // Keep committed `syncAll` diagnostic state intact
+      }
       const errNote =
         res.report.errors.length > 0 ? `（${res.report.errors.length} 个源返回异常，可点击状态栏查看）` : '';
       showToast(
         `同步完成：成功刷新 ${res.report.syncedSources} 个订阅源，更新 ${res.report.upsertedItems} 条内容 (账本共 ${res.report.totalItems} 条)${errNote}`
       );
     } catch (err) {
+      if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      updateSyncDiagnosticGroup('syncAll', [msg], { kind: 'syncAll' });
+      updateSyncDiagnosticGroup('syncAll', [msg], { kind: 'syncAll' }, opGen);
       showToast(`同步失败: ${msg}`);
     } finally {
-      setIsSyncing(false);
+      endSyncActivity();
     }
-  }, [api, isSyncing, reloadItems, showToast, updateSyncDiagnosticGroup]);
+  }, [
+    advanceDiagnosticGroupGen,
+    api,
+    beginSyncActivity,
+    endSyncActivity,
+    isDiagnosticGroupCurrent,
+    reloadItems,
+    showToast,
+    syncDiagnosticGroups,
+    updateSyncDiagnosticGroup,
+  ]);
 
   const handleSyncTelegram = React.useCallback(async () => {
-    setIsSyncing(true);
+    const opGen = advanceDiagnosticGroupGen('telegram');
+    beginSyncActivity();
     try {
       const res = await api.syncTelegramNow();
-      updateSyncDiagnosticGroup('telegram', res.errors, { kind: 'telegram' });
-      await reloadItems();
+      if (!isDiagnosticGroupCurrent('telegram', opGen)) {
+        return;
+      }
+      updateSyncDiagnosticGroup('telegram', res.errors, { kind: 'telegram' }, opGen);
+      try {
+        await reloadItems();
+      } catch {
+        // Keep committed Telegram diagnostic state intact
+      }
+      if (!isDiagnosticGroupCurrent('telegram', opGen)) {
+        return;
+      }
       const errSuffix = res.errors.length > 0 ? `（提示: ${res.errors[0]}）` : '';
       showToast(
         `Telegram 同步完成：检查 ${res.syncedChannels} 个公开频道，新增 ${res.ingestedMessages} 条消息${errSuffix}`
       );
     } catch (err) {
+      if (!isDiagnosticGroupCurrent('telegram', opGen)) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      updateSyncDiagnosticGroup('telegram', [msg], { kind: 'telegram' });
+      updateSyncDiagnosticGroup('telegram', [msg], { kind: 'telegram' }, opGen);
       showToast(`Telegram 同步异常: ${msg}`);
     } finally {
-      setIsSyncing(false);
+      endSyncActivity();
     }
-  }, [api, reloadItems, showToast, updateSyncDiagnosticGroup]);
+  }, [
+    advanceDiagnosticGroupGen,
+    api,
+    beginSyncActivity,
+    endSyncActivity,
+    isDiagnosticGroupCurrent,
+    reloadItems,
+    showToast,
+    updateSyncDiagnosticGroup,
+  ]);
 
   const handleSyncSpecificSources = React.useCallback(
     async (groupKey: string, sourceIds: string[]) => {
@@ -1178,7 +1270,8 @@ export const App: React.FC = () => {
         return;
       }
       const SYNC_BATCH_CHUNK_SIZE = 200; // Strictly within IPC `max(250)` schema limit (`P1-17`)
-      setIsSyncing(true);
+      const opGen = advanceDiagnosticGroupGen(groupKey);
+      beginSyncActivity();
       try {
         let totalSyncedOk = 0;
         let totalSyncFailed = 0;
@@ -1203,32 +1296,50 @@ export const App: React.FC = () => {
           }
         }
 
+        if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
+          return;
+        }
         if (latestUnreadCounts) {
           setUnreadCounts(latestUnreadCounts);
         }
-        // Commit the narrowed `unresolvedIds` set IMMEDIATELY after processing chunks (`P1-17`)
-        // so any subsequent UI list/items refresh failure can NEVER restore already-resolved source IDs!
+        // Commit the narrowed `unresolvedIds` set IMMEDIATELY after processing chunks, guarded by `opGen` (`P1-17-B`)
         const unresolvedIds = [...new Set(remainingFailedIds)];
-        updateSyncDiagnosticGroup(groupKey, allSyncErrors, {
-          kind: 'syncSources',
+        updateSyncDiagnosticGroup(
           groupKey,
-          sourceIds: unresolvedIds,
-        });
+          allSyncErrors,
+          {
+            kind: 'syncSources',
+            groupKey,
+            sourceIds: unresolvedIds,
+          },
+          opGen
+        );
 
         try {
           const srcList = await api.listSources(false);
+          if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
+            return;
+          }
           setSources(srcList);
           setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
           await reloadItems();
         } catch (refreshErr) {
+          if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
+            return;
+          }
           const refreshMsg =
             refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
           if (unresolvedIds.length > 0) {
-            updateSyncDiagnosticGroup(groupKey, [...allSyncErrors, refreshMsg], {
-              kind: 'syncSources',
+            updateSyncDiagnosticGroup(
               groupKey,
-              sourceIds: unresolvedIds,
-            });
+              [...allSyncErrors, refreshMsg],
+              {
+                kind: 'syncSources',
+                groupKey,
+                sourceIds: unresolvedIds,
+              },
+              opGen
+            );
           }
           showToast(
             `订阅源已完成重试（成功 ${totalSyncedOk} 个），但刷新列表时发生异常: ${refreshMsg}`
@@ -1236,31 +1347,56 @@ export const App: React.FC = () => {
           return;
         }
 
+        if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
+          return;
+        }
         showToast(
           totalSyncFailed > 0
             ? `定向重试完成：成功 ${totalSyncedOk} 个源，仍有 ${totalSyncFailed} 个源异常`
             : `定向重试完成：${totalSyncedOk} 个订阅源已恢复正常`
         );
       } catch (err) {
+        if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
-        updateSyncDiagnosticGroup(groupKey, [msg], {
-          kind: 'syncSources',
+        updateSyncDiagnosticGroup(
           groupKey,
-          sourceIds: uniqueIds,
-        });
+          [msg],
+          {
+            kind: 'syncSources',
+            groupKey,
+            sourceIds: uniqueIds,
+          },
+          opGen
+        );
         showToast(`定向重试失败: ${msg}`);
       } finally {
-        setIsSyncing(false);
+        endSyncActivity();
       }
     },
-    [api, handleSyncAllSources, reloadItems, showToast, updateSyncDiagnosticGroup]
+    [
+      advanceDiagnosticGroupGen,
+      api,
+      beginSyncActivity,
+      endSyncActivity,
+      handleSyncAllSources,
+      isDiagnosticGroupCurrent,
+      reloadItems,
+      showToast,
+      updateSyncDiagnosticGroup,
+    ]
   );
 
   const handleRetryImportPayload = React.useCallback(
     async (groupKey: string, format: 'opml' | 'youtube_csv', content: string) => {
-      setIsSyncing(true);
+      const opGen = advanceDiagnosticGroupGen(groupKey);
+      beginSyncActivity();
       try {
         const res = await api.importOpmlOrCsv(format, content);
+        if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
+          return;
+        }
         setUnreadCounts(res.unreadCounts);
         const failedIds = res.failedSourceIds ?? [];
         updateSyncDiagnosticGroup(
@@ -1268,31 +1404,55 @@ export const App: React.FC = () => {
           res.syncErrors ?? [],
           failedIds.length > 0
             ? { kind: 'syncSources', groupKey, sourceIds: failedIds }
-            : { kind: 'importPayload', groupKey, format, content }
+            : { kind: 'importPayload', groupKey, format, content },
+          opGen
         );
         try {
           const nextSources = await api.listSources(false);
+          if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
+            return;
+          }
           setSources(nextSources);
           setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
           await reloadItems();
         } catch {
           // Keep committed `failedIds` diagnostic target intact even if UI list refresh fails (`P1-17`)
         }
+        if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
+          return;
+        }
         showToast(`批量导入重试完成：新增 ${res.imported} 个源，更新 ${res.updated} 个源`);
       } catch (err) {
+        if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
-        updateSyncDiagnosticGroup(groupKey, [msg], {
-          kind: 'importPayload',
+        updateSyncDiagnosticGroup(
           groupKey,
-          format,
-          content,
-        });
+          [msg],
+          {
+            kind: 'importPayload',
+            groupKey,
+            format,
+            content,
+          },
+          opGen
+        );
         showToast(`批量导入重试失败: ${msg}`);
       } finally {
-        setIsSyncing(false);
+        endSyncActivity();
       }
     },
-    [api, reloadItems, showToast, updateSyncDiagnosticGroup]
+    [
+      advanceDiagnosticGroupGen,
+      api,
+      beginSyncActivity,
+      endSyncActivity,
+      isDiagnosticGroupCurrent,
+      reloadItems,
+      showToast,
+      updateSyncDiagnosticGroup,
+    ]
   );
 
   const handleSessionSync = React.useCallback(
@@ -1303,17 +1463,19 @@ export const App: React.FC = () => {
         stageSessionRef.current.authProvider === platform
           ? stageSessionRef.current.authSessionId
           : null;
-      setIsSyncing(true);
+      const diagKey = `session:${platform}`;
+      const opGen = advanceDiagnosticGroupGen(diagKey);
+      beginSyncActivity();
       try {
         const report = await api.syncSessionSubscriptions(platform);
+        if (!isDiagnosticGroupCurrent(diagKey, opGen)) {
+          return;
+        }
         if (!report.authenticated) {
           const shouldOpenLoginStage =
             report.loginStageOpened === true ||
             (report.loginStageOpened === undefined && report.failureKind === undefined);
           if (!shouldOpenLoginStage) {
-            // Require an EXPLICIT owned foreground reset signal (`report.stageResetToReader === true`)
-            // before reconciling React to `reader`: a pending video load also has `activeTarget === null`
-            // before `loadURL` commits, so background `invalid_surface` checks MUST NOT cancel pending playback (`P1-05`).
             if (
               report.stageResetToReader === true &&
               stageNavSeqRef.current === syncStartNavSeq &&
@@ -1326,15 +1488,14 @@ export const App: React.FC = () => {
             if (report.superseded === true) {
               return;
             }
-            // Provider error, blocked redirect, or missing collection grid (`P1-05`, `P1-06`, `P1-12`):
-            // NEVER switch stage geometry to `media` (which could expose an unrelated document or clobber an open PDF).
             updateSyncDiagnosticGroup(
-              `session:${platform}`,
+              diagKey,
               report.failureKind === 'unauthenticated' ? [] : report.warnings,
               {
                 kind: 'sessionSync',
                 platform,
-              }
+              },
+              opGen
             );
             if (report.warnings[0]) {
               showToast(report.warnings[0]);
@@ -1342,12 +1503,15 @@ export const App: React.FC = () => {
             return;
           }
 
-          // Legitimate login prompt opened: clear any previous `invalid_surface`/`blocked` warning for this platform (`P1-17`)
-          updateSyncDiagnosticGroup(`session:${platform}`, [], {
-            kind: 'sessionSync',
-            platform,
-          });
-          // Do NOT overwrite a newer stage navigation started while session inspection was in flight (`P1-04`, `P1-06`)
+          updateSyncDiagnosticGroup(
+            diagKey,
+            [],
+            {
+              kind: 'sessionSync',
+              platform,
+            },
+            opGen
+          );
           if (stageNavSeqRef.current !== syncStartNavSeq) {
             return;
           }
@@ -1370,7 +1534,6 @@ export const App: React.FC = () => {
               : platform === 'youtube'
                 ? 'https://www.youtube.com/feed/channels'
                 : 'https://open.spotify.com/collection/podcasts';
-          // Independent auth stage state mounts `#stage-embed-slot` even when stream is empty (`P1-06`)
           setStageSession({
             mode: 'embed',
             target: 'media',
@@ -1384,8 +1547,6 @@ export const App: React.FC = () => {
           return;
         }
 
-        // Successfully synced authenticated session: close ONLY the exact auth session instance (`originAuthSessionId`)
-        // from which this sync was triggered — NEVER close a newly reopened auth stage for the same provider (`P1-04` B)!
         const liveStage = stageSessionRef.current;
         if (
           originAuthSessionId !== null &&
@@ -1411,15 +1572,29 @@ export const App: React.FC = () => {
             return merged;
           });
         }
-        // Clear stale warnings when retry succeeds cleanly, or update with new warnings (`P1-17`)
-        updateSyncDiagnosticGroup(`session:${platform}`, report.warnings, {
-          kind: 'sessionSync',
-          platform,
-        });
-        const srcList = await api.listSources(false);
-        setSources(srcList);
-        setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
-        await reloadItems();
+        updateSyncDiagnosticGroup(
+          diagKey,
+          report.warnings,
+          {
+            kind: 'sessionSync',
+            platform,
+          },
+          opGen
+        );
+        try {
+          const srcList = await api.listSources(false);
+          if (!isDiagnosticGroupCurrent(diagKey, opGen)) {
+            return;
+          }
+          setSources(srcList);
+          setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
+          await reloadItems();
+        } catch {
+          // Keep committed session sync diagnostic state intact
+        }
+        if (!isDiagnosticGroupCurrent(diagKey, opGen)) {
+          return;
+        }
 
         const warnNote =
           report.warnings.length > 0 ? ` · 注意: ${report.warnings[0]}` : '';
@@ -1430,17 +1605,35 @@ export const App: React.FC = () => {
           `${platform.toUpperCase()} 会话同步完成：新增 ${report.imported} 个源，更新 ${report.updated} 个源${skipNote}${ambigNote}${warnNote}`
         );
       } catch (err) {
+        if (!isDiagnosticGroupCurrent(diagKey, opGen)) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
-        updateSyncDiagnosticGroup(`session:${platform}`, [msg], {
-          kind: 'sessionSync',
-          platform,
-        });
+        updateSyncDiagnosticGroup(
+          diagKey,
+          [msg],
+          {
+            kind: 'sessionSync',
+            platform,
+          },
+          opGen
+        );
         showToast(`会话订阅同步异常: ${msg}`);
       } finally {
-        setIsSyncing(false);
+        endSyncActivity();
       }
     },
-    [api, handleCloseEmbeddedStage, reloadItems, showToast, updateSyncDiagnosticGroup]
+    [
+      advanceDiagnosticGroupGen,
+      api,
+      beginSyncActivity,
+      endSyncActivity,
+      handleCloseEmbeddedStage,
+      isDiagnosticGroupCurrent,
+      reloadItems,
+      showToast,
+      updateSyncDiagnosticGroup,
+    ]
   );
 
   const handleRetryActiveDiagnostics = React.useCallback(() => {
@@ -2349,7 +2542,7 @@ export const App: React.FC = () => {
               void handleSyncTelegram();
             }}
             onTriageMessage={(messageId) => {
-              setIsSyncing(true);
+              beginSyncActivity();
               void api
                 .triageMessage(messageId)
                 .then((res) => {
@@ -2363,7 +2556,7 @@ export const App: React.FC = () => {
                 .catch((err) =>
                   showToast(`消息分拣异常: ${err instanceof Error ? err.message : String(err)}`)
                 )
-                .finally(() => setIsSyncing(false));
+                .finally(() => endSyncActivity());
             }}
             onCopyAndFocus={(plat, draftText) => {
               void api.copyDraftAndFocus(plat, draftText).then((res) => {
@@ -2371,7 +2564,7 @@ export const App: React.FC = () => {
               });
             }}
             onSendTelegramBotReply={(payload) => {
-              setIsSyncing(true);
+              beginSyncActivity();
               void api
                 .sendTelegramBotReply(payload)
                 .then((res) =>
@@ -2382,10 +2575,10 @@ export const App: React.FC = () => {
                 .catch((err) =>
                   showToast(`Telegram 发送失败: ${err instanceof Error ? err.message : String(err)}`)
                 )
-                .finally(() => setIsSyncing(false));
+                .finally(() => endSyncActivity());
             }}
             onSendWhatsAppReply={(chatId, text) => {
-              setIsSyncing(true);
+              beginSyncActivity();
               void api
                 .sendWhatsAppReply(chatId, text)
                 .then((res) =>
@@ -2398,7 +2591,7 @@ export const App: React.FC = () => {
                 .catch((err) =>
                   showToast(`WhatsApp 回复失败: ${err instanceof Error ? err.message : String(err)}`)
                 )
-                .finally(() => setIsSyncing(false));
+                .finally(() => endSyncActivity());
             }}
             onOpenBridgeSettings={() => setIsSettingsModalOpen(true)}
           />
@@ -3085,39 +3278,49 @@ export const App: React.FC = () => {
         ambiguousPodcasts={ambiguousPodcasts}
         isBusy={isSyncing}
         onAddManualSource={async (payload) => {
-          setIsSyncing(true);
+          beginSyncActivity();
           try {
             const res = await api.addSource(payload);
             setUnreadCounts(res.unreadCounts);
-            const nextSources = await api.listSources(false);
-            setSources(nextSources);
-            setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
-            await reloadItems();
+            const groupKey = `addSource:${res.source.id}`;
+            const opGen = advanceDiagnosticGroupGen(groupKey);
             if (res.syncRes?.error) {
-              const groupKey = `addSource:${res.source.id}`;
               updateSyncDiagnosticGroup(
                 groupKey,
                 [`${res.source.title}: ${res.syncRes.error}`],
-                { kind: 'syncSources', groupKey, sourceIds: [res.source.id] }
+                { kind: 'syncSources', groupKey, sourceIds: [res.source.id] },
+                opGen
               );
               showToast(
                 `已保存订阅源「${res.source.title}」，但首次拉取失败：${res.syncRes.error}`
               );
             } else {
-              const groupKey = `addSource:${res.source.id}`;
-              updateSyncDiagnosticGroup(groupKey, [], {
-                kind: 'syncSources',
+              updateSyncDiagnosticGroup(
                 groupKey,
-                sourceIds: [res.source.id],
-              });
+                [],
+                {
+                  kind: 'syncSources',
+                  groupKey,
+                  sourceIds: [res.source.id],
+                },
+                opGen
+              );
               showToast(`已接入并同步订阅源：${res.source.title} (${res.syncRes.count} 条)`);
+            }
+            try {
+              const nextSources = await api.listSources(false);
+              setSources(nextSources);
+              setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
+              await reloadItems();
+            } catch {
+              // Keep committed manual-source diagnostic state intact
             }
             return true;
           } catch (err) {
             showToast(`添加订阅源失败: ${err instanceof Error ? err.message : String(err)}`);
             return false;
           } finally {
-            setIsSyncing(false);
+            endSyncActivity();
           }
         }}
         onUnsubscribeSource={(sourceId) => {
@@ -3135,35 +3338,44 @@ export const App: React.FC = () => {
         }}
         onSyncSession={(plat) => void handleSessionSync(plat)}
         onImportOpmlOrCsv={async (format, content) => {
-          setIsSyncing(true);
+          const opGen = advanceDiagnosticGroupGen('import');
+          beginSyncActivity();
           try {
             const res = await api.importOpmlOrCsv(format, content);
             setUnreadCounts(res.unreadCounts);
-            let nextSources: SourceRecord[] | null = null;
-            try {
-              nextSources = await api.listSources(false);
-              setSources(nextSources);
-              setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
-            } catch {
-              // Preserve import result and `res.failedSourceIds` even if list refresh fails (`P1-17`)
-            }
-            const failedIds =
-              res.failedSourceIds && res.failedSourceIds.length > 0
-                ? res.failedSourceIds
-                : nextSources
-                  ? nextSources.filter((s) => Boolean(s.lastError)).map((s) => s.id)
-                  : [];
+            // Commit import diagnostics IMMEDIATELY before `listSources` / `reloadItems` refresh (`P1-17-A`)
+            const immediateFailedIds = res.failedSourceIds ?? [];
             updateSyncDiagnosticGroup(
               'import',
               res.syncErrors ?? [],
-              failedIds.length > 0
-                ? { kind: 'syncSources', groupKey: 'import', sourceIds: failedIds }
-                : { kind: 'importPayload', groupKey: 'import', format, content }
+              immediateFailedIds.length > 0
+                ? { kind: 'syncSources', groupKey: 'import', sourceIds: immediateFailedIds }
+                : { kind: 'importPayload', groupKey: 'import', format, content },
+              opGen
             );
             try {
+              const nextSources = await api.listSources(false);
+              setSources(nextSources);
+              setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
+              if (
+                res.failedSourceIds === undefined &&
+                (res.syncErrors?.length ?? 0) > 0
+              ) {
+                const fallbackFailedIds = nextSources
+                  .filter((s) => Boolean(s.lastError))
+                  .map((s) => s.id);
+                if (fallbackFailedIds.length > 0) {
+                  updateSyncDiagnosticGroup(
+                    'import',
+                    res.syncErrors ?? [],
+                    { kind: 'syncSources', groupKey: 'import', sourceIds: fallbackFailedIds },
+                    opGen
+                  );
+                }
+              }
               await reloadItems();
             } catch {
-              // Keep committed diagnostic target intact
+              // Keep immediately committed `immediateFailedIds` diagnostic target intact (`P1-17`)
             }
             const admitted = res.imported + res.updated;
             if (admitted === 0) {
@@ -3180,20 +3392,25 @@ export const App: React.FC = () => {
             return true;
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            updateSyncDiagnosticGroup('import', [msg], {
-              kind: 'importPayload',
-              groupKey: 'import',
-              format,
-              content,
-            });
+            updateSyncDiagnosticGroup(
+              'import',
+              [msg],
+              {
+                kind: 'importPayload',
+                groupKey: 'import',
+                format,
+                content,
+              },
+              opGen
+            );
             showToast(`批量导入异常: ${msg}`);
             return false;
           } finally {
-            setIsSyncing(false);
+            endSyncActivity();
           }
         }}
         onResolveAmbiguous={(candidateId, option) => {
-          setIsSyncing(true);
+          beginSyncActivity();
           void api
             .resolveAmbiguousPodcast({
               title: option.title,
@@ -3213,7 +3430,7 @@ export const App: React.FC = () => {
             .catch((err) =>
               showToast(`确认播客 RSS 失败: ${err instanceof Error ? err.message : String(err)}`)
             )
-            .finally(() => setIsSyncing(false));
+            .finally(() => endSyncActivity());
         }}
         onDismissAmbiguous={(candidateId) =>
           setAmbiguousPodcasts((prev) => prev.filter((c) => c.candidateId !== candidateId))

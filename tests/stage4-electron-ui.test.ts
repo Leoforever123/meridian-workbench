@@ -10,6 +10,7 @@ import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MeridianDatabase } from '../src/core/database.js';
+import { sanitizeUntrustedPayload } from '../src/core/dsh-runner.js';
 import {
   extractYouTubeChannelIdFromChannelHtml,
   parseOpmlSubscriptionsWithStats,
@@ -2525,5 +2526,340 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       </main>
     `);
     expect(spInnerUnidentifiedGrid.entries.map((e) => e.title)).toEqual(['Saved Inner']);
+
+    // 11. Round-8 `P0-03-C`, `P1-15` A–C, `P1-10` A–B, and `P1-11` exhaustive closure checks:
+    // (a) `P0-03-C`: Multi-line delimiter-like text `"<\n /\n UNTRUSTED_CONTENT before >"` MUST NOT span lines!
+    expect(sanitizeUntrustedPayload('<\n /\n UNTRUSTED_CONTENT before >', 200)).toBe(
+      '<\n /\n UNTRUSTED_CONTENT before >'
+    );
+
+    // (b) `P1-15-A, B, C`:
+    //     - Periodic maintenance after 601s recovers `["legacy"]`, `[null, "legacy"]`, and `{"x":"legacy"}` without deleting or throwing!
+    //     - Different digests ("A" vs "B") keep their own `(digest, prov, model, grounding)` bundle without borrowing `ai_model_id`!
+    //     - Sole legacy thread with two distinct `u_1` messages gets conflict-free IDs (`u_1`, `u_1__mig2`)!
+    const r8MigDir = makeTempDir('meridian-r8-mig-');
+    cleanupDirs.push(r8MigDir);
+    const r8Raw = new DatabaseSync(path.join(r8MigDir, 'meridian.sqlite'));
+    const r8Now = new Date().toISOString();
+    r8Raw.exec(`
+      CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT '${r8Now}');
+      INSERT INTO schema_migrations(version) VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10);
+      CREATE TABLE sources (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        canonical_handle TEXT NOT NULL,
+        title TEXT NOT NULL,
+        feed_url TEXT,
+        site_url TEXT NOT NULL,
+        avatar_url TEXT,
+        subscribed INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_synced_at TEXT,
+        last_error TEXT,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT '${r8Now}',
+        UNIQUE(platform, canonical_handle)
+      );
+      CREATE TABLE items (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+        platform TEXT NOT NULL,
+        canonical_external_id TEXT NOT NULL,
+        partition TEXT NOT NULL,
+        venue TEXT,
+        title TEXT NOT NULL,
+        author TEXT,
+        url TEXT NOT NULL,
+        media_url TEXT,
+        pdf_url TEXT,
+        local_pdf_path TEXT,
+        thumbnail_url TEXT,
+        published_at TEXT NOT NULL,
+        duration_sec INTEGER,
+        summary_text TEXT NOT NULL DEFAULT '',
+        content_md TEXT NOT NULL DEFAULT '',
+        fulltext_status TEXT NOT NULL DEFAULT 'abstract_only',
+        pages_json TEXT NOT NULL DEFAULT '[]',
+        transcript_kind TEXT NOT NULL DEFAULT 'none',
+        transcript_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        discovery_json TEXT,
+        ai_digest_md TEXT,
+        ai_provenance TEXT NOT NULL DEFAULT 'none',
+        ai_model_id TEXT,
+        ai_grounding_json TEXT,
+        is_read INTEGER NOT NULL DEFAULT 0,
+        is_starred INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT '${r8Now}',
+        UNIQUE(platform, canonical_external_id)
+      );
+      CREATE TABLE copilot_threads (
+        id TEXT PRIMARY KEY,
+        context_kind TEXT NOT NULL,
+        context_id TEXT NOT NULL,
+        model_id TEXT NOT NULL DEFAULT 'deepseek-flash',
+        messages_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL DEFAULT '${r8Now}',
+        UNIQUE(context_kind, context_id)
+      );
+      INSERT INTO sources (id, kind, platform, canonical_handle, title, feed_url, site_url)
+      VALUES ('src_r8', 'podcast', 'podcast', 'rss:https://r8.example.com/feed.xml', 'R8 Show', 'https://r8.example.com/feed.xml', 'https://r8.example.com');
+    `);
+    const canGroundingJson = JSON.stringify({
+      fulltextStatus: 'markdown_full',
+      pagesCount: 0,
+      suppliedPagesCount: 0,
+      localPdfPath: null,
+      generatedAt: r8Now,
+    });
+    r8Raw
+      .prepare(
+        `INSERT INTO items (id, source_id, platform, canonical_external_id, partition, title, url, published_at, ai_digest_md, ai_provenance, ai_model_id, ai_grounding_json)
+         VALUES
+           ('can_diff_dig', 'src_r8', 'podcast', 'pod:rss:https://r8.example.com/feed.xml::diff', 'podcast', 'Diff Digest', 'https://r8.example.com/d', ?, 'Digest A', 'dsh_live', NULL, ?),
+           ('leg_diff_dig', 'src_r8', 'podcast_rss', 'pod:rss:https://r8.example.com/feed.xml::diff', 'podcast', 'Diff Digest', 'https://r8.example.com/d', ?, 'Digest B', 'dsh_live', 'deepseek-v4-pro', NULL),
+           ('can_sole_dup_id', 'src_r8', 'podcast', 'pod:rss:https://r8.example.com/feed.xml::soledup', 'podcast', 'Sole Dup', 'https://r8.example.com/s', ?, NULL, 'none', NULL, NULL),
+           ('leg_sole_dup_id', 'src_r8', 'podcast_rss', 'pod:rss:https://r8.example.com/feed.xml::soledup', 'podcast', 'Sole Dup', 'https://r8.example.com/s', ?, NULL, 'none', NULL, NULL)`
+      )
+      .run(r8Now, canGroundingJson, r8Now, r8Now, r8Now);
+    r8Raw
+      .prepare(
+        `INSERT INTO copilot_threads (id, context_kind, context_id, messages_json, updated_at)
+         VALUES ('thd_sole_dup', 'item', 'leg_sole_dup_id', ?, ?)`
+      )
+      .run(
+        JSON.stringify([
+          { id: 'u_1', role: 'user', content: 'First u_1 message', createdAt: r8Now },
+          { id: 'u_1', role: 'user', content: 'Second distinct u_1 message', createdAt: r8Now },
+        ]),
+        r8Now
+      );
+    r8Raw.close();
+
+    const r8Db = new MeridianDatabase(r8MigDir);
+    try {
+      // `P1-15-B`: Digest A wins completeness and MUST keep `aiModelId === null` (NOT `deepseek-v4-pro` from Digest B)!
+      const diffSurvivor = r8Db.getItemById('can_diff_dig')!;
+      expect(diffSurvivor.aiDigestMd).toBe('Digest A');
+      expect(diffSurvivor.aiModelId ?? null).toBeNull();
+      expect(diffSurvivor.aiGrounding?.fulltextStatus).toBe('markdown_full');
+
+      // `P1-15-C`: Sole thread duplicate IDs normalized to `u_1` and `u_1__mig2`!
+      const soleDupMsgs = r8Db.getCopilotMessages('item', 'can_sole_dup_id');
+      expect(soleDupMsgs.map((m) => m.id)).toEqual(['u_1', 'u_1__mig2']);
+
+      // `P1-15-A`: Insert malformed runtime payloads into already-migrated v11 DB, run periodic maintenance (+601s), and read!
+      r8Db.db
+        .prepare(
+          `INSERT INTO copilot_threads (id, context_kind, context_id, model_id, messages_json, updated_at)
+           VALUES
+             ('thd_m1', 'item', 'm_item_1', 'deepseek-flash', '["legacy"]', ?),
+             ('thd_m2', 'item', 'm_item_2', 'deepseek-flash', '[null,"legacy"]', ?),
+             ('thd_m3', 'item', 'm_item_3', 'deepseek-flash', '{"x":"legacy"}', ?)`
+        )
+        .run(r8Now, r8Now, r8Now);
+      expect(r8Db.maybeRunPeriodicMaintenance(Date.now() + 601_000)).toBe(true);
+      expect(r8Db.getCopilotMessages('item', 'm_item_1')[0]?.content).toContain('legacy');
+      expect(r8Db.getCopilotMessages('item', 'm_item_2')[0]?.content).toContain('legacy');
+      expect(r8Db.getCopilotMessages('item', 'm_item_3')[0]?.content).toContain('legacy');
+    } finally {
+      r8Db.close();
+    }
+
+    // (c) `P1-10` A & B: 2,501-deep `subscribed: false`, 2,600-sibling `subscribed: false`, contradictory `title`/`header`,
+    //     continuation command `targetId: "recommended-channels"`, action `sectionIdentifier: "recommended-channels"`,
+    //     and DOM `<ytd-channel-renderer target-id="recommended-channels">`!
+    let deep2501: Record<string, unknown> = { subscribed: false };
+    for (let i = 0; i < 2501; i += 1) {
+      deep2501 = { n: deep2501 };
+    }
+    const wide2600: Record<string, unknown> = {};
+    for (let i = 0; i < 2600; i += 1) {
+      wide2600[`decoy_${i}`] = { x: i };
+    }
+    wide2600.zReal = { subscribed: false };
+
+    const ytR8Parsed = extractYouTubeChannelsFromBrowseJson(
+      {
+        contents: {
+          twoColumnBrowseResultsRenderer: {
+            tabs: [
+              {
+                tabRenderer: {
+                  selected: true,
+                  endpoint: { browseEndpoint: { browseId: 'FEchannels' } },
+                  content: {
+                    sectionListRenderer: {
+                      targetId: 'channels-sub-list',
+                      contents: [
+                        {
+                          itemSectionRenderer: {
+                            contents: [
+                              {
+                                channelRenderer: {
+                                  channelId: 'UC1212121212121212121212',
+                                  title: { simpleText: 'Valid R8 Channel' },
+                                },
+                              },
+                              {
+                                channelRenderer: {
+                                  channelId: 'UC2323232323232323232323',
+                                  title: { simpleText: 'Deep 2501 Unsub' },
+                                  btn: deep2501,
+                                },
+                              },
+                              {
+                                channelRenderer: {
+                                  channelId: 'UC3434343434343434343434',
+                                  title: { simpleText: 'Wide 2600 Unsub' },
+                                  btn: wide2600,
+                                },
+                              },
+                            ],
+                          },
+                        },
+                        {
+                          shelfRenderer: {
+                            title: { simpleText: 'Subscriptions' },
+                            header: { simpleText: 'You might enjoy' },
+                            content: {
+                              expandedShelfContentsRenderer: {
+                                items: [
+                                  {
+                                    channelRenderer: {
+                                      channelId: 'UC4545454545454545454545',
+                                      title: { simpleText: 'Contradictory Header Promo' },
+                                    },
+                                  },
+                                ],
+                              },
+                            },
+                          },
+                        },
+                        {
+                          continuationItemRenderer: {
+                            continuationEndpoint: {
+                              continuationCommand: {
+                                token: 'BAD_CMD_TOKEN',
+                                targetId: 'recommended-channels',
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+      { mode: 'initial_browse' }
+    );
+    expect(ytR8Parsed.entries).toEqual([
+      { channelId: 'UC1212121212121212121212', title: 'Valid R8 Channel' },
+    ]);
+    expect(ytR8Parsed.continuationTokens).toEqual([]);
+
+    // Continuation action matching `targetId` but declaring conflicting `sectionIdentifier: "recommended-channels"` -> rejected!
+    expect(
+      extractYouTubeChannelsFromBrowseJson(
+        {
+          onResponseReceivedActions: [
+            {
+              appendContinuationItemsAction: {
+                targetId: 'channels-sub-list',
+                sectionIdentifier: 'recommended-channels',
+                continuationItems: [
+                  {
+                    channelRenderer: {
+                      channelId: 'UC5656565656565656565656',
+                      title: { simpleText: 'Conflicting Section Identifier' },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        { mode: 'owned_continuation', expectedTargetId: 'channels-sub-list' }
+      ).entries
+    ).toEqual([]);
+
+    // DOM `<ytd-channel-renderer target-id="recommended-channels">` -> rejected!
+    const ytDomChannelTargetRes = await runYouTubeDomReader(`
+      <ytd-browse page-subtype="channels">
+        <ytd-item-section-renderer>
+          <ytd-channel-renderer>
+            <a href="/channel/UC1212121212121212121212"><span id="text">Valid DOM Channel</span></a>
+          </ytd-channel-renderer>
+          <ytd-channel-renderer target-id="recommended-channels">
+            <a href="/channel/UC6767676767676767676767"><span id="text">Recommended DOM Channel</span></a>
+          </ytd-channel-renderer>
+        </ytd-item-section-renderer>
+      </ytd-browse>
+    `);
+    expect(ytDomChannelTargetRes.entries).toEqual([
+      { channelId: 'UC1212121212121212121212', title: 'Valid DOM Channel' },
+    ]);
+
+    // (d) `P1-11` Spotify Round-8 fixtures:
+    // 1. `<ul><li><h2>Recommended</h2></li><li><a href="/show/abc123456789">Unrelated</a></li></ul>`
+    const spUlHeadingLi = await runSpotifyReader(`
+      <main>
+        <div data-testid="collection-podcasts-grid">
+          <a href="/show/zzzzzzzzzzzz">Saved</a>
+          <ul>
+            <li><h2>Recommended</h2></li>
+            <li><a href="/show/abc123456789">Unrelated</a></li>
+          </ul>
+        </div>
+      </main>
+    `);
+    expect(spUlHeadingLi.entries.map((e) => e.title)).toEqual(['Saved']);
+
+    // 2. Inner `role="grid"` labeled `New releases` inside `<section><h2>Your shows</h2>...`
+    const spInnerNewReleasesGrid = await runSpotifyReader(`
+      <main>
+        <section>
+          <h2>Your shows</h2>
+          <div role="grid" aria-label="New releases">
+            <a href="/show/newrel1234567">New Release Promo</a>
+          </div>
+        </section>
+      </main>
+    `);
+    expect(spInnerNewReleasesGrid.entries).toEqual([]);
+
+    // 3. `data-testid="shows-grid"` explicitly preceded by `<h2>New releases</h2>`
+    const spShowsGridPrecededByNewReleases = await runSpotifyReader(`
+      <main>
+        <h2>New releases</h2>
+        <div data-testid="shows-grid">
+          <a href="/show/newrel2345678">Preceded Shows Grid Promo</a>
+        </div>
+      </main>
+    `);
+    expect(spShowsGridPrecededByNewReleases.entries).toEqual([]);
+
+    // 4. Single-show `<article>` containing an independent non-library region heading `<h2>New releases</h2>`
+    const spArticleWithIndependentHeading = await runSpotifyReader(`
+      <main>
+        <div data-testid="collection-podcasts-grid">
+          <article data-encore-id="card">
+            <h3><a href="/show/zzzzzzzzzzzz">Saved</a></h3>
+          </article>
+          <article>
+            <h2>New releases</h2>
+            <a href="/show/abc123456789">Unrelated</a>
+          </article>
+        </div>
+      </main>
+    `);
+    expect(spArticleWithIndependentHeading.entries.map((e) => e.title)).toEqual(['Saved']);
   });
 });

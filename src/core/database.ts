@@ -1131,7 +1131,12 @@ export class MeridianDatabase {
     const cutoffMs = Date.now() - maxAgeDays * 86_400_000;
 
     for (const row of allRows) {
-      const all = safeJsonParse<CopilotMessage[]>(row.messages_json, []);
+      // Normalize/recover malformed or primitive thread payloads BEFORE applying 30-day retention (`P1-15-A`)
+      const all = normalizeOrRecoverThreadMessages(
+        row.messages_json,
+        row.id,
+        row.updated_at
+      ) as unknown as CopilotMessage[];
       const fresh = filterNonExpiredCopilotMessages(all, maxAgeDays);
       if (fresh.length === 0) {
         // Delete thread only when zero non-expired messages remain (and thread itself is expired or empty)
@@ -1144,16 +1149,18 @@ export class MeridianDatabase {
           row.updated_at,
           ...fresh.map((m) => m.createdAt),
         ]);
+        const nextJson = JSON.stringify(fresh);
         const prevUpdatedMs = Date.parse(row.updated_at);
         const nextUpdatedMs = Date.parse(nextUpdatedAt);
         if (
+          nextJson !== row.messages_json ||
           fresh.length !== all.length ||
           !Number.isFinite(prevUpdatedMs) ||
           prevUpdatedMs < nextUpdatedMs
         ) {
           this.db
             .prepare('UPDATE copilot_threads SET messages_json = ?, updated_at = ? WHERE id = ?')
-            .run(JSON.stringify(fresh), nextUpdatedAt, row.id);
+            .run(nextJson, nextUpdatedAt, row.id);
         }
       }
     }

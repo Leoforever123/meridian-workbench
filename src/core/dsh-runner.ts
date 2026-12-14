@@ -165,10 +165,10 @@ export function sanitizeUntrustedPayload(raw: string, maxChars: number): string 
   const budget = Math.max(0, Math.floor(maxChars));
   if (budget === 0) return '';
   const normalized = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '');
-  // Match single-line or unclosed `<...UNTRUSTED_CONTENT...>` without crossing line boundaries (`[^>\r\n]*`),
-  // preventing an unclosed tag on one page from swallowing subsequent `[PAGE N]` sections (`P0-03`).
+  // Strictly single-line horizontal whitespace `[ \t]*` and `[^>\r\n]*` so a delimiter pattern
+  // can NEVER span `\r` or `\n` in either prefix or suffix (`P0-03`).
   const neutralized = normalized.replace(
-    /<\s*\/?\s*UNTRUSTED_CONTENT\b(?:[^>\r\n]*>)?/gi,
+    /<[ \t]*\/?[ \t]*UNTRUSTED_CONTENT\b(?:[^>\r\n]*>)?/gi,
     '[ESCAPED_DELIMITER]'
   );
   if (neutralized.length <= budget) {
@@ -1093,7 +1093,7 @@ function escapeReservedPageMarkers(raw: string): string {
 function sanitizeIndividualPaperField(raw: string): string {
   const noCtrl = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '');
   const noDelims = noCtrl.replace(
-    /<\s*\/?\s*UNTRUSTED_CONTENT\b(?:[^>\r\n]*>)?/gi,
+    /<[ \t]*\/?[ \t]*UNTRUSTED_CONTENT\b(?:[^>\r\n]*>)?/gi,
     '[ESCAPED_DELIMITER]'
   );
   // Neutralize a trailing `<` at the very end of a field so concatenation can never begin a tag
@@ -1112,7 +1112,7 @@ function buildBoundedPaperGroundedContext(
     includeSummaryInHeader?: boolean;
   } = {}
 ): { fullUntrustedPayload: string; contextBody: string; suppliedPageNumbers: number[] } {
-  const maxContextChars = options.maxContextChars ?? MAX_ITEM_CONTEXT_CHARS;
+  const maxContextChars = Math.max(0, Math.floor(options.maxContextChars ?? MAX_ITEM_CONTEXT_CHARS));
   const perPageSliceChars = options.perPageSliceChars ?? 1700;
   const rawPreamble = options.preamble ?? '';
   const preamble = rawPreamble ? `${sanitizeIndividualPaperField(rawPreamble).trimEnd()}\n\n` : '';
@@ -1136,9 +1136,9 @@ function buildBoundedPaperGroundedContext(
     if (seenPages.has(p.page)) {
       continue;
     }
-    // Strip leading layout whitespace BEFORE slicing so pages starting with >1,700 layout spaces
-    // cannot produce a whitespace-only slice (`P0-03`).
-    const sanitizedPageBody = sanitizeIndividualPaperField(p.text).replace(/^[ \t\r\n]+/, '');
+    // Use `.trimStart()` BEFORE slicing so Unicode layout whitespace (`\u00a0`, `\u3000`, etc.)
+    // never consumes the per-page character slice before substantive content (`P0-03` A).
+    const sanitizedPageBody = sanitizeIndividualPaperField(p.text).trimStart();
     if (sanitizedPageBody.trim().length === 0) {
       continue;
     }
@@ -1152,7 +1152,9 @@ function buildBoundedPaperGroundedContext(
     const candidateBlocks = [...acceptedBlocks.map((b) => b.block), fullCandidateBlock];
     const candidatePayload = `${preamble}${header}\n\n${candidateBlocks.join('\n\n')}`;
     const sanitizedFull = sanitizeUntrustedPayload(candidatePayload, maxContextChars);
-    if (sanitizedFull === candidatePayload && !sanitizedFull.endsWith('\n...[TRUNCATED]')) {
+    // Use exact length & serialized identity rather than `.endsWith('\n...[TRUNCATED]')` so literal
+    // `\n...[TRUNCATED]` printed in a paper's own text never terminates page packing (`P0-03` B).
+    if (candidatePayload.length <= maxContextChars && sanitizedFull === candidatePayload) {
       seenPages.add(p.page);
       acceptedBlocks.push({ page: p.page, body: rawSlice, block: fullCandidateBlock });
       continue;
@@ -1161,9 +1163,8 @@ function buildBoundedPaperGroundedContext(
     // Only fall back to partial page slicing if even the VERY FIRST page could not fit alongside metadata
     if (acceptedBlocks.length === 0) {
       const prefix = `${preamble}${header}\n\n[PAGE ${p.page}]\n`;
-      const sanitizedPrefix = sanitizeUntrustedPayload(prefix, maxContextChars);
-      const availableForBody = maxContextChars - sanitizedPrefix.length - 32;
-      if (availableForBody >= 32) {
+      if (prefix.length < maxContextChars - 32) {
+        const availableForBody = maxContextChars - prefix.length;
         const fittedBody = sanitizeIndividualPaperField(
           rawSlice.slice(0, availableForBody)
         ).trim();
@@ -1171,10 +1172,7 @@ function buildBoundedPaperGroundedContext(
           const fittedBlock = `[PAGE ${p.page}]\n${fittedBody}`;
           const fittedCandidate = `${preamble}${header}\n\n${fittedBlock}`;
           const sanitizedFitted = sanitizeUntrustedPayload(fittedCandidate, maxContextChars);
-          if (
-            sanitizedFitted === fittedCandidate &&
-            !sanitizedFitted.endsWith('\n...[TRUNCATED]')
-          ) {
+          if (fittedCandidate.length <= maxContextChars && sanitizedFitted === fittedCandidate) {
             seenPages.add(p.page);
             acceptedBlocks.push({ page: p.page, body: fittedBody, block: fittedBlock });
           }
@@ -1191,9 +1189,9 @@ function buildBoundedPaperGroundedContext(
   const fullUntrustedPayload = `${preamble}${contextBody}`;
   const finalSerialized = sanitizeUntrustedPayload(fullUntrustedPayload, maxContextChars);
 
-  // Verify every admitted page block survived final serialization intact with non-blank body (`P0-03`)
+  // Verify every admitted page block survived final serialization intact without budget overflow (`P0-03`)
   const suppliedPageNumbers =
-    finalSerialized === fullUntrustedPayload && !finalSerialized.endsWith('\n...[TRUNCATED]')
+    fullUntrustedPayload.length <= maxContextChars && finalSerialized === fullUntrustedPayload
       ? acceptedBlocks
           .filter((b) => b.body.trim().length > 0 && finalSerialized.includes(b.block))
           .map((b) => b.page)

@@ -212,6 +212,43 @@ export function pickNewestNumericIsoTimestamp(
   return Number.isFinite(bestMs) ? new Date(bestMs).toISOString() : fallbackIso;
 }
 
+function assignConflictFreeMessageIds(
+  entries: Array<Record<string, unknown>>
+): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  const seenFullSignatures = new Set<string>();
+  const usedIds = new Set<string>();
+
+  for (const m of entries) {
+    const baseId =
+      typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : `mig_${out.length}`;
+    const fullSig = JSON.stringify([
+      baseId,
+      m.role ?? '',
+      m.content ?? '',
+      m.createdAt ?? '',
+      m.provenance ?? '',
+      m.modelId ?? '',
+    ]);
+    if (seenFullSignatures.has(fullSig)) {
+      continue;
+    }
+    seenFullSignatures.add(fullSig);
+
+    let assignedId = baseId;
+    if (usedIds.has(assignedId)) {
+      let suffix = 2;
+      while (usedIds.has(`${baseId}__mig${suffix}`)) {
+        suffix += 1;
+      }
+      assignedId = `${baseId}__mig${suffix}`;
+    }
+    usedIds.add(assignedId);
+    out.push({ ...m, id: assignedId });
+  }
+  return out;
+}
+
 export function normalizeOrRecoverThreadMessages(
   rawJson: string,
   threadId: string,
@@ -260,7 +297,8 @@ export function normalizeOrRecoverThreadMessages(
           }
         }
       }
-      return normalized;
+      // Enforce unique React bubble IDs even inside a single/sole thread (`P1-15-C`)
+      return assignConflictFreeMessageIds(normalized);
     }
   } catch {
     // Preserve unparseable raw payload as a deterministic recovery envelope below (`P1-15`)
@@ -331,40 +369,7 @@ function mergeCopilotThreadsOnDuplicateItem(
     newThread.updated_at
   );
 
-  const mergedMessages: Array<Record<string, unknown>> = [];
-  const seenFullSignatures = new Set<string>();
-  const usedIds = new Set<string>();
-
-  for (const m of [...oldMessages, ...newMessages]) {
-    const baseId =
-      typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : `mig_${mergedMessages.length}`;
-    const fullSig = JSON.stringify([
-      baseId,
-      m.role ?? '',
-      m.content ?? '',
-      m.createdAt ?? '',
-      m.provenance ?? '',
-      m.modelId ?? '',
-    ]);
-    if (seenFullSignatures.has(fullSig)) {
-      // Genuinely identical duplicate message across both threads
-      continue;
-    }
-    seenFullSignatures.add(fullSig);
-
-    // If two DISTINCT messages happen to share the same millisecond-based `id`, preserve BOTH
-    // by assigning a deterministic conflict-free suffix (`P1-15` B).
-    let assignedId = baseId;
-    if (usedIds.has(assignedId)) {
-      let suffix = 2;
-      while (usedIds.has(`${baseId}__mig${suffix}`)) {
-        suffix += 1;
-      }
-      assignedId = `${baseId}__mig${suffix}`;
-    }
-    usedIds.add(assignedId);
-    mergedMessages.push({ ...m, id: assignedId });
-  }
+  const mergedMessages = assignConflictFreeMessageIds([...oldMessages, ...newMessages]);
 
   mergedMessages.sort((x, y) => {
     const tx = Date.parse(String(x.createdAt ?? ''));
@@ -637,12 +642,11 @@ function mergeDuplicateItemRowsNonDestructively(
       mergedModel = leg.ai_model_id;
       mergedGrounding = leg.ai_grounding_json;
     } else {
+      // Distinct digest texts (`P1-15-B`): keep `(digest, provenance, model, grounding)` strictly
+      // together as one coherent atomic bundle — NEVER borrow the other row's `ai_model_id`!
       mergedDigest = can.ai_digest_md;
       mergedProv = can.ai_provenance;
-      mergedModel =
-        can.ai_provenance === leg.ai_provenance
-          ? pickNonEmpty(can.ai_model_id, leg.ai_model_id)
-          : can.ai_model_id;
+      mergedModel = can.ai_model_id;
       mergedGrounding = can.ai_grounding_json;
     }
   } else {
@@ -1094,7 +1098,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  for (const migVersion of [6, 7, 8, 9, 10]) {
+  for (const migVersion of [6, 7, 8, 9, 10, 11]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;
