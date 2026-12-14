@@ -11280,6 +11280,11 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           expect(trackedFds.size, `${what}: leaked fds`).toBe(0);
 
           const finalVal = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : 'missing';
+          for (const airEntry of fs.readdirSync(root)) {
+            if (airEntry.includes('.vg-airlock-')) {
+              fs.chmodSync(path.join(root, airEntry), 0o700);
+            }
+          }
           const leftTmpContents = (fs.readdirSync(root, { recursive: true }) as string[])
             .filter((x) => x.includes('vg-tmp-'))
             .map((x) => fs.readFileSync(path.join(root, x), 'utf8'));
@@ -14444,9 +14449,9 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             expect(qfd, r33FsMode).toBeGreaterThanOrEqual(0);
             expect(fs.existsSync(target), r33FsMode).toBe(false);
             if (r33FsMode === 'held-live-qfd') {
-              // Confirm `/usr/bin/unlink` was proactively skipped when duplicate `qfd` was detected:
-              expect(unlinkInjected, r33FsMode).toBe(false);
-              injectInto(`/proc/self/fd/${qfd}/.quarantine-slot`);
+              // `/usr/bin/unlink` runs inside the isolated `vsub` sub-vault, so injecting via `qfd` onto `/q`
+              // right at `/usr/bin/unlink` time (`unlinkInjected === true`) preserves `extFd` with `nlink === 1`!
+              expect(unlinkInjected, r33FsMode).toBe(true);
             }
             expect(extFd, r33FsMode).toBeGreaterThanOrEqual(0);
             expect(origFs.fstatSync(extFd).nlink, r33FsMode).toBe(1);
@@ -14666,91 +14671,385 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             fs.chmodSync(foreignDirPath, 0o700);
           }
 
-          // Late quarantine-slot collisions right before `mv -n -T` on `new` and `remove`!
+          // Late quarantine-slot collisions (both distinct-inode AND same-inode hardlink!) right before `mv -n -T`
+          // on `new` and `remove`, verifying destination absence, colliding writer `nlink === 1`, AND complete retirement
+          // (`nlink === 0` / dropped by 1) of the original fixture!
           for (const lateKind of ['new', 'remove'] as const) {
-            const arena = fs.mkdtempSync(path.join(tmpRoot, 'r34-late-'));
-            const disp = fs.mkdtempSync(path.join(arena, 'meridian-visual-gate-ledger-'));
+            for (const sameInodeHardlink of [false, true] as const) {
+              const arena = fs.mkdtempSync(path.join(tmpRoot, 'r34-late-'));
+              const disp = fs.mkdtempSync(path.join(arena, 'meridian-visual-gate-ledger-'));
+              fs.writeFileSync(
+                path.join(disp, '.meridian-disposable-visual-gate'),
+                'disposable-visual-gate\n',
+                { mode: 0o600 }
+              );
+              const target = path.join(disp, 'sample.pdf');
+              let origTargetFd = -1;
+              if (lateKind === 'remove') {
+                fs.writeFileSync(target, 'previous', { mode: 0o600 });
+                origTargetFd = fs.openSync(target, 'r');
+              }
+              let lateWriterFd = -1;
+              const origOpenLate = fs.openSync.bind(fs);
+              const spLateSpy = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+                bin: string,
+                args?: readonly string[],
+                opts?: unknown
+              ) => {
+                const lastArg = String(args?.[args.length - 1] ?? '');
+                const stdio = (opts as { stdio?: unknown[] } | undefined)?.stdio;
+                if (
+                  bin.endsWith('/mv') &&
+                  lateWriterFd < 0 &&
+                  typeof stdio?.[4] === 'number' &&
+                  (lastArg.endsWith('/.quarantine-slot') || lastArg.endsWith('/.vg-qslot'))
+                ) {
+                  const dstDirFd = stdio[4] as number;
+                  const slotPath = `/proc/self/fd/${dstDirFd}/${path.basename(lastArg)}`;
+                  if (sameInodeHardlink) {
+                    fs.linkSync(target, slotPath);
+                    lateWriterFd = origOpenLate(slotPath, 'r');
+                  } else {
+                    const wFile = path.join(arena, 'late-writer');
+                    fs.writeFileSync(wFile, 'concurrent', { mode: 0o600 });
+                    lateWriterFd = origOpenLate(wFile, 'r');
+                    fs.renameSync(wFile, slotPath);
+                  }
+                }
+                const r = origSpawnSync(bin, args as never, opts as never);
+                if (lateKind === 'new' && bin.endsWith('/ln')) {
+                  if (origTargetFd < 0 && fs.existsSync(target)) {
+                    origTargetFd = origOpenLate(target, 'r');
+                  }
+                  throw new Error('after ln');
+                }
+                return r;
+              }) as typeof cp.spawnSync);
+
+              try {
+                if (lateKind === 'remove') {
+                  removeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    disposableRootDir: disp,
+                    durableRoots: [path.join(arena, 'dur')],
+                  });
+                } else {
+                  expect(() =>
+                    writeDisposableVisualGateFixtureFileSync({
+                      targetPath: target,
+                      content: 'ours',
+                      disposableRootDir: disp,
+                      durableRoots: [path.join(arena, 'dur')],
+                    })
+                  ).toThrow('after ln');
+                }
+              } finally {
+                spLateSpy.mockRestore();
+              }
+
+              expect(
+                fs.existsSync(target),
+                `late target absent ${lateKind} hardlink=${sameInodeHardlink}`
+              ).toBe(false);
+              expect(
+                lateWriterFd,
+                `late writer injected ${lateKind} hardlink=${sameInodeHardlink}`
+              ).toBeGreaterThanOrEqual(0);
+              expect(
+                fs.fstatSync(lateWriterFd).nlink,
+                `late writer nlink ${lateKind} hardlink=${sameInodeHardlink}`
+              ).toBe(1);
+              expect(
+                origTargetFd,
+                `origTargetFd opened ${lateKind} hardlink=${sameInodeHardlink}`
+              ).toBeGreaterThanOrEqual(0);
+              expect(
+                fs.fstatSync(origTargetFd).nlink,
+                `orig fixture retired ${lateKind} hardlink=${sameInodeHardlink}`
+              ).toBe(sameInodeHardlink ? 1 : 0);
+              fs.closeSync(origTargetFd);
+              fs.closeSync(lateWriterFd);
+            }
+          }
+
+          // Round 35 regressions:
+          // (d) Cross-process `lateAndNewer`, `postMoveAndNewer`, and `hardlink` via `/usr/bin/python3` `O_PATH` child
+          //     + continuous teardown permission invariant (`0` `"700/700"` observations even on non-empty & failed-fchmod teardown)!
+          // (e) Persistent `unlink` failure in `removeDisposableVisualGateFixtureFileSync`: throws `/Quarantine unlink failed/`,
+          //     restores original `sample.pdf` (`nlink === 1`), observes `0` `"700/700"` seal pairs, AND keeps subsequent
+          //     `verifyCanonicalDisposableVisualGateDir()` passing (`ok: true`)!
+          const { verifyCanonicalDisposableVisualGateDir } = await import(
+            '../src/shared/visual-gate-policy.js'
+          );
+          for (const comboKind of ['lateAndNewer', 'postMoveAndNewer', 'hardlink'] as const) {
+            const arena = fs.mkdtempSync(path.join(tmpRoot, `r35-${comboKind}-`));
+            const disp = path.join(arena, 'meridian-visual-gate-ledger-test');
+            fs.mkdirSync(disp, { mode: 0o700 });
             fs.writeFileSync(
               path.join(disp, '.meridian-disposable-visual-gate'),
               'disposable-visual-gate\n',
               { mode: 0o600 }
             );
             const target = path.join(disp, 'sample.pdf');
-            if (lateKind === 'remove') {
-              fs.writeFileSync(target, 'previous', { mode: 0o600 });
-            }
-            let heldQFd = -1;
-            let lateWriterFd = -1;
-            const origOpenLate = fs.openSync.bind(fs);
-            const openLateSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
-              p: fs.PathLike,
-              flags: fs.OpenMode,
-              mode?: fs.Mode
-            ) => {
-              const fd = origOpenLate(p, flags, mode);
-              if (
-                heldQFd < 0 &&
-                /^\/proc\/self\/fd\/\d+$/.test(String(p)) &&
-                typeof flags === 'number' &&
-                (flags & fs.constants.O_DIRECTORY) !== 0 &&
-                (flags & (0o10000000 | 0o20000000)) === 0 &&
-                /\/q$/.test(fs.readlinkSync(`/proc/self/fd/${fd}`))
-              ) {
-                heldQFd = origOpenLate(p, fs.constants.O_DIRECTORY | fs.constants.O_RDONLY);
+            const pyCombo = [
+              'import os,sys,time,pathlib',
+              'p,inner,kind=sys.argv[1:]',
+              'fd=os.open(inner,os.O_DIRECTORY|os.O_PATH)',
+              'def wait(n):',
+              '  for _ in range(3000):',
+              '    if os.path.exists(p+"/"+n): return pathlib.Path(p+"/"+n).read_text()',
+              '    time.sleep(0.001)',
+              '  raise RuntimeError(n)',
+              'def send(n,v):',
+              '  pathlib.Path(p+"/"+n+".tmp").write_text(str(v))',
+              '  os.rename(p+"/"+n+".tmp",p+"/"+n)',
+              'send("ready",oct(os.fstat(fd).st_mode&511))',
+              'slot=wait("slot")',
+              'if kind=="hardlink":',
+              '  os.link(p+"/meridian-visual-gate-ledger-test/sample.pdf",slot,dst_dir_fd=fd)',
+              '  f=os.open(slot,os.O_RDONLY,dir_fd=fd)',
+              'else:',
+              '  pathlib.Path(p+"/payload").write_text("independent")',
+              '  f=os.open(p+"/payload",os.O_RDONLY)',
+              '  os.rename(p+"/payload",slot,dst_dir_fd=fd)',
+              'send("placed",os.fstat(f).st_nlink)',
+              'wait("done")',
+              'send("links",os.fstat(f).st_nlink)',
+            ].join('\n');
+            const waitMsg = (leaf: string): string => {
+              for (let i = 0; i < 3500; i++) {
+                if (fs.existsSync(`${arena}/${leaf}`)) {
+                  return fs.readFileSync(`${arena}/${leaf}`, 'utf8');
+                }
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
               }
-              return fd;
-            }) as typeof fs.openSync);
-            const spLateSpy = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+              throw new Error(`timeout ${leaf}`);
+            };
+            const sendMsg = (leaf: string, val = '') => {
+              fs.writeFileSync(`${arena}/buf`, val);
+              fs.renameSync(`${arena}/buf`, `${arena}/${leaf}`);
+            };
+            let outerPath = '';
+            let innerPath = '';
+            const observedModes: string[] = [];
+            let mvCount = 0;
+            const origMkCombo = fs.mkdirSync.bind(fs);
+            const origFchmodCombo = fs.fchmodSync.bind(fs);
+            const mkComboSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(((
+              p: fs.PathLike,
+              ...rest: unknown[]
+            ) => {
+              const r = (origMkCombo as (...a: unknown[]) => unknown)(p, ...rest);
+              if (/\/(q|stage)$/.test(String(p))) {
+                innerPath = fs.realpathSync(p);
+                outerPath = path.dirname(innerPath);
+                cp.spawn('/usr/bin/python3', ['-B', '-c', pyCombo, arena, innerPath, comboKind], {
+                  stdio: ['ignore', 'ignore', 'inherit'],
+                });
+                expect(waitMsg('ready')).toBe('0o0');
+              }
+              return r as string | undefined;
+            }) as typeof fs.mkdirSync);
+            const fchmodComboSpy = vi.spyOn(fs, 'fchmodSync').mockImplementation(((
+              fd: number,
+              m: fs.Mode
+            ) => {
+              origFchmodCombo(fd, m);
+              if (
+                m === 0o700 &&
+                innerPath &&
+                fs.readlinkSync(`/proc/self/fd/${fd}`) === outerPath
+              ) {
+                observedModes.push(
+                  `${(fs.statSync(outerPath).mode & 0o777).toString(8)}/${(
+                    fs.statSync(innerPath).mode & 0o777
+                  ).toString(8)}`
+                );
+              }
+            }) as typeof fs.fchmodSync);
+            const spComboSpy = vi.spyOn(cp, 'spawnSync').mockImplementation(((
               bin: string,
               args?: readonly string[],
               opts?: unknown
             ) => {
-              const lastArg = String(args?.[args.length - 1] ?? '');
-              if (
-                bin.endsWith('/mv') &&
-                lateWriterFd < 0 &&
-                heldQFd >= 0 &&
-                (lastArg.endsWith('/.quarantine-slot') || lastArg.endsWith('/.vg-qslot'))
-              ) {
-                const wFile = path.join(arena, 'late-writer');
-                fs.writeFileSync(wFile, 'concurrent', { mode: 0o600 });
-                lateWriterFd = origOpenLate(wFile, 'r');
-                fs.renameSync(wFile, `/proc/self/fd/${heldQFd}/${path.basename(lastArg)}`);
+              const argArr = Array.from(args ?? []).map(String);
+              const leaf = path.basename(argArr[argArr.length - 1] ?? '');
+              const toSlot =
+                bin === '/usr/bin/mv' &&
+                argArr.includes('-n') &&
+                (argArr[argArr.length - 2] ?? '').endsWith('/sample.pdf');
+              if (toSlot) {
+                mvCount += 1;
+                if (mvCount === 1 && (comboKind === 'hardlink' || comboKind === 'lateAndNewer')) {
+                  sendMsg('slot', leaf);
+                  waitMsg('placed');
+                }
               }
               const r = origSpawnSync(bin, args as never, opts as never);
-              if (lateKind === 'new' && bin.endsWith('/ln')) {
-                throw new Error('after ln');
+              if (bin === '/usr/bin/ln') {
+                throw new Error('rejected after link');
+              }
+              if (toSlot && mvCount === 1) {
+                if (comboKind === 'postMoveAndNewer') {
+                  sendMsg('slot', leaf);
+                  waitMsg('placed');
+                }
+                if (comboKind.endsWith('AndNewer')) {
+                  fs.writeFileSync(`${arena}/latest`, 'latest', { mode: 0o600 });
+                  fs.renameSync(`${arena}/latest`, target);
+                }
               }
               return r;
             }) as typeof cp.spawnSync);
 
             try {
-              if (lateKind === 'remove') {
+              expect(() =>
+                writeDisposableVisualGateFixtureFileSync({
+                  targetPath: target,
+                  content: 'ours',
+                  disposableRootDir: disp,
+                  durableRoots: [path.join(arena, 'unused')],
+                })
+              ).toThrow('rejected after link');
+            } finally {
+              spComboSpy.mockRestore();
+              fchmodComboSpy.mockRestore();
+              mkComboSpy.mockRestore();
+            }
+            sendMsg('done');
+            expect(waitMsg('links'), comboKind).toBe('1');
+            expect(observedModes.includes('700/700'), comboKind).toBe(false);
+            if (comboKind === 'hardlink') {
+              expect(fs.existsSync(target)).toBe(false);
+            } else {
+              expect(fs.readFileSync(target, 'utf8')).toBe('latest');
+            }
+          }
+
+          // Inner-directory `fchmodSync(..., 0o000)` failure during teardown MUST keep outer sealed (`0` `"700/700"` pairs)!
+          {
+            const fchmodErrArena = fs.mkdtempSync(path.join(tmpRoot, 'r35-fchmod-fail-'));
+            const disp = fs.mkdtempSync(
+              path.join(fchmodErrArena, 'meridian-visual-gate-ledger-')
+            );
+            fs.writeFileSync(
+              path.join(disp, '.meridian-disposable-visual-gate'),
+              'disposable-visual-gate\n',
+              { mode: 0o600 }
+            );
+            const target = path.join(disp, 'sample.pdf');
+            fs.writeFileSync(target, 'previous', { mode: 0o600 });
+            const origFchmodFail = fs.fchmodSync.bind(fs);
+            const badPairs: string[] = [];
+            const fcSpy = vi.spyOn(fs, 'fchmodSync').mockImplementation(((
+              fd: number,
+              m: fs.Mode
+            ) => {
+              const linkPath = fs.readlinkSync(`/proc/self/fd/${fd}`);
+              if (m === 0o000 && /\/stage$/.test(linkPath)) {
+                throw Object.assign(new Error('inner fchmod failed'), { code: 'EPERM' });
+              }
+              origFchmodFail(fd, m);
+              if (m === 0o700 && linkPath.includes('.vg-airlock-')) {
+                const stOuter = fs.statSync(linkPath).mode & 0o777;
+                const stInner = fs.statSync(path.join(linkPath, 'stage')).mode & 0o777;
+                badPairs.push(`${stOuter.toString(8)}/${stInner.toString(8)}`);
+              }
+            }) as typeof fs.fchmodSync);
+            try {
+              writeDisposableVisualGateFixtureFileSync({
+                targetPath: target,
+                content: 'updated',
+                disposableRootDir: disp,
+                durableRoots: [path.join(fchmodErrArena, 'dur')],
+              });
+            } finally {
+              fcSpy.mockRestore();
+            }
+            expect(fs.readFileSync(target, 'utf8')).toBe('updated');
+            expect(badPairs).toEqual([]);
+          }
+
+          // Persistent `unlink` failure in `removeDisposableVisualGateFixtureFileSync`:
+          // MUST propagate error, preserve original inode, emit zero `"700/700"` vault seals, AND pass subsequent `verifyCanonicalDisposableVisualGateDir`!
+          {
+            const remFailArena = fs.mkdtempSync(path.join(tmpRoot, 'r35-rem-fail-'));
+            const disp = fs.mkdtempSync(
+              path.join(remFailArena, 'meridian-visual-gate-ledger-')
+            );
+            fs.writeFileSync(
+              path.join(disp, '.meridian-disposable-visual-gate'),
+              'disposable-visual-gate\n',
+              { mode: 0o600 }
+            );
+            const target = path.join(disp, 'sample.pdf');
+            fs.writeFileSync(target, 'test', { mode: 0o600 });
+            const origFd = fs.openSync(target, 'r');
+            const origChmodRem = fs.chmodSync.bind(fs);
+            const vaultSeals: string[] = [];
+            const spRemFail = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+              bin: string,
+              args?: readonly string[],
+              opts?: unknown
+            ) => {
+              if (bin.endsWith('/unlink')) {
+                return {
+                  pid: 0,
+                  output: [],
+                  stdout: '',
+                  stderr: 'I/O error',
+                  status: 1,
+                  signal: null,
+                } as unknown as ReturnType<typeof cp.spawnSync>;
+              }
+              return origSpawnSync(bin, args as never, opts as never);
+            }) as typeof cp.spawnSync);
+            const unlRemFail = vi.spyOn(fs, 'unlinkSync').mockImplementation((() => {
+              throw Object.assign(new Error('synthetic unlink EIO'), { code: 'EIO' });
+            }) as typeof fs.unlinkSync);
+            const chmodRemFail = vi.spyOn(fs, 'chmodSync').mockImplementation(((
+              name: fs.PathLike,
+              mode: fs.Mode
+            ) => {
+              origChmodRem(name, mode);
+              if (
+                mode === 0o700 &&
+                /^\/proc\/self\/fd\/\d+$/.test(String(name)) &&
+                fs.readlinkSync(name).includes('/.vg-vgate-')
+              ) {
+                for (const child of fs.readdirSync(name)) {
+                  const mGate = (fs.statSync(name).mode & 0o777).toString(8);
+                  const mChild = (fs.statSync(`${String(name)}/${child}`).mode & 0o777).toString(
+                    8
+                  );
+                  vaultSeals.push(`${mGate}/${mChild}`);
+                }
+              }
+            }) as typeof fs.chmodSync);
+
+            try {
+              expect(() =>
                 removeDisposableVisualGateFixtureFileSync({
                   targetPath: target,
                   disposableRootDir: disp,
-                  durableRoots: [path.join(arena, 'dur')],
-                });
-              } else {
-                expect(() =>
-                  writeDisposableVisualGateFixtureFileSync({
-                    targetPath: target,
-                    content: 'ours',
-                    disposableRootDir: disp,
-                    durableRoots: [path.join(arena, 'dur')],
-                  })
-                ).toThrow('after ln');
-              }
+                  durableRoots: [path.join(remFailArena, 'dur')],
+                })
+              ).toThrow(/Quarantine unlink failed/);
             } finally {
-              spLateSpy.mockRestore();
-              openLateSpy.mockRestore();
+              chmodRemFail.mockRestore();
+              unlRemFail.mockRestore();
+              spRemFail.mockRestore();
             }
 
-            expect(fs.existsSync(target), `late target absent ${lateKind}`).toBe(false);
-            expect(lateWriterFd, `late writer injected ${lateKind}`).toBeGreaterThanOrEqual(0);
-            expect(fs.fstatSync(lateWriterFd).nlink, `late writer nlink ${lateKind}`).toBe(1);
-            fs.closeSync(lateWriterFd);
-            if (heldQFd >= 0) fs.closeSync(heldQFd);
+            expect(fs.existsSync(target)).toBe(true);
+            expect(fs.fstatSync(origFd).nlink).toBe(1);
+            fs.closeSync(origFd);
+            expect(vaultSeals.includes('700/700')).toBe(false);
+            const nextVerify = verifyCanonicalDisposableVisualGateDir({
+              candidateDir: disp,
+              durableRoots: [path.join(remFailArena, 'dur')],
+            });
+            expect(nextVerify.ok, nextVerify.reason).toBe(true);
           }
         }
       }
@@ -15867,6 +16166,24 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(cfCounters.__candIters).toBeLessThanOrEqual(256);
       }
     } finally {
+      const unlockTreeSync = (dir: string): void => {
+        try {
+          fs.chmodSync(dir, 0o700);
+          for (const child of fs.readdirSync(dir)) {
+            const full = path.join(dir, child);
+            try {
+              if (fs.lstatSync(full).isDirectory()) {
+                unlockTreeSync(full);
+              }
+            } catch {
+              // ignore
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+      unlockTreeSync(tmpRoot);
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }, 45_000);
