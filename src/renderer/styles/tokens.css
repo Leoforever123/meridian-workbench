@@ -1,0 +1,99 @@
+/* Meridian Workbench — Design Tokens (`.interface-design/system.md` & `docs/FRONTEND_DESIGN.md`) */
+
+:root,
+[data-theme='dark'] {
+  --bg-canvas: #0c0d10;
+  --bg-surface-1: #121419;
+  --bg-surface-2: #181b22;
+  --bg-inset: #08090c;
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.14);
+
+  /* WCAG 2.1 AA >= 4.5:1 across all readable tiers */
+  --ink-primary: #f0f2f7;
+  --ink-secondary: #b8becb;
+  --ink-tertiary: #8e96a6;
+  /* Restricted strictly to disabled controls & decorative dividers */
+  --ink-muted: #5b6270;
+
+  --accent-signal: #e07a47;
+  --accent-signal-text: #e58656;
+  --accent-on-solid: #0c0d10;
+  --accent-signal-soft: rgba(224, 122, 71, 0.14);
+
+  --semantic-verified: #52b788;
+  --semantic-verified-soft: rgba(82, 183, 136, 0.14);
+  --semantic-caution: #eab308;
+  --semantic-caution-soft: rgba(234, 179, 8, 0.14);
+  --semantic-danger: #f87171;
+  --semantic-danger-soft: rgba(248, 113, 113, 0.14);
+  --semantic-info: #60a5fa;
+  --semantic-info-soft: rgba(96, 165, 250, 0.14);
+
+  --overlay-backdrop: rgba(6, 7, 10, 0.72);
+  --modal-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.12),
+    0 18px 42px rgba(0, 0, 0, 0.55),
+    0 4px 12px rgba(0, 0, 0, 0.36);
+
+  color-scheme: dark;
+}
+
+[data-theme='paper'] {
+  --bg-canvas: #f5f3ed;
+  --bg-surface-1: #fcfbf8;
+  --bg-surface-2: #ffffff;
+  --bg-inset: #ebe8df;
+  --border-subtle: rgba(23, 24, 28, 0.085);
+  --border-strong: rgba(23, 24, 28, 0.17);
+
+  /* WCAG 2.1 AA >= 4.5:1 across all readable tiers */
+  --ink-primary: #15161a;
+  --ink-secondary: #3b3f4a;
+  --ink-tertiary: #585e6c;
+  /* Restricted strictly to disabled controls & decorative dividers */
+  --ink-muted: #8a909e;
+
+  --accent-signal: #c85a28;
+  --accent-signal-text: #a9471b;
+  --accent-on-solid: #ffffff;
+  --accent-signal-soft: rgba(200, 90, 40, 0.11);
+
+  --semantic-verified: #166534;
+  --semantic-verified-soft: rgba(22, 101, 52, 0.1);
+  --semantic-caution: #854d0e;
+  --semantic-caution-soft: rgba(133, 77, 14, 0.1);
+  --semantic-danger: #991b1b;
+  --semantic-danger-soft: rgba(153, 27, 27, 0.1);
+  --semantic-info: #1d4ed8;
+  --semantic-info-soft: rgba(29, 78, 216, 0.1);
+
+  --overlay-backdrop: rgba(21, 22, 26, 0.42);
+  --modal-shadow:
+    0 0 0 1px rgba(23, 24, 28, 0.12),
+    0 18px 42px rgba(21, 22, 26, 0.16),
+    0 4px 12px rgba(21, 22, 26, 0.08);
+
+  color-scheme: light;
+}
+
+:root {
+  --font-sans: 'Plus Jakarta Sans Variable', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif;
+  --font-serif: 'Newsreader Variable', 'Noto Serif CJK SC', Georgia, serif;
+  --font-mono: 'CaskaydiaCove Nerd Font Mono', 'JetBrainsMono Nerd Font Mono', ui-monospace, monospace;
+
+  --text-xs: 11px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-prose: 16px;
+  --text-h3: 18px;
+  --text-h2: 22px;
+  --text-2xl: 28px;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+
+  --ease-precision: cubic-bezier(0.23, 1, 0.32, 1);
+}
