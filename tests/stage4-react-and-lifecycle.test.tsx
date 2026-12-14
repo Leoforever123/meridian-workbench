@@ -3878,5 +3878,104 @@ process.exit(0);
       await new Promise((r) => setTimeout(r, 25));
     });
     expect(retriedSourceIdsAfterRace).toEqual(['src_newly_admitted_A']);
+
+    // 10. Round-11 `P1-17`: Submitting 9 distinct failing OPML payloads MUST NOT evict the 1st unresolved retry target!
+    // First clear existing unresolved payload by letting `importOpmlOrCsv` succeed once on `重试同步`:
+    harness.api.importOpmlOrCsv = async () => ({
+      imported: 1,
+      updated: 0,
+      skipped: 0,
+      totalParsed: 1,
+      syncedOk: 1,
+      syncFailed: 0,
+      syncErrors: [],
+      failedSourceIds: [],
+      unreadCounts: {
+        all: 2,
+        video: 1,
+        podcast: 0,
+        newsletter: 0,
+        paper: 1,
+        discovery: 0,
+        messages: 2,
+      },
+    });
+    if (findImportRetryBtn()) {
+      await act(async () => {
+        findImportRetryBtn()!.click();
+        await new Promise((r) => setTimeout(r, 25));
+      });
+    }
+
+    // Now submit 9 distinct failing OPML payloads (`payload-1` .. `payload-9`) via `SourcesImportModal`:
+    harness.api.importOpmlOrCsv = async (_fmt, content) => {
+      throw new Error(`Failed ${content.slice(0, 48)}`);
+    };
+    await act(async () => {
+      openSourcesBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    for (let idx = 1; idx <= 9; idx += 1) {
+      const ta = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
+      const taKey = Object.keys(ta).find((k) => k.startsWith('__reactProps$'))!;
+      const payloadXml = `<opml version="2.0"><body><outline xmlUrl="https://payload-${idx}.example/rss"/></body></opml>`;
+      await act(async () => {
+        ta.value = payloadXml;
+        (ta as unknown as Record<string, { onChange?: (e: unknown) => void }>)[taKey]?.onChange?.({
+          target: ta,
+          currentTarget: ta,
+        });
+        await Promise.resolve();
+      });
+      await act(async () => {
+        (document.getElementById('sources-batch-import-btn') as HTMLButtonElement).click();
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    }
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'Escape' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    const retriedNinePayloads: string[] = [];
+    harness.api.importOpmlOrCsv = async (_fmt, content) => {
+      retriedNinePayloads.push(content);
+      return {
+        imported: 1,
+        updated: 0,
+        skipped: 0,
+        totalParsed: 1,
+        syncedOk: 1,
+        syncFailed: 0,
+        syncErrors: [],
+        failedSourceIds: [],
+        unreadCounts: {
+          all: 2,
+          video: 1,
+          podcast: 0,
+          newsletter: 0,
+          paper: 1,
+          discovery: 0,
+          messages: 2,
+        },
+      };
+    };
+
+    if (!findImportRetryBtn()) {
+      const pill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
+        (b) => (b.textContent ?? '').includes('条同步提示')
+      )!;
+      await act(async () => {
+        pill.click();
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    }
+    await act(async () => {
+      findImportRetryBtn()!.click();
+      await new Promise((r) => setTimeout(r, 35));
+    });
+    expect(retriedNinePayloads).toHaveLength(9);
+    expect(retriedNinePayloads.some((p) => p.includes('payload-1.example'))).toBe(true);
+    expect(retriedNinePayloads.some((p) => p.includes('payload-9.example'))).toBe(true);
   });
 });

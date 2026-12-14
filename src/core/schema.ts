@@ -324,7 +324,7 @@ function extractRawEntriesFromParsedThreadPayload(parsed: unknown): {
   return { entries: [parsed], isCollection: false };
 }
 
-const HISTORICAL_RECOVERY_ENVELOPE_RE = /^\[历史会话恢复记录 [^\]]+\]: ([\s\S]+)$/;
+const HISTORICAL_RECOVERY_ENVELOPE_RE = /^\[历史会话恢复记录 ([^\]]+)\]: ([\s\S]+)$/;
 
 function tryUnwrapHistoricalRecoveryEnvelope(
   entry: Record<string, unknown>,
@@ -337,8 +337,9 @@ function tryUnwrapHistoricalRecoveryEnvelope(
   if (typeof entry.id !== 'string' || !entry.id.startsWith('recovered_')) return null;
   if (typeof entry.content !== 'string') return null;
   const match = entry.content.match(HISTORICAL_RECOVERY_ENVELOPE_RE);
-  if (!match || !match[1]) return null;
-  const embeddedRaw = match[1].trim();
+  if (!match || !match[1] || !match[2]) return null;
+  const envelopeLabel = match[1].trim();
+  const embeddedRaw = match[2].trim();
   if (!embeddedRaw) return null;
 
   try {
@@ -364,7 +365,18 @@ function tryUnwrapHistoricalRecoveryEnvelope(
       typeof entry.createdAt === 'string' && Number.isFinite(Date.parse(entry.createdAt))
         ? entry.createdAt
         : fallbackIso;
-    return normalizeOrRecoverThreadMessagesRaw(embeddedRaw, threadId, outerIso, unwrapDepth + 1);
+    // Preserve the envelope's unique index/label (`thd#0` -> `thd_0`) so distinct ID-less turns
+    // (`[{"role":"user","text":"go on"}, ..., {"role":"user","text":"go on"}]`) never collapse (`P1-15-A`).
+    const envelopeSeedId =
+      envelopeLabel.replace(/[^A-Za-z0-9_-]+/g, '_') ||
+      entry.id.replace(/^recovered_/, '') ||
+      threadId;
+    return normalizeOrRecoverThreadMessagesRaw(
+      embeddedRaw,
+      envelopeSeedId,
+      outerIso,
+      unwrapDepth + 1
+    );
   } catch {
     return null;
   }
@@ -455,9 +467,17 @@ export function normalizeOrRecoverThreadMessages(
   threadId: string,
   updatedAt?: string | null
 ): Array<Record<string, unknown>> {
-  return assignConflictFreeMessageIds(
-    normalizeOrRecoverThreadMessagesRaw(rawJson, threadId, updatedAt)
-  );
+  const rawList = normalizeOrRecoverThreadMessagesRaw(rawJson, threadId, updatedAt);
+  // Apply stable numeric chronological sort after envelope expansion and before deduplication (`P1-15-A`)
+  rawList.sort((x, y) => {
+    const tx = Date.parse(String(x.createdAt ?? ''));
+    const ty = Date.parse(String(y.createdAt ?? ''));
+    if (Number.isFinite(tx) && Number.isFinite(ty) && tx !== ty) {
+      return tx - ty;
+    }
+    return 0;
+  });
+  return assignConflictFreeMessageIds(rawList);
 }
 
 function mergeCopilotThreadsOnDuplicateItem(
@@ -866,7 +886,10 @@ function mergeDuplicateItemRowsNonDestructively(
   db.prepare('DELETE FROM items WHERE id = ?').run(leg.id);
 }
 
-function reconcileLegacySourcesAndItems(db: DatabaseSync): void {
+function reconcileLegacySourcesAndItems(
+  db: DatabaseSync,
+  options: { pruneOrphanedItemThreads?: boolean } = {}
+): void {
   // 1. Upgrade legacy seeded arXiv subscription in-place to include cs.AI
   const legacyArxiv = db
     .prepare(
@@ -1032,10 +1055,12 @@ function reconcileLegacySourcesAndItems(db: DatabaseSync): void {
     }
   }
 
-  // 4. Clean up any orphaned item-scoped Copilot threads left behind by earlier migrations (e.g. v2 `UPDATE OR IGNORE`)
-  db.prepare(
-    "DELETE FROM copilot_threads WHERE context_kind = 'item' AND context_id NOT IN (SELECT id FROM items)"
-  ).run();
+  // 4. Clean up orphaned item-scoped Copilot threads ONLY when replaying early v2–v5 migrations (`UPDATE OR IGNORE`)
+  if (options.pruneOrphanedItemThreads === true) {
+    db.prepare(
+      "DELETE FROM copilot_threads WHERE context_kind = 'item' AND context_id NOT IN (SELECT id FROM items)"
+    ).run();
+  }
 }
 
 function ensureColumnExists(db: DatabaseSync, tableName: string, columnName: string, sqlDef: string): void {
@@ -1216,7 +1241,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     if (!applied) {
       db.exec('BEGIN IMMEDIATE;');
       try {
-        reconcileLegacySourcesAndItems(db);
+        reconcileLegacySourcesAndItems(db, { pruneOrphanedItemThreads: true });
         db.prepare('INSERT INTO schema_migrations(version) VALUES (?)').run(migVersion);
         db.exec('COMMIT;');
       } catch (err) {
@@ -1233,7 +1258,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     db.exec('BEGIN IMMEDIATE;');
     try {
       applyMigrationV5(db);
-      reconcileLegacySourcesAndItems(db);
+      reconcileLegacySourcesAndItems(db, { pruneOrphanedItemThreads: true });
       db.prepare('INSERT INTO schema_migrations(version) VALUES (5)').run();
       db.exec('COMMIT;');
     } catch (err) {
@@ -1242,13 +1267,14 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13]) {
+  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13, 14]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;
     if (!applied) {
       db.exec('BEGIN IMMEDIATE;');
       try {
+        reconcileLegacySourcesAndItems(db, { pruneOrphanedItemThreads: false });
         reconcilePodcastRssSources(db);
         normalizeExistingCopilotThreadPayloads(db);
         db.prepare('INSERT INTO schema_migrations(version) VALUES (?)').run(migVersion);

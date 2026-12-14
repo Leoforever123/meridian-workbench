@@ -1621,6 +1621,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     !zoom200DiscoveryState.toolbarFound ||
     zoom200DiscoveryState.toolbarOverflow ||
     !zoom200DiscoveryState.tunerInsideScrollableList ||
+    zoom200DiscoveryState.resultCount !== 21 ||
     !zoom200DiscoveryState.allTunerControlsReachable ||
     !zoom200DiscoveryState.firstResultReachable ||
     !zoom200DiscoveryState.allResultsReachable ||

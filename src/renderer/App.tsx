@@ -311,14 +311,16 @@ export const App: React.FC = () => {
           }
           return rest;
         }
-        return [{ key, messages: cleaned.slice(0, 6), retryTarget }, ...rest].slice(0, 8);
+        // Preserve ALL unresolved retry targets in storage without silent eviction (`P1-17`);
+        // presentation limits are applied strictly in JSX rendering.
+        return [{ key, messages: cleaned.slice(0, 6), retryTarget }, ...rest];
       });
     },
     []
   );
 
   const syncIssues = React.useMemo(
-    () => syncDiagnosticGroups.flatMap((g) => g.messages).slice(0, 8),
+    () => syncDiagnosticGroups.flatMap((g) => g.messages),
     [syncDiagnosticGroups]
   );
   const [isOnline, setIsOnline] = React.useState(() =>
@@ -2299,6 +2301,11 @@ export const App: React.FC = () => {
                   • {iss.slice(0, 140)}
                 </div>
               ))}
+              {syncIssues.length > 4 && (
+                <div style={{ color: 'var(--ink-secondary)', fontSize: '11px' }}>
+                  …另有 {syncIssues.length - 4} 条待重试诊断项
+                </div>
+              )}
               <div style={{ display: 'flex', gap: '6px', marginTop: '4px' }}>
                 <button
                   type="button"

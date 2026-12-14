@@ -768,6 +768,8 @@ async function dispatch(
         summaryText: 'Empirical analysis of pluggable eBPF kernel schedulers under mixed interactive Wayland compositor and compilation workloads.',
       });
 
+      // Deterministic 21-result Discovery fixture for visual & WCAG 2.2 SC 1.4.4 200% zoom verification
+      db.db.prepare("DELETE FROM items WHERE partition = 'discovery'").run();
       db.upsertItem({
         sourceId: null,
         platform: 'arxiv',
@@ -789,6 +791,32 @@ async function dispatch(
           dshRationale: '高技术密度系统安全论文，命中已选话题 Operating Systems / eBPF，且不在现有已订阅频道中。',
         },
       });
+      for (let idx = 1; idx <= 20; idx += 1) {
+        const padded = String(idx).padStart(2, '0');
+        const score = Number((0.91 - idx * 0.01).toFixed(2));
+        const itemTs = new Date(Date.parse(nowIso) - idx * 60_000).toISOString();
+        db.upsertItem({
+          sourceId: null,
+          platform: 'arxiv',
+          canonicalExternalId: `arxiv:2612.090${padded}`,
+          partition: 'discovery',
+          venue: idx % 2 === 0 ? 'arXiv Systems' : 'arXiv AI',
+          title: `Deterministic Systems & AI Discovery Monograph #${padded}: eBPF, RDMA & Local-First Ledgers`,
+          url: `https://arxiv.org/abs/2612.090${padded}`,
+          pdfUrl: `https://arxiv.org/pdf/2612.090${padded}.pdf`,
+          author: `Systems Research Group ${padded}`,
+          publishedAt: itemTs,
+          summaryText: `Deterministic Discovery evaluation fixture #${padded} verifying scrollable 21-card stream reachability under 200% text zoom.`,
+          discovery: {
+            mode: 'topic_guided',
+            matchedTopics: ['eBPF & Kernel Scheduling'],
+            scores: { depth: score, recency: score, novelty: score, composite: score },
+            weights: { depth: 0.45, recency: 0.3, novelty: 0.25 },
+            dshVerdict: 'kept',
+            dshRationale: `确定性系统前沿推荐候选 #${padded}，通过零工具相关性阈值校验。`,
+          },
+        });
+      }
 
       const wxIngested = db.upsertMessage({
         platform: 'wechat',

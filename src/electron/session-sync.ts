@@ -478,6 +478,20 @@ function collectExplicitlyUnsubscribedChannelIdsFromRoot(
     const obj = cur as Record<string, unknown>;
     for (const [k, v] of Object.entries(obj)) {
       if (
+        (k === 'recognitionShelfRenderer' ||
+          k === 'statementBannerRenderer' ||
+          k === 'feedNudgeRenderer' ||
+          k === 'reelShelfRenderer' ||
+          k === 'horizontalCardListRenderer' ||
+          k === 'compactPromotedItemRenderer' ||
+          k === 'brandFeaturedSubscribeRenderer') &&
+        v &&
+        typeof v === 'object'
+      ) {
+        collectExcludedChannelIdsFromSubtree(v, seen, excluded, budgetState);
+        continue;
+      }
+      if (
         (k === 'channelRenderer' ||
           k === 'gridChannelRenderer' ||
           k === 'channelListItemRenderer' ||
@@ -534,7 +548,6 @@ function collectChannelsAndContinuationsFromRendererTree(
         depth + 1
       );
       if (budgetState.exhausted) return;
-      if (seen.size >= 500) break;
     }
     return;
   }
@@ -764,14 +777,32 @@ export function extractYouTubeChannelsFromBrowseJson(
         root.contents && typeof root.contents === 'object'
           ? (root.contents as Record<string, unknown>)
           : undefined;
+      if (contentsObj) {
+        for (const [cKey, cVal] of Object.entries(contentsObj)) {
+          if (cKey !== 'twoColumnBrowseResultsRenderer' && cVal && typeof cVal === 'object') {
+            collectExcludedChannelIdsFromSubtree(cVal, seen, excluded, budgetState);
+          }
+        }
+      }
       const browseRenderer = contentsObj?.twoColumnBrowseResultsRenderer as
-        | { tabs?: Array<Record<string, unknown>> }
+        | Record<string, unknown>
         | undefined;
+      if (browseRenderer && typeof browseRenderer === 'object') {
+        for (const [bKey, bVal] of Object.entries(browseRenderer)) {
+          if (bKey !== 'tabs' && bVal && typeof bVal === 'object') {
+            // Exclude all channels in `secondaryContents`, banners, etc. (`P1-10`)
+            collectExcludedChannelIdsFromSubtree(bVal, seen, excluded, budgetState);
+          }
+        }
+      }
 
       // Initial browse / ytInitialData MUST own an affirmative `selected: true` + `browseId === 'FEchannels'` tab;
       // NEVER fall back to unowned `onResponseReceivedActions` on initial payloads (`P1-10`).
-      if (browseRenderer && Array.isArray(browseRenderer.tabs)) {
-        for (const entry of browseRenderer.tabs) {
+      const tabsList = Array.isArray(browseRenderer?.tabs)
+        ? (browseRenderer.tabs as Array<Record<string, unknown>>)
+        : null;
+      if (tabsList) {
+        for (const entry of tabsList) {
           if (!entry || typeof entry !== 'object') continue;
           const tr = entry.tabRenderer as Record<string, unknown> | undefined;
           const browseId = (
@@ -951,14 +982,29 @@ export function extractYouTubeChannelsFromHtml(html: string): ParsedYouTubeSubsc
     /"INNERTUBE_CLIENT_VERSION"\s*:\s*"([0-9A-Za-z._-]{4,40})"/
   );
 
-  // Extract `ytInitialData` JSON object in O(n). Never fall back to unscoped HTML regex scraping (`P1-10`).
-  const initMarker = html.match(/(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*\{/);
+  // Extract `ytInitialData` JSON object across all assignment forms (`var`/`let`/`const`, `window.ytInitialData`, `window["ytInitialData"]`).
+  // Treat any present-but-unreadable `ytInitialData` (e.g. `var ytInitialData = null;`) as an explicit exclusion failure (`P1-10`).
+  const hasAnyYtInitialDataRef = /\bytInitialData\b/.test(html);
+  const initMarker = html.match(
+    /(?:(?:var|let|const)\s+ytInitialData|(?:window|globalThis)(?:\.ytInitialData|\[\s*["']ytInitialData["']\s*\]))\s*=\s*\{/
+  );
   if (initMarker && initMarker.index !== undefined) {
     const braceIdx = initMarker.index + initMarker[0].length - 1;
     const rawInitJson = extractBalancedJsonObject(html, braceIdx, 2_500_000);
     if (rawInitJson) {
       try {
-        const parsedInit = JSON.parse(rawInitJson) as Record<string, unknown>;
+        const parsedInit = JSON.parse(rawInitJson) as unknown;
+        if (!parsedInit || typeof parsedInit !== 'object' || Array.isArray(parsedInit)) {
+          return {
+            signedOut: false,
+            entries: [],
+            excludedChannelIds: [],
+            exclusionBudgetExhausted: true,
+            continuationTokens: [],
+            innertubeApiKey: apiKeyMatch?.[1] ?? null,
+            innertubeClientVersion: clientVerMatch?.[1] ?? null,
+          };
+        }
         const res = extractYouTubeChannelsFromBrowseJson(parsedInit, { mode: 'initial_browse' });
         return {
           signedOut: false,
@@ -971,7 +1017,6 @@ export function extractYouTubeChannelsFromHtml(html: string): ParsedYouTubeSubsc
           innertubeClientVersion: clientVerMatch?.[1] ?? null,
         };
       } catch {
-        // Malformed ytInitialData: fail closed so DOM fallback cannot bypass unreadable exclusions (`P1-10`)
         return {
           signedOut: false,
           entries: [],
@@ -995,8 +1040,10 @@ export function extractYouTubeChannelsFromHtml(html: string): ParsedYouTubeSubsc
   }
 
   return {
-    signedOut: !/ytInitialData/.test(html),
+    signedOut: false,
     entries: [],
+    excludedChannelIds: [],
+    exclusionBudgetExhausted: hasAnyYtInitialDataRef,
     continuationTokens: [],
     innertubeApiKey: apiKeyMatch?.[1] ?? null,
     innertubeClientVersion: clientVerMatch?.[1] ?? null,
@@ -1220,7 +1267,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           continue;
         }
       }
-      if (out.length > 0 || prev.tagName === 'SECTION') {
+      if (out.length > 0) {
         break;
       }
       prev = prev.previousElementSibling;
@@ -1302,7 +1349,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   const isUnrelatedRecommendationNode = (node) => {
     let cur = node;
     let prevChildInAnc = null;
-    while (cur && cur !== document.body && cur.tagName !== 'MAIN') {
+    while (cur && cur !== document.body) {
       if (cur.tagName === 'ASIDE' || cur.tagName === 'NAV' || cur.tagName === 'FOOTER') {
         return true;
       }
@@ -1315,9 +1362,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         if (regionLabels.some(isNonLibraryLabel)) {
           return true;
         }
-        const govSibHeadings = findGoverningPrecedingHeadingTexts(cur);
-        if (govSibHeadings.some(isNonLibraryLabel)) {
-          return true;
+        if (cur.tagName !== 'MAIN') {
+          const govSibHeadings = findGoverningPrecedingHeadingTexts(cur);
+          if (govSibHeadings.some(isNonLibraryLabel)) {
+            return true;
+          }
         }
         const childGovHeadings = prevChildInAnc ? findGoverningPrecedingHeadingTexts(prevChildInAnc) : [];
         if (!hasDisjointSiblingGrids(cur, node) || childGovHeadings.length === 0) {
@@ -1326,6 +1375,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             return true;
           }
         }
+      }
+      if (cur.tagName === 'MAIN') {
+        break;
       }
       prevChildInAnc = cur;
       cur = cur.parentElement;
@@ -1367,18 +1419,19 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     let prevChildInAnc = null;
     let foundPositiveEvidence = false;
     let enteredMultiGridWrapper = false;
-    while (cur && cur !== document.body && cur.tagName !== 'MAIN') {
+    while (cur && cur !== document.body) {
       if (cur !== el && hasDisjointSiblingGrids(cur, el)) {
         enteredMultiGridWrapper = true;
       }
+      const isMainRoot = cur.tagName === 'MAIN';
       const tid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim().toLowerCase();
       const regionLabels = extractElementAccessibleLabels(cur);
-      const immSibHeadings = findImmediatePrecedingHeadingTexts(cur);
-      const govSibHeadings = findGoverningPrecedingHeadingTexts(cur);
+      const immSibHeadings = isMainRoot ? [] : findImmediatePrecedingHeadingTexts(cur);
+      const govSibHeadings = isMainRoot ? [] : findGoverningPrecedingHeadingTexts(cur);
       const childGovHeadings = prevChildInAnc ? findGoverningPrecedingHeadingTexts(prevChildInAnc) : [];
       const canInspectOwnLeading =
         (!enteredMultiGridWrapper || childGovHeadings.length === 0) &&
-        (cur.tagName === 'SECTION' || cur.tagName === 'DIV' || cur.tagName === 'ARTICLE');
+        (isMainRoot || cur.tagName === 'SECTION' || cur.tagName === 'DIV' || cur.tagName === 'ARTICLE');
       const ownHeadings = canInspectOwnLeading ? findLeadingDirectHeadingTexts(cur) : [];
 
       if (NEGATIVE_RECOMMEND_RE.test(tid)) {
@@ -1402,6 +1455,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           (ownHeadings.length > 0 && ownHeadings.every(isPositiveLibraryLabel)))
       ) {
         foundPositiveEvidence = true;
+      }
+      if (isMainRoot) {
+        break;
       }
       prevChildInAnc = cur;
       cur = cur.parentElement;
@@ -2058,8 +2114,12 @@ export async function syncYouTubeSubscriptions(
         mergedMap.delete(ex);
       }
       if (contExtracted.exclusionBudgetExhausted) {
+        // Fail closed across the entire sync if any continuation exceeds its exclusion verification budget,
+        // so unvisited unsubscribe evidence cannot leave an earlier channel admitted (`P1-10`).
+        mergedMap.clear();
+        tokenQueue.length = 0;
         warnings.push(
-          `YouTube 续页校验预算耗尽，已安全终止续页并保留前 ${mergedMap.size} 个已验证频道。`
+          'YouTube 续页校验预算耗尽，已安全拒绝不完整导入，请使用 Takeout subscriptions.csv 导入。'
         );
         break;
       }
