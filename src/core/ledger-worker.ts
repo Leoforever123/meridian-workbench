@@ -633,6 +633,17 @@ async function dispatch(
       if (!process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) {
         throw new Error('seedVisualGateFixtures is disabled outside MERIDIAN_VISUAL_GATE_OUT_DIR');
       }
+      const resolvedDataDir = initData.dataDir ? path.resolve(initData.dataDir) : '';
+      const isIsolatedDisposableDir =
+        Boolean(resolvedDataDir) &&
+        initData.dataDir !== ':memory:' &&
+        path.basename(resolvedDataDir).startsWith('meridian-visual-gate-ledger-') &&
+        fs.existsSync(path.join(resolvedDataDir, '.meridian-disposable-visual-gate'));
+      if (!isIsolatedDisposableDir) {
+        throw new Error(
+          'seedVisualGateFixtures refused: active ledger is not an isolated disposable visual-gate directory'
+        );
+      }
       const localPdfPath = String(params.localPdfPath ?? '');
       const nowIso = new Date().toISOString();
 
@@ -768,8 +779,12 @@ async function dispatch(
         summaryText: 'Empirical analysis of pluggable eBPF kernel schedulers under mixed interactive Wayland compositor and compilation workloads.',
       });
 
-      // Deterministic 21-result Discovery fixture for visual & WCAG 2.2 SC 1.4.4 200% zoom verification
-      db.db.prepare("DELETE FROM items WHERE partition = 'discovery'").run();
+      // Deterministic 21-result Discovery fixture inside isolated disposable visual-gate ledger (never deleting starred/digested rows)
+      db.db
+        .prepare(
+          "DELETE FROM items WHERE partition = 'discovery' AND is_starred = 0 AND (ai_digest_md IS NULL OR trim(ai_digest_md) = '')"
+        )
+        .run();
       db.upsertItem({
         sourceId: null,
         platform: 'arxiv',

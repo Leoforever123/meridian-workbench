@@ -1614,6 +1614,57 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(recordedTelegramPaths[1]).toContain('offset=0');
     expect(outOfOrderSecond.errors).toEqual([]);
 
+    // 11. Round-12 Visual-Gate Ledger Isolation: `resolveWorkbenchLedgerDataDir` NEVER opens durable `userData/ledger`
+    // when `MERIDIAN_VISUAL_GATE_OUT_DIR` is set!
+    const fakeUserData = fs.mkdtempSync(path.join(baseTmp, 'meridian-userdata-guard-'));
+    cleanupDirs.push(fakeUserData);
+    const durableLedger = path.join(fakeUserData, 'ledger');
+
+    // Normal launch without visualGateOutDir uses durable `userData/ledger`
+    const normalResolved = mainMod.resolveWorkbenchLedgerDataDir({
+      userDataDir: fakeUserData,
+    });
+    expect(normalResolved.dataDir).toBe(durableLedger);
+    expect(normalResolved.autoAllocatedVisualGateDir).toBeNull();
+
+    // Visual gate launch WITHOUT `MERIDIAN_DATA_DIR` allocates a disposable temp dir + sentinel instead of `userData/ledger`
+    const omittedEnvVisual = mainMod.resolveWorkbenchLedgerDataDir({
+      visualGateOutDir: '/tmp/vg-out',
+      userDataDir: fakeUserData,
+      tmpBaseDir: baseTmp,
+    });
+    cleanupDirs.push(omittedEnvVisual.dataDir);
+    expect(omittedEnvVisual.dataDir).not.toBe(durableLedger);
+    expect(omittedEnvVisual.dataDir.startsWith(fakeUserData)).toBe(false);
+    expect(path.basename(omittedEnvVisual.dataDir).startsWith('meridian-visual-gate-ledger-')).toBe(
+      true
+    );
+    expect(
+      fs.existsSync(path.join(omittedEnvVisual.dataDir, mainMod.VISUAL_GATE_DISPOSABLE_SENTINEL))
+    ).toBe(true);
+    expect(omittedEnvVisual.autoAllocatedVisualGateDir).toBe(omittedEnvVisual.dataDir);
+
+    // Visual gate launch pointing `MERIDIAN_DATA_DIR` AT `userData/ledger` ALSO redirects to a disposable temp dir!
+    const collidingEnvVisual = mainMod.resolveWorkbenchLedgerDataDir({
+      envDataDir: durableLedger,
+      visualGateOutDir: '/tmp/vg-out',
+      userDataDir: fakeUserData,
+      tmpBaseDir: baseTmp,
+    });
+    cleanupDirs.push(collidingEnvVisual.dataDir);
+    expect(collidingEnvVisual.dataDir).not.toBe(durableLedger);
+    expect(collidingEnvVisual.autoAllocatedVisualGateDir).toBe(collidingEnvVisual.dataDir);
+
+    // Visual gate launch with an already-prepared disposable dir + sentinel reuses it cleanly
+    const reusedVisual = mainMod.resolveWorkbenchLedgerDataDir({
+      envDataDir: omittedEnvVisual.dataDir,
+      visualGateOutDir: '/tmp/vg-out',
+      userDataDir: fakeUserData,
+      tmpBaseDir: baseTmp,
+    });
+    expect(reusedVisual.dataDir).toBe(omittedEnvVisual.dataDir);
+    expect(reusedVisual.autoAllocatedVisualGateDir).toBeNull();
+
     await mainMod.shutdownGracefully();
     mainMod.resetMainStateForTesting();
   });

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-14T07:45:22.489Z",
+  "generatedAt": "2026-12-14T08:22:46.706Z",
   "electronVersion": "40.10.6",
   "chromeVersion": "144.0.7559.236",
   "nodeVersion": "24.15.0",
@@ -830,7 +830,7 @@
   "screenshots": [
     {
       "filename": "01-dark-1440-all-stream.png",
-      "bytes": 283957,
+      "bytes": 284018,
       "width": 1440,
       "height": 920
     },
@@ -842,25 +842,25 @@
     },
     {
       "filename": "03-dark-1440-podcast-audiobar.png",
-      "bytes": 334975,
+      "bytes": 334892,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "04-dark-1440-newsletter-gfm-katex.png",
-      "bytes": 316493,
+      "bytes": 316580,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "05-dark-1440-paper-grounded-digest.png",
-      "bytes": 336995,
+      "bytes": 336906,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "06-dark-1440-paper-pdfium-stage.png",
-      "bytes": 241269,
+      "bytes": 241190,
       "width": 1440,
       "height": 920
     },
@@ -872,13 +872,13 @@
     },
     {
       "filename": "06c-dark-1440-composed-pdfium-stage.png",
-      "bytes": 254490,
+      "bytes": 254411,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "07-dark-1440-command-palette-occlusion.png",
-      "bytes": 243951,
+      "bytes": 243907,
       "width": 1440,
       "height": 920
     },
@@ -902,55 +902,55 @@
     },
     {
       "filename": "11-paper-1440-editorial-papers.png",
-      "bytes": 344344,
+      "bytes": 346911,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "12-paper-1440-settings-vault.png",
-      "bytes": 322992,
+      "bytes": 322886,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "13-paper-1280-compact-reader.png",
-      "bytes": 270538,
+      "bytes": 270628,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "14-dark-1280-copilot-drawer.png",
-      "bytes": 254389,
+      "bytes": 254386,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "15-paper-860-icon-rail-reflow.png",
-      "bytes": 182311,
+      "bytes": 182306,
       "width": 860,
       "height": 720
     },
     {
       "filename": "16-dark-1440-zoom-200pct.png",
-      "bytes": 222398,
+      "bytes": 222336,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "17-paper-1440-discovery-zoom-200pct.png",
-      "bytes": 194399,
+      "bytes": 194285,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "17b-paper-1440-discovery-zoom-200pct-scrolled.png",
-      "bytes": 206694,
+      "bytes": 206563,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "18-dark-320px-wcag-reflow.png",
-      "bytes": 77134,
+      "bytes": 77020,
       "width": 640,
       "height": 920
     },

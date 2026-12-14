@@ -539,7 +539,7 @@ function mergeCopilotThreadsOnDuplicateItem(
     if (Number.isFinite(tx) && Number.isFinite(ty) && tx !== ty) {
       return tx - ty;
     }
-    return String(x.createdAt ?? '').localeCompare(String(y.createdAt ?? ''));
+    return 0;
   });
 
   const mergedMessages = assignConflictFreeMessageIds(combinedChronological);
@@ -1267,7 +1267,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13, 14]) {
+  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;

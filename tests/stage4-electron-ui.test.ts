@@ -10,6 +10,7 @@ import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MeridianDatabase } from '../src/core/database.js';
+import { LedgerWorkerClient } from '../src/core/ledger-client.js';
 import { sanitizeUntrustedPayload } from '../src/core/dsh-runner.js';
 import {
   extractYouTubeChannelIdFromChannelHtml,
@@ -4195,5 +4196,677 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       'Saved 1',
       'Saved 2',
     ]);
+  });
+
+  it('Round 12 regressions: blocks seedVisualGateFixtures on non-disposable ledgers, preserves equal-instant User -> Assistant turn order on duplicate-item merge (P1-15-B), enforces YouTube pageHeader/DOM/null-init exclusions & warnings (P1-10), and normalizes Spotify hyphenated testids & independent section boundaries (P1-11)', async () => {
+    const tmpRoot = makeTempDir('meridian-r12-regressions-');
+    try {
+      // 1. Visual-gate ledger isolation on real `LedgerWorkerClient`:
+      //    (a) Rejects `seedVisualGateFixtures` on any non-disposable user ledger dir, preserving starred Discovery items + AI digests.
+      //    (b) Allows `seedVisualGateFixtures` ONLY on `meridian-visual-gate-ledger-*` dirs carrying `.meridian-disposable-visual-gate`,
+      //        and even there preserves starred/digested Discovery rows.
+      const workerScriptUrl = url.pathToFileURL(
+        path.resolve(
+          path.dirname(url.fileURLToPath(import.meta.url)),
+          '../dist-electron/core/ledger-worker.js'
+        )
+      );
+      const ordinaryUserDir = path.join(tmpRoot, 'ordinary-user-ledger');
+      fs.mkdirSync(ordinaryUserDir, { recursive: true });
+      {
+        const preDb = new MeridianDatabase(ordinaryUserDir);
+        const src = preDb.upsertSource({
+          kind: 'newsletter',
+          platform: 'rss',
+          canonicalHandle: 'rss:https://research.user.example/feed.xml',
+          title: 'User Discovery Feed',
+          feedUrl: 'https://research.user.example/feed.xml',
+          siteUrl: 'https://research.user.example',
+          enabled: true,
+        });
+        const ins = preDb.upsertItem({
+          sourceId: src.record.id,
+          platform: 'rss',
+          canonicalExternalId: 'disc:starred-1',
+          partition: 'discovery',
+          title: 'Starred User Discovery Breakthrough',
+          author: 'Prof. Lin',
+          url: 'https://research.user.example/posts/starred-1',
+          publishedAt: '2026-12-13T10:00:00.000Z',
+          summaryText: 'User curated notes',
+          contentMd: '# Breakthrough\nUser annotated content.',
+          tags: ['systems'],
+        });
+        preDb.toggleItemStar(ins.id);
+        preDb.saveItemDigest(
+          ins.id,
+          '## User Persisted Digest\nMust never be wiped by visual gate.',
+          'dsh_live',
+          'deepseek-v4'
+        );
+        preDb.close();
+      }
+
+      // Gate 1: disabled when `MERIDIAN_VISUAL_GATE_OUT_DIR` is unset
+      const gate1Worker = new LedgerWorkerClient(workerScriptUrl, ordinaryUserDir);
+      try {
+        await expect(gate1Worker.call('seedVisualGateFixtures', {})).rejects.toThrow(
+          /seedVisualGateFixtures is disabled outside MERIDIAN_VISUAL_GATE_OUT_DIR/
+        );
+      } finally {
+        await gate1Worker.shutdown();
+      }
+
+      // Gate 2: EVEN WHEN `MERIDIAN_VISUAL_GATE_OUT_DIR` IS SET, `seedVisualGateFixtures` MUST refuse non-disposable ledgers!
+      const prevVgOut = process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+      process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = path.join(tmpRoot, 'vg-out');
+      try {
+        const ordinaryWorker = new LedgerWorkerClient(workerScriptUrl, ordinaryUserDir);
+        try {
+          await expect(ordinaryWorker.call('seedVisualGateFixtures', {})).rejects.toThrow(
+            /active ledger is not an isolated disposable visual-gate directory/
+          );
+        } finally {
+          await ordinaryWorker.shutdown();
+        }
+        {
+          const checkDb = new MeridianDatabase(ordinaryUserDir);
+          const discItems = checkDb.listItems({ partition: 'discovery', limit: 20 });
+          expect(discItems).toHaveLength(1);
+          expect(discItems[0]?.title).toBe('Starred User Discovery Breakthrough');
+          expect(discItems[0]?.isStarred).toBe(true);
+          expect(discItems[0]?.aiDigestMd).toContain('Must never be wiped by visual gate.');
+          checkDb.close();
+        }
+
+        const disposableVisualDir = fs.mkdtempSync(
+          path.join(tmpRoot, 'meridian-visual-gate-ledger-')
+        );
+        fs.writeFileSync(
+          path.join(disposableVisualDir, '.meridian-disposable-visual-gate'),
+          'disposable-visual-gate\n',
+          { mode: 0o600 }
+        );
+        {
+          const preDispDb = new MeridianDatabase(disposableVisualDir);
+          const starredDisp = preDispDb.upsertItem({
+            sourceId: null,
+            platform: 'rss',
+            canonicalExternalId: 'disc:starred-inside-disp',
+            partition: 'discovery',
+            title: 'Starred Inside Disposable',
+            url: 'https://disp.example/starred',
+            publishedAt: '2026-12-13T11:00:00.000Z',
+          });
+          preDispDb.toggleItemStar(starredDisp.id);
+          preDispDb.close();
+        }
+        const disposableWorker = new LedgerWorkerClient(workerScriptUrl, disposableVisualDir);
+        try {
+          const seeded = await disposableWorker.call<{ ok: boolean }>(
+            'seedVisualGateFixtures',
+            {}
+          );
+          expect(seeded.ok).toBe(true);
+          const afterSeedDisc = await disposableWorker.call<Array<{ title: string }>>('listItems', {
+            partition: 'discovery',
+            limit: 50,
+          });
+          expect(afterSeedDisc.some((it) => it.title === 'Starred Inside Disposable')).toBe(true);
+          expect(afterSeedDisc.length).toBe(22);
+        } finally {
+          await disposableWorker.shutdown();
+        }
+      } finally {
+        if (prevVgOut === undefined) {
+          delete process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+        } else {
+          process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = prevVgOut;
+        }
+      }
+
+      // 2. `P1-15-B`: Equivalent-instant timestamps with different timezone offsets (`+08:00` vs `Z`)
+      //    MUST preserve `User -> Assistant` ordering across duplicate-item migration and reopen!
+      const p15bDir = path.join(tmpRoot, 'p15b-equal-instant-dir');
+      {
+        const initDb = new MeridianDatabase(p15bDir);
+        initDb.close();
+
+        const p15bHandle = 'rss:https://p15b.example/rss.xml';
+        const rawSql = new DatabaseSync(path.join(p15bDir, 'meridian.sqlite'));
+        rawSql
+          .prepare(
+            `INSERT INTO sources(id, kind, platform, canonical_handle, title, feed_url, site_url)
+             VALUES ('src_p15b', 'podcast', 'podcast', ?, 'P15B Podcast', 'https://p15b.example/rss.xml', 'https://p15b.example')`
+          )
+          .run(p15bHandle);
+        rawSql
+          .prepare(
+            `INSERT INTO items(id, source_id, platform, canonical_external_id, partition, title, url, published_at)
+             VALUES
+               ('can_p15b', 'src_p15b', 'podcast', ?, 'podcast', 'Canon Episode', 'https://p15b.example/ep1', '2026-12-13T07:30:00.000Z'),
+               ('unsc_p15b', 'src_p15b', 'podcast', 'pod:p15bep1', 'podcast', 'Unscoped Episode', 'https://p15b.example/ep1', '2026-12-13T07:00:00.000Z')`
+          )
+          .run(`pod:${p15bHandle}::p15bep1`);
+
+        // Both intra-thread `[User (+08:00), Assistant (Z)]` AND cross-duplicate-row merge (`User (+08:00)` on unscoped + `Assistant (Z)` on canonical)
+        const olderThread = JSON.stringify([
+          {
+            id: 'msg_u1',
+            role: 'user',
+            content: 'Explain theorem 1',
+            provenance: 'none',
+            createdAt: '2026-12-13T15:54:12.111+08:00',
+          },
+          {
+            id: 'msg_a1',
+            role: 'assistant',
+            content: 'Theorem 1 establishes monotonicity.',
+            provenance: 'dsh_live',
+            createdAt: '2026-12-13T07:54:12.111Z',
+          },
+        ]);
+        const newerThread = JSON.stringify([
+          {
+            id: 'msg_u2',
+            role: 'user',
+            content: 'And lemma 2?',
+            provenance: 'none',
+            createdAt: '2026-12-13T15:54:12.111+08:00',
+          },
+          {
+            id: 'msg_a2',
+            role: 'assistant',
+            content: 'Lemma 2 bounds convergence.',
+            provenance: 'dsh_live',
+            createdAt: '2026-12-13T07:54:12.111Z',
+          },
+        ]);
+        rawSql
+          .prepare(
+            `INSERT INTO copilot_threads (id, context_kind, context_id, model_id, messages_json, updated_at)
+             VALUES
+               ('thd_unsc_p15b', 'item', 'unsc_p15b', 'deepseek-flash', ?, '2026-12-13T07:54:12.111Z'),
+               ('thd_can_p15b', 'item', 'can_p15b', 'deepseek-flash', ?, '2026-12-13T07:54:12.111Z')`
+          )
+          .run(olderThread, newerThread);
+        rawSql.exec('DELETE FROM schema_migrations WHERE version >= 14;');
+        rawSql.close();
+
+        const migratedDb = new MeridianDatabase(p15bDir);
+        const mergedTurns = migratedDb.getCopilotMessages('item', 'can_p15b');
+        expect(mergedTurns.map((m) => m.role)).toEqual([
+          'user',
+          'assistant',
+          'user',
+          'assistant',
+        ]);
+        expect(mergedTurns.map((m) => m.content)).toEqual([
+          'Explain theorem 1',
+          'Theorem 1 establishes monotonicity.',
+          'And lemma 2?',
+          'Lemma 2 bounds convergence.',
+        ]);
+        migratedDb.close();
+
+        const reopenedDb = new MeridianDatabase(p15bDir);
+        const reopenedTurns = reopenedDb.getCopilotMessages('item', 'can_p15b');
+        expect(reopenedTurns.map((m) => m.role)).toEqual([
+          'user',
+          'assistant',
+          'user',
+          'assistant',
+        ]);
+        reopenedDb.close();
+      }
+
+      // 3. `P1-10` Round-12 YouTube A, B, C:
+      const runYouTubeDomReader = async (bodyHtml: string) => {
+        const fullHtml = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>${bodyHtml}</body></html>`;
+        const dom = parseHTML(fullHtml);
+        const fn = new Function(
+          'location',
+          'document',
+          'window',
+          `return (${STATIC_YOUTUBE_CHANNELS_DOM_READER_JS.trim().replace(/;$/, '')});`
+        );
+        return (await fn(
+          { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+          dom.document,
+          { ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) } }
+        )) as {
+          signedOut: boolean;
+          invalidDocument?: boolean;
+          entries: Array<{ channelId: string; title: string }>;
+        };
+      };
+
+      // B: DOM reader rejects `ytd-recognition-shelf-renderer`, `ytd-statement-banner-renderer`, and `#secondary`
+      const ytDomPromoOnly = await runYouTubeDomReader(`
+        <ytd-browse page-subtype="channels">
+          <ytd-section-list-renderer>
+            <ytd-recognition-shelf-renderer>
+              <ytd-channel-renderer>
+                <a href="/channel/UC9696969696969696969691"><span id="text">Recognition Promo</span></a>
+              </ytd-channel-renderer>
+            </ytd-recognition-shelf-renderer>
+            <ytd-statement-banner-renderer>
+              <ytd-channel-renderer>
+                <a href="/channel/UC9696969696969696969692"><span id="text">Banner Promo</span></a>
+              </ytd-channel-renderer>
+            </ytd-statement-banner-renderer>
+          </ytd-section-list-renderer>
+          <div id="secondary">
+            <ytd-channel-renderer>
+              <a href="/channel/UC9696969696969696969693"><span id="text">Secondary Sidebar Promo</span></a>
+            </ytd-channel-renderer>
+          </div>
+        </ytd-browse>
+      `);
+      expect(ytDomPromoOnly.entries).toEqual([]);
+
+      const ytDomMixed = await runYouTubeDomReader(`
+        <ytd-browse page-subtype="channels">
+          <ytd-section-list-renderer>
+            <ytd-item-section-renderer>
+              <ytd-shelf-renderer>
+                <h2 id="title">All subscriptions</h2>
+                <ytd-expanded-shelf-contents-renderer>
+                  <ytd-channel-renderer>
+                    <a href="/channel/UC9696969696969696969699"><span id="text">Real Subscribed Channel</span></a>
+                  </ytd-channel-renderer>
+                </ytd-expanded-shelf-contents-renderer>
+              </ytd-shelf-renderer>
+            </ytd-item-section-renderer>
+            <ytd-recognition-shelf-renderer>
+              <ytd-channel-renderer>
+                <a href="/channel/UC9696969696969696969691"><span id="text">Recognition Promo</span></a>
+              </ytd-channel-renderer>
+            </ytd-recognition-shelf-renderer>
+          </ytd-section-list-renderer>
+        </ytd-browse>
+      `);
+      expect(ytDomMixed.entries).toEqual([
+        { channelId: 'UC9696969696969696969699', title: 'Real Subscribed Channel' },
+      ]);
+
+      // A.1 & A.2: `header.pageHeaderRenderer` preserves JSON exclusions AND prevents DOM fallback + emits warning!
+      for (const pageHeaderFixture of [
+        {
+          label: 'unsubscribed-with-page-header',
+          cid: 'UC9595959595959595959591',
+          payload: {
+            header: { pageHeaderRenderer: { pageTitle: 'Channel Header' } },
+            contents: {
+              twoColumnBrowseResultsRenderer: {
+                tabs: [
+                  {
+                    tabRenderer: {
+                      selected: true,
+                      endpoint: { browseEndpoint: { browseId: 'FEchannels' } },
+                      content: {
+                        sectionListRenderer: {
+                          contents: [
+                            {
+                              channelRenderer: {
+                                channelId: 'UC9595959595959595959591',
+                                title: { simpleText: 'Unsub With PageHeader' },
+                                subscribed: false,
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        {
+          label: 'promo-with-page-header',
+          cid: 'UC9595959595959595959592',
+          payload: {
+            header: { pageHeaderRenderer: { pageTitle: 'Channel Header' } },
+            contents: {
+              twoColumnBrowseResultsRenderer: {
+                tabs: [
+                  {
+                    tabRenderer: {
+                      selected: true,
+                      endpoint: { browseEndpoint: { browseId: 'FEchannels' } },
+                      content: {
+                        sectionListRenderer: {
+                          contents: [
+                            {
+                              recognitionShelfRenderer: {
+                                items: [
+                                  {
+                                    channelRenderer: {
+                                      channelId: 'UC9595959595959595959592',
+                                      title: { simpleText: 'Promo With PageHeader' },
+                                    },
+                                  },
+                                ],
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      ]) {
+        const htmlWithPageHeader = `<html><head><script>ytcfg.set({"LOGGED_IN":true});</script></head><body><script>var ytInitialData = ${JSON.stringify(
+          pageHeaderFixture.payload
+        )};</script></body></html>`;
+        const parsedPh = extractYouTubeChannelsFromHtml(htmlWithPageHeader);
+        expect(parsedPh.entries, pageHeaderFixture.label).toEqual([]);
+        expect(parsedPh.excludedChannelIds, pageHeaderFixture.label).toContain(
+          pageHeaderFixture.cid
+        );
+
+        let importedPh: unknown[] = [];
+        const phReport = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async () => new Response(htmlWithPageHeader, { status: 200 }),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://www.youtube.com/feed/channels',
+                executeJavaScript: async () => ({
+                  signedOut: false,
+                  entries: [{ channelId: pageHeaderFixture.cid, title: 'Leaked From DOM' }],
+                }),
+              } as never),
+          },
+          {
+            call: async (_m, p) => {
+              importedPh = (p as { entries: unknown[] }).entries;
+              return {
+                platform: 'youtube',
+                authenticated: true,
+                imported: 0,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(importedPh, pageHeaderFixture.label).toEqual([]);
+        expect(phReport.warnings.length, pageHeaderFixture.label).toBeGreaterThan(0);
+      }
+
+      // A.3: Continuation carrying `header.pageHeaderRenderer` contradicting a previously accepted channel -> 0 imports!
+      const ytAcceptedPage1Html = `<html><head><script>ytcfg.set({"LOGGED_IN":true,"INNERTUBE_API_KEY":"AIzaSyTestKey123456789012345","INNERTUBE_CLIENT_VERSION":"2.20261213.00.00"});</script></head><body><script>var ytInitialData = ${JSON.stringify(
+        {
+          contents: {
+            twoColumnBrowseResultsRenderer: {
+              tabs: [
+                {
+                  tabRenderer: {
+                    selected: true,
+                    endpoint: { browseEndpoint: { browseId: 'FEchannels' } },
+                    content: {
+                      sectionListRenderer: {
+                        targetId: 'channels-list',
+                        contents: [
+                          {
+                            itemSectionRenderer: {
+                              contents: [
+                                {
+                                  channelRenderer: {
+                                    channelId: 'UC9595959595959595959593',
+                                    title: { simpleText: 'Initially Accepted' },
+                                  },
+                                },
+                              ],
+                            },
+                          },
+                          {
+                            continuationItemRenderer: {
+                              continuationEndpoint: {
+                                continuationCommand: {
+                                  token: 'CONT_PH_CONTRADICT',
+                                  targetId: 'channels-list',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        }
+      )};</script></body></html>`;
+
+      let importedContContradict: unknown[] = [];
+      await syncYouTubeSubscriptions(
+        {
+          mediaSession: {
+            fetch: async (reqUrl: string) => {
+              if (reqUrl.includes('/feed/channels')) {
+                return new Response(ytAcceptedPage1Html, { status: 200 });
+              }
+              return new Response(
+                JSON.stringify({
+                  header: { pageHeaderRenderer: {} },
+                  onResponseReceivedActions: [
+                    {
+                      appendContinuationItemsAction: {
+                        targetId: 'channels-list',
+                        continuationItems: [
+                          {
+                            channelRenderer: {
+                              channelId: 'UC9595959595959595959593',
+                              subscribed: false,
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+                { status: 200 }
+              );
+            },
+          } as never,
+          mediaView: { webContents: {} } as never,
+          safeLoadMediaURL: async () => ({}) as never,
+        },
+        {
+          call: async (_m, p) => {
+            importedContContradict = (p as { entries: unknown[] }).entries;
+            return {
+              platform: 'youtube',
+              authenticated: true,
+              imported: 0,
+              updated: 0,
+              skipped: 0,
+              ambiguous: [],
+              warnings: [],
+            } as never;
+          },
+        }
+      );
+      expect(importedContContradict).toEqual([]);
+
+      // A.4: Continuation carrying `header.pageHeaderRenderer` exceeding 50,000 nodes -> fails closed (`0` imports + warning)!
+      const bigPadNodes = Array.from({ length: 50_050 }, (_, idx) => ({ idx }));
+      let importedContBigPh: unknown[] = [];
+      const bigPhReport = await syncYouTubeSubscriptions(
+        {
+          mediaSession: {
+            fetch: async (reqUrl: string) => {
+              if (reqUrl.includes('/feed/channels')) {
+                return new Response(ytAcceptedPage1Html, { status: 200 });
+              }
+              return new Response(
+                JSON.stringify({
+                  header: { pageHeaderRenderer: {} },
+                  padding: bigPadNodes,
+                }),
+                { status: 200 }
+              );
+            },
+          } as never,
+          mediaView: { webContents: {} } as never,
+          safeLoadMediaURL: async () => ({}) as never,
+        },
+        {
+          call: async (_m, p) => {
+            importedContBigPh = (p as { entries: unknown[] }).entries;
+            return {
+              platform: 'youtube',
+              authenticated: true,
+              imported: 0,
+              updated: 0,
+              skipped: 0,
+              ambiguous: [],
+              warnings: [],
+            } as never;
+          },
+        }
+      );
+      expect(importedContBigPh).toEqual([]);
+      expect(bigPhReport.warnings.some((w) => w.includes('Takeout'))).toBe(true);
+
+      // C: `var ytInitialData = null` through `syncYouTubeSubscriptions` + real `LedgerWorkerClient` returns actionable warning!
+      const ytNullLedgerDir = path.join(tmpRoot, 'yt-null-ledger');
+      const ytNullWorker = new LedgerWorkerClient(workerScriptUrl, ytNullLedgerDir);
+      try {
+        const nullInitReport = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async () =>
+                new Response(
+                  '<html><head><script>ytcfg.set({"LOGGED_IN":true});</script></head><body><script>var ytInitialData = null;</script></body></html>',
+                  { status: 200 }
+                ),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          ytNullWorker
+        );
+        expect(nullInitReport.authenticated).toBe(true);
+        expect(nullInitReport.imported).toBe(0);
+        expect(nullInitReport.warnings.length).toBeGreaterThan(0);
+        expect(nullInitReport.warnings[0]).toContain('Takeout');
+      } finally {
+        await ytNullWorker.shutdown();
+      }
+
+      // 4. `P1-11` Round-12 Spotify A & B:
+      const runSpotifyDomReaderR12 = async (bodyHtml: string) => {
+        const dom = parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`);
+        const fn = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        return (await fn(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          dom.document
+        )) as {
+          signedOut: boolean;
+          invalidDocument: boolean;
+          entries: Array<{ showId: string; title: string; publisher: string }>;
+        };
+      };
+
+      // A: Hyphenated (`data-testid="new-releases"`) and camelCase (`data-testid="newReleases"`) recommendation identifiers
+      const spHyphenatedNewReleases = await runSpotifyDomReaderR12(`
+        <main>
+          <h2>Your shows</h2>
+          <section data-testid="shows-grid">
+            <a href="/show/abc123456781">Saved</a>
+          </section>
+          <section data-testid="new-releases">
+            <section data-testid="shows-grid">
+              <a href="/show/abc123456782">Promotional Hyphen</a>
+            </section>
+          </section>
+          <section data-testid="newReleases">
+            <section data-testid="shows-grid">
+              <a href="/show/abc123456783">Promotional Camel</a>
+            </section>
+          </section>
+        </main>
+      `);
+      expect(spHyphenatedNewReleases.invalidDocument).toBe(false);
+      expect(spHyphenatedNewReleases.entries.map((e) => e.title)).toEqual(['Saved']);
+
+      // B: Shared negative heading before Promotional grid MUST NOT override an independently labelled/headed saved-shows section!
+      const spIndependentSectionBoth = await runSpotifyDomReaderR12(`
+        <main>
+          <h2>New releases</h2>
+          <section data-testid="shows-grid">
+            <a href="/show/abc123456781">Promotional</a>
+          </section>
+          <section aria-label="Your podcasts">
+            <h2>Your podcasts</h2>
+            <section data-testid="shows-grid">
+              <a href="/show/abc123456782">Saved</a>
+            </section>
+          </section>
+        </main>
+      `);
+      expect(spIndependentSectionBoth.invalidDocument).toBe(false);
+      expect(spIndependentSectionBoth.entries.map((e) => e.title)).toEqual(['Saved']);
+
+      const spIndependentSectionAriaOnly = await runSpotifyDomReaderR12(`
+        <main>
+          <h2>New releases</h2>
+          <section data-testid="shows-grid">
+            <a href="/show/abc123456781">Promotional</a>
+          </section>
+          <section aria-label="Your podcasts">
+            <section data-testid="shows-grid">
+              <a href="/show/abc123456782">Saved Aria Only</a>
+            </section>
+          </section>
+        </main>
+      `);
+      expect(spIndependentSectionAriaOnly.invalidDocument).toBe(false);
+      expect(spIndependentSectionAriaOnly.entries.map((e) => e.title)).toEqual([
+        'Saved Aria Only',
+      ]);
+
+      const spIndependentSectionHeadingOnly = await runSpotifyDomReaderR12(`
+        <main>
+          <h2>New releases</h2>
+          <section data-testid="shows-grid">
+            <a href="/show/abc123456781">Promotional</a>
+          </section>
+          <section>
+            <h2>Your podcasts</h2>
+            <section data-testid="shows-grid">
+              <a href="/show/abc123456782">Saved Heading Only</a>
+            </section>
+          </section>
+        </main>
+      `);
+      expect(spIndependentSectionHeadingOnly.invalidDocument).toBe(false);
+      expect(spIndependentSectionHeadingOnly.entries.map((e) => e.title)).toEqual([
+        'Saved Heading Only',
+      ]);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

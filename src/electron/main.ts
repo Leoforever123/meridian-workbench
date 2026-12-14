@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import url from 'node:url';
 import {
@@ -118,6 +119,14 @@ export function resetMainStateForTesting(): void {
   telegramVaultGeneration = 0;
   telegramBotOffsetsByIdentity.clear();
   isShuttingDown = false;
+  if (autoAllocatedVisualGateDir) {
+    try {
+      fs.rmSync(autoAllocatedVisualGateDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup error
+    }
+    autoAllocatedVisualGateDir = null;
+  }
 }
 
 function buildTelegramVaultPayload(vault: TelegramCredentialVault): TelegramVaultStatusPayload {
@@ -844,13 +853,76 @@ export async function shutdownGracefully(): Promise<void> {
   } catch {
     // ignore worker shutdown error
   }
+  if (autoAllocatedVisualGateDir) {
+    const dirToClean = autoAllocatedVisualGateDir;
+    autoAllocatedVisualGateDir = null;
+    try {
+      fs.rmSync(dirToClean, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup error
+    }
+  }
+}
+
+export const VISUAL_GATE_DISPOSABLE_SENTINEL = '.meridian-disposable-visual-gate';
+let autoAllocatedVisualGateDir: string | null = null;
+
+export function resolveWorkbenchLedgerDataDir(options: {
+  envDataDir?: string;
+  visualGateOutDir?: string;
+  userDataDir: string;
+  tmpBaseDir?: string;
+}): { dataDir: string; autoAllocatedVisualGateDir: string | null } {
+  const userDataRoot = path.resolve(options.userDataDir);
+  const durableLedgerDir = path.join(userDataRoot, 'ledger');
+
+  if (options.visualGateOutDir && options.visualGateOutDir.trim().length > 0) {
+    const requested = options.envDataDir ? path.resolve(options.envDataDir) : null;
+    const touchesUserData =
+      requested !== null &&
+      (requested === userDataRoot ||
+        requested === durableLedgerDir ||
+        requested.startsWith(`${userDataRoot}${path.sep}`));
+    const isDisposableVisualDir =
+      requested !== null &&
+      !touchesUserData &&
+      path.basename(requested).startsWith('meridian-visual-gate-ledger-') &&
+      fs.existsSync(path.join(requested, VISUAL_GATE_DISPOSABLE_SENTINEL));
+
+    if (requested && isDisposableVisualDir) {
+      return { dataDir: requested, autoAllocatedVisualGateDir: null };
+    }
+
+    const baseTmp =
+      options.tmpBaseDir ??
+      process.env.MERIDIAN_TMP_DIR ??
+      (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
+    const disposableDir = fs.mkdtempSync(
+      path.join(baseTmp, 'meridian-visual-gate-ledger-')
+    );
+    fs.writeFileSync(
+      path.join(disposableDir, VISUAL_GATE_DISPOSABLE_SENTINEL),
+      'disposable-visual-gate\n',
+      { mode: 0o600 }
+    );
+    return { dataDir: disposableDir, autoAllocatedVisualGateDir: disposableDir };
+  }
+
+  return {
+    dataDir: options.envDataDir ? path.resolve(options.envDataDir) : durableLedgerDir,
+    autoAllocatedVisualGateDir: null,
+  };
 }
 
 export async function bootMeridianApp(): Promise<void> {
   isShuttingDown = false;
-  const dataDir = process.env.MERIDIAN_DATA_DIR
-    ? path.resolve(process.env.MERIDIAN_DATA_DIR)
-    : path.join(app.getPath('userData'), 'ledger');
+  const resolvedLedgerDir = resolveWorkbenchLedgerDataDir({
+    envDataDir: process.env.MERIDIAN_DATA_DIR,
+    visualGateOutDir: process.env.MERIDIAN_VISUAL_GATE_OUT_DIR,
+    userDataDir: app.getPath('userData'),
+  });
+  const dataDir = resolvedLedgerDir.dataDir;
+  autoAllocatedVisualGateDir = resolvedLedgerDir.autoAllocatedVisualGateDir;
   const pdfCacheDir = path.join(dataDir, 'pdfs');
   fs.mkdirSync(pdfCacheDir, { recursive: true, mode: 0o700 });
 

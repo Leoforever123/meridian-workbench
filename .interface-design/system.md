@@ -44,7 +44,7 @@
   - `--border-strong`: `rgba(23, 24, 28, 0.17)`
   - `--ink-primary`: `#15161a` (`16.1:1` on canvas)
   - `--ink-secondary`: `#3b3f4a` (`9.4:1` on canvas)
-  - `--ink-tertiary`: `#585e6c` (`5.8:1` on canvas / `6.2:1` on surface-1)
+  - `--ink-tertiary`: `#505664` (`6.6:1` on canvas / `7.1:1` on surface-1 / `6.0:1` on inset)
   - `--ink-muted`: `#8a909e` (disabled controls & decorative dividers ONLY)
   - `--accent-signal`: `#c85a28`
   - `--accent-signal-soft`: `rgba(200, 90, 40, 0.11)`

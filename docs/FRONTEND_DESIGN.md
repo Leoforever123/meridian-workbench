@@ -83,7 +83,7 @@ Every readable text tier—including tertiary metadata, timestamps, venue tags, 
 - **Archival Paper Light (`#f5f3ed` canvas / `#fcfbf8` surface-1)**:
   - `--ink-primary`: `#15161a` (`16.1:1` / `17.1:1`)
   - `--ink-secondary`: `#3b3f4a` (`9.4:1` / `10.0:1`)
-  - `--ink-tertiary`: `#585e6c` (`5.8:1` / `6.2:1`) — passes AA for all metadata & shortcut keycaps
+  - `--ink-tertiary`: `#505664` (`6.6:1` / `7.1:1`, `6.0:1` on inset) — passes AA for all metadata & shortcut keycaps
   - `--ink-muted`: `#8a909e` (`2.9:1`) — **disabled/decorative only**
   - Semantic status tokens (Light): `--semantic-verified: #166534` (`6.5:1`), `--semantic-caution: #854d0e` (`5.9:1`), `--semantic-danger: #991b1b` (`7.1:1`), `--semantic-info: #1d4ed8` (`6.3:1`).
 

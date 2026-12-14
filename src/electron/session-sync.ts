@@ -247,6 +247,7 @@ export interface ParsedYouTubeSubscriptionsPayload {
   entries: Array<{ channelId: string; title: string }>;
   excludedChannelIds?: string[];
   exclusionBudgetExhausted?: boolean;
+  invalidSurface?: boolean;
   continuationTokens: string[];
   continuationTargetByToken?: Record<string, string | null>;
   innertubeApiKey: string | null;
@@ -733,6 +734,7 @@ export function extractYouTubeChannelsFromBrowseJson(
   entries: Array<{ channelId: string; title: string }>;
   excludedChannelIds: string[];
   exclusionBudgetExhausted: boolean;
+  invalidSurface?: boolean;
   continuationTokens: string[];
   continuationTargetByToken: Record<string, string | null>;
 } {
@@ -742,6 +744,16 @@ export function extractYouTubeChannelsFromBrowseJson(
   const continuations = new Map<string, string | null>();
   const excluded = new Set<string>();
   const budgetState = { exhausted: false };
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return {
+      entries: [],
+      excludedChannelIds: [],
+      exclusionBudgetExhausted: true,
+      continuationTokens: [],
+      continuationTargetByToken: {},
+    };
+  }
 
   if (payload && typeof payload === 'object') {
     const root = payload as Record<string, unknown>;
@@ -763,10 +775,13 @@ export function extractYouTubeChannelsFromBrowseJson(
       headerObj?.pageHeaderRenderer !== undefined ||
       (typeof channelMeta?.externalId === 'string' && channelMeta.externalId.startsWith('UC'))
     ) {
+      // Preserve full exclusion traversal and budget tracking across profile/page-header rejections (`P1-10-A`)
+      collectExcludedChannelIdsFromSubtree(root, seen, excluded, budgetState);
       return {
         entries: [],
-        excludedChannelIds: [],
-        exclusionBudgetExhausted: false,
+        excludedChannelIds: [...excluded],
+        exclusionBudgetExhausted: budgetState.exhausted,
+        invalidSurface: true,
         continuationTokens: [],
         continuationTargetByToken: {},
       };
@@ -1011,6 +1026,7 @@ export function extractYouTubeChannelsFromHtml(html: string): ParsedYouTubeSubsc
           entries: res.entries,
           excludedChannelIds: res.excludedChannelIds,
           exclusionBudgetExhausted: res.exclusionBudgetExhausted,
+          invalidSurface: res.invalidSurface,
           continuationTokens: res.continuationTokens,
           continuationTargetByToken: res.continuationTargetByToken,
           innertubeApiKey: apiKeyMatch?.[1] ?? null,
@@ -1099,10 +1115,37 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return ids;
   };
 
-  const isPositiveLibraryLabel = (lbl) =>
-    Boolean(lbl && POSITIVE_SAVED_LIBRARY_RE.test(lbl) && !NEGATIVE_RECOMMEND_RE.test(lbl));
-  const isNonLibraryLabel = (lbl) =>
-    Boolean(lbl && (!POSITIVE_SAVED_LIBRARY_RE.test(lbl) || NEGATIVE_RECOMMEND_RE.test(lbl)));
+  const normalizeLabelForMatch = (raw) =>
+    String(raw || '')
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/[-_./:]+/g, ' ')
+      .replace(/\\s+/g, ' ')
+      .trim();
+  const isNegativeTestId = (tid) => {
+    if (!tid) return false;
+    return (
+      NEGATIVE_RECOMMEND_RE.test(tid) ||
+      NEGATIVE_RECOMMEND_RE.test(normalizeLabelForMatch(tid))
+    );
+  };
+  const isPositiveLibraryLabel = (lbl) => {
+    const norm = normalizeLabelForMatch(lbl);
+    return Boolean(
+      norm &&
+        POSITIVE_SAVED_LIBRARY_RE.test(norm) &&
+        !NEGATIVE_RECOMMEND_RE.test(lbl) &&
+        !NEGATIVE_RECOMMEND_RE.test(norm)
+    );
+  };
+  const isNonLibraryLabel = (lbl) => {
+    const norm = normalizeLabelForMatch(lbl);
+    return Boolean(
+      norm &&
+        (!POSITIVE_SAVED_LIBRARY_RE.test(norm) ||
+          NEGATIVE_RECOMMEND_RE.test(lbl) ||
+          NEGATIVE_RECOMMEND_RE.test(norm))
+    );
+  };
 
   const resolveAriaLabelledByTexts = (el) => {
     const out = [];
@@ -1349,34 +1392,50 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   const isUnrelatedRecommendationNode = (node) => {
     let cur = node;
     let prevChildInAnc = null;
+    let establishedPositiveSectionTitle = false;
     while (cur && cur !== document.body) {
       if (cur.tagName === 'ASIDE' || cur.tagName === 'NAV' || cur.tagName === 'FOOTER') {
         return true;
       }
+      const isMainRoot = cur.tagName === 'MAIN';
       if (!isSingleShowCardNode(cur) && cur.tagName !== 'A') {
         const tid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim();
-        if (NEGATIVE_RECOMMEND_RE.test(tid)) {
+        if (isNegativeTestId(tid)) {
           return true;
         }
         const regionLabels = extractElementAccessibleLabels(cur);
         if (regionLabels.some(isNonLibraryLabel)) {
           return true;
         }
-        if (cur.tagName !== 'MAIN') {
-          const govSibHeadings = findGoverningPrecedingHeadingTexts(cur);
-          if (govSibHeadings.some(isNonLibraryLabel)) {
+        const immSibHeadings = isMainRoot ? [] : findImmediatePrecedingHeadingTexts(cur);
+        if (immSibHeadings.some(isNonLibraryLabel)) {
+          return true;
+        }
+        const hasMultiGrids = hasDisjointSiblingGrids(cur, node);
+        const govSibHeadings = isMainRoot ? [] : findGoverningPrecedingHeadingTexts(cur);
+        const childGovHeadings = prevChildInAnc ? findGoverningPrecedingHeadingTexts(prevChildInAnc) : [];
+        const ownHeadings = findLeadingDirectHeadingTexts(cur);
+        if (!hasMultiGrids && ownHeadings.some(isNonLibraryLabel)) {
+          return true;
+        }
+        if (
+          !hasMultiGrids &&
+          ((regionLabels.length > 0 && regionLabels.every(isPositiveLibraryLabel)) ||
+            (immSibHeadings.length > 0 && immSibHeadings.every(isPositiveLibraryLabel)) ||
+            (ownHeadings.length > 0 && ownHeadings.every(isPositiveLibraryLabel)))
+        ) {
+          establishedPositiveSectionTitle = true;
+        }
+        if (!establishedPositiveSectionTitle) {
+          if (!isMainRoot && govSibHeadings.some(isNonLibraryLabel)) {
             return true;
           }
-        }
-        const childGovHeadings = prevChildInAnc ? findGoverningPrecedingHeadingTexts(prevChildInAnc) : [];
-        if (!hasDisjointSiblingGrids(cur, node) || childGovHeadings.length === 0) {
-          const ownHeadings = findLeadingDirectHeadingTexts(cur);
-          if (ownHeadings.some(isNonLibraryLabel)) {
+          if (hasMultiGrids && childGovHeadings.length === 0 && ownHeadings.some(isNonLibraryLabel)) {
             return true;
           }
         }
       }
-      if (cur.tagName === 'MAIN') {
+      if (isMainRoot) {
         break;
       }
       prevChildInAnc = cur;
@@ -1397,7 +1456,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       }
       if (cur !== anchor && !isSingleShowCardNode(cur)) {
         const tid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim();
-        if (NEGATIVE_RECOMMEND_RE.test(tid)) {
+        if (isNegativeTestId(tid)) {
           return true;
         }
         const regionLabels = extractElementAccessibleLabels(cur);
@@ -1419,32 +1478,52 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     let prevChildInAnc = null;
     let foundPositiveEvidence = false;
     let enteredMultiGridWrapper = false;
+    let establishedPositiveSectionTitle = false;
     while (cur && cur !== document.body) {
-      if (cur !== el && hasDisjointSiblingGrids(cur, el)) {
+      const hasMultiGrids = cur !== el && hasDisjointSiblingGrids(cur, el);
+      if (hasMultiGrids) {
         enteredMultiGridWrapper = true;
       }
       const isMainRoot = cur.tagName === 'MAIN';
-      const tid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim().toLowerCase();
+      const rawTid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim();
+      const tid = rawTid.toLowerCase();
       const regionLabels = extractElementAccessibleLabels(cur);
       const immSibHeadings = isMainRoot ? [] : findImmediatePrecedingHeadingTexts(cur);
       const govSibHeadings = isMainRoot ? [] : findGoverningPrecedingHeadingTexts(cur);
       const childGovHeadings = prevChildInAnc ? findGoverningPrecedingHeadingTexts(prevChildInAnc) : [];
-      const canInspectOwnLeading =
-        (!enteredMultiGridWrapper || childGovHeadings.length === 0) &&
-        (isMainRoot || cur.tagName === 'SECTION' || cur.tagName === 'DIV' || cur.tagName === 'ARTICLE');
-      const ownHeadings = canInspectOwnLeading ? findLeadingDirectHeadingTexts(cur) : [];
+      const canInspectStructureHeadings =
+        isMainRoot || cur.tagName === 'SECTION' || cur.tagName === 'DIV' || cur.tagName === 'ARTICLE';
+      const ownHeadings = canInspectStructureHeadings ? findLeadingDirectHeadingTexts(cur) : [];
 
-      if (NEGATIVE_RECOMMEND_RE.test(tid)) {
+      if (isNegativeTestId(rawTid)) {
         return false;
       }
       if (regionLabels.some(isNonLibraryLabel)) {
         return false;
       }
-      if (govSibHeadings.some(isNonLibraryLabel)) {
+      if (immSibHeadings.some(isNonLibraryLabel)) {
         return false;
       }
-      if (ownHeadings.some(isNonLibraryLabel)) {
+      if (!enteredMultiGridWrapper && ownHeadings.some(isNonLibraryLabel)) {
         return false;
+      }
+
+      if (
+        !enteredMultiGridWrapper &&
+        ((regionLabels.length > 0 && regionLabels.every(isPositiveLibraryLabel)) ||
+          (immSibHeadings.length > 0 && immSibHeadings.every(isPositiveLibraryLabel)) ||
+          (ownHeadings.length > 0 && ownHeadings.every(isPositiveLibraryLabel)))
+      ) {
+        establishedPositiveSectionTitle = true;
+      }
+
+      if (!establishedPositiveSectionTitle) {
+        if (govSibHeadings.some(isNonLibraryLabel)) {
+          return false;
+        }
+        if (enteredMultiGridWrapper && childGovHeadings.length === 0 && ownHeadings.some(isNonLibraryLabel)) {
+          return false;
+        }
       }
 
       if (
@@ -1543,19 +1622,54 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
   }
   const mainContainer = document.querySelector('ytd-browse[page-subtype="channels"], ytd-two-column-browse-results-renderer[page-subtype="channels"]');
   if (!mainContainer) {
-    return { signedOut: false, entries: [] };
+    return { signedOut: false, invalidDocument: true, entries: [] };
   }
   const found = new Map();
   const POSITIVE_SUBS_HEADING_RE = /^(all\\s+subscriptions|subscriptions|channels|subscribed|your\\s+subscriptions|全部订阅|订阅频道|已订阅|所有订阅)$/i;
   const NEGATIVE_YT_TARGET_RE = /recommend|suggest|featured|promo|related|watch|guide|sidebar|explore|trending|merch|ad|shorts/i;
   const POSITIVE_YT_TARGET_RE = /^(?:channels?|subscriptions?|sub|fechannels|section-list|item-section|grid|rich-grid)(?:[-_:][a-z0-9_-]+)?$/i;
+  // Closed whitelist of recognized custom YouTube subscription container tags aligned with ALLOWED_YT_SUBSCRIPTION_TREE_KEYS (P1-10-B).
+  // Any unrecognized promotional custom element (ytd-recognition-shelf-renderer, ytd-statement-banner-renderer, ytd-feed-nudge-renderer, etc.) fails closed.
+  const ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS = new Set([
+    'ytd-browse',
+    'ytd-two-column-browse-results-renderer',
+    'ytd-section-list-renderer',
+    'ytd-item-section-renderer',
+    'ytd-shelf-renderer',
+    'ytd-rich-shelf-renderer',
+    'ytd-expanded-shelf-contents-renderer',
+    'ytd-grid-renderer',
+    'ytd-rich-grid-renderer',
+    'ytd-rich-grid-row',
+    'ytd-rich-item-renderer',
+    'ytd-vertical-list-renderer',
+    'ytd-channel-renderer',
+    'ytd-grid-channel-renderer',
+  ]);
+  const YT_DOM_SECTION_CONTAINER_SEL =
+    'ytd-shelf-renderer, ytd-rich-shelf-renderer, ytd-item-section-renderer, ytd-expanded-shelf-contents-renderer, ytd-grid-renderer, ytd-rich-grid-renderer, section';
   const hasDisallowedShelfAncestor = (channelNode) => {
     // Start at channelNode itself AND inspect all ancestors up to and including mainContainer (P1-10)
     let anc = channelNode;
     while (anc && anc !== document.body) {
       const tag = (anc.tagName || '').toLowerCase();
-      if (tag === 'ytd-reel-shelf-renderer' || tag === 'ytd-horizontal-card-list-renderer' || tag === 'ytd-compact-promoted-item-renderer') {
+      if (tag.includes('-') && !ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS.has(tag)) {
         return true;
+      }
+      const rawId = ((anc.getAttribute && anc.getAttribute('id')) || '').trim().toLowerCase();
+      const rawSlot = ((anc.getAttribute && anc.getAttribute('slot')) || '').trim().toLowerCase();
+      if (rawId === 'secondary' || rawId === 'secondary-inner' || rawSlot === 'secondary') {
+        return true;
+      }
+      if (anc !== channelNode) {
+        const rawAria = ((anc.getAttribute && anc.getAttribute('aria-label')) || '').trim();
+        const rawTitleAttr = ((anc.getAttribute && anc.getAttribute('title')) || '').trim();
+        if (rawAria && !POSITIVE_SUBS_HEADING_RE.test(rawAria)) {
+          return true;
+        }
+        if (rawTitleAttr && !POSITIVE_SUBS_HEADING_RE.test(rawTitleAttr)) {
+          return true;
+        }
       }
       const rawTid = ((anc.getAttribute && anc.getAttribute('target-id')) || '').trim();
       const rawSid = ((anc.getAttribute && anc.getAttribute('section-identifier')) || '').trim();
@@ -1568,10 +1682,13 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       if (rawTid && rawSid && rawTid !== rawSid) {
         return true;
       }
-      if (tag === 'ytd-shelf-renderer' || tag === 'ytd-rich-shelf-renderer' || tag === 'ytd-item-section-renderer') {
-        const headingCandidates = Array.from(anc.querySelectorAll('#title, h2, h3, [id="title-text"]')).filter(
-          (h) => !(h.closest && h.closest('ytd-channel-renderer, ytd-grid-channel-renderer')) &&
-                 h.closest('ytd-shelf-renderer, ytd-rich-shelf-renderer, ytd-item-section-renderer') === anc
+      if (anc !== channelNode && anc.matches && anc.matches(YT_DOM_SECTION_CONTAINER_SEL)) {
+        const headingCandidates = Array.from(
+          anc.querySelectorAll('#title, h1, h2, h3, h4, [id="title-text"], [role="heading"]')
+        ).filter(
+          (h) =>
+            !(h.closest && h.closest('ytd-channel-renderer, ytd-grid-channel-renderer')) &&
+            h.closest(YT_DOM_SECTION_CONTAINER_SEL) === anc
         );
         for (const h of headingCandidates) {
           const headingText = (h.textContent || '').trim();
@@ -1590,21 +1707,30 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
   const harvest = () => {
     const renderers = Array.from(mainContainer.querySelectorAll('ytd-channel-renderer, ytd-grid-channel-renderer'));
     for (const node of renderers) {
-      if (node.closest && node.closest('ytd-guide-renderer, ytd-mini-guide-renderer, [hidden], [aria-hidden="true"]')) {
+      if (
+        node.closest &&
+        node.closest(
+          'ytd-guide-renderer, ytd-mini-guide-renderer, #secondary, [id="secondary"], [slot="secondary"], [hidden], [aria-hidden="true"]'
+        )
+      ) {
         continue;
       }
       if (hasDisallowedShelfAncestor(node)) {
         continue;
       }
       if (
-        (node.getAttribute && (node.getAttribute('subscribed') === 'false' || node.getAttribute('data-subscribed') === 'false')) ||
-        (node.querySelector && node.querySelector('[subscribed="false"], [data-subscribed="false"]'))
+        (node.getAttribute &&
+          (node.getAttribute('subscribed') === 'false' ||
+            node.getAttribute('data-subscribed') === 'false' ||
+            node.getAttribute('is-subscribed') === 'false')) ||
+        (node.querySelector &&
+          node.querySelector('[subscribed="false"], [data-subscribed="false"], [is-subscribed="false"]'))
       ) {
         continue;
       }
       const subBtn = node.querySelector ? node.querySelector('#subscribe-button button, ytd-subscribe-button-renderer button') : null;
       const subAria = subBtn ? (subBtn.getAttribute('aria-label') || subBtn.textContent || '').trim() : '';
-      if (/^subscribe(\\b|\\s|$)/i.test(subAria)) {
+      if (/^subscribe(\\b|\\s|$)/i.test(subAria) || /^订阅$/.test(subAria)) {
         continue;
       }
       const link = node.querySelector && node.querySelector('a[href*="/channel/UC"]');
@@ -1925,7 +2051,12 @@ export async function syncYouTubeSubscriptions(
   const excludedIds = new Set<string>(parsed.excludedChannelIds ?? []);
   const warnings: string[] = [];
 
-  if (!parsed.signedOut && !parsed.exclusionBudgetExhausted && parsed.entries.length === 0) {
+  if (
+    !parsed.signedOut &&
+    !parsed.exclusionBudgetExhausted &&
+    !parsed.invalidSurface &&
+    parsed.entries.length === 0
+  ) {
     const inspectDom = async (wc: {
       getURL(): string;
       executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
@@ -1941,9 +2072,11 @@ export async function syncYouTubeSubscriptions(
           wc.executeJavaScript(STATIC_YOUTUBE_CHANNELS_DOM_READER_JS, false),
           SESSION_DOM_TIMEOUT_MS,
           'YouTube 订阅 DOM 读取'
-        )) as { signedOut?: boolean; entries?: unknown };
+        )) as { signedOut?: boolean; invalidDocument?: boolean; entries?: unknown };
         if (domRes?.signedOut) {
           parsed = { ...parsed, signedOut: true, entries: [] };
+        } else if (domRes?.invalidDocument === true) {
+          parsed = { ...parsed, invalidSurface: true, entries: [] };
         } else {
           const validated = ExtractedYouTubeEntrySchema.safeParse(domRes?.entries ?? []);
           if (validated.success) {
@@ -1953,8 +2086,12 @@ export async function syncYouTubeSubscriptions(
               signedOut: false,
               entries: validated.data.filter((e) => !excludedIds.has(e.channelId)),
             };
+          } else {
+            parsed = { ...parsed, exclusionBudgetExhausted: true, entries: [] };
           }
         }
+      } else {
+        parsed = { ...parsed, invalidSurface: true, entries: [] };
       }
     };
 
@@ -2020,6 +2157,16 @@ export async function syncYouTubeSubscriptions(
     };
   }
 
+  if (parsed.invalidSurface) {
+    warnings.push(
+      'YouTube 订阅列表页 (/feed/channels) 未就绪或返回了非订阅页视图，已安全跳过自动导入；请刷新重试或使用 Google Takeout subscriptions.csv 导入。'
+    );
+  } else if (parsed.exclusionBudgetExhausted) {
+    warnings.push(
+      'YouTube 订阅页初始数据结构无法完整校验，已安全终止自动导入；请刷新重试或使用 Google Takeout subscriptions.csv 导入。'
+    );
+  }
+
   // Consume bounded YouTube Innertube continuation pages (`P1-09`)
   const mergedMap = new Map<string, string>();
   for (const entry of parsed.entries) {
@@ -2030,7 +2177,10 @@ export async function syncYouTubeSubscriptions(
   const tokenTargetMap = new Map<string, string | null>(
     Object.entries(parsed.continuationTargetByToken ?? {})
   );
-  const tokenQueue = parsed.exclusionBudgetExhausted ? [] : [...parsed.continuationTokens];
+  const tokenQueue =
+    parsed.exclusionBudgetExhausted || parsed.invalidSurface
+      ? []
+      : [...parsed.continuationTokens];
   let sapisidHeader: string | undefined;
 
   if (tokenQueue.length > 0 && mediaViews.mediaSession.cookies) {

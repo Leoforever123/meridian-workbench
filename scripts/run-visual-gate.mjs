@@ -11,6 +11,11 @@ const outDir = path.resolve(
 );
 const baseTmp = fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir();
 const tempDataDir = fs.mkdtempSync(path.join(baseTmp, 'meridian-visual-gate-ledger-'));
+fs.writeFileSync(
+  path.join(tempDataDir, '.meridian-disposable-visual-gate'),
+  'disposable-visual-gate\n',
+  { mode: 0o600 }
+);
 
 const env = {
   ...process.env,

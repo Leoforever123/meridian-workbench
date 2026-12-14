@@ -311,9 +311,9 @@ export const App: React.FC = () => {
           }
           return rest;
         }
-        // Preserve ALL unresolved retry targets in storage without silent eviction (`P1-17`);
-        // presentation limits are applied strictly in JSX rendering.
-        return [{ key, messages: cleaned.slice(0, 6), retryTarget }, ...rest];
+        // Preserve ALL unresolved retry targets and ALL diagnostic messages in storage without truncation (`P1-17`);
+        // presentation limits apply exclusively in JSX rendering.
+        return [{ key, messages: cleaned, retryTarget }, ...rest];
       });
     },
     []
