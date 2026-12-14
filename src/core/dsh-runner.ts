@@ -276,7 +276,195 @@ export function validateComposedDshConfigDump(
 
 export type SpawnProcessFn = typeof spawn;
 
-function runProcessCapture(
+function runProcessCaptureViaTempFiles(
+  bin: string,
+  args: string[],
+  opts: {
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    stdinText?: string;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    onLine?: (line: string) => void;
+  }
+): Promise<{
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  aborted: boolean;
+  timedOut: boolean;
+  stdoutCleanlyEnded: boolean;
+}> {
+  return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      resolve({
+        code: null,
+        stdout: '',
+        stderr: 'Aborted before launch',
+        aborted: true,
+        timedOut: false,
+        stdoutCleanlyEnded: false,
+      });
+      return;
+    }
+
+    const nonce = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+    const createFlags =
+      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR | noFollow;
+    const outPath = path.join(opts.cwd, `.dsh-stdout-${nonce}`);
+    const errPath = path.join(opts.cwd, `.dsh-stderr-${nonce}`);
+    let inPath: string | null = null;
+    let outFd = -1;
+    let errFd = -1;
+    let inFd = -1;
+
+    const closeParentFds = () => {
+      if (inFd >= 0) {
+        try {
+          fs.closeSync(inFd);
+        } catch {
+          // ignore
+        }
+        inFd = -1;
+      }
+      if (outFd >= 0) {
+        try {
+          fs.closeSync(outFd);
+        } catch {
+          // ignore
+        }
+        outFd = -1;
+      }
+      if (errFd >= 0) {
+        try {
+          fs.closeSync(errFd);
+        } catch {
+          // ignore
+        }
+        errFd = -1;
+      }
+    };
+
+    const cleanupCaptureFiles = () => {
+      for (const p of [inPath, outPath, errPath]) {
+        if (!p) continue;
+        try {
+          fs.unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      outFd = fs.openSync(outPath, createFlags, 0o600);
+      errFd = fs.openSync(errPath, createFlags, 0o600);
+      let stdinSpec: 'ignore' | number = 'ignore';
+      if (opts.stdinText !== undefined) {
+        inPath = path.join(opts.cwd, `.dsh-stdin-${nonce}`);
+        const wFd = fs.openSync(inPath, createFlags, 0o600);
+        try {
+          const buf = Buffer.from(opts.stdinText, 'utf8');
+          let off = 0;
+          while (off < buf.length) {
+            off += fs.writeSync(wFd, buf, off, buf.length - off);
+          }
+        } finally {
+          fs.closeSync(wFd);
+        }
+        inFd = fs.openSync(inPath, fs.constants.O_RDONLY | noFollow);
+        stdinSpec = inFd;
+      }
+
+      child = spawn(bin, args, {
+        cwd: opts.cwd,
+        env: opts.env,
+        stdio: [stdinSpec, outFd, errFd],
+      });
+      closeParentFds();
+    } catch (spawnErr) {
+      closeParentFds();
+      cleanupCaptureFiles();
+      reject(spawnErr);
+      return;
+    }
+
+    let settled = false;
+    let aborted = false;
+    let timedOut = false;
+
+    const onAbort = () => {
+      aborted = true;
+      if (!settled) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        timedOut = true;
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, opts.timeoutMs);
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
+      cleanupCaptureFiles();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
+      let stdout = '';
+      let stderr = '';
+      try {
+        if (fs.existsSync(outPath)) {
+          stdout = fs.readFileSync(outPath, 'utf8');
+        }
+        if (fs.existsSync(errPath)) {
+          stderr = fs.readFileSync(errPath, 'utf8');
+        }
+      } catch {
+        // ignore read error on aborted workspace
+      } finally {
+        cleanupCaptureFiles();
+      }
+      if (!timedOut && !aborted && opts.onLine && stdout) {
+        for (const l of stdout.split('\n')) {
+          if (l.trim()) opts.onLine(l);
+        }
+      }
+      resolve({
+        code: timedOut || aborted ? null : code,
+        stdout,
+        stderr,
+        aborted,
+        timedOut,
+        stdoutCleanlyEnded: !timedOut && !aborted,
+      });
+    });
+  });
+}
+
+async function runProcessCapture(
   bin: string,
   args: string[],
   opts: {
@@ -296,7 +484,21 @@ function runProcessCapture(
   timedOut: boolean;
   stdoutCleanlyEnded: boolean;
 }> {
-  return new Promise((resolve, reject) => {
+  // For real non-streaming OS invocations (such as DSH preflight `--version` and `--dump-config`),
+  // inherit descriptor-backed capture files inside the isolated workspace so restricted Linux seccomp
+  // sandboxes that block libuv's `socketpair(AF_UNIX)` stdio pipes still capture child output reliably.
+  if (!opts.spawnImpl && !opts.onLine) {
+    return runProcessCaptureViaTempFiles(bin, args, opts);
+  }
+
+  const pipeResult = await new Promise<{
+    code: number | null;
+    stdout: string;
+    stderr: string;
+    aborted: boolean;
+    timedOut: boolean;
+    stdoutCleanlyEnded: boolean;
+  }>((resolve, reject) => {
     if (opts.signal?.aborted) {
       resolve({
         code: null,
@@ -421,6 +623,18 @@ function runProcessCapture(
     }
     child.stdin?.end();
   });
+
+  if (
+    !opts.spawnImpl &&
+    !pipeResult.aborted &&
+    !pipeResult.timedOut &&
+    pipeResult.code === 0 &&
+    !pipeResult.stdout &&
+    !pipeResult.stderr
+  ) {
+    return runProcessCaptureViaTempFiles(bin, args, opts);
+  }
+  return pipeResult;
 }
 
 export function clearPreflightVerificationCache(): void {
@@ -921,6 +1135,15 @@ export async function verifyDshZeroToolPreflight(
     const version = verRes.code === 0 ? verRes.stdout.trim() : null;
     if (!version) {
       const diag = verRes.stderr.trim().slice(0, 140);
+      if (verRes.code === 0) {
+        return {
+          ok: false,
+          version: null,
+          detail: diag
+            ? `DeepSeek Harness (\`dsh --version\`) exited 0 with empty stdout: ${diag}`
+            : 'DeepSeek Harness (`dsh --version`) exited 0 with empty stdout',
+        };
+      }
       return {
         ok: false,
         version: null,

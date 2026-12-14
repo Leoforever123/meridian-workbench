@@ -1105,7 +1105,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     'collection podcasts grid',
   ]);
   const NEGATIVE_RECOMMEND_RE =
-    /recommend|featured|popular|trending|suggested|discover|browse|now\\s+playing|new\\s+releases?|recently\\s+played|up\\s+next|top\\s+(shows|podcasts|episodes)|charts?|latest\\s+episodes|also\\s+like|might\\s+(also\\s+)?like|you\\s+might\\s+enjoy|made\\s+for\\s+you|similar|more\\s+like|editors?\\s*'?\\s*picks?|staff\\s+picks?|handpicked|curated|spotlight|sponsored|fresh\\s+finds|推荐|热门|为你|猜你喜欢|你可能也喜欢|相似|精选|最新发布|最近播放|排行榜/i;
+    /recommend|featured|popular|trending|suggested|discover|browse|now\\s+playing|new\\s+releases?|recently\\s+played|up\\s+next|top\\s+(shows|podcasts|episodes)|\\bcharts?\\b|latest\\s+episodes|also\\s+like|might\\s+(also\\s+)?like|you\\s+might\\s+enjoy|made\\s+for\\s+you|similar|more\\s+like|editors?\\s*'?\\s*picks?|staff\\s+picks?|handpicked|curated|spotlight|sponsored|fresh\\s+finds|推荐|热门|为你|猜你喜欢|你可能也喜欢|相似|精选|最新发布|最近播放|排行榜/i;
   const CARD_ITEM_SEL =
     '[data-encore-id="card"], [role="gridcell"], [role="row"], [role="listitem"], li, article';
   const HEADING_SEL = 'h1, h2, h3, h4, h5, h6, [role="heading"]';
@@ -1160,14 +1160,42 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   const isNonLibraryLabel = (lbl) => Boolean(lbl && getSpotifyLabelInfo(lbl).isNonLibLabel);
 
   let spHiddenOrInertCache = new WeakMap();
+  let spOwnHiddenCache = new WeakMap();
+  const getSpotifyComputedStyleView = () =>
+    typeof window !== 'undefined' && window && typeof window.getComputedStyle === 'function'
+      ? window
+      : document.defaultView && typeof document.defaultView.getComputedStyle === 'function'
+        ? document.defaultView
+        : null;
   const isOwnSpotifyNodeHiddenOrInert = (el) => {
     if (!el || el === document.documentElement) return false;
-    return Boolean(
+    const hit = spOwnHiddenCache.get(el);
+    if (hit !== undefined) return hit;
+    let hidden = Boolean(
       (el.hasAttribute && (el.hasAttribute('hidden') || el.hasAttribute('inert'))) ||
         (el.getAttribute && el.getAttribute('aria-hidden') === 'true') ||
         (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) ||
         (el.getAttribute && INLINE_HIDDEN_STYLE_RE.test(el.getAttribute('style') || ''))
     );
+    if (!hidden && el.nodeType === 1) {
+      const view = getSpotifyComputedStyleView();
+      if (view) {
+        try {
+          const cs = view.getComputedStyle(el);
+          if (cs) {
+            const disp = cs.display ? String(cs.display).trim().toLowerCase() : '';
+            const vis = cs.visibility ? String(cs.visibility).trim().toLowerCase() : '';
+            if (disp === 'none' || vis === 'hidden' || vis === 'collapse') {
+              hidden = true;
+            }
+          }
+        } catch {
+          // ignore computedStyle error in synthetic hosts
+        }
+      }
+    }
+    spOwnHiddenCache.set(el, hidden);
+    return hidden;
   };
   // O(1) amortized top-down/parent-memoized visibility check (P2-01: <= 1 hasAttribute('inert') read per element per harvest!)
   const isSpotifyElementHiddenOrInert = (el) => {
@@ -1179,6 +1207,20 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       Boolean(el.parentElement && isSpotifyElementHiddenOrInert(el.parentElement));
     spHiddenOrInertCache.set(el, res);
     return res;
+  };
+  const extractVisibleSpotifySubtreeText = (el) => {
+    if (!el) return '';
+    if (el.nodeType === 3) return el.nodeValue || '';
+    if (el.nodeType !== 1) return '';
+    if (isOwnSpotifyNodeHiddenOrInert(el)) return '';
+    let out = '';
+    const cNodes = el.childNodes;
+    if (cNodes) {
+      for (let i = 0; i < cNodes.length; i++) {
+        out += extractVisibleSpotifySubtreeText(cNodes[i]);
+      }
+    }
+    return out;
   };
 
   let pinnedCollectionMain = null;
@@ -1194,6 +1236,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     // Reset per-harvest visibility cache BEFORE any login-control or <main> authorization check
     // so transient login-denial controls are never masked by a previous harvest's cached visibility (P1-10/11-C)!
     spHiddenOrInertCache = new WeakMap();
+    spOwnHiddenCache = new WeakMap();
     if (location.origin !== 'https://open.spotify.com' || !/^\\/collection\\/podcasts\\/?$/.test(location.pathname)) {
       return { ok: false, signedOut: false, activeMain: null };
     }
@@ -1239,7 +1282,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   let liveGridsInCurMain = [];
   let liveVerticalScrollersInCurMain = [];
   let hasNewlyMountedNonLibEvidence = false;
-  const baselineVisibleSemanticSigByEl = new WeakMap();
+  let lastLiveLibraryVisibleSigByEl = new WeakMap();
 
   const AUX_SPOTIFY_HEADING_ACTION_RE = /^(?:more|manage|see\\s+all|view\\s+all|show\\s+all|edit|settings|filter|sort|更多|管理|查看全部|全部|设置|编辑)$/i;
 
@@ -1247,6 +1290,8 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     const emptyMeta = {
       visAll: '',
       visSkipAux: '',
+      accVisAll: '',
+      accVisSkipAux: '',
       hiddenAll: '',
       hiddenSkipAux: '',
       refRootText: '',
@@ -1260,6 +1305,8 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       return {
         visAll: v,
         visSkipAux: v,
+        accVisAll: v,
+        accVisSkipAux: v,
         hiddenAll: v,
         hiddenSkipAux: v,
         refRootText: vt,
@@ -1273,13 +1320,13 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
     const nt = node.tagName;
     const nRole = ((node.getAttribute && node.getAttribute('role')) || '').trim().toLowerCase();
-    if (nt === 'BUTTON' || nt === 'INPUT' || nt === 'SELECT' || nt === 'TEXTAREA' || nRole === 'button') {
-      spHeadingMetaCache.set(node, emptyMeta);
-      return emptyMeta;
-    }
+    const isNonLinkCtrl =
+      nt === 'BUTTON' || nt === 'INPUT' || nt === 'SELECT' || nt === 'TEXTAREA' || nRole === 'button';
 
     let ownAll = '';
     let ownSkipAux = '';
+    let ownAccVisAll = '';
+    let ownAccVisSkipAux = '';
     let ownHiddenAll = '';
     let ownHiddenSkipAux = '';
     const cNodes = node.childNodes;
@@ -1289,14 +1336,23 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         if (!cn) continue;
         if (cn.nodeType === 3) {
           const tv = cn.nodeValue || '';
-          ownAll += tv;
-          ownSkipAux += tv;
+          if (!isNonLinkCtrl) {
+            ownAll += tv;
+            ownSkipAux += tv;
+          }
+          ownAccVisAll += tv;
+          ownAccVisSkipAux += tv;
           ownHiddenAll += tv;
           ownHiddenSkipAux += tv;
         } else if (cn.nodeType === 1) {
           const cm = computeSpotifyHeadingTextMeta(cn);
-          ownAll += cm.visAll;
-          ownSkipAux += cm.visSkipAux;
+          if (!isNonLinkCtrl) {
+            ownAll += cm.visAll;
+            ownSkipAux += cm.visSkipAux;
+          }
+          // Auxiliary child buttons never leak into parent wrappers, while a directly referenced button keeps its own text!
+          ownAccVisAll += cm.accVisAll;
+          ownAccVisSkipAux += cm.accVisSkipAux;
           ownHiddenAll += cm.hiddenAll;
           ownHiddenSkipAux += cm.hiddenSkipAux;
         }
@@ -1305,20 +1361,26 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (nt === 'A' && AUX_SPOTIFY_HEADING_ACTION_RE.test(ownAll.trim())) {
       ownSkipAux = '';
     }
+    if (nt === 'A' && AUX_SPOTIFY_HEADING_ACTION_RE.test(ownAccVisAll.trim())) {
+      ownAccVisSkipAux = '';
+    }
     if (nt === 'A' && AUX_SPOTIFY_HEADING_ACTION_RE.test(ownHiddenAll.trim())) {
       ownHiddenSkipAux = '';
     }
-    const refRootText = ownSkipAux.trim() || ownAll.trim();
+    const visHeadingTrimmed = ownSkipAux.trim() || ownAll.trim();
+    const refRootText = ownAccVisSkipAux.trim() || ownAccVisAll.trim();
     const hiddenRefRootText = ownHiddenSkipAux.trim() || ownHiddenAll.trim();
     const isHidden = isOwnSpotifyNodeHiddenOrInert(node);
     const meta = {
-      visAll: isHidden ? '' : ownAll,
-      visSkipAux: isHidden ? '' : ownSkipAux,
-      hiddenAll: ownHiddenAll,
-      hiddenSkipAux: ownHiddenSkipAux,
+      visAll: isHidden || isNonLinkCtrl ? '' : ownAll,
+      visSkipAux: isHidden || isNonLinkCtrl ? '' : ownSkipAux,
+      accVisAll: isHidden || isNonLinkCtrl ? '' : ownAccVisAll,
+      accVisSkipAux: isHidden || isNonLinkCtrl ? '' : ownAccVisSkipAux,
+      hiddenAll: isNonLinkCtrl ? '' : ownHiddenAll,
+      hiddenSkipAux: isNonLinkCtrl ? '' : ownHiddenSkipAux,
       refRootText,
       hiddenRefRootText,
-      visText: isHidden ? '' : refRootText,
+      visText: isHidden || isNonLinkCtrl ? '' : visHeadingTrimmed,
     };
     spHeadingMetaCache.set(node, meta);
     return meta;
@@ -1531,15 +1593,19 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     const selfMatchesHeading = Boolean(node.matches && node.matches(HEADING_SEL));
     if (selfMatchesHeading && distinctShowIdsUpTo2.length === 1 && firstShowAnchor) {
       const innerTitle = (
-        (firstShowAnchor.textContent || firstShowAnchor.getAttribute('aria-label') || '') + ''
-      ).trim();
+        extractVisibleSpotifySubtreeText(firstShowAnchor).trim() ||
+        ((firstShowAnchor.getAttribute && firstShowAnchor.getAttribute('aria-label')) || '').trim()
+      );
       const selfHLabels = extractHeadingTexts(node);
       if (innerTitle && selfHLabels.length > 0 && selfHLabels.every((l) => l === innerTitle)) {
         spVerifiedCardTitleHeadings.add(node);
       }
     }
     if (ownShowId && childHeadingCands.length > 0) {
-      const outerTitle = ((node.textContent || node.getAttribute('aria-label') || '') + '').trim();
+      const outerTitle = (
+        extractVisibleSpotifySubtreeText(node).trim() ||
+        ((node.getAttribute && node.getAttribute('aria-label')) || '').trim()
+      );
       if (outerTitle) {
         for (let k = 0; k < childHeadingCands.length; k++) {
           const hCand = childHeadingCands[k];
@@ -1567,8 +1633,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       firstShowAnchor
     ) {
       const anchorLabel = (
-        (firstShowAnchor.textContent || firstShowAnchor.getAttribute('aria-label') || '') + ''
-      ).trim();
+        extractVisibleSpotifySubtreeText(firstShowAnchor).trim() ||
+        ((firstShowAnchor.getAttribute && firstShowAnchor.getAttribute('aria-label')) || '').trim()
+      );
       let allCardHeadingsMatch = true;
       for (let k = 0; k < headingCandsForCard.length; k++) {
         const hCand = headingCandsForCard[k];
@@ -1606,7 +1673,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     ].join('\\x1f');
 
     if (trackBaselineDrift && rootMain && node !== rootMain) {
-      const prevSig = baselineVisibleSemanticSigByEl.get(node);
+      const prevSig = lastLiveLibraryVisibleSigByEl.get(node);
       if (prevSig === undefined || prevSig !== semanticSig) {
         if (
           isGrid ||
@@ -1657,7 +1724,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (!rootEl || rootEl.nodeType !== 1) return;
     const rm = getSpMeta(rootEl);
     if (rm.isHidden) return;
-    baselineVisibleSemanticSigByEl.set(rootEl, rm.semanticSig);
+    lastLiveLibraryVisibleSigByEl.set(rootEl, rm.semanticSig);
     const ch = rm.children;
     for (let i = 0; i < ch.length; i++) {
       recordBaselineLiveLibrarySubtree(ch[i]);
@@ -1694,7 +1761,56 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return cls;
   };
 
-  // Aggregates heading text and intermediate wrapper accessible/title/testid labels across card-free heading subtrees
+  const hasExplicitBannerOwnMetadata = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.tagName === 'HEADER' || isRegionHeadingElement(el)) return true;
+    const ownTid = ((el.getAttribute && el.getAttribute('data-testid')) || '').trim();
+    if (isNegativeTestId(ownTid) || isPositiveLibraryTestId(ownTid)) return true;
+    if (extractElementAccessibleLabels(el).length > 0) return true;
+    if (((el.getAttribute && el.getAttribute('title')) || '').trim()) return true;
+    return false;
+  };
+
+  const hasAnyRegionHeadingInSubtree = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const em = getSpMeta(el);
+    if (em.isHidden || em.isGrid || em.isSingleCard) return false;
+    if (hasExplicitBannerOwnMetadata(el)) return true;
+    const ch = em.children;
+    for (let i = 0; i < ch.length; i++) {
+      if (hasAnyRegionHeadingInSubtree(ch[i])) return true;
+    }
+    return false;
+  };
+
+  const hasNoHeadingsAfterFirstShowLink = (el) => {
+    const em = getSpMeta(el);
+    let seenShowLink = false;
+    const ch = em.children;
+    for (let i = 0; i < ch.length; i++) {
+      const c = ch[i];
+      const cm = getSpMeta(c);
+      if (cm.isHidden) continue;
+      if (seenShowLink && hasAnyRegionHeadingInSubtree(c)) {
+        return false;
+      }
+      if (cm.hasShowLink) {
+        if (!hasNoHeadingsAfterFirstShowLink(c)) {
+          return false;
+        }
+        seenShowLink = true;
+      }
+    }
+    return true;
+  };
+
+  const canClassifyShowLinkWrapperAsBanner = (el) => {
+    if (!el) return false;
+    if (hasExplicitBannerOwnMetadata(el)) return true;
+    return findLeadingDirectHeadingClass(el).hasAny && hasNoHeadingsAfterFirstShowLink(el);
+  };
+
+  // Aggregates heading text and intermediate wrapper accessible/title/testid labels across card-free heading/banner subtrees
   // in O(1) memoized space per element while stopping at grids, single-show cards, and closed section boundaries (P1-11-B, P2-01)!
   const evalSpotifyHeadingSubtreeNode = (node) => {
     const emptyRes = { foundTarget: false, cls: SP_H_NONE };
@@ -1708,7 +1824,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       nm.hasDescendantGrid ||
       nm.isSingleCard ||
       nm.hasDescendantShowCard ||
-      nm.distinctShowIdsUpTo2.length > 1
+      (nm.distinctShowIdsUpTo2.length > 1 && !canClassifyShowLinkWrapperAsBanner(node))
     ) {
       spWrapperSubtreeCache.set(node, emptyRes);
       return emptyRes;
@@ -1791,16 +1907,6 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return res;
   };
 
-  const canClassifySingleShowLinkWrapperAsBanner = (el) => {
-    if (!el) return false;
-    if (el.tagName === 'HEADER' || isRegionHeadingElement(el)) return true;
-    const ownTid = ((el.getAttribute && el.getAttribute('data-testid')) || '').trim();
-    if (isNegativeTestId(ownTid) || isPositiveLibraryTestId(ownTid)) return true;
-    if (extractElementAccessibleLabels(el).length > 0) return true;
-    if (((el.getAttribute && el.getAttribute('title')) || '').trim()) return true;
-    return findLeadingDirectHeadingClass(el).hasAny;
-  };
-
   const classifyWrapperOrRegionHeading = (el) => {
     if (!el) return SP_H_NONE;
     const hit = spWrapperHeadingClassCache.get(el);
@@ -1812,8 +1918,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       em.hasDescendantGrid ||
       em.isSingleCard ||
       em.hasDescendantShowCard ||
-      em.distinctShowIdsUpTo2.length > 1 ||
-      (em.hasShowLink && !canClassifySingleShowLinkWrapperAsBanner(el))
+      (em.hasShowLink && !canClassifyShowLinkWrapperAsBanner(el))
     ) {
       spWrapperHeadingClassCache.set(el, SP_H_NONE);
       return SP_H_NONE;
@@ -1832,8 +1937,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       em.hasDescendantGrid ||
       em.isSingleCard ||
       em.hasDescendantShowCard ||
-      em.distinctShowIdsUpTo2.length > 1 ||
-      (em.hasShowLink && !canClassifySingleShowLinkWrapperAsBanner(el))
+      (em.hasShowLink && !canClassifyShowLinkWrapperAsBanner(el))
     ) {
       return SP_H_NONE;
     }
@@ -2171,10 +2275,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
       if (cur === el) {
         const ownGridHeadingCls = findLeadingDirectHeadingClass(el);
-        if (ownGridHeadingCls.hasNonLib) {
-          return false;
-        }
-        if (ownGridHeadingCls.hasAny && ownGridHeadingCls.allPos) {
+        // Do NOT reject a positively identified container (e.g. data-testid="showsGrid") up front merely
+        // because an inner leading wrapper begins with a promotional heading: walkAcceptedGridNode will exclude
+        // the leading promotional slice while allowing a subsequent explicit "Your Shows" section inside the grid,
+        // and will revoke the grid if zero saved items remain! Only unidentified grids rely on ownGridHeadingCls.allPos.
+        if (!ownGridHeadingCls.hasNonLib && ownGridHeadingCls.hasAny && ownGridHeadingCls.allPos) {
           foundPositiveEvidence = true;
         }
         if (isPositiveLibraryTestId(rawTid)) {
@@ -2474,28 +2579,21 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       }
     }
 
-    if (acceptedNow.length > 0) {
-      recordBaselineLiveLibrarySubtree(curMain);
-    }
-
-    for (const cand of disconnectedRetainedCandidates) {
-      if (hasDisconnectedContainerContextInvalidated(cand, curMain, acceptedNow.length)) {
-        contributionsByContainer.delete(cand);
-        containerOverflowIdsByContainer.delete(cand);
-        validAnchorsByContainer.delete(cand);
-        unrevokedContainers.delete(cand);
+    const getDepthInMain = (el) => {
+      let d = 0;
+      let p = el;
+      while (p && p !== curMain && p !== document.body) {
+        d += 1;
+        p = p.parentElement;
       }
-    }
-
-    if (hadValidatedContainersBefore && acceptedNow.length === 0 && unrevokedContainers.size === 0) {
-      abortCollection(false);
-      return;
-    }
-
-    latestValidContainers = acceptedNow;
+      return d;
+    };
+    const acceptedBottomUp = acceptedNow
+      .slice()
+      .sort((a, b) => getDepthInMain(b) - getDepthInMain(a));
     const verifiedAnchorsByContainer = new Map();
 
-    for (const root of acceptedNow) {
+    for (const root of acceptedBottomUp) {
       let containerMap = contributionsByContainer.get(root);
       if (!containerMap) {
         containerMap = new Map();
@@ -2511,14 +2609,13 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         anchorMap = new Map();
         validAnchorsByContainer.set(root, anchorMap);
       }
-      const hadPriorContributionsOnRoot = containerMap.size > 0;
       let sawNonLibInsideAcceptedRoot = false;
       const verifiedInCurrentHarvest = new Set();
       verifiedAnchorsByContainer.set(root, verifiedInCurrentHarvest);
 
       const recordVerifiedShowAnchor = (anchor, showId, cardEl) => {
         if (!anchor || !showId || getSpMeta(anchor).isHidden) return;
-        const rawTitle = (anchor.textContent || '').trim();
+        const rawTitle = extractVisibleSpotifySubtreeText(anchor).trim();
         const subtitleNode =
           cardEl && cardEl.querySelector
             ? cardEl.querySelector(
@@ -2527,7 +2624,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             : null;
         const publisher =
           subtitleNode && !isSpotifyElementHiddenOrInert(subtitleNode)
-            ? (subtitleNode.textContent || '').trim()
+            ? extractVisibleSpotifySubtreeText(subtitleNode).trim()
             : '';
         if (rawTitle && rawTitle.length <= 240) {
           verifiedInCurrentHarvest.add(anchor);
@@ -2551,6 +2648,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         }
       };
 
+      // Separate show-title metadata from section-ownership metadata (P1-11-B):
+      // data-testid is always structural; aria-label / aria-labelledby / title matching the card's own
+      // visible show title (e.g. "Popular Front", "Uncharted") is show-title metadata, NOT promotional ownership!
       const hasNegativeWrapperOrAnchorEvidence = (el, allowedShowTitle) => {
         if (!el || !el.getAttribute) return false;
         const tid = (el.getAttribute('data-testid') || '').trim();
@@ -2558,15 +2658,15 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         const labels = extractElementAccessibleLabels(el);
         for (let i = 0; i < labels.length; i++) {
           const lbl = labels[i];
-          if (isExplicitNegativeLabel(lbl) || (lbl !== allowedShowTitle && isNonLibraryLabel(lbl))) {
+          if ((!allowedShowTitle || lbl !== allowedShowTitle) && isNonLibraryLabel(lbl)) {
             return true;
           }
         }
         const ownTitle = (el.getAttribute('title') || '').trim();
         if (
           ownTitle &&
-          (isExplicitNegativeLabel(ownTitle) ||
-            (ownTitle !== allowedShowTitle && isNonLibraryLabel(ownTitle)))
+          (!allowedShowTitle || ownTitle !== allowedShowTitle) &&
+          isNonLibraryLabel(ownTitle)
         ) {
           return true;
         }
@@ -2578,7 +2678,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         if (!subNode || sm.isHidden || !sm.hasShowLink) return;
         if (subNode !== cardEl && (sm.isGrid || isDisallowedLandmarkNode(subNode))) return;
         if (subNode.tagName === 'A' && sm.ownShowId) {
-          const visibleAnchorTitle = (subNode.textContent || '').trim();
+          const visibleAnchorTitle = extractVisibleSpotifySubtreeText(subNode).trim();
           if (!visibleAnchorTitle) return;
           if (hasNegativeWrapperOrAnchorEvidence(subNode, visibleAnchorTitle)) {
             sawNonLibInsideAcceptedRoot = true;
@@ -2597,17 +2697,20 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         }
       };
 
-      // Streaming document-order card & inline-heading walk inside each accepted grid (P1-11-B Parts A, B, C & P2-01):
-      // - Preserves earlier saved cards and bare links inside mixed-content neutral wrappers;
-      // - Validates negative ownership evidence along the full card-to-anchor path;
-      // - Excludes hidden/inert cards and anchors at every nesting depth;
-      // - Never crosses nested descendant grids (evaluated independently in acceptedNow).
+      // Streaming document-order card & inline-heading walk inside each accepted grid (P1-11-B, P1-10/11-C & P2-01):
       const walkAcceptedGridNode = (node, scopeDisallowed, stream) => {
         const nm = getSpMeta(node);
         if (!node || nm.isHidden) {
           return { state: stream, sawHeading: false, sawCard: false };
         }
         if (node !== root && nm.isGrid) {
+          if (
+            !unrevokedContainers.has(node) ||
+            scopeDisallowed ||
+            stream.headingCls.hasNonLib
+          ) {
+            sawNonLibInsideAcceptedRoot = true;
+          }
           return {
             state: { headingCls: SP_H_NONE, lastWasHeading: false },
             sawHeading: false,
@@ -2628,8 +2731,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             (!nm.isSingleCard &&
               !nm.hasDescendantShowCard &&
               !nm.hasDescendantGrid &&
-              nm.distinctShowIdsUpTo2.length <= 1 &&
-              (!nm.hasShowLink || canClassifySingleShowLinkWrapperAsBanner(node))))
+              (!nm.hasShowLink || canClassifyShowLinkWrapperAsBanner(node))))
         ) {
           const hCls = classifyInlineOrLeadingHeadingNode(node);
           if (hCls.hasAny) {
@@ -2652,7 +2754,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
         if (node !== root && nm.isSingleCard) {
           const cardAnchor = nm.firstShowAnchor;
-          const cardShowTitle = cardAnchor ? (cardAnchor.textContent || '').trim() : '';
+          const cardShowTitle = cardAnchor
+            ? extractVisibleSpotifySubtreeText(cardAnchor).trim()
+            : '';
           const ownCardDisallowed = hasNegativeWrapperOrAnchorEvidence(node, cardShowTitle);
           if (ownCardDisallowed || scopeDisallowed || stream.headingCls.hasNonLib) {
             sawNonLibInsideAcceptedRoot = true;
@@ -2667,7 +2771,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         }
 
         if (node.tagName === 'A' && nm.ownShowId) {
-          const rawShowName = (node.textContent || '').trim();
+          const rawShowName = extractVisibleSpotifySubtreeText(node).trim();
           const ownAnchorDisallowed =
             !rawShowName || hasNegativeWrapperOrAnchorEvidence(node, rawShowName);
           if (scopeDisallowed || ownAnchorDisallowed || stream.headingCls.hasNonLib) {
@@ -2737,11 +2841,20 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         let curStream = stream;
         let subSawHeading = false;
         let subSawCard = false;
+        let sawCardBeforeFirstNegHeading = false;
+        let sawLeadingNegHeading = false;
         let trailingUnconsumedHeading = false;
         const ch = nm.children;
         for (let i = 0; i < ch.length; i++) {
           const sub = walkAcceptedGridNode(ch[i], scopeDisallowed, curStream);
           curStream = sub.state;
+          if (!sawCardBeforeFirstNegHeading && !sawLeadingNegHeading) {
+            if (sub.sawHeading && sub.state.headingCls.hasNonLib && !sub.sawCard) {
+              sawLeadingNegHeading = true;
+            } else if (sub.sawCard) {
+              sawCardBeforeFirstNegHeading = true;
+            }
+          }
           if (sub.sawHeading && !sub.sawCard) {
             subSawHeading = true;
             trailingUnconsumedHeading = true;
@@ -2753,7 +2866,13 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             trailingUnconsumedHeading = Boolean(sub.state.lastWasHeading);
           }
         }
-        if (node !== root && subSawHeading && subSawCard && !trailingUnconsumedHeading) {
+        if (
+          node !== root &&
+          subSawHeading &&
+          subSawCard &&
+          !trailingUnconsumedHeading &&
+          !(sawLeadingNegHeading && curStream.headingCls.hasNonLib)
+        ) {
           return {
             state: { headingCls: SP_H_NONE, lastWasHeading: false },
             sawHeading: true,
@@ -2765,13 +2884,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
       walkAcceptedGridNode(root, false, { headingCls: SP_H_NONE, lastWasHeading: false });
 
-      // If a surviving grid that previously held saved items now mounts zero verified saved items while
-      // displaying non-library/Browse content, revoke its retained collection ownership immediately (P1-10/11-C)!
-      if (
-        hadPriorContributionsOnRoot &&
-        verifiedInCurrentHarvest.size === 0 &&
-        sawNonLibInsideAcceptedRoot
-      ) {
+      // If a grid (initial or surviving) mounts zero verified saved items while displaying non-library/Browse/nested-promo content,
+      // revoke its collection ownership immediately so stale observations and pure-Browse grids never survive (P1-11-B, P1-10/11-C)!
+      if (verifiedInCurrentHarvest.size === 0 && sawNonLibInsideAcceptedRoot) {
         contributionsByContainer.delete(root);
         containerOverflowIdsByContainer.delete(root);
         validAnchorsByContainer.delete(root);
@@ -2781,6 +2896,23 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     }
 
     latestValidContainers = acceptedNow.filter((c) => unrevokedContainers.has(c));
+
+    // Snapshot ONLY currently visible semantic signatures when at least one unrevoked live library grid is mounted:
+    // any element that later hides is dropped from the fresh WeakMap snapshot so its subsequent reappearance is caught (P1-10/11-C)!
+    if (latestValidContainers.length > 0) {
+      lastLiveLibraryVisibleSigByEl = new WeakMap();
+      recordBaselineLiveLibrarySubtree(curMain);
+    }
+
+    for (const cand of disconnectedRetainedCandidates) {
+      if (hasDisconnectedContainerContextInvalidated(cand, curMain, latestValidContainers.length)) {
+        contributionsByContainer.delete(cand);
+        containerOverflowIdsByContainer.delete(cand);
+        validAnchorsByContainer.delete(cand);
+        unrevokedContainers.delete(cand);
+      }
+    }
+
     if (hadValidatedContainersBefore && latestValidContainers.length === 0 && unrevokedContainers.size === 0) {
       abortCollection(false);
       return;
@@ -2854,9 +2986,8 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       }
     };
 
-    const primaryGrid = latestValidContainers[0] || null;
-    if (primaryGrid) {
-      collectAncestorScrollers(primaryGrid);
+    for (let gi = 0; gi < latestValidContainers.length; gi++) {
+      collectAncestorScrollers(latestValidContainers[gi]);
     }
     for (let i = 0; i < liveVerticalScrollersInCurMain.length; i++) {
       pushIfUsable(liveVerticalScrollersInCurMain[i]);
@@ -2866,12 +2997,15 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       pushIfUsable(document.scrollingElement);
     }
 
-    // Prioritize confirmed positive vertical scroll range (scrollHeight > clientHeight) ahead of
-    // unmeasured synthetic nodes (0/0) and measured zero-range overflow wrappers (scrollHeight <= clientHeight) (P2-05)!
+    // Prioritize confirmed positive vertical scroll range with remaining room ahead of completed positive-range scrollers,
+    // unmeasured synthetic nodes (0/0), and measured zero-range overflow wrappers (scrollHeight <= clientHeight) (P2-05)!
     const getRangeTier = (el) => {
       const sh = typeof el.scrollHeight === 'number' && Number.isFinite(el.scrollHeight) ? el.scrollHeight : 0;
       const ch = typeof el.clientHeight === 'number' && Number.isFinite(el.clientHeight) ? el.clientHeight : 0;
-      if (sh > ch && sh > 0) return 0;
+      const st = typeof el.scrollTop === 'number' && Number.isFinite(el.scrollTop) ? el.scrollTop : 0;
+      if (sh > ch && sh > 0) {
+        return st + ch < sh - 1 ? 0 : 3;
+      }
       if (sh === 0 && ch === 0) return 1;
       return 2;
     };
@@ -2898,7 +3032,36 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     }
     return ids.size;
   };
-  const MAX_SPOTIFY_SCROLL_STEPS = 8;
+  const hasRemainingPositiveScrollRangeForCollection = (activeMain) => {
+    const checkList = resolveSpotifyScrollerCandidates(activeMain);
+    for (let i = 0; i < checkList.length; i++) {
+      const sc = checkList[i];
+      if (!sc) continue;
+      const sh = typeof sc.scrollHeight === 'number' && Number.isFinite(sc.scrollHeight) ? sc.scrollHeight : 0;
+      const ch = typeof sc.clientHeight === 'number' && Number.isFinite(sc.clientHeight) ? sc.clientHeight : 0;
+      const st = typeof sc.scrollTop === 'number' && Number.isFinite(sc.scrollTop) ? sc.scrollTop : 0;
+      if (sh > ch && sh > 0 && st + ch < sh - 1) {
+        // Confirm this positive-range scroller actually encloses or belongs to an unrevoked collection container
+        let relevant = sc === document.scrollingElement || (sc.contains && sc.contains(activeMain));
+        if (!relevant) {
+          for (const uCont of unrevokedContainers) {
+            if (sc === uCont || (sc.contains && sc.contains(uCont))) {
+              relevant = true;
+              break;
+            }
+            const savedAncs = ancestorsByContainer.get(uCont);
+            if (savedAncs && savedAncs.includes(sc)) {
+              relevant = true;
+              break;
+            }
+          }
+        }
+        if (relevant) return true;
+      }
+    }
+    return false;
+  };
+  const MAX_SPOTIFY_SCROLL_STEPS = 12;
   let incompleteScroll = false;
   for (let step = 0; step < MAX_SPOTIFY_SCROLL_STEPS; step++) {
     if (abortedBySurfaceDrift) break;
@@ -2912,9 +3075,19 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       if (!scroller || typeof scroller.scrollTop !== 'number' || Number.isNaN(scroller.scrollTop)) {
         continue;
       }
+      const ch =
+        typeof scroller.clientHeight === 'number' &&
+        Number.isFinite(scroller.clientHeight) &&
+        scroller.clientHeight > 0
+          ? scroller.clientHeight
+          : 0;
+      // Viewport-aware increment (~80% of clientHeight) guarantees >= 20% row overlap so virtualized rows
+      // (such as 120px rows inside a 600px viewport) are NEVER skipped between steps (P2-05)!
+      const stepDelta =
+        ch > 0 ? Math.max(1, Math.min(720, ch > 24 ? Math.floor(ch * 0.8) : ch)) : 480;
       const prevTop = scroller.scrollTop;
       attemptedAnyWrite = true;
-      scroller.scrollTop = prevTop + 720;
+      scroller.scrollTop = prevTop + stepDelta;
       if (
         typeof scroller.scrollTop === 'number' &&
         !Number.isNaN(scroller.scrollTop) &&
@@ -2930,28 +3103,27 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       }
       break;
     }
-    await new Promise((r) => setTimeout(r, 180));
+    await new Promise((r) => setTimeout(r, 150));
     collectNow();
     if (abortedBySurfaceDrift) break;
-    if (step === MAX_SPOTIFY_SCROLL_STEPS - 1) {
-      const sh =
+    if (step === MAX_SPOTIFY_SCROLL_STEPS - 1 && countRecordedDistinctShows() > recordedBeforeStep) {
+      const advSh =
         typeof advancedScroller.scrollHeight === 'number' &&
         Number.isFinite(advancedScroller.scrollHeight)
           ? advancedScroller.scrollHeight
           : 0;
-      const ch =
+      const advCh =
         typeof advancedScroller.clientHeight === 'number' &&
         Number.isFinite(advancedScroller.clientHeight)
           ? advancedScroller.clientHeight
           : 0;
-      if (sh > ch && sh > 0) {
-        if (advancedScroller.scrollTop + ch < sh - 1) {
-          incompleteScroll = true;
-        }
-      } else if (countRecordedDistinctShows() > recordedBeforeStep) {
+      if (advSh === 0 && advCh === 0) {
         incompleteScroll = true;
       }
     }
+  }
+  if (!abortedBySurfaceDrift && hasRemainingPositiveScrollRangeForCollection(pinnedCollectionMain)) {
+    incompleteScroll = true;
   }
   const finalSurface = abortedBySurfaceDrift || verifySpotifySurfaceState();
   if (!finalSurface.ok) {
@@ -2985,15 +3157,46 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
 export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
 (async () => {
-  const YT_INLINE_HIDDEN_STYLE_RE = /\\b(?:display\\s*:\\s*none|visibility\\s*:\\s*hidden)\\b/i;
+  const YT_INLINE_HIDDEN_STYLE_RE = /\\b(?:display\\s*:\\s*none|visibility\\s*:\\s*(?:hidden|collapse))\\b/i;
+  let ytOwnHiddenCache = new WeakMap();
+  const getYtComputedStyleView = () =>
+    typeof window !== 'undefined' && window && typeof window.getComputedStyle === 'function'
+      ? window
+      : document.defaultView && typeof document.defaultView.getComputedStyle === 'function'
+        ? document.defaultView
+        : null;
   const isOwnYtNodeHidden = (el) => {
     if (!el || el === document.documentElement) return false;
-    return Boolean(
+    const hit = ytOwnHiddenCache.get(el);
+    if (hit !== undefined) return hit;
+    let hidden = Boolean(
       (el.hasAttribute && (el.hasAttribute('hidden') || el.hasAttribute('inert'))) ||
         (el.getAttribute && el.getAttribute('aria-hidden') === 'true') ||
-        (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) ||
+        (el.style &&
+          (el.style.display === 'none' ||
+            el.style.visibility === 'hidden' ||
+            el.style.visibility === 'collapse')) ||
         (el.getAttribute && YT_INLINE_HIDDEN_STYLE_RE.test(el.getAttribute('style') || ''))
     );
+    if (!hidden && el.nodeType === 1) {
+      const view = getYtComputedStyleView();
+      if (view) {
+        try {
+          const cs = view.getComputedStyle(el);
+          if (cs) {
+            const disp = cs.display ? String(cs.display).trim().toLowerCase() : '';
+            const vis = cs.visibility ? String(cs.visibility).trim().toLowerCase() : '';
+            if (disp === 'none' || vis === 'hidden' || vis === 'collapse') {
+              hidden = true;
+            }
+          }
+        } catch {
+          // ignore computedStyle error in synthetic hosts
+        }
+      }
+    }
+    ytOwnHiddenCache.set(el, hidden);
+    return hidden;
   };
   const isYtElementVisiblyActive = (el) => {
     let cur = el;
@@ -3008,6 +3211,7 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
 
   let pinnedYtMainContainer = null;
   const verifyYouTubeChannelsSurface = () => {
+    ytOwnHiddenCache = new WeakMap();
     if (location.origin !== 'https://www.youtube.com' || !/^\\/feed\\/channels\\/?$/.test(location.pathname)) {
       return { ok: false, signedOut: false, mainContainer: null };
     }
@@ -3317,7 +3521,7 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     let ownAccSkippingAux = '';
     let ownAccHiddenWithAll = '';
     let ownAccHiddenSkippingAux = '';
-    if (!isNonLinkCtrl && !isRenderer && !isDisallowedSub) {
+    if (!isRenderer && !isDisallowedSub) {
       const cNodes = root.childNodes;
       if (cNodes) {
         for (let i = 0; i < cNodes.length; i++) {
@@ -3325,8 +3529,10 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
           if (!cn) continue;
           if (cn.nodeType === 3) {
             const tv = cn.nodeValue || '';
-            ownHeadingWithAll += tv;
-            ownHeadingSkippingAux += tv;
+            if (!isNonLinkCtrl) {
+              ownHeadingWithAll += tv;
+              ownHeadingSkippingAux += tv;
+            }
             ownAccWithAll += tv;
             ownAccSkippingAux += tv;
             ownAccHiddenWithAll += tv;
@@ -3337,10 +3543,12 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
               // Exclude independent closed semantic sections/regions/shelves from enclosing heading candidates
               // so <header id="title"><h2>Subscriptions</h2><section><h2>Recommended</h2></section></header>
               // never absorbs inner closed-section headings (P1-10-B)!
-              if (!cm.isSelfClosedSection) {
+              if (!isNonLinkCtrl && !cm.isSelfClosedSection) {
                 ownHeadingWithAll += cm.visibleWithAll;
                 ownHeadingSkippingAux += cm.visibleSkippingAux;
               }
+              // Auxiliary child controls (isNonLinkCtrl) zero out their accVisible*/accHidden* exports so they never leak
+              // into parent headings, while a directly referenced control (<button id="lbl">) retains its own referencedRootHeadingText!
               ownAccWithAll += cm.accVisibleWithAll;
               ownAccSkippingAux += cm.accVisibleSkippingAux;
               ownAccHiddenWithAll += cm.accHiddenWithAll;
@@ -3364,13 +3572,13 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     const referencedRootHeadingText = ownAccSkippingAux.trim() || ownAccWithAll.trim();
     const hiddenReferencedRootHeadingText =
       ownAccHiddenSkippingAux.trim() || ownAccHiddenWithAll.trim();
-    const visibleSkippingAux = isHidden ? '' : ownHeadingSkippingAux;
-    const visibleWithAll = isHidden ? '' : ownHeadingWithAll;
-    const visibleHeadingText = isHidden ? '' : ownHeadingTrimmed;
-    const accVisibleSkippingAux = isHidden ? '' : ownAccSkippingAux;
-    const accVisibleWithAll = isHidden ? '' : ownAccWithAll;
-    const accHiddenSkippingAux = ownAccHiddenSkippingAux;
-    const accHiddenWithAll = ownAccHiddenWithAll;
+    const visibleSkippingAux = isHidden || isNonLinkCtrl ? '' : ownHeadingSkippingAux;
+    const visibleWithAll = isHidden || isNonLinkCtrl ? '' : ownHeadingWithAll;
+    const visibleHeadingText = isHidden || isNonLinkCtrl ? '' : ownHeadingTrimmed;
+    const accVisibleSkippingAux = isHidden || isNonLinkCtrl ? '' : ownAccSkippingAux;
+    const accVisibleWithAll = isHidden || isNonLinkCtrl ? '' : ownAccWithAll;
+    const accHiddenSkippingAux = isNonLinkCtrl ? '' : ownAccHiddenSkippingAux;
+    const accHiddenWithAll = isNonLinkCtrl ? '' : ownAccHiddenWithAll;
 
     const meta = {
       children: childrenArr,
@@ -3437,6 +3645,22 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     return { count, state: makeYtHeadingState(hasPos, hasNeg) };
   };
 
+  const extractVisibleYtSubtreeText = (el) => {
+    if (!el || exclusionBudgetExhausted) return '';
+    if (el.nodeType === 3) return el.nodeValue || '';
+    if (el.nodeType !== 1) return '';
+    if (isOwnYtNodeHidden(el)) return '';
+    if (!chargeYtOps(1)) return '';
+    let acc = '';
+    const cNodes = el.childNodes;
+    if (cNodes) {
+      for (let i = 0; i < cNodes.length; i++) {
+        acc += extractVisibleYtSubtreeText(cNodes[i]);
+      }
+    }
+    return acc;
+  };
+
   const inspectYtRendererSubtree = (rendererEl) => {
     let cid = '';
     let linkText = '';
@@ -3473,19 +3697,17 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
           const m = href.match(/\\/channel\\/(UC[a-zA-Z0-9_-]{20,28})/);
           if (m) {
             cid = m[1];
-            linkText = (node.textContent || '').trim();
+            linkText = extractVisibleYtSubtreeText(node).trim();
           }
         }
       }
       if (!titleText && rawId === 'text') {
-        titleText = (node.textContent || '').trim();
+        titleText = extractVisibleYtSubtreeText(node).trim();
       }
       if (nextInsideSubBtn && tag === 'button') {
-        const subAria = (
-          (node.getAttribute && node.getAttribute('aria-label')) ||
-          node.textContent ||
-          ''
-        ).trim();
+        const btnAria = ((node.getAttribute && node.getAttribute('aria-label')) || '').trim();
+        const btnLabelledBy = resolveYtAriaLabelledBy(node).join(' ').trim();
+        const subAria = btnAria || btnLabelledBy || extractVisibleYtSubtreeText(node).trim();
         const pressedFalse = Boolean(
           node.getAttribute && node.getAttribute('aria-pressed') === 'false'
         );
@@ -4192,11 +4414,41 @@ export async function syncBilibiliFollowings(
     !terminatedByBiliPageError &&
     !reachedNaturalEndOfBiliList &&
     !confirmedExactCapCompletion;
-  const hitBiliCapOrShortfall =
-    uninspectedOrOverflowCount > 0 || hitUnconfirmedBiliPageCap || entries.length >= 500;
+  const actuallyHitBiliBudgetCap =
+    !terminatedByBiliPageError &&
+    (entries.length >= 500 || overflowBiliUids.size > 0 || hitUnconfirmedBiliPageCap);
 
   if (!terminatedByBiliPageError && (unaccountedBiliCount > 0 || hitUnconfirmedBiliPageCap)) {
-    if (entries.length === 0 && rejectedBiliCount > 0) {
+    if (!actuallyHitBiliBudgetCap) {
+      // Natural list completion (< 500 entries and < 10 full pages): never attribute shortfalls to pagination/safety limits!
+      if (entries.length === 0) {
+        if (rejectedBiliCount > 0 && inferredShortfallCount > 0) {
+          warnings.push(
+            `B 站关注接口已返回全部列表，其中 ${rejectedBiliCount} 条记录因缺少有效昵称或 UID 被跳过，另有 ${inferredShortfallCount} 位关注未在接口返回列表中出现（可能为已注销或隐私受限账号），未能导入有效 UP 主。`
+          );
+        } else if (rejectedBiliCount > 0) {
+          warnings.push(
+            `B 站关注接口返回了 ${rejectedBiliCount} 条缺少有效昵称或 UID 的异常关注记录，已跳过且未能导入有效 UP 主；可通过手动粘贴 UP 主空间链接或 UID 补充。`
+          );
+        } else {
+          warnings.push(
+            `B 站关注接口报告共 ${inferredShortfallCount} 位关注，但实际返回列表为空（可能为已注销或隐私受限账号），未能导入有效 UP 主；可通过手动粘贴 UP 主空间链接或 UID 补充。`
+          );
+        }
+      } else if (rejectedBiliCount > 0 && inferredShortfallCount > 0) {
+        warnings.push(
+          `已完整读取 B 站关注列表并导入 ${entries.length} 位 UP 主；另有 ${rejectedBiliCount} 条记录因缺少有效昵称或 UID 被跳过，且接口报告总数比实际返回多 ${inferredShortfallCount} 位（可能为已注销或受限账号）。`
+        );
+      } else if (rejectedBiliCount > 0) {
+        warnings.push(
+          `已导入 ${entries.length} 位 B 站关注 UP 主；另有 ${rejectedBiliCount} 条关注记录因缺少有效昵称或 UID 被跳过，可通过手动粘贴 UP 主空间链接或 UID 补充。`
+        );
+      } else {
+        warnings.push(
+          `已完整读取 B 站关注列表并导入 ${entries.length} 位 UP 主；接口报告总数比实际返回多 ${inferredShortfallCount} 位（可能为已注销或隐私受限账号）。`
+        );
+      }
+    } else if (entries.length === 0 && rejectedBiliCount > 0) {
       if (uninspectedOrOverflowCount > 0) {
         warnings.push(
           `B 站关注接口已检查的记录中有 ${rejectedBiliCount} 条缺少有效昵称或 UID 被跳过，另有 ${uninspectedOrOverflowCount} 位关注超出单次分页检查上限未读取，未能导入有效 UP 主；可通过手动粘贴 UP 主空间链接或 UID 补充。`
@@ -4206,10 +4458,6 @@ export async function syncBilibiliFollowings(
           `B 站关注接口返回了 ${rejectedBiliCount} 条缺少有效昵称或 UID 的异常关注记录，已跳过且未能导入有效 UP 主；可通过手动粘贴 UP 主空间链接或 UID 补充。`
         );
       }
-    } else if (!hitBiliCapOrShortfall && rejectedBiliCount > 0) {
-      warnings.push(
-        `已导入 ${entries.length} 位 B 站关注 UP 主；另有 ${rejectedBiliCount} 条关注记录因缺少有效昵称或 UID 被跳过，可通过手动粘贴 UP 主空间链接或 UID 补充。`
-      );
     } else if (rejectedBiliCount > 0 && uninspectedOrOverflowCount > 0) {
       warnings.push(
         `已按单次同步上限导入 ${entries.length} 位 B 站关注 UP 主；已检查记录中有 ${rejectedBiliCount} 条因缺少有效昵称或 UID 被跳过，另有 ${uninspectedOrOverflowCount} 位关注超出分页检查范围未读取。`

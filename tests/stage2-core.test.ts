@@ -2362,12 +2362,16 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
     }
   });
 
-  it('Round 24 DSH preflight resilience: succeeds under read-only/isolated HOME and falls back to explicit Node carrier when direct .js shebang invocation yields empty stdout', async () => {
-    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-r24-dsh-home-'));
+  it('Round 24/25 DSH preflight resilience: honors MERIDIAN_TMP_DIR under read-only HOME, captures output via workspace descriptors without socketpair, and reports distinct empty-stdout exit-0 diagnostic', async () => {
+    const writableTmpBase =
+      process.env.MERIDIAN_TMP_DIR && fs.existsSync(process.env.MERIDIAN_TMP_DIR)
+        ? process.env.MERIDIAN_TMP_DIR
+        : os.tmpdir();
+    const tmpHome = fs.mkdtempSync(path.join(writableTmpBase, 'meridian-r25-dsh-home-'));
     const prevHome = process.env.HOME;
     const prevDshHome = process.env.DSH_HOME;
     try {
-      // Simulate read-only $HOME without ~/.dsh so prepareWorkspaceHardenedDshEnv allocates disposable DSH_HOME
+      // Simulate read-only $HOME without ~/.dsh so prepareWorkspaceHardenedDshEnv allocates disposable HOME + DSH_HOME
       fs.chmodSync(tmpHome, 0o500);
       process.env.HOME = tmpHome;
       delete process.env.DSH_HOME;
@@ -2376,6 +2380,26 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       expect(liveRes.ok, liveRes.detail).toBe(true);
       expect(liveRes.version).toMatch(/^\d+\.\d+\.\d+/);
       expect(liveRes.detail).toContain('23 rows disabled + guard verified');
+
+      // Verify distinct diagnostic when a child exits 0 with empty stdout
+      const emptyExit0Spawn: SpawnProcessFn = (() => {
+        const proc = Object.assign(new EventEmitter(), {
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          kill: () => true,
+        });
+        setTimeout(() => {
+          proc.stdout.end('');
+          proc.emit('close', 0);
+        }, 2);
+        return proc as unknown as ReturnType<SpawnProcessFn>;
+      }) as SpawnProcessFn;
+      const emptyPre = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS, {
+        spawnImpl: emptyExit0Spawn,
+      });
+      expect(emptyPre.ok).toBe(false);
+      expect(emptyPre.detail).toContain('exited 0 with empty stdout');
     } finally {
       try {
         fs.chmodSync(tmpHome, 0o700);

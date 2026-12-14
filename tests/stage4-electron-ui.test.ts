@@ -11123,6 +11123,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
     try {
       // 1. P1-01: Full final-mutation-boundary & airlock-seal failure probe across all 7 conditions!
       {
+        const cpMod = (await import('node:child_process')).default;
         const {
           writeDisposableVisualGateFixtureFileSync,
           removeDisposableVisualGateFixtureFileSync,
@@ -11197,13 +11198,43 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             }
             return origFsync(d);
           }) as typeof fs.fsyncSync);
+          const origSpawnSync = cpMod.spawnSync.bind(cpMod);
+          let publishInjected = false;
+          const spawnSpy = vi.spyOn(cpMod, 'spawnSync').mockImplementation(((
+            cmd: string,
+            args?: readonly string[],
+            options?: unknown
+          ) => {
+            if (
+              what === 'publish' &&
+              !publishInjected &&
+              cmd === '/usr/bin/mv' &&
+              Array.isArray(args) &&
+              args.includes('--exchange')
+            ) {
+              publishInjected = true;
+              const airlocks = fs
+                .readdirSync(root)
+                .filter((name) => name.includes('.vg-airlock-'));
+              if (airlocks.length === 1) {
+                const airlockPath = path.join(root, airlocks[0]!);
+                origChmod(airlockPath, 0o700);
+                const tmpFiles = fs
+                  .readdirSync(path.join(airlockPath, 'stage'))
+                  .filter((name) => name.includes('.vg-tmp-'));
+                if (tmpFiles.length === 1) {
+                  replaceEntry(path.join(airlockPath, 'stage', tmpFiles[0]!));
+                }
+                origChmod(airlockPath, 0o000);
+              }
+            }
+            return origSpawnSync(cmd, args as never, options as never);
+          }) as typeof cpMod.spawnSync);
           const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(((
             oldP: fs.PathLike,
             newP: fs.PathLike
           ) => {
-            if (what === 'publish' && isTmp(oldP)) {
-              replaceEntry(String(oldP));
-            } else if (what === 'remove-rename-hook' && String(oldP).endsWith('/test.pdf')) {
+            if (what === 'remove-rename-hook' && String(oldP).endsWith('/test.pdf')) {
               replaceEntry(String(oldP));
             }
             return origRename(oldP, newP);
@@ -11225,6 +11256,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           } catch (e) {
             caughtErr = e instanceof Error ? e.message : String(e);
           } finally {
+            spawnSpy.mockRestore();
             unlinkSpy.mockRestore();
             renameSpy.mockRestore();
             fsyncSpy.mockRestore();
@@ -11568,11 +11600,15 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             configurable: true,
             get: () => csTop,
             set: (v: number) => {
-              if (csTop === 0) {
-                csTop = Math.min(800, v);
-                const c2 = csDom.document.createElement('article');
-                c2.innerHTML = '<a href="/show/showR24CSOVER002">Computed Scroll Show 2</a>';
-                csDom.document.getElementById('cs-grid')!.appendChild(c2);
+              const next = Math.min(800, Math.max(0, v));
+              if (next !== csTop) {
+                const wasZero = csTop === 0;
+                csTop = next;
+                if (wasZero) {
+                  const c2 = csDom.document.createElement('article');
+                  c2.innerHTML = '<a href="/show/showR24CSOVER002">Computed Scroll Show 2</a>';
+                  csDom.document.getElementById('cs-grid')!.appendChild(c2);
+                }
               }
             },
           },
@@ -11667,7 +11703,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           }
         );
         expect(longTop).toBe(5760);
-        expect(longForwarded).toHaveLength(9);
+        expect(longForwarded).toHaveLength(13);
         expect(longRep.warnings).toHaveLength(1);
         expect(longRep.warnings[0]).toContain('未展开');
       }
@@ -11759,6 +11795,643 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(short2Rep.skipped).toBe(1);
         expect(short2Rep.warnings).toHaveLength(1);
         expect(short2Rep.warnings[0]).not.toContain('安全上限');
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('Round 25 regressions: destination-side RENAME_EXCHANGE + ln -T concurrency protection (P1-01), YouTube hidden descendant text + stylesheet visibility + referenced hidden button (P1-10-B), Spotify genuine show titles + mixed wrapper Your Shows recovery + multi-link banners (P1-11-B), nested-grid replacement + hide/reappear Browse snapshot (P1-10/11-C), viewport-aware 23-row overlap scrolling + multi-scroller & frozen-range reporting (P2-05), and Bilibili natural-end inconsistent totals (P2-04)', async () => {
+    const tmpBase =
+      process.env.MERIDIAN_TMP_DIR && fs.existsSync(process.env.MERIDIAN_TMP_DIR)
+        ? process.env.MERIDIAN_TMP_DIR
+        : os.tmpdir();
+    const tmpRoot = fs.mkdtempSync(path.join(tmpBase, 'meridian-r25-reg-'));
+    try {
+      // 1. P1-01: Destination-side concurrency probes (concurrent destination replacement across exchange, concurrent new file, concurrent new directory)!
+      {
+        const cpMod = (await import('node:child_process')).default;
+        const { writeDisposableVisualGateFixtureFileSync } = await import(
+          '../src/shared/visual-gate-policy.js'
+        );
+
+        // (a) Concurrent destination replacement immediately before RENAME_EXCHANGE preserves second writer's inode (`nlink === 1`)!
+        {
+          const root = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+          fs.writeFileSync(
+            path.join(root, '.meridian-disposable-visual-gate'),
+            'disposable-visual-gate\n',
+            { mode: 0o600 }
+          );
+          const target = path.join(root, 'sample.pdf');
+          const opts = {
+            targetPath: target,
+            disposableRootDir: root,
+            durableRoots: [path.join(tmpRoot, 'durable-a')],
+            content: 'writer1',
+          };
+          writeDisposableVisualGateFixtureFileSync({ ...opts, content: 'orig' });
+
+          const origSpawn = cpMod.spawnSync.bind(cpMod);
+          let injected = false;
+          let writer2Fd = -1;
+          const fdCountBefore = fs.readdirSync('/proc/self/fd').length;
+          const spSpy = vi.spyOn(cpMod, 'spawnSync').mockImplementation(((
+            cmd: string,
+            args?: readonly string[],
+            options?: unknown
+          ) => {
+            if (
+              !injected &&
+              cmd === '/usr/bin/mv' &&
+              Array.isArray(args) &&
+              args.includes('--exchange')
+            ) {
+              injected = true;
+              const secondTmp = path.join(root, 'second.tmp');
+              fs.writeFileSync(secondTmp, 'writer2', { mode: 0o600 });
+              writer2Fd = fs.openSync(secondTmp, 'r');
+              fs.renameSync(secondTmp, target);
+            }
+            return origSpawn(cmd, args as never, options as never);
+          }) as typeof cpMod.spawnSync);
+
+          try {
+            expect(() => writeDisposableVisualGateFixtureFileSync(opts)).toThrow(
+              /Destination fixture changed concurrently/
+            );
+          } finally {
+            spSpy.mockRestore();
+          }
+          expect(injected).toBe(true);
+          expect(fs.readFileSync(target, 'utf8')).toBe('writer2');
+          expect(fs.fstatSync(writer2Fd).nlink).toBe(1);
+          fs.closeSync(writer2Fd);
+          expect(fs.readdirSync('/proc/self/fd').length - fdCountBefore).toBe(0);
+        }
+
+        // (b) Concurrent regular file & concurrent directory appearing during new-fixture publication (`ln -L -T`)!
+        for (const concurrentKind of ['file', 'directory'] as const) {
+          const root = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+          fs.writeFileSync(
+            path.join(root, '.meridian-disposable-visual-gate'),
+            'disposable-visual-gate\n',
+            { mode: 0o600 }
+          );
+          const target = path.join(root, 'fixture.pdf');
+          const opts = {
+            targetPath: target,
+            disposableRootDir: root,
+            durableRoots: [path.join(tmpRoot, `durable-${concurrentKind}`)],
+            content: 'fixture',
+          };
+          const origSpawn = cpMod.spawnSync.bind(cpMod);
+          let inserted = false;
+          const spSpy = vi.spyOn(cpMod, 'spawnSync').mockImplementation(((
+            cmd: string,
+            args?: readonly string[],
+            options?: unknown
+          ) => {
+            if (
+              !inserted &&
+              cmd === '/usr/bin/ln' &&
+              Array.isArray(args) &&
+              String(args[args.length - 1] ?? '').endsWith('/fixture.pdf')
+            ) {
+              inserted = true;
+              if (concurrentKind === 'directory') {
+                fs.mkdirSync(target, { mode: 0o700 });
+              } else {
+                fs.writeFileSync(target, 'concurrent-file', { mode: 0o600 });
+              }
+            }
+            return origSpawn(cmd, args as never, options as never);
+          }) as typeof cpMod.spawnSync);
+
+          try {
+            expect(() => writeDisposableVisualGateFixtureFileSync(opts)).toThrow(
+              /Refusing to overwrite concurrently appearing destination/
+            );
+          } finally {
+            spSpy.mockRestore();
+          }
+          expect(inserted).toBe(true);
+          if (concurrentKind === 'directory') {
+            expect(fs.statSync(target).isDirectory()).toBe(true);
+            // Zero unintended inner files (such as `3`) inside the concurrent directory!
+            expect(fs.readdirSync(target)).toEqual([]);
+          } else {
+            expect(fs.readFileSync(target, 'utf8')).toBe('concurrent-file');
+            expect(fs.lstatSync(target).nlink).toBe(1);
+          }
+        }
+      }
+
+      // 2. P1-10-B: YouTube hidden descendant text (`Visible<span hidden>STALE</span>`), hidden Subscribe text inside Subscribed button,
+      //    directly referenced hidden `<button id="lbl" hidden>Recommended</button>`, and stylesheet-hidden obsolete anchor!
+      {
+        const ytR25Html = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <button id="hid-rec-btn" hidden>Recommended</button>
+              <section aria-labelledby="hid-rec-btn">
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9830000000000000000091"><span id="text">Hidden Button Ref Promo</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <h2>Subscriptions</h2>
+                <ytd-channel-renderer>
+                  <a id="css-hidden-obsolete" href="/channel/UC9830000000000000000092">Obsolete CSS Hidden</a>
+                  <a href="/channel/UC9830000000000000000001"><span id="text">Visible<span hidden>STALE</span></span></a>
+                  <ytd-subscribe-button-renderer>
+                    <button>Subscribed<span hidden>Subscribe</span></button>
+                  </ytd-subscribe-button-renderer>
+                </ytd-channel-renderer>
+              </section>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`;
+
+        let forwardedR25Yt: Array<{ channelId: string; title: string }> = [];
+        const ytR25Rep = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async () => new Response(ytR25Html, { status: 200 }),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://www.youtube.com/feed/channels',
+                executeJavaScript: async (script: string) => {
+                  const parsed = parseHTML(ytR25Html);
+                  const r = new Function(
+                    'location',
+                    'document',
+                    'window',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+                    parsed.document,
+                    {
+                      ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) },
+                      getComputedStyle: (el: Element) =>
+                        el.id === 'css-hidden-obsolete'
+                          ? { display: 'none', visibility: 'visible' }
+                          : { display: 'block', visibility: 'visible' },
+                    }
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              forwardedR25Yt =
+                (payload as { entries: Array<{ channelId: string; title: string }> })?.entries ?? [];
+              return {
+                platform: 'youtube',
+                authenticated: true,
+                imported: forwardedR25Yt.length,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(ytR25Rep.warnings).toEqual([]);
+        expect(forwardedR25Yt).toEqual([
+          {
+            channelId: 'UC9830000000000000000001',
+            title: 'Visible',
+          },
+        ]);
+      }
+
+      // 3. P1-11-B: Spotify genuine show titles (`Popular Front`, `Uncharted`), neutral wrapper `Recommended -> Your Shows -> Saved`,
+      //    and headingless promotional banner with TWO featured links!
+      {
+        const spR25Html = `<!doctype html><html><body>
+          <main>
+            <section>
+              <div title="Recommended">
+                <a href="/show/showR25BAN2FT001">Featured Link One</a>
+                <a href="/show/showR25BAN2FT002">Featured Link Two</a>
+              </div>
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR25BAN2GRD03">Promo Grid After Two-Link Banner</a></article>
+              </div>
+            </section>
+            <div data-testid="showsGrid">
+              <article aria-label="Popular Front" title="Popular Front">
+                <a href="/show/showR25POPFRNT04" aria-label="Popular Front" title="Popular Front">Popular Front</a>
+              </article>
+              <article aria-label="Uncharted" title="Uncharted">
+                <a href="/show/showR25UNCHRTD05" aria-label="Uncharted" title="Uncharted">Uncharted</a>
+              </article>
+              <article><a href="/show/showR25CTRLSAV06">Control Saved</a></article>
+            </div>
+            <div data-testid="showsGrid">
+              <div>
+                <h2>Recommended</h2>
+                <article><a href="/show/showR25LEADPRM07">Leading Wrapper Promo</a></article>
+                <h2>Your Shows</h2>
+                <article><a href="/show/showR25RECVSAV08">Recovered Your Shows Saved</a></article>
+              </div>
+            </div>
+          </main>
+        </body></html>`;
+
+        let forwardedR25Sp: string[] = [];
+        const spR25Rep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const parsed = parseHTML(spR25Html);
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    parsed.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              forwardedR25Sp = (
+                (payload as { entries: Array<{ title: string }> })?.entries ?? []
+              ).map((e) => e.title);
+              return {
+                platform: 'spotify',
+                authenticated: true,
+                imported: forwardedR25Sp.length,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(spR25Rep.warnings).toEqual([]);
+        expect(forwardedR25Sp).toEqual([
+          'Popular Front',
+          'Uncharted',
+          'Control Saved',
+          'Recovered Your Shows Saved',
+        ]);
+      }
+
+      // 4. P1-10/11-C: Nested disallowed grids inside surviving grid AND visible -> hidden -> visible Browse section snapshot!
+      {
+        for (const r25Trans of [
+          'nested_grid_labeled_browse',
+          'nested_grid_headed_recommended',
+          'visible_browse_hides_then_reappears',
+        ] as const) {
+          const initHtml =
+            r25Trans === 'visible_browse_hides_then_reappears'
+              ? `<!doctype html><html><body><main><div id="vp" data-overlayscrollbars-viewport="true"><div id="grid" data-testid="showsGrid"><article><a href="/show/showR25SNAPSAV01">Saved Snap</a></article></div><section id="toggle-browse" aria-label="Browse"><article><a href="/show/showR25SNAPPRM01">Browse Snap</a></article></section></div></main></body></html>`
+              : `<!doctype html><html><body><main><div id="vp" data-overlayscrollbars-viewport="true"><div id="grid" data-testid="showsGrid"><article><a href="/show/showR25NESTSAV01">Saved Before Nested</a></article></div></div></main></body></html>`;
+
+          const dom = parseHTML(initHtml);
+          let st = 0;
+          let stepIdx = 0;
+          Object.defineProperty(dom.document.getElementById('vp')!, 'scrollTop', {
+            configurable: true,
+            get: () => st,
+            set: (v: number) => {
+              stepIdx += 1;
+              if (r25Trans === 'nested_grid_labeled_browse' && stepIdx === 1) {
+                st = v;
+                dom.document.getElementById('grid')!.innerHTML =
+                  '<div role="grid" aria-label="Browse"><article><a href="/show/showR25NESTPRM01">Nested Browse</a></article></div>';
+              } else if (r25Trans === 'nested_grid_headed_recommended' && stepIdx === 1) {
+                st = v;
+                dom.document.getElementById('grid')!.innerHTML =
+                  '<div role="grid"><h2>Recommended</h2><article><a href="/show/showR25NESTPRM02">Nested Recommended</a></article></div>';
+              } else if (r25Trans === 'visible_browse_hides_then_reappears') {
+                if (stepIdx === 1) {
+                  st = v;
+                  dom.document.getElementById('toggle-browse')!.setAttribute('hidden', '');
+                } else if (stepIdx === 2) {
+                  st = v;
+                  dom.document.getElementById('grid')!.remove();
+                  dom.document.getElementById('toggle-browse')!.removeAttribute('hidden');
+                }
+              }
+            },
+          });
+
+          let ledgerCalled = false;
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({}) as never,
+              withBackgroundMediaDocument: async (_url, fn) =>
+                fn({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (script: string) => {
+                    const r = new Function(
+                      'location',
+                      'document',
+                      `return (${script.trim().replace(/;$/, '')});`
+                    );
+                    return r(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      dom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async () => {
+                ledgerCalled = true;
+                return {} as never;
+              },
+            }
+          );
+          expect(ledgerCalled, r25Trans).toBe(false);
+          expect(rep.imported, r25Trans).toBe(0);
+          expect(rep.warnings.length, r25Trans).toBeGreaterThanOrEqual(1);
+        }
+      }
+
+      // 5. P2-05: 600px viewport with 120px virtualized rows (23 shows, 0 omissions!), two independent scrollers, and non-advancing positive-range scroller!
+      {
+        // (a) 23 shows * 120px = 2760px in 600px viewport (5 visible rows per slice) -> ALL 23/23 harvested (including rows 5, 11, 17)!
+        const renderSlice = (topPx: number) => {
+          const firstRow = Math.floor(topPx / 120);
+          const endRow = Math.min(23, Math.ceil((topPx + 600) / 120));
+          const rows: string[] = [];
+          for (let r = firstRow; r < endRow; r++) {
+            // Only complete rows `[firstRow, firstRow + 5)` are rendered when `topPx` is a multiple of 120!
+            if (r * 120 >= topPx && (r + 1) * 120 <= topPx + 600) {
+              rows.push(
+                `<article><a href="/show/showR25ROW${String(r).padStart(6, '0')}">Row ${r}</a></article>`
+              );
+            }
+          }
+          return rows.join('');
+        };
+        const v23Dom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="vp-23" data-overlayscrollbars-viewport="true">
+              <div id="grid-23" data-testid="showsGrid">${renderSlice(0)}</div>
+            </div>
+          </main>
+        </body></html>`);
+        let top23 = 0;
+        Object.defineProperties(v23Dom.document.getElementById('vp-23')!, {
+          scrollHeight: { configurable: true, get: () => 23 * 120 },
+          clientHeight: { configurable: true, get: () => 600 },
+          scrollTop: {
+            configurable: true,
+            get: () => top23,
+            set: (v: number) => {
+              const next = Math.min(23 * 120 - 600, Math.max(0, Math.floor(v)));
+              if (next !== top23) {
+                top23 = next;
+                v23Dom.document.getElementById('grid-23')!.innerHTML = renderSlice(top23);
+              }
+            },
+          },
+        });
+        const spRunner = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const v23Res = (await spRunner(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          v23Dom.document
+        )) as { entries: Array<{ title: string }>; incompleteScroll: boolean };
+        expect(v23Res.incompleteScroll).toBe(false);
+        expect(v23Res.entries.map((e) => e.title)).toEqual(
+          Array.from({ length: 23 }, (_, i) => `Row ${i}`)
+        );
+
+        // (b) Positive scroll range (`2400px` / `600px`) with non-advancing `scrollTop = 0` -> `incompleteScroll: true` & 1 warning!
+        const frozenDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="frozen-vp" data-overlayscrollbars-viewport="true">
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR25FROZEN001">Frozen Top Show</a></article>
+              </div>
+            </div>
+          </main>
+        </body></html>`);
+        Object.defineProperties(frozenDom.document.getElementById('frozen-vp')!, {
+          scrollHeight: { configurable: true, get: () => 2400 },
+          clientHeight: { configurable: true, get: () => 600 },
+          scrollTop: {
+            configurable: true,
+            get: () => 0,
+            set: () => {
+              // Frozen scroller refuses to advance
+            },
+          },
+        });
+        const frozenRep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    frozenDom.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async () =>
+              ({
+                platform: 'spotify',
+                authenticated: true,
+                imported: 1,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              }) as never,
+          }
+        );
+        expect(frozenRep.warnings).toHaveLength(1);
+        expect(frozenRep.warnings[0]).toContain('未展开');
+
+        // (c) Two independently scrollable collections: scroller 1 finishes, scroller 2 still has remaining range -> incomplete warning emitted!
+        const dualDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="dual-vp-1" data-overlayscrollbars-viewport="true">
+              <div id="dual-grid-1" data-testid="showsGrid">
+                <article><a href="/show/showR25DUAL1A001">Dual 1A</a></article>
+              </div>
+            </div>
+            <div id="dual-vp-2" data-overlayscrollbars-viewport="true">
+              <div id="dual-grid-2" data-testid="showsGrid">
+                <article><a href="/show/showR25DUAL2A001">Dual 2A</a></article>
+              </div>
+            </div>
+          </main>
+        </body></html>`);
+        let dualTop1 = 0;
+        let dualTop2 = 0;
+        Object.defineProperties(dualDom.document.getElementById('dual-vp-1')!, {
+          scrollHeight: { configurable: true, get: () => 1000 },
+          clientHeight: { configurable: true, get: () => 600 },
+          scrollTop: {
+            configurable: true,
+            get: () => dualTop1,
+            set: (v: number) => {
+              const next = Math.min(400, Math.max(0, v));
+              if (next !== dualTop1) {
+                dualTop1 = next;
+                const c = dualDom.document.createElement('article');
+                c.innerHTML = '<a href="/show/showR25DUAL1B002">Dual 1B</a>';
+                dualDom.document.getElementById('dual-grid-1')!.appendChild(c);
+              }
+            },
+          },
+        });
+        Object.defineProperties(dualDom.document.getElementById('dual-vp-2')!, {
+          scrollHeight: { configurable: true, get: () => 9000 },
+          clientHeight: { configurable: true, get: () => 600 },
+          scrollTop: {
+            configurable: true,
+            get: () => dualTop2,
+            set: (v: number) => {
+              const next = Math.min(8400, Math.max(0, v));
+              if (next !== dualTop2) {
+                dualTop2 = next;
+                const c = dualDom.document.createElement('article');
+                c.innerHTML = `<a href="/show/showR25DUAL2X${String(next).padStart(4, '0')}">Dual 2 @ ${next}</a>`;
+                dualDom.document.getElementById('dual-grid-2')!.appendChild(c);
+              }
+            },
+          },
+        });
+        let dualForwarded: string[] = [];
+        const dualRep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    dualDom.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              dualForwarded = (
+                (payload as { entries: Array<{ title: string }> })?.entries ?? []
+              ).map((e) => e.title);
+              return {
+                platform: 'spotify',
+                authenticated: true,
+                imported: dualForwarded.length,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(dualForwarded).toContain('Dual 1B');
+        expect(dualTop2).toBeGreaterThan(0);
+        expect(dualRep.warnings).toHaveLength(1);
+        expect(dualRep.warnings[0]).toContain('未展开');
+      }
+
+      // 6. P2-04: Bilibili natural list completion (`< 50` returned) with inconsistent `total: 3` -> zero pagination/safety-cap misattribution!
+      {
+        for (const [list, expectedValid, expectedSkipped] of [
+          [
+            [
+              { mid: 2001, uname: 'UP A' },
+              { mid: 2002, uname: '   ' },
+            ],
+            1,
+            2,
+          ],
+          [
+            [
+              { mid: 2003, uname: 'UP B' },
+              { mid: 2004, uname: 'UP C' },
+            ],
+            2,
+            1,
+          ],
+          [[], 0, 3],
+        ] as const) {
+          const rep = await syncBilibiliFollowings(
+            {
+              mediaSession: {
+                fetch: async (reqUrl: string) => {
+                  if (reqUrl.includes('/nav')) {
+                    return new Response(
+                      JSON.stringify({ code: 0, data: { isLogin: true, mid: 999991 } }),
+                      { status: 200 }
+                    );
+                  }
+                  return new Response(
+                    JSON.stringify({ code: 0, data: { total: 3, list } }),
+                    { status: 200 }
+                  );
+                },
+              } as never,
+              safeLoadMediaURL: async () => ({}) as never,
+            },
+            {
+              call: async () =>
+                ({
+                  platform: 'bilibili',
+                  authenticated: true,
+                  imported: expectedValid,
+                  updated: 0,
+                  skipped: 0,
+                  ambiguous: [],
+                  warnings: [],
+                }) as never,
+            }
+          );
+          expect(rep.imported).toBe(expectedValid);
+          expect(rep.skipped).toBe(expectedSkipped);
+          expect(rep.warnings).toHaveLength(1);
+          expect(rep.warnings[0]).not.toContain('安全上限');
+          expect(rep.warnings[0]).not.toContain('分页');
+        }
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

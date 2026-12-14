@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import cp from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -807,44 +807,35 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
 
       let publishedNewDirectly = false;
       if (!destinationExistedAtVerify) {
-        const lnNew = spawnSync(
+        // Strictly enforce `--no-target-directory` (`-T`) so a concurrently appearing directory NEVER receives
+        // an inner file named `3`, and fail closed without overwriting any concurrently appearing file/directory (`P1-01`)!
+        const lnNew = cp.spawnSync(
           '/usr/bin/ln',
-          ['-L', '/proc/self/fd/3', `/proc/self/fd/4/${leafName}`],
+          ['-L', '-T', '/proc/self/fd/3', `/proc/self/fd/4/${leafName}`],
           {
             stdio: ['ignore', 'pipe', 'pipe', tmpFd, dirHandle.parentDirFd],
             encoding: 'utf8',
           }
         );
-        if (lnNew.status === 0) {
-          const linkedSt = fs.lstatSync(boundFinalPath);
-          const linkedFdSt = inspectTmpDescriptorSync(tmpFd);
-          if (
-            linkedSt.isSymbolicLink() ||
-            !linkedSt.isFile() ||
-            linkedSt.dev !== origTmpDev ||
-            linkedSt.ino !== origTmpIno ||
-            (linkedFdSt !== null && linkedFdSt.nlink !== 1)
-          ) {
-            throw new Error(
-              `Direct descriptor publication verification failed at ${displayFinalPath}`
-            );
-          }
-          publishedNewDirectly = true;
-        } else {
-          // If destination appeared concurrently (`File exists`), fall through to verified atomic replacement; otherwise fail closed.
-          let nowExists = false;
-          try {
-            fs.lstatSync(boundFinalPath);
-            nowExists = true;
-          } catch {
-            nowExists = false;
-          }
-          if (!nowExists) {
-            throw new Error(
-              `Failed to publish new visual-gate fixture via descriptor link at ${displayFinalPath}: ${(lnNew.stderr || '').trim()}`
-            );
-          }
+        if (lnNew.status !== 0) {
+          throw new Error(
+            `Refusing to overwrite concurrently appearing destination or failed descriptor link at ${displayFinalPath}: ${(lnNew.stderr || '').trim()}`
+          );
         }
+        const linkedSt = fs.lstatSync(boundFinalPath);
+        const linkedFdSt = inspectTmpDescriptorSync(tmpFd);
+        if (
+          linkedSt.isSymbolicLink() ||
+          !linkedSt.isFile() ||
+          linkedSt.dev !== origTmpDev ||
+          linkedSt.ino !== origTmpIno ||
+          (linkedFdSt !== null && linkedFdSt.nlink !== 1)
+        ) {
+          throw new Error(
+            `Direct descriptor publication verification failed at ${displayFinalPath}`
+          );
+        }
+        publishedNewDirectly = true;
       }
 
       if (!publishedNewDirectly) {
@@ -923,11 +914,9 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
 
               const tmpLeafName = `.${leafName}.vg-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
               const boundTmpPath = `/proc/self/fd/${stageDirFd}/${tmpLeafName}`;
-              const backupLeafName = `.${leafName}.vg-prev-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-              const boundBackupPath = `/proc/self/fd/${stageDirFd}/${backupLeafName}`;
-              const lnStage = spawnSync(
+              const lnStage = cp.spawnSync(
                 '/usr/bin/ln',
-                ['-L', '/proc/self/fd/3', `/proc/self/fd/4/${tmpLeafName}`],
+                ['-L', '-T', '/proc/self/fd/3', `/proc/self/fd/4/${tmpLeafName}`],
                 {
                   stdio: ['ignore', 'pipe', 'pipe', tmpFd, stageDirFd],
                   encoding: 'utf8',
@@ -941,27 +930,26 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
 
               try {
                 dirHandle.assertChainIntact();
-                fs.linkSync(boundFinalPath, boundBackupPath);
                 const livePrevFdSt = fs.fstatSync(prevDestFd);
-                const liveBackupSt = fs.lstatSync(boundBackupPath);
-                const liveFinalBeforeRename = fs.lstatSync(boundFinalPath);
+                const liveFinalBeforeExchange = fs.lstatSync(boundFinalPath);
                 const liveTmpFdSt = inspectTmpDescriptorSync(tmpFd);
                 const liveTmpEntrySt = fs.lstatSync(boundTmpPath);
                 if (
                   !livePrevFdSt.isFile() ||
-                  livePrevFdSt.nlink !== 2 ||
+                  livePrevFdSt.nlink !== 1 ||
                   livePrevFdSt.dev !== prevDestSt.dev ||
                   livePrevFdSt.ino !== prevDestSt.ino ||
-                  liveBackupSt.isSymbolicLink() ||
-                  !liveBackupSt.isFile() ||
-                  liveBackupSt.nlink !== 2 ||
-                  liveBackupSt.dev !== prevDestSt.dev ||
-                  liveBackupSt.ino !== prevDestSt.ino ||
-                  liveFinalBeforeRename.isSymbolicLink() ||
-                  !liveFinalBeforeRename.isFile() ||
-                  liveFinalBeforeRename.nlink !== 2 ||
-                  liveFinalBeforeRename.dev !== prevDestSt.dev ||
-                  liveFinalBeforeRename.ino !== prevDestSt.ino ||
+                  liveFinalBeforeExchange.isSymbolicLink() ||
+                  !liveFinalBeforeExchange.isFile() ||
+                  liveFinalBeforeExchange.nlink !== 1 ||
+                  liveFinalBeforeExchange.dev !== prevDestSt.dev ||
+                  liveFinalBeforeExchange.ino !== prevDestSt.ino
+                ) {
+                  throw new Error(
+                    `Destination fixture changed concurrently before atomic replacement: ${displayFinalPath}`
+                  );
+                }
+                if (
                   !liveTmpFdSt ||
                   !liveTmpFdSt.isFile() ||
                   liveTmpFdSt.nlink !== 1 ||
@@ -978,44 +966,64 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   );
                 }
 
-                fs.renameSync(boundTmpPath, boundFinalPath);
-
-                // Post-rename descriptor ownership verification: if `boundTmpPath` was replaced right at the
-                // `renameSync` boundary (publishing an impostor inode instead of `origTmpIno`), preserve the
-                // replacement back inside `stageDirFd`, atomically restore `boundBackupPath` (`prevDestSt.ino`)
-                // onto `boundFinalPath`, and remove ONLY our own `origTmpIno` links (`P1-01`)!
-                const postFinalSt = fs.lstatSync(boundFinalPath);
-                const postTmpFdSt = inspectTmpDescriptorSync(tmpFd);
-                if (
-                  postFinalSt.isSymbolicLink() ||
-                  !postFinalSt.isFile() ||
-                  postFinalSt.dev !== origTmpDev ||
-                  postFinalSt.ino !== origTmpIno ||
-                  (postTmpFdSt !== null && postTmpFdSt.nlink !== 1)
-                ) {
-                  try {
-                    if (!fs.existsSync(boundTmpPath)) {
-                      fs.linkSync(boundFinalPath, boundTmpPath);
-                    }
-                  } catch {
-                    // best-effort preserve replacement in stage slot
+                // Atomically exchange `boundTmpPath` and `boundFinalPath` via Linux `RENAME_EXCHANGE` (`mv --exchange -T`):
+                // - Zero `ENOENT` gap on `boundFinalPath`;
+                // - The ACTUAL displaced destination entry lands intact inside `boundTmpPath` with `nlink >= 1` (NEVER destroyed!);
+                // - If EITHER `boundTmpPath` OR `boundFinalPath` changed right at the exchange boundary, we immediately
+                //   exchange them back so the concurrent destination or staged replacement is preserved with zero link loss (`P1-01`)!
+                const exRes = cp.spawnSync(
+                  '/usr/bin/mv',
+                  ['--exchange', '-T', `/proc/self/fd/3/${tmpLeafName}`, `/proc/self/fd/4/${leafName}`],
+                  {
+                    stdio: ['ignore', 'pipe', 'pipe', stageDirFd, dirHandle.parentDirFd],
+                    encoding: 'utf8',
                   }
-                  const postBackupSt = fs.lstatSync(boundBackupPath);
-                  if (
-                    !postBackupSt.isSymbolicLink() &&
-                    postBackupSt.isFile() &&
-                    postBackupSt.dev === prevDestSt.dev &&
-                    postBackupSt.ino === prevDestSt.ino
-                  ) {
-                    fs.renameSync(boundBackupPath, boundFinalPath);
+                );
+                if (exRes.status !== 0) {
+                  throw new Error(
+                    `Atomic fixture exchange failed at ${displayFinalPath}: ${(exRes.stderr || '').trim()}`
+                  );
+                }
+
+                const postFinalSt = fs.lstatSync(boundFinalPath);
+                const displacedDestSt = fs.lstatSync(boundTmpPath);
+                const postTmpFdSt = inspectTmpDescriptorSync(tmpFd);
+
+                const publishedMatchesOurTmp =
+                  !postFinalSt.isSymbolicLink() &&
+                  postFinalSt.isFile() &&
+                  postFinalSt.dev === origTmpDev &&
+                  postFinalSt.ino === origTmpIno &&
+                  (postTmpFdSt === null || postTmpFdSt.nlink === 1);
+                const displacedMatchesVerifiedPrev =
+                  !displacedDestSt.isSymbolicLink() &&
+                  displacedDestSt.isFile() &&
+                  displacedDestSt.nlink === 1 &&
+                  displacedDestSt.dev === prevDestSt.dev &&
+                  displacedDestSt.ino === prevDestSt.ino;
+
+                if (!publishedMatchesOurTmp || !displacedMatchesVerifiedPrev) {
+                  // Exchange right back to restore the exact pre-exchange destination & staging entries untouched!
+                  cp.spawnSync(
+                    '/usr/bin/mv',
+                    ['--exchange', '-T', `/proc/self/fd/3/${tmpLeafName}`, `/proc/self/fd/4/${leafName}`],
+                    {
+                      stdio: ['ignore', 'pipe', 'pipe', stageDirFd, dirHandle.parentDirFd],
+                      encoding: 'utf8',
+                    }
+                  );
+                  if (!displacedMatchesVerifiedPrev) {
+                    throw new Error(
+                      `Destination fixture changed concurrently before atomic replacement: ${displayFinalPath}`
+                    );
                   }
                   throw new Error(
                     `Temporary fixture identity changed before atomic replacement: ${displayFinalPath}`
                   );
                 }
               } finally {
-                // Remove ONLY leftover staging entries matching our own `(origTmpDev, origTmpIno)` or `(prevDestSt.dev, prevDestSt.ino)`
-                // via `/usr/bin/unlink`, never touching any independently placed replacement file (`P1-01`)!
+                // Remove ONLY leftover staging entries matching our own `(origTmpDev, origTmpIno)` or verified `(prevDestSt.dev, prevDestSt.ino)`
+                // via `/usr/bin/unlink`, never touching any independently placed replacement file or directory (`P1-01`)!
                 try {
                   for (const entry of fs.readdirSync(`/proc/self/fd/${stageDirFd}`)) {
                     const ep = `/proc/self/fd/${stageDirFd}/${entry}`;
@@ -1026,7 +1034,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                       ((est.dev === origTmpDev && est.ino === origTmpIno) ||
                         (est.dev === prevDestSt.dev && est.ino === prevDestSt.ino))
                     ) {
-                      spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${entry}`], {
+                      cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${entry}`], {
                         stdio: ['ignore', 'pipe', 'pipe', stageDirFd],
                       });
                     }
@@ -1187,11 +1195,11 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               // Restore the replacement file back to `boundFinalPath` untouched!
               try {
                 fs.linkSync(boundQSlot, boundFinalPath);
-                spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
+                cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
                   stdio: ['ignore', 'pipe', 'pipe', qDirFd],
                 });
               } catch {
-                spawnSync(
+                cp.spawnSync(
                   '/usr/bin/mv',
                   ['-n', `/proc/self/fd/3/${qSlotName}`, `/proc/self/fd/4/${leafName}`],
                   { stdio: ['ignore', 'pipe', 'pipe', qDirFd, dirHandle.parentDirFd] }
@@ -1202,7 +1210,7 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               );
             }
 
-            const ulRes = spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
+            const ulRes = cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
               stdio: ['ignore', 'pipe', 'pipe', qDirFd],
               encoding: 'utf8',
             });
