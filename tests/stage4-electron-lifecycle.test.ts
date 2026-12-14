@@ -1180,6 +1180,80 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(mainDisallowedPrevented).toBe(true);
     expect(manager.getSnapshot().lastBlockedUrl).toBe('https://evil.example/phish');
 
+    // 11. Round 17 regressions (`P1-05` & `P2-03`):
+    //     (a) Aborted replacement navigation when Video A was previously loaded MUST reject and reset `activeTarget`
+    //         to `null` rather than falsely committing Video A under Video B's selection (`P1-05`).
+    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
+      timeoutMs: 2000,
+    });
+    expect(manager.getSnapshot().currentUrl).toBe('https://www.youtube.com/watch?v=AAAAAAAAAAA');
+
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=BBBBBBBBBBB') {
+        const replacementUrl = 'https://www.youtube.com/watch?v=BBBBBBBBBBB&themeRefresh=1';
+        mediaWc.emit('will-frame-navigate', {
+          url: replacementUrl,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        setTimeout(() => {
+          // Both Video B and its replacement abort with ERR_ABORTED (-3); `getURL()` remains Video A!
+          mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', replacementUrl, true);
+          mediaWc.loading = false;
+          mediaWc.emit('did-stop-loading');
+        }, 10);
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${replacementUrl}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    await expect(
+      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=BBBBBBBBBBB', { timeoutMs: 2000 })
+    ).rejects.toThrow(/ERR_ABORTED/);
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+    expect(manager.mediaView.getVisible()).toBe(false);
+    await new Promise((r) => setTimeout(r, 15));
+    mediaWc.loadHook = undefined;
+
+    //     (b) Consecutive replacement navigation timeouts MUST release all temporary WebContents listeners (`P2-03`).
+    const trackedEvents = [
+      'will-navigate',
+      'will-redirect',
+      'will-frame-navigate',
+      'did-navigate',
+      'did-navigate-in-page',
+    ] as const;
+    const baselineListeners = Object.fromEntries(
+      trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)])
+    );
+    mediaWc.loadHook = async (u) => {
+      const replacementUrl = `${u}&themeRefresh=1`;
+      mediaWc.emit('will-frame-navigate', {
+        url: replacementUrl,
+        isMainFrame: true,
+        preventDefault: () => {},
+      });
+      // Replacement starts (`loading = true`) and hangs until timeout!
+      throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${replacementUrl}'`), {
+        errno: -3,
+        code: 'ERR_ABORTED',
+      });
+    };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await expect(
+        manager.safeLoadMediaURL(`https://www.youtube.com/watch?v=TIMEOUT000${attempt}`, {
+          timeoutMs: 30,
+        })
+      ).rejects.toThrow(/导航超时/);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    const afterListeners = Object.fromEntries(
+      trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)])
+    );
+    expect(afterListeners).toEqual(baselineListeners);
+    mediaWc.loadHook = undefined;
+
     manager.destroy();
   }, 20_000);
 

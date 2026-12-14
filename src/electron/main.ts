@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import url from 'node:url';
 import {
@@ -885,85 +884,21 @@ export async function shutdownGracefully(): Promise<void> {
 }
 
 import {
-  VISUAL_GATE_DIR_PREFIX,
   VISUAL_GATE_DISPOSABLE_SENTINEL,
   resolveActiveVisualGateOutDir,
+  resolveCanonicalPathAllowingNonExistentLeaf,
+  resolveWorkbenchLedgerDataDir,
   verifyCanonicalDisposableVisualGateDir,
 } from '../shared/visual-gate-policy.js';
 export {
   VISUAL_GATE_DISPOSABLE_SENTINEL,
   resolveActiveVisualGateOutDir,
+  resolveCanonicalPathAllowingNonExistentLeaf,
+  resolveWorkbenchLedgerDataDir,
   verifyCanonicalDisposableVisualGateDir,
 };
 
 let autoAllocatedVisualGateDir: string | null = null;
-
-export function resolveWorkbenchLedgerDataDir(options: {
-  envDataDir?: string;
-  visualGateOutDir?: string;
-  userDataDir: string;
-  tmpBaseDir?: string;
-}): { dataDir: string; autoAllocatedVisualGateDir: string | null; activeVisualGateOutDir: string | null } {
-  const userDataRoot = path.resolve(options.userDataDir);
-  const durableLedgerDir = path.join(userDataRoot, 'ledger');
-  const activeVisualGateOutDir = resolveActiveVisualGateOutDir(options.visualGateOutDir);
-
-  if (activeVisualGateOutDir !== null) {
-    if (options.envDataDir && options.envDataDir.trim().length > 0) {
-      const verified = verifyCanonicalDisposableVisualGateDir({
-        candidateDir: options.envDataDir,
-        durableRoots: [userDataRoot, durableLedgerDir],
-      });
-      if (verified.ok && verified.canonicalDir) {
-        return {
-          dataDir: verified.canonicalDir,
-          autoAllocatedVisualGateDir: null,
-          activeVisualGateOutDir,
-        };
-      }
-    }
-
-    const rawBaseTmp =
-      options.tmpBaseDir ??
-      process.env.MERIDIAN_TMP_DIR ??
-      (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
-    const canonicalBaseTmp = fs.existsSync(rawBaseTmp)
-      ? fs.realpathSync(rawBaseTmp)
-      : path.resolve(rawBaseTmp);
-    const disposableDir = fs.mkdtempSync(
-      path.join(canonicalBaseTmp, VISUAL_GATE_DIR_PREFIX)
-    );
-    fs.writeFileSync(
-      path.join(disposableDir, VISUAL_GATE_DISPOSABLE_SENTINEL),
-      'disposable-visual-gate\n',
-      { mode: 0o600 }
-    );
-    const allocatedVerify = verifyCanonicalDisposableVisualGateDir({
-      candidateDir: disposableDir,
-      durableRoots: [userDataRoot, durableLedgerDir],
-    });
-    if (!allocatedVerify.ok || !allocatedVerify.canonicalDir) {
-      fs.rmSync(disposableDir, { recursive: true, force: true });
-      throw new Error(
-        `Failed to allocate isolated visual-gate ledger directory: ${allocatedVerify.reason ?? 'unknown'}`
-      );
-    }
-    return {
-      dataDir: allocatedVerify.canonicalDir,
-      autoAllocatedVisualGateDir: allocatedVerify.canonicalDir,
-      activeVisualGateOutDir,
-    };
-  }
-
-  return {
-    dataDir:
-      options.envDataDir && options.envDataDir.trim().length > 0
-        ? path.resolve(options.envDataDir)
-        : durableLedgerDir,
-    autoAllocatedVisualGateDir: null,
-    activeVisualGateOutDir: null,
-  };
-}
 
 export async function bootMeridianApp(): Promise<void> {
   isShuttingDown = false;

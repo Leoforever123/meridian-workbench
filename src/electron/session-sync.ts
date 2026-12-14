@@ -1416,6 +1416,8 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       }
       if (isGridLikeNode(child)) {
         spNodeGovMap.set(child, cloneSpGovState(state));
+        // Independently establish heading ownership for any nested sub-grids inside this grid container (P1-11-B)
+        populateSpotifyScope(child);
         sawGrid = true;
         state.lastWasHeading = false;
         if (state.headings.length > 0) {
@@ -1463,8 +1465,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         sawHeading = sawHeading || sub.sawHeading;
         sawGrid = sawGrid || sub.sawGrid;
         sawClosedBoundary = sawClosedBoundary || sub.sawClosedBoundary;
-        if (sub.sawHeading && sub.sawGrid) {
-          // Self-contained wrapper pairing its own heading + grid closes its internal heading upon exit
+        const hasTrailingUnconsumedHeading =
+          sub.state.headings.length > 0 && !sub.state.crossedGrid;
+        if (sub.sawHeading && sub.sawGrid && !hasTrailingUnconsumedHeading) {
+          // Self-contained wrapper pairing its own heading + grid closes its consumed internal heading upon exit,
+          // while preserving any trailing unconsumed heading placed AFTER the grid inside the wrapper (P1-11-B)!
           state = {
             headings: [],
             lastWasHeading: false,
@@ -1490,40 +1495,61 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     });
   };
 
-  // Used inside an accepted collection grid to detect inline sub-section headings placed among show links or cards (P1-11).
+  // Linear O(N) per-harvest inline heading precomputation per parent container (P1-11 & P2-02: zero previousElementSibling quadratic scans!).
+  let spInlineHeadingsByParent = new WeakMap();
   const findPrecedingInlineRegionHeadingTexts = (node) => {
-    const out = [];
-    let prev = node ? node.previousElementSibling : null;
-    while (prev) {
-      if (isRegionHeadingElement(prev)) {
-        for (const t of extractHeadingTexts(prev)) {
-          if (t && !out.includes(t)) out.push(t);
+    const parent = node ? node.parentElement : null;
+    if (!parent || !parent.children) return [];
+    let childHeadingMap = spInlineHeadingsByParent.get(parent);
+    if (!childHeadingMap) {
+      childHeadingMap = new WeakMap();
+      let activeInline = [];
+      let lastWasInlineHeading = false;
+      const appendHeadingTexts = (texts) => {
+        const base = lastWasInlineHeading ? activeInline.slice() : [];
+        for (const t of texts) {
+          if (t && !base.includes(t)) base.push(t);
         }
-        prev = prev.previousElementSibling;
-        continue;
-      }
-      const tag = prev.tagName;
-      if (tag === 'A' || isSingleShowCardNode(prev)) {
-        if (out.length > 0) break;
-        prev = prev.previousElementSibling;
-        continue;
-      }
-      if (!containsGridOrShowLink(prev)) {
-        const wrapperHeadings = findRegionHeadingsInsideHeaderWrapper(prev);
-        if (wrapperHeadings.length > 0) {
-          for (const t of wrapperHeadings) {
-            if (t && !out.includes(t)) out.push(t);
+        activeInline = base;
+        lastWasInlineHeading = true;
+      };
+      const childrenArr = Array.from(parent.children);
+      for (let i = 0; i < childrenArr.length; i++) {
+        const sib = childrenArr[i];
+        childHeadingMap.set(sib, activeInline);
+        if (isRegionHeadingElement(sib)) {
+          const hTexts = extractHeadingTexts(sib);
+          if (hTexts.length > 0) {
+            appendHeadingTexts(hTexts);
           }
-          prev = prev.previousElementSibling;
           continue;
         }
+        const tag = sib.tagName;
+        if (tag === 'A' || isSingleShowCardNode(sib)) {
+          lastWasInlineHeading = false;
+          continue;
+        }
+        if (!containsGridOrShowLink(sib)) {
+          const wrapperHeadings = findRegionHeadingsInsideHeaderWrapper(sib);
+          if (wrapperHeadings.length > 0) {
+            appendHeadingTexts(wrapperHeadings);
+            continue;
+          }
+        }
+        if (
+          tag === 'SECTION' ||
+          isGridLikeNode(sib) ||
+          queryAllGridLikeDescendants(sib).length > 0
+        ) {
+          activeInline = [];
+          lastWasInlineHeading = false;
+        } else if (lastWasInlineHeading) {
+          lastWasInlineHeading = false;
+        }
       }
-      if (out.length > 0 || tag === 'SECTION' || isGridLikeNode(prev) || queryAllGridLikeDescendants(prev).length > 0) {
-        break;
-      }
-      prev = prev.previousElementSibling;
+      spInlineHeadingsByParent.set(parent, childHeadingMap);
     }
-    return out;
+    return childHeadingMap.get(node) || [];
   };
 
   // Reads all leading region header children of containerEl strictly BEFORE any grid/show-link child (P1-11).
@@ -1750,6 +1776,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
   const collectNow = () => {
     spNodeGovMap = new WeakMap();
+    spInlineHeadingsByParent = new WeakMap();
     const curMain = document.querySelector('main');
     if (curMain) {
       populateSpotifyScope(curMain);
@@ -1801,6 +1828,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         anchorMap = new Map();
         validAnchorsByContainer.set(root, anchorMap);
       }
+      const verifiedInCurrentHarvest = new Set();
       const showAnchors = Array.from(root.querySelectorAll('a[href*="/show/"]'));
       for (const anchor of showAnchors) {
         // Bind each anchor strictly to its nearest enclosing candidate grid so an accepted outer
@@ -1814,14 +1842,6 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         const showId = idMatch ? idMatch[1] : '';
         if (!showId) continue;
         if (isExcludedSubRegionInsideRoot(anchor, nearestGrid)) {
-          const prevValidSet = anchorMap.get(showId);
-          if (prevValidSet && prevValidSet.has(anchor)) {
-            prevValidSet.delete(anchor);
-            if (prevValidSet.size === 0) {
-              anchorMap.delete(showId);
-              containerMap.delete(showId);
-            }
-          }
           continue;
         }
         const card = anchor.closest('[data-encore-id="card"], [role="row"], [role="gridcell"], li, article') || anchor.parentElement;
@@ -1829,6 +1849,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         const subtitleNode = card ? card.querySelector('p:nth-of-type(2), span[data-encore-id="text"]:nth-of-type(2), [data-testid*="subtitle"]') : null;
         const publisher = subtitleNode ? (subtitleNode.textContent || '').trim() : '';
         if (rawTitle && rawTitle.length <= 240) {
+          verifiedInCurrentHarvest.add(anchor);
           let validSet = anchorMap.get(showId);
           if (!validSet) {
             validSet = new Set();
@@ -1842,6 +1863,25 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
               publisher: publisher !== rawTitle ? publisher.slice(0, 240) : '',
             });
           }
+        }
+      }
+
+      // Revalidate previously recorded anchors for root:
+      // - Disconnected anchors (!document.documentElement.contains(prevAnchor)) are preserved across virtualized scrolling;
+      // - Connected anchors still in the live DOM that failed verification in root (e.g. moved into a promotional grid
+      //   or mutated into an excluded subregion) are revoked immediately (P1-11-B)!
+      for (const [recordedShowId, prevValidSet] of Array.from(anchorMap.entries())) {
+        for (const prevAnchor of Array.from(prevValidSet)) {
+          const anchorStillConnected = Boolean(
+            document.documentElement && document.documentElement.contains(prevAnchor)
+          );
+          if (anchorStillConnected && !verifiedInCurrentHarvest.has(prevAnchor)) {
+            prevValidSet.delete(prevAnchor);
+          }
+        }
+        if (prevValidSet.size === 0) {
+          anchorMap.delete(recordedShowId);
+          containerMap.delete(recordedShowId);
         }
       }
     }
@@ -1919,21 +1959,25 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     'ytd-guide-renderer, ytd-mini-guide-renderer, #secondary, [id="secondary"], [id="secondary-inner"], [slot="secondary"], aside, nav, footer, header, form, dialog, search, [role="complementary"], [role="navigation"], [role="banner"], [role="contentinfo"], [role="search"], [role="form"], [role="dialog"], [role="alertdialog"], [hidden], [aria-hidden="true"]';
   const YT_HEADING_QUERY_SEL = '#title, h1, h2, h3, h4, h5, h6, [id="title-text"], [role="heading"]';
 
-  const isYtDisallowedLandmark = (el) => {
+  const isYtDisallowedLandmark = (el, insideMain = false) => {
     if (!el) return false;
     const tag = (el.tagName || '').toLowerCase();
+    const role = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+    // Section-local <header> inside mainContainer (without role="banner") wraps section headings (<h2>Recommended</h2>)
+    // rather than page-level mastheads; its heading text must govern the enclosing section while any renderers inside <header> stay disallowed (P1-10-B)!
+    if (tag === 'header') {
+      return !insideMain || role === 'banner';
+    }
     if (
       tag === 'aside' ||
       tag === 'nav' ||
       tag === 'footer' ||
-      tag === 'header' ||
       tag === 'form' ||
       tag === 'dialog' ||
       tag === 'search'
     ) {
       return true;
     }
-    const role = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
     return (
       role === 'complementary' ||
       role === 'navigation' ||
@@ -1988,9 +2032,9 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
   const mergeYtHeadingState = (a, b) =>
     makeYtHeadingState(a.hasPositive || b.hasPositive, a.hasNegative || b.hasNegative);
 
-  const isYtHiddenOrDisallowedNode = (el) => {
+  const isYtHiddenOrDisallowedNode = (el, insideMain = false) => {
     if (!el) return false;
-    if (isYtDisallowedLandmark(el)) return true;
+    if (isYtDisallowedLandmark(el, insideMain)) return true;
     const tag = (el.tagName || '').toLowerCase();
     if (tag === 'ytd-guide-renderer' || tag === 'ytd-mini-guide-renderer') return true;
     if (el.getAttribute) {
@@ -2023,48 +2067,102 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
   const isYtInteractiveControl = (el) => {
     if (!el) return false;
     const tag = (el.tagName || '').toLowerCase();
-    return tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'a';
+    if (tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'a') {
+      return true;
+    }
+    const role = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+    return role === 'button';
   };
 
-  const extractVisibleYtTextSkippingHidden = (root) => {
-    let acc = '';
-    const visit = (node) => {
-      if (!node || exclusionBudgetExhausted) return;
-      if (node.nodeType === 3) {
-        acc += node.nodeValue || '';
-        return;
+  const isYtNonLinkControl = (el) => {
+    if (!el) return false;
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea') {
+      return true;
+    }
+    const role = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+    return role === 'button';
+  };
+
+  // Single-pass bottom-up structural & heading-text cache per harvest (P2-01: <= 1 .children read per element per harvest!).
+  let ytNodeMetaMap = new WeakMap();
+  const precomputeYtSubtree = (root) => {
+    const emptyMeta = {
+      children: [],
+      hasRenderer: false,
+      nonControlText: '',
+      withAnchorText: '',
+    };
+    if (!root || exclusionBudgetExhausted) return emptyMeta;
+    if (!chargeYtOps(1)) return emptyMeta;
+
+    const tag = (root.tagName || '').toLowerCase();
+    const isRenderer = tag === 'ytd-channel-renderer' || tag === 'ytd-grid-channel-renderer';
+    const isHidden = Boolean(
+      (root.hasAttribute && root.hasAttribute('hidden')) ||
+        (root.getAttribute && root.getAttribute('aria-hidden') === 'true')
+    );
+    const isNonLinkCtrl = isYtNonLinkControl(root);
+    const isAnchor = tag === 'a';
+
+    const rawChildren = root.children;
+    const childrenArr = rawChildren ? Array.from(rawChildren) : [];
+    const childMetaByEl = new WeakMap();
+    let hasRenderer = isRenderer;
+
+    for (let i = 0; i < childrenArr.length; i++) {
+      const c = childrenArr[i];
+      const cm = precomputeYtSubtree(c);
+      childMetaByEl.set(c, cm);
+      if (cm.hasRenderer) {
+        hasRenderer = true;
       }
-      if (node.nodeType !== 1) return;
-      if (!chargeYtOps(1)) return;
-      if (
-        (node.hasAttribute && node.hasAttribute('hidden')) ||
-        (node.getAttribute && node.getAttribute('aria-hidden') === 'true')
-      ) {
-        return;
-      }
-      const cNodes = node.childNodes;
+    }
+
+    let nonControlText = '';
+    let withAnchorText = '';
+    if (!isHidden && !isNonLinkCtrl && !isRenderer) {
+      const cNodes = root.childNodes;
       if (cNodes) {
         for (let i = 0; i < cNodes.length; i++) {
-          visit(cNodes[i]);
+          const cn = cNodes[i];
+          if (!cn) continue;
+          if (cn.nodeType === 3) {
+            const tv = cn.nodeValue || '';
+            if (!isAnchor) {
+              nonControlText += tv;
+            }
+            withAnchorText += tv;
+          } else if (cn.nodeType === 1) {
+            const cm = childMetaByEl.get(cn);
+            if (cm) {
+              if (!isAnchor) {
+                nonControlText += cm.nonControlText;
+              }
+              withAnchorText += cm.withAnchorText;
+            }
+          }
         }
       }
+    }
+
+    const meta = {
+      children: childrenArr,
+      hasRenderer,
+      nonControlText,
+      withAnchorText,
     };
-    visit(root);
-    return acc.trim();
+    ytNodeMetaMap.set(root, meta);
+    return meta;
   };
 
-  const subtreeContainsYtChannelRenderer = (root) => {
-    const ch = root && root.children;
-    if (!ch || ch.length === 0) return false;
-    for (let i = 0; i < ch.length; i++) {
-      if (!chargeYtOps(1)) return true;
-      const c = ch[i];
-      const t = (c.tagName || '').toLowerCase();
-      if (t === 'ytd-channel-renderer' || t === 'ytd-grid-channel-renderer') return true;
-      if (subtreeContainsYtChannelRenderer(c)) return true;
-    }
-    return false;
-  };
+  const getYtMeta = (el) =>
+    ytNodeMetaMap.get(el) || {
+      children: [],
+      hasRenderer: false,
+      nonControlText: '',
+      withAnchorText: '',
+    };
 
   const classifyYtHeadingElement = (hEl) => {
     let hasPos = false;
@@ -2091,12 +2189,18 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
           const refEl = document.getElementById(id);
           if (refEl) {
             consider(refEl.getAttribute && refEl.getAttribute('aria-label'));
-            consider(refEl.textContent);
+            const refMeta = ytNodeMetaMap.get(refEl);
+            const refPrimary = refMeta
+              ? refMeta.nonControlText.trim() || refMeta.withAnchorText.trim()
+              : (refEl.textContent || '').trim();
+            consider(refPrimary);
           }
         }
       }
     }
-    consider(extractVisibleYtTextSkippingHidden(hEl));
+    const hMeta = getYtMeta(hEl);
+    const cleanHeadingText = hMeta.nonControlText.trim() || hMeta.withAnchorText.trim();
+    consider(cleanHeadingText);
     return { count, state: makeYtHeadingState(hasPos, hasNeg) };
   };
 
@@ -2155,11 +2259,9 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
           explicitBtnUnsub = true;
         }
       }
-      const ch = node.children;
-      if (ch) {
-        for (let i = 0; i < ch.length; i++) {
-          walkInner(ch[i], nextInsideSubBtn);
-        }
+      const ch = getYtMeta(node).children;
+      for (let i = 0; i < ch.length; i++) {
+        walkInner(ch[i], nextInsideSubBtn);
       }
     };
 
@@ -2193,11 +2295,9 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         }
         return;
       }
-      const ch = root.children;
-      if (ch) {
-        for (let i = 0; i < ch.length; i++) {
-          walkDisallowedSubtreeForExclusions(ch[i]);
-        }
+      const ch = getYtMeta(root).children;
+      for (let i = 0; i < ch.length; i++) {
+        walkDisallowedSubtreeForExclusions(ch[i]);
       }
     };
 
@@ -2211,13 +2311,14 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       if (!el || exclusionBudgetExhausted) return unchanged;
       if (!chargeYtOps(1)) return unchanged;
 
+      const elMeta = getYtMeta(el);
+      const isNowInsideMain = scopeCtx.insideMain || el === mainContainer;
+
       // 1. Disallowed landmarks & hidden nodes: harvest exclusions only, never perturb active sibling heading state!
-      if (isYtHiddenOrDisallowedNode(el)) {
-        const ch = el.children;
-        if (ch) {
-          for (let i = 0; i < ch.length; i++) {
-            walkDisallowedSubtreeForExclusions(ch[i]);
-          }
+      if (isYtHiddenOrDisallowedNode(el, isNowInsideMain)) {
+        const ch = elMeta.children;
+        for (let i = 0; i < ch.length; i++) {
+          walkDisallowedSubtreeForExclusions(ch[i]);
         }
         return unchanged;
       }
@@ -2271,21 +2372,19 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
 
       // 3. Above mainContainer: walk downward cleanly until reaching mainContainer (recording any outside-main renderers in domExcluded)
       if (!scopeCtx.insideMain && el !== mainContainer) {
-        const ch = el.children;
-        if (ch) {
-          for (let i = 0; i < ch.length; i++) {
-            walkYtElement(ch[i], scopeCtx, {
-              heading: H_NONE,
-              lastWasHeading: false,
-              crossedRenderer: false,
-            });
-          }
+        const ch = elMeta.children;
+        for (let i = 0; i < ch.length; i++) {
+          walkYtElement(ch[i], scopeCtx, {
+            heading: H_NONE,
+            lastWasHeading: false,
+            crossedRenderer: false,
+          });
         }
         return unchanged;
       }
 
-      // 4. Genuine heading element (evaluated BEFORE ARIA/container boundary classification!)
-      if (el !== mainContainer && isYtHeadingCandidate(el) && !subtreeContainsYtChannelRenderer(el)) {
+      // 4. Genuine heading element (evaluated in O(1) via precomputed elMeta.hasRenderer, BEFORE ARIA/container boundary classification!)
+      if (el !== mainContainer && isYtHeadingCandidate(el) && !elMeta.hasRenderer) {
         const hInfo = classifyYtHeadingElement(el);
         if (hInfo.count > 0) {
           const nextHeading = stream.lastWasHeading
@@ -2307,13 +2406,34 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
 
       // 5. Interactive controls (<button>, <input>, <a>, etc.): never act as section boundaries or overwrite active headings!
       if (el !== mainContainer && isYtInteractiveControl(el)) {
-        const ch = el.children;
-        if (ch) {
-          for (let i = 0; i < ch.length; i++) {
-            walkDisallowedSubtreeForExclusions(ch[i]);
-          }
+        const ch = elMeta.children;
+        for (let i = 0; i < ch.length; i++) {
+          walkDisallowedSubtreeForExclusions(ch[i]);
         }
         return unchanged;
+      }
+
+      // 5b. Section-local <header> inside mainContainer: stream headings out to the enclosing section while disallowing any renderers inside <header>!
+      if (el !== mainContainer && tag === 'header') {
+        let hdrStream = stream;
+        let hdrSawHeading = false;
+        const hdrCtx = {
+          insideMain: true,
+          hardDisallowed: true,
+          inheritedSoftNeg: scopeCtx.inheritedSoftNeg,
+        };
+        const ch = elMeta.children;
+        for (let i = 0; i < ch.length; i++) {
+          const subRes = walkYtElement(ch[i], hdrCtx, hdrStream);
+          hdrStream = subRes.nextStream;
+          hdrSawHeading = hdrSawHeading || subRes.sawHeading;
+        }
+        return {
+          nextStream: hdrStream,
+          sawRenderer: false,
+          sawHeading: hdrSawHeading,
+          sawClosedBoundary: false,
+        };
       }
 
       // 6. Inspect container attributes on el
@@ -2326,10 +2446,8 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       const rawTid = ((el.getAttribute && el.getAttribute('target-id')) || '').trim();
       const rawSid = ((el.getAttribute && el.getAttribute('section-identifier')) || '').trim();
 
-      let ownAttrDisallowed = false;
-      if (tag.includes('-') && !ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS.has(tag)) {
-        ownAttrDisallowed = true;
-      }
+      const isUnknownCustomTag = tag.includes('-') && !ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS.has(tag);
+      let ownAttrDisallowed = isUnknownCustomTag;
       if (el !== mainContainer) {
         if (rawAria && !POSITIVE_SUBS_HEADING_RE.test(rawAria)) ownAttrDisallowed = true;
         if (rawTitleAttr && !POSITIVE_SUBS_HEADING_RE.test(rawTitleAttr)) ownAttrDisallowed = true;
@@ -2357,12 +2475,12 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
           (ariaRefs.length > 0 && ariaRefs.every((r) => POSITIVE_SUBS_HEADING_RE.test(r))));
 
       const role = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+      const isExplicitSemanticBoundary =
+        tag === 'section' || tag === 'article' || role === 'region';
       const isScopedContainer =
         el === mainContainer ||
-        tag === 'section' ||
-        tag === 'article' ||
+        isExplicitSemanticBoundary ||
         tag.includes('-') ||
-        role === 'region' ||
         hasOwnLabel ||
         ownAttrDisallowed;
 
@@ -2394,25 +2512,23 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         let subSawHeading = false;
         let subSawClosedBoundary = false;
 
-        const ch = el.children;
-        if (ch) {
-          for (let i = 0; i < ch.length; i++) {
-            const subRes = walkYtElement(ch[i], childCtx, localStream);
-            localStream = subRes.nextStream;
-            subSawRenderer = subSawRenderer || subRes.sawRenderer;
-            subSawHeading = subSawHeading || subRes.sawHeading;
-            subSawClosedBoundary = subSawClosedBoundary || subRes.sawClosedBoundary;
-          }
+        const ch = elMeta.children;
+        for (let i = 0; i < ch.length; i++) {
+          const subRes = walkYtElement(ch[i], childCtx, localStream);
+          localStream = subRes.nextStream;
+          subSawRenderer = subSawRenderer || subRes.sawRenderer;
+          subSawHeading = subSawHeading || subRes.sawHeading;
+          subSawClosedBoundary = subSawClosedBoundary || subRes.sawClosedBoundary;
         }
 
+        // Decorative/empty unknown custom elements (such as <yt-icon></yt-icon>) that contain no renderers,
+        // headings, or semantic section boundaries MUST NEVER terminate an active preceding sibling heading (P1-10-B)!
         const closesParentHeading =
-          tag === 'section' ||
-          tag === 'article' ||
-          role === 'region' ||
-          hasOwnLabel ||
-          ownAttrDisallowed ||
+          isExplicitSemanticBoundary ||
           subSawHeading ||
-          subSawClosedBoundary;
+          subSawClosedBoundary ||
+          (subSawRenderer && (hasOwnLabel || ownAttrDisallowed)) ||
+          (!isUnknownCustomTag && hasOwnLabel);
 
         if (closesParentHeading) {
           return {
@@ -2445,15 +2561,13 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       let wrapSawRenderer = false;
       let wrapSawHeading = false;
       let wrapSawClosedBoundary = false;
-      const ch = el.children;
-      if (ch) {
-        for (let i = 0; i < ch.length; i++) {
-          const subRes = walkYtElement(ch[i], scopeCtx, curStream);
-          curStream = subRes.nextStream;
-          wrapSawRenderer = wrapSawRenderer || subRes.sawRenderer;
-          wrapSawHeading = wrapSawHeading || subRes.sawHeading;
-          wrapSawClosedBoundary = wrapSawClosedBoundary || subRes.sawClosedBoundary;
-        }
+      const ch = elMeta.children;
+      for (let i = 0; i < ch.length; i++) {
+        const subRes = walkYtElement(ch[i], scopeCtx, curStream);
+        curStream = subRes.nextStream;
+        wrapSawRenderer = wrapSawRenderer || subRes.sawRenderer;
+        wrapSawHeading = wrapSawHeading || subRes.sawHeading;
+        wrapSawClosedBoundary = wrapSawClosedBoundary || subRes.sawClosedBoundary;
       }
       return {
         nextStream: curStream,
@@ -2465,6 +2579,8 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
 
     const rootNode = document.body || document.documentElement;
     if (rootNode) {
+      ytNodeMetaMap = new WeakMap();
+      precomputeYtSubtree(rootNode);
       walkYtElement(
         rootNode,
         { insideMain: false, hardDisallowed: false, inheritedSoftNeg: false },

@@ -51,6 +51,7 @@ const isMemoryLedger = effectiveDbFilename === ':memory:';
 // Enforce canonical visual-gate ledger isolation UNCONDITIONALLY BEFORE opening SQLite for every file-backed worker
 // (`effectiveDbFilename !== ':memory:'`) whenever visual-gate mode is active!
 // Preserve the exact untrimmed `durableUserDataDir` path (using `.trim()` only to detect blank metadata).
+let effectiveDataDir = initData.dataDir;
 if (
   resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) !== null &&
   !isMemoryLedger
@@ -61,19 +62,24 @@ if (
       'Refusing to open file-backed ledger database in visual-gate mode without durableUserDataDir isolation metadata'
     );
   }
+  const rawDurableTrimSlash =
+    rawDurableUserData === '/' ? '/' : rawDurableUserData.replace(/\/+$/, '');
+  const rawDurableNestedLedger =
+    rawDurableTrimSlash === '/' ? '/ledger' : `${rawDurableTrimSlash}/ledger`;
   const preOpenVerify = verifyCanonicalDisposableVisualGateDir({
     candidateDir: initData.dataDir,
-    durableRoots: [rawDurableUserData, path.join(rawDurableUserData, 'ledger')],
+    durableRoots: [rawDurableTrimSlash, rawDurableNestedLedger],
     dbFilename: effectiveDbFilename,
   });
-  if (!preOpenVerify.ok) {
+  if (!preOpenVerify.ok || !preOpenVerify.canonicalDir) {
     throw new Error(
       `Refusing to open ledger database in visual-gate mode: ${preOpenVerify.reason ?? 'non-disposable directory'}`
     );
   }
+  effectiveDataDir = preOpenVerify.canonicalDir;
 }
 
-const db = new MeridianDatabase(initData.dataDir, effectiveDbFilename);
+const db = new MeridianDatabase(effectiveDataDir, effectiveDbFilename);
 
 // Periodic background 30-day Copilot retention enforcement during long-running sessions
 const maintenanceInterval = setInterval(

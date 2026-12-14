@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export const VISUAL_GATE_DISPOSABLE_SENTINEL = '.meridian-disposable-visual-gate';
@@ -38,65 +39,103 @@ export function resolveActiveVisualGateOutDir(rawEnvValue: string | undefined): 
 }
 
 /**
- * Resolves a path through `fs.realpathSync` on its deepest existing ancestor so symlinks in parent components
- * cannot disguise overlap with a not-yet-created `userData/ledger` directory.
+ * Resolves a path component-by-component in strict POSIX kernel lookup order (left-to-right),
+ * expanding symbolic links immediately as each component is traversed BEFORE interpreting any
+ * subsequent `..` parent-directory components, while allowing a non-existent trailing tail.
  */
 export function resolveCanonicalPathAllowingNonExistentLeaf(
   targetPath: string,
-  maxSymlinkHops = 40
+  maxSymlinkHops = 40,
+  baseDir: string = process.cwd()
 ): string | null {
-  let current = path.resolve(targetPath);
-  for (let hop = 0; hop <= maxSymlinkHops; hop++) {
-    const trailingSegments: string[] = [];
-    let cursor = current;
-    let cursorLstat: fs.Stats | null = null;
-    while (true) {
-      try {
-        cursorLstat = fs.lstatSync(cursor);
-        break;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-          return null;
-        }
-        const parent = path.dirname(cursor);
-        if (parent === cursor) {
-          break;
-        }
-        trailingSegments.unshift(path.basename(cursor));
-        cursor = parent;
-      }
+  if (typeof targetPath !== 'string' || targetPath.length === 0 || targetPath.includes('\0')) {
+    return null;
+  }
+
+  let curSegments: string[];
+  if (path.isAbsolute(targetPath)) {
+    curSegments = [];
+  } else {
+    const canonicalBase = resolveCanonicalPathAllowingNonExistentLeaf(baseDir, maxSymlinkHops, '/');
+    if (!canonicalBase) {
+      return null;
     }
-    if (cursorLstat && cursorLstat.isSymbolicLink()) {
-      if (hop === maxSymlinkHops) {
+    curSegments = canonicalBase.split(path.sep).filter(Boolean);
+  }
+
+  const queue = targetPath.split(path.sep).filter(Boolean);
+  let hops = 0;
+  let nonexistentDepth = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === '.' || seg === '') {
+      continue;
+    }
+    if (seg === '..') {
+      if (curSegments.length > 0) {
+        curSegments.pop();
+      }
+      if (nonexistentDepth > 0) {
+        nonexistentDepth -= 1;
+      }
+      continue;
+    }
+
+    if (nonexistentDepth > 0) {
+      curSegments.push(seg);
+      nonexistentDepth += 1;
+      continue;
+    }
+
+    const candidatePath = `${path.sep}${curSegments.concat(seg).join(path.sep)}`;
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(candidatePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        curSegments.push(seg);
+        nonexistentDepth = 1;
+        continue;
+      }
+      return null;
+    }
+
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > maxSymlinkHops) {
         return null;
       }
+      let rawLinkTarget: string;
       try {
-        const rawLink = fs.readlinkSync(cursor);
-        const resolvedLink = path.resolve(path.dirname(cursor), rawLink);
-        current =
-          trailingSegments.length > 0
-            ? path.join(resolvedLink, ...trailingSegments)
-            : resolvedLink;
-        continue;
+        rawLinkTarget = fs.readlinkSync(candidatePath);
       } catch {
         return null;
       }
+      if (!rawLinkTarget || rawLinkTarget.includes('\0')) {
+        return null;
+      }
+      if (path.isAbsolute(rawLinkTarget)) {
+        curSegments = [];
+        nonexistentDepth = 0;
+      }
+      const linkSegments = rawLinkTarget.split(path.sep).filter(Boolean);
+      queue.unshift(...linkSegments);
+      continue;
     }
-    try {
-      const canonicalBase = cursorLstat ? fs.realpathSync(cursor) : cursor;
-      return trailingSegments.length > 0
-        ? path.join(canonicalBase, ...trailingSegments)
-        : canonicalBase;
-    } catch {
-      return null;
-    }
+
+    curSegments.push(seg);
   }
-  return null;
+
+  return `${path.sep}${curSegments.join(path.sep)}`;
 }
 
 function isPathInsideOrEqual(parentPath: string, childPath: string): boolean {
   const rel = path.relative(parentPath, childPath);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return (
+    rel === '' ||
+    (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
 }
 
 function pathsOverlapOrContain(pathA: string, pathB: string): boolean {
@@ -104,13 +143,7 @@ function pathsOverlapOrContain(pathA: string, pathB: string): boolean {
 }
 
 function resolveSymlinkTargetCanonicalPath(symlinkPath: string): string | null {
-  try {
-    const rawTarget = fs.readlinkSync(symlinkPath);
-    const absTarget = path.resolve(path.dirname(symlinkPath), rawTarget);
-    return resolveCanonicalPathAllowingNonExistentLeaf(absTarget);
-  } catch {
-    return null;
-  }
+  return resolveCanonicalPathAllowingNonExistentLeaf(symlinkPath);
 }
 
 /**
@@ -139,10 +172,13 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     };
   }
 
-  const resolvedCandidate = path.resolve(rawCandidate);
+  // Strip trailing slashes (preserving '/') WITHOUT calling lexical `path.resolve` so intermediate symlinks
+  // preceding `..` are traversed by the OS kernel in true POSIX lookup order (`P1-01`).
+  const untrimmedCandidateNoTrailingSlash =
+    rawCandidate === '/' ? '/' : rawCandidate.replace(/\/+$/, '');
   let candLstat: fs.Stats;
   try {
-    candLstat = fs.lstatSync(resolvedCandidate);
+    candLstat = fs.lstatSync(untrimmedCandidateNoTrailingSlash);
   } catch {
     return { ok: false, canonicalDir: null, reason: 'candidate directory does not exist' };
   }
@@ -157,7 +193,7 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
   let canonicalDir: string;
   let canonicalDirStat: fs.Stats;
   try {
-    canonicalDir = fs.realpathSync(resolvedCandidate);
+    canonicalDir = fs.realpathSync(untrimmedCandidateNoTrailingSlash);
     canonicalDirStat = fs.statSync(canonicalDir);
   } catch {
     return { ok: false, canonicalDir: null, reason: 'failed to resolve canonical directory' };
@@ -304,15 +340,17 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
   };
 
   for (const rawDurable of options.durableRoots ?? []) {
-    // Use `.trim()` strictly to detect blank strings; preserve exact path characters (including trailing spaces) for resolution!
+    // Use `.trim()` strictly to detect blank strings; preserve exact path characters (including trailing spaces)
+    // and avoid pre-symlink lexical `path.resolve` so `sym_dir/..` follows POSIX kernel order (`P1-01`)!
     if (typeof rawDurable !== 'string' || rawDurable.trim().length === 0) continue;
-    const absRawDurable = path.resolve(rawDurable);
-    const rawSelfAliasErr = inspectDurableEntryForAlias(absRawDurable);
+    const rawDurableNoTrailingSlash =
+      rawDurable === '/' ? '/' : rawDurable.replace(/\/+$/, '');
+    const rawSelfAliasErr = inspectDurableEntryForAlias(rawDurableNoTrailingSlash);
     if (rawSelfAliasErr) {
       return { ok: false, canonicalDir: null, reason: rawSelfAliasErr };
     }
 
-    const canonicalDurable = resolveCanonicalPathAllowingNonExistentLeaf(rawDurable);
+    const canonicalDurable = resolveCanonicalPathAllowingNonExistentLeaf(rawDurableNoTrailingSlash);
     if (!canonicalDurable) {
       return {
         ok: false,
@@ -383,4 +421,88 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
   }
 
   return { ok: true, canonicalDir };
+}
+
+export function resolveWorkbenchLedgerDataDir(options: {
+  envDataDir?: string;
+  visualGateOutDir?: string;
+  userDataDir: string;
+  tmpBaseDir?: string;
+}): {
+  dataDir: string;
+  autoAllocatedVisualGateDir: string | null;
+  activeVisualGateOutDir: string | null;
+} {
+  const rawUserDataNoSlash =
+    options.userDataDir === '/' ? '/' : options.userDataDir.replace(/\/+$/, '');
+  const rawDurableLedgerDir =
+    rawUserDataNoSlash === '/' ? '/ledger' : `${rawUserDataNoSlash}/ledger`;
+  const canonicalUserDataRoot =
+    resolveCanonicalPathAllowingNonExistentLeaf(rawUserDataNoSlash) ??
+    path.resolve(options.userDataDir);
+  const durableLedgerDir =
+    resolveCanonicalPathAllowingNonExistentLeaf(rawDurableLedgerDir) ??
+    path.join(canonicalUserDataRoot, 'ledger');
+  const durableRoots = [
+    rawUserDataNoSlash,
+    rawDurableLedgerDir,
+    canonicalUserDataRoot,
+    durableLedgerDir,
+  ];
+  const activeVisualGateOutDir = resolveActiveVisualGateOutDir(options.visualGateOutDir);
+
+  if (activeVisualGateOutDir !== null) {
+    if (options.envDataDir && options.envDataDir.trim().length > 0) {
+      const verified = verifyCanonicalDisposableVisualGateDir({
+        candidateDir: options.envDataDir,
+        durableRoots,
+      });
+      if (verified.ok && verified.canonicalDir) {
+        return {
+          dataDir: verified.canonicalDir,
+          autoAllocatedVisualGateDir: null,
+          activeVisualGateOutDir,
+        };
+      }
+    }
+
+    const rawBaseTmp =
+      options.tmpBaseDir ??
+      process.env.MERIDIAN_TMP_DIR ??
+      (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
+    const canonicalBaseTmp =
+      resolveCanonicalPathAllowingNonExistentLeaf(rawBaseTmp) ??
+      (fs.existsSync(rawBaseTmp) ? fs.realpathSync(rawBaseTmp) : path.resolve(rawBaseTmp));
+    const disposableDir = fs.mkdtempSync(path.join(canonicalBaseTmp, VISUAL_GATE_DIR_PREFIX));
+    fs.writeFileSync(
+      path.join(disposableDir, VISUAL_GATE_DISPOSABLE_SENTINEL),
+      'disposable-visual-gate\n',
+      { mode: 0o600 }
+    );
+    const allocatedVerify = verifyCanonicalDisposableVisualGateDir({
+      candidateDir: disposableDir,
+      durableRoots,
+    });
+    if (!allocatedVerify.ok || !allocatedVerify.canonicalDir) {
+      fs.rmSync(disposableDir, { recursive: true, force: true });
+      throw new Error(
+        `Failed to allocate isolated visual-gate ledger directory: ${allocatedVerify.reason ?? 'unknown'}`
+      );
+    }
+    return {
+      dataDir: allocatedVerify.canonicalDir,
+      autoAllocatedVisualGateDir: allocatedVerify.canonicalDir,
+      activeVisualGateOutDir,
+    };
+  }
+
+  return {
+    dataDir:
+      options.envDataDir && options.envDataDir.trim().length > 0
+        ? (resolveCanonicalPathAllowingNonExistentLeaf(options.envDataDir) ??
+            path.resolve(options.envDataDir))
+        : durableLedgerDir,
+    autoAllocatedVisualGateDir: null,
+    activeVisualGateOutDir: null,
+  };
 }

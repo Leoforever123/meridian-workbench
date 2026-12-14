@@ -67,9 +67,18 @@ async function loadMediaWebContentsAllowingRedirects(
     registerAbortCleanup?: (abortWait: () => void) => void;
   }
 ): Promise<void> {
-  const preLoadUrl = wc.isDestroyed() ? '' : wc.getURL();
   let sawAllowedFollowUpMainFrameNav = false;
   let blockedMainFrameFollowUp = false;
+  let committedMainFrameDuringAttempt = false;
+  let committedLatestReplacement = false;
+  let committedMainFrameUrl: string | null = null;
+  let cancelRequested = false;
+  let cancelInnerWait = null as (() => void) | null;
+
+  options.registerAbortCleanup?.(() => {
+    cancelRequested = true;
+    cancelInnerWait?.();
+  });
 
   const hasEventApi = typeof wc.on === 'function' && typeof wc.off === 'function';
 
@@ -89,9 +98,11 @@ async function loadMediaWebContentsAllowingRedirects(
     if (options.isAllowedMainFrameUrl(targetUrl)) {
       if (targetUrl !== normalizedUrl) {
         sawAllowedFollowUpMainFrameNav = true;
+        committedLatestReplacement = false;
       }
     } else {
       blockedMainFrameFollowUp = true;
+      committedLatestReplacement = false;
     }
   };
 
@@ -110,8 +121,10 @@ async function loadMediaWebContentsAllowingRedirects(
     if (!isMainFrame) return;
     if (options.isAllowedMainFrameUrl(targetUrl)) {
       sawAllowedFollowUpMainFrameNav = true;
+      committedLatestReplacement = false;
     } else {
       blockedMainFrameFollowUp = true;
+      committedLatestReplacement = false;
     }
   };
 
@@ -120,18 +133,54 @@ async function loadMediaWebContentsAllowingRedirects(
     if (options.isAllowedMainFrameUrl(details.url)) {
       if (details.url !== normalizedUrl) {
         sawAllowedFollowUpMainFrameNav = true;
+        committedLatestReplacement = false;
       }
     } else {
       blockedMainFrameFollowUp = true;
+      committedLatestReplacement = false;
     }
   };
 
   const onDidNavigate = (_ev: unknown, navUrl: string) => {
-    if (typeof navUrl === 'string' && options.isAllowedMainFrameUrl(navUrl)) {
-      if (navUrl !== normalizedUrl || navUrl !== preLoadUrl) {
+    if (typeof navUrl === 'string' && navUrl !== 'about:blank' && options.isAllowedMainFrameUrl(navUrl)) {
+      committedMainFrameDuringAttempt = true;
+      committedLatestReplacement = true;
+      committedMainFrameUrl = navUrl;
+      if (navUrl !== normalizedUrl) {
         sawAllowedFollowUpMainFrameNav = true;
       }
     }
+  };
+
+  const onDidNavigateInPage = (_ev: unknown, navUrl: string, isMainFrameArg?: boolean) => {
+    if (isMainFrameArg === false) return;
+    if (typeof navUrl === 'string' && navUrl !== 'about:blank' && options.isAllowedMainFrameUrl(navUrl)) {
+      committedMainFrameDuringAttempt = true;
+      committedLatestReplacement = true;
+      committedMainFrameUrl = navUrl;
+      if (navUrl !== normalizedUrl) {
+        sawAllowedFollowUpMainFrameNav = true;
+      }
+    }
+  };
+
+  const hasPositivelyCommittedReplacement = (): boolean => {
+    if (
+      blockedMainFrameFollowUp ||
+      !committedMainFrameDuringAttempt ||
+      !committedLatestReplacement ||
+      !committedMainFrameUrl ||
+      wc.isDestroyed()
+    ) {
+      return false;
+    }
+    const liveUrl = wc.getURL();
+    return Boolean(
+      liveUrl &&
+        liveUrl !== 'about:blank' &&
+        liveUrl === committedMainFrameUrl &&
+        options.isAllowedMainFrameUrl(liveUrl)
+    );
   };
 
   if (hasEventApi) {
@@ -139,6 +188,7 @@ async function loadMediaWebContentsAllowingRedirects(
     wc.on('will-redirect', onWillRedirect as never);
     wc.on('will-frame-navigate', onWillFrameNavigate as never);
     wc.on('did-navigate', onDidNavigate as never);
+    wc.on('did-navigate-in-page', onDidNavigateInPage as never);
   }
 
   try {
@@ -147,6 +197,7 @@ async function loadMediaWebContentsAllowingRedirects(
       return;
     } catch (err) {
       if (
+        cancelRequested ||
         !isChromiumErrAborted(err) ||
         options.isSuperseded() ||
         blockedMainFrameFollowUp ||
@@ -158,38 +209,52 @@ async function loadMediaWebContentsAllowingRedirects(
       // Yield out of the V8 microtask checkpoint inside Chromium's `NavigationRequest::BeginNavigation()`
       // so `WebContentsImpl::DidStartNavigation()` and `ElectronNavigationThrottle::WillStartRequest()`
       // finish cleanly on the C++ stack before inspecting replacement navigation state.
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve, reject) => {
+        let immediateDone = false;
+        cancelInnerWait = () => {
+          if (immediateDone) return;
+          immediateDone = true;
+          reject(err);
+        };
+        if (cancelRequested) {
+          cancelInnerWait();
+          return;
+        }
+        setImmediate(() => {
+          if (immediateDone) return;
+          immediateDone = true;
+          cancelInnerWait = null;
+          resolve();
+        });
+      });
 
-      if (options.isSuperseded() || blockedMainFrameFollowUp || wc.isDestroyed()) {
+      if (
+        cancelRequested ||
+        options.isSuperseded() ||
+        blockedMainFrameFollowUp ||
+        wc.isDestroyed()
+      ) {
         throw err;
       }
 
-      const postAbortUrl = wc.getURL();
-      const postAbortUrlChangedAndAllowed = Boolean(
-        postAbortUrl &&
-          postAbortUrl !== 'about:blank' &&
-          postAbortUrl !== preLoadUrl &&
-          options.isAllowedMainFrameUrl(postAbortUrl)
-      );
-
-      if (!sawAllowedFollowUpMainFrameNav && !postAbortUrlChangedAndAllowed) {
+      if (!sawAllowedFollowUpMainFrameNav && !committedMainFrameDuringAttempt) {
         throw err;
       }
 
       if (!wc.isLoading()) {
-        const settledUrl = wc.getURL();
-        if (settledUrl && settledUrl !== 'about:blank' && options.isAllowedMainFrameUrl(settledUrl)) {
+        if (hasPositivelyCommittedReplacement()) {
           return;
         }
         throw err;
       }
 
-      // Follow up to 3 chained allowed in-tab redirects until the main frame settles.
+      // Follow allowed in-tab redirects until the replacement main-frame navigation positively commits and finishes loading.
       await new Promise<void>((resolve, reject) => {
         let settled = false;
         const cleanup = () => {
           if (settled) return;
           settled = true;
+          cancelInnerWait = null;
           if (hasEventApi && !wc.isDestroyed()) {
             wc.off('did-finish-load', onFinishOrStop);
             wc.off('did-stop-loading', onFinishOrStop);
@@ -197,14 +262,20 @@ async function loadMediaWebContentsAllowingRedirects(
           }
         };
 
-        options.registerAbortCleanup?.(() => {
+        cancelInnerWait = () => {
+          if (settled) return;
           cleanup();
-        });
+          reject(err);
+        };
+        if (cancelRequested || options.isSuperseded()) {
+          cancelInnerWait();
+          return;
+        }
 
         const onFinishOrStop = () => {
           setImmediate(() => {
             if (settled) return;
-            if (options.isSuperseded() || wc.isDestroyed()) {
+            if (cancelRequested || options.isSuperseded() || wc.isDestroyed()) {
               cleanup();
               reject(err);
               return;
@@ -212,13 +283,7 @@ async function loadMediaWebContentsAllowingRedirects(
             if (wc.isLoading()) {
               return;
             }
-            const finalUrl = wc.getURL();
-            if (
-              !blockedMainFrameFollowUp &&
-              finalUrl &&
-              finalUrl !== 'about:blank' &&
-              options.isAllowedMainFrameUrl(finalUrl)
-            ) {
+            if (hasPositivelyCommittedReplacement()) {
               cleanup();
               resolve();
             } else {
@@ -239,7 +304,8 @@ async function loadMediaWebContentsAllowingRedirects(
             return;
           }
           if (errorCode === -3 && !blockedMainFrameFollowUp) {
-            // Chained allowed client-side redirect: wait for the replacement navigation's finish/stop.
+            // Replacement or chained client-side redirect aborted: require a subsequent main-frame commit before resolving.
+            committedLatestReplacement = false;
             return;
           }
           cleanup();
@@ -254,18 +320,23 @@ async function loadMediaWebContentsAllowingRedirects(
           wc.on('did-finish-load', onFinishOrStop);
           wc.on('did-stop-loading', onFinishOrStop);
           wc.on('did-fail-load', onFailLoad as never);
-        } else {
+        } else if (hasPositivelyCommittedReplacement()) {
           cleanup();
           resolve();
+        } else {
+          cleanup();
+          reject(err);
         }
       });
     }
   } finally {
+    cancelInnerWait = null;
     if (hasEventApi && !wc.isDestroyed()) {
       wc.off('will-navigate', onWillNavigate as never);
       wc.off('will-redirect', onWillRedirect as never);
       wc.off('will-frame-navigate', onWillFrameNavigate as never);
       wc.off('did-navigate', onDidNavigate as never);
+      wc.off('did-navigate-in-page', onDidNavigateInPage as never);
     }
   }
 }
@@ -827,16 +898,18 @@ export class MediaViewsManager {
     try {
       if (options.timeoutMs && options.timeoutMs > 0) {
         let timer: ReturnType<typeof setTimeout> | null = null;
+        // Suppress unhandled rejection if `loadPromise` settles after timeout cancellation
+        void loadPromise.catch(() => undefined);
         try {
           await Promise.race([
             loadPromise,
             new Promise<never>((_resolve, reject) => {
               timer = setTimeout(() => {
-                abortRedirectWait?.();
                 if (!this.destroyed && this.navigationSeq === seq) {
                   timedOutBySelf = true;
                   rollbackOrResetFailedMediaLoad({ deferNativeStop: false });
                 }
+                abortRedirectWait?.();
                 reject(new Error(`媒体视图导航超时 (${options.timeoutMs}ms): ${normalized}`));
               }, options.timeoutMs);
             }),
@@ -1006,6 +1079,7 @@ export class MediaViewsManager {
       if (timeoutMs <= 0) {
         return await workPromise;
       }
+      void workPromise.catch(() => undefined);
       const timeoutPromise = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           timedOutBg = true;
