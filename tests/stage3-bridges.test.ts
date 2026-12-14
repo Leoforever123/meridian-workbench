@@ -3319,8 +3319,142 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
         } finally {
           dbB.close();
         }
+
+        // Scenario C (Escaped-Quote Multiline + Fake Tail + Embedded Broadcast/Error/Signal/Return Header):
+        // A multiline body beginning with `Preview\"` + fake tail + embedded header line MUST NOT prematurely finalize
+        // before reading the remaining body lines and actual security-sensitive hints!
+        const fakeNotifyTail = '   array [\n   ]\n   array [\n   ]\n   int32 -1\n';
+        const embeddedRawBody = `Preview"\n${fakeNotifyTail}${bText.split('\n')[0]!}\nlast line 🐧`;
+        const wireEscapedBody = embeddedRawBody.replace(/"/g, '\\"');
+        const buildWeChatEmbeddedFrame = (
+          serialNum: number,
+          hintPairs: Array<[string, string]>
+        ) =>
+          Buffer.from(
+            [
+              `method call time=1800000100.${serialNum} sender=:1.1134 -> destination=org.freedesktop.Notifications serial=${serialNum} path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify`,
+              '   string "WeChat"',
+              '   uint32 17',
+              '   string "app"',
+              `   string "Topic ${serialNum}"`,
+              `   string "${wireEscapedBody}"`,
+              '   array [',
+              '      string "default"',
+              '   ]',
+              '   array [',
+              ...hintPairs.flatMap(([k, v]) => [
+                '      dict entry(',
+                `         string "${k}"`,
+                `         variant             string "${v}"`,
+                '      )',
+              ]),
+              '   ]',
+              '   int32 -1',
+              '',
+            ].join('\n'),
+            'utf8'
+          );
+
+        const dbC = new MeridianDatabase(r5Dir, `interleave-c-${bKey}-${frag}.sqlite`);
+        try {
+          dbC.saveWorkbenchSettings({
+            telegramPublicChannels: [],
+            whatsappSidecarEnabled: false,
+          });
+          const proc = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: () => true,
+          });
+          const seenSerialsC: number[] = [];
+          const mgrC = new BridgeManager({
+            dataDir: r5Dir,
+            env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+            dbusOptions: {
+              wireMode: 'text',
+              spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+            },
+            ledger: {
+              getWorkbenchSettings: async () => dbC.getWorkbenchSettings(),
+              ingestMessage: async (m) => {
+                seenSerialsC.push(Number(m.meta?.serial));
+                return dbC.upsertMessage(m);
+              },
+            },
+          });
+          await mgrC.start();
+          // Serial 20 has duplicate `desktop-entry` AFTER the embedded fake tail + header -> MUST be rejected!
+          // Serial 25 has valid clean hints -> MUST persist with FULL untruncated `embeddedRawBody`!
+          // Serial 30 is trailing positive control!
+          const streamC = Buffer.concat([
+            buildWeChatEmbeddedFrame(20, [
+              ['desktop-entry', 'org.example.Other'],
+              ['desktop-entry', 'com.tencent.WeChat'],
+            ]),
+            buildWeChatEmbeddedFrame(25, [['desktop-entry', 'com.tencent.WeChat']]),
+            validFrame30,
+          ]);
+          if (frag === 'whole') {
+            proc.stdout.write(streamC);
+          } else {
+            for (let i = 0; i < streamC.length; i++) {
+              proc.stdout.write(streamC.subarray(i, i + 1));
+            }
+          }
+          await mgrC.stop();
+          expect(seenSerialsC).toEqual([25, 30]);
+          const wechatRowsC = dbC.listMessages('wechat');
+          expect(wechatRowsC.length).toBe(1);
+          expect(wechatRowsC[0]!.body).toBe(embeddedRawBody);
+          const waRowsC = dbC.listMessages('whatsapp');
+          expect(waRowsC.length).toBe(1);
+          expect(waRowsC[0]!.body).toBe('Test-30\n第二行 🐧');
+        } finally {
+          dbC.close();
+        }
       }
     }
+
+    // Strict literal admission on text header `path`, `interface`, and `member` (no `.trim()` forgiveness on padded tokens!)
+    const paddedHeaderFrames: ParsedDbusNotification[] = [];
+    const paddedHeaderParser = new DbusTextNotifyParser((n) => paddedHeaderFrames.push(n));
+    const mkHdrTest = (serialNum: number, hdrLine: string) =>
+      [
+        hdrLine,
+        '   string "WeChat"',
+        '   uint32 0',
+        '   string ""',
+        '   string "HdrCheck"',
+        `   string "HdrBody-${serialNum}"`,
+        '   array [',
+        '   ]',
+        '   array [',
+        '   ]',
+        '   int32 -1',
+        '',
+      ].join('\n');
+    paddedHeaderParser.push(
+      [
+        mkHdrTest(
+          1,
+          'method call time=1800000200.1 sender=:1.8 -> destination=:1.7 serial=1 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify'
+        ),
+        mkHdrTest(
+          2,
+          'method call time=1800000200.2 sender=:1.8 -> destination=:1.7 serial=2 path= /org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify'
+        ),
+        mkHdrTest(
+          3,
+          'method call time=1800000200.3 sender=:1.8 -> destination=:1.7 serial=3 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications ; member=Notify'
+        ),
+        mkHdrTest(
+          4,
+          'method call time=1800000200.4 sender=:1.8 -> destination=:1.7 serial=4 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member= Notify'
+        ),
+      ].join('')
+    );
+    paddedHeaderParser.flush();
+    expect(paddedHeaderFrames.map((n) => n.serial)).toEqual([1]);
 
     // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries asserted BEFORE `b.stop()`
     //    with `autoDestroy: false` so `stdout.end()` and `stdout.destroy()` are independently mutation-tested!

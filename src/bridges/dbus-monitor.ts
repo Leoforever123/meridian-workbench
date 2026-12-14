@@ -706,8 +706,17 @@ export function marshalDbusNotifyWireFrame(input: {
 //     `method return [time=<sec.usec>] sender=<...> -> destination=<...> serial=<u32> reply_serial=<u32>`
 // - `error`:
 //     `error [time=<sec.usec>] sender=<...> -> destination=<...> [serial=<u32>] error_name=<name> reply_serial=<u32>`
+function endsWithUnescapedQuote(str: string, openPrefixLen: number): boolean {
+  if (str.length <= openPrefixLen || !str.endsWith('"')) return false;
+  let backslashes = 0;
+  for (let i = str.length - 2; i >= openPrefixLen && str[i] === '\\'; i--) {
+    backslashes++;
+  }
+  return backslashes % 2 === 0;
+}
+
 const TEXT_HEADER_RE =
-  /^(method call|method return|signal|error)\s+(?:time=(\d+(?:\.\d+)?)\s+)?sender=(\(null sender\)|\S+)\s+->\s+destination=(\(null destination\)|\S+)\s+(?:serial=(\d+)(?:\s+reply_serial=\d+)?(?:\s+path=([^;]+);\s*interface=([^;]+);\s*member=(\S+))?|(?:serial=\d+\s+)?error_name=\S+\s+reply_serial=\d+)$/;
+  /^(method call|method return|signal|error)\s+(?:time=(\d+(?:\.\d+)?)\s+)?sender=(\(null sender\)|\S+)\s+->\s+destination=(\(null destination\)|\S+)\s+(?:serial=(\d+)(?:\s+reply_serial=\d+)?(?:\s+path=([^;]+); interface=([^;]+); member=(.+))?|(?:serial=\d+\s+)?error_name=\S+\s+reply_serial=\d+)$/;
 
 /**
  * Parses `dbus-monitor --session` text output frames for `org.freedesktop.Notifications.Notify`
@@ -783,9 +792,9 @@ export class DbusTextNotifyParser {
         m &&
         m[1] === 'method call' &&
         m[5] !== undefined &&
-        m[6]?.trim() === '/org/freedesktop/Notifications' &&
-        m[7]?.trim() === 'org.freedesktop.Notifications' &&
-        m[8]?.trim() === 'Notify'
+        m[6] === '/org/freedesktop/Notifications' &&
+        m[7] === 'org.freedesktop.Notifications' &&
+        m[8] === 'Notify'
       ) {
         this.currentHeader = {
           timeSec: Number(m[2] ?? 0),
@@ -940,7 +949,10 @@ export class DbusTextNotifyParser {
 
     // Arg 3 (`app_icon`) starts at `uintIdx + 1`
     let iconEndIdx = uintIdx + 1;
-    while (iconEndIdx < actionsOpenIdx - 2 && !lines[iconEndIdx]!.endsWith('"')) {
+    while (
+      iconEndIdx < actionsOpenIdx - 2 &&
+      this.unwrapTextStringSpan(lines.slice(uintIdx + 1, iconEndIdx + 1)) === null
+    ) {
       iconEndIdx++;
     }
     const appIcon = this.unwrapTextStringSpan(lines.slice(uintIdx + 1, iconEndIdx + 1));
@@ -949,36 +961,50 @@ export class DbusTextNotifyParser {
     // Remaining slice `[iconEndIdx + 1 .. actionsOpenIdx - 1]` holds Arg 4 (`summary`) + Arg 5 (`body`)
     const sumBodyLines = lines.slice(iconEndIdx + 1, actionsOpenIdx);
     if (sumBodyLines.length < 2) return null;
-    let splitIdx = -1;
+    let summary: string | null = null;
+    let body: string | null = null;
     for (let i = 1; i < sumBodyLines.length; i++) {
-      if (
-        sumBodyLines[i]!.startsWith('   string "') &&
-        sumBodyLines[i - 1]!.endsWith('"')
-      ) {
-        splitIdx = i;
+      if (!sumBodyLines[i]!.startsWith('   string "')) continue;
+      const candidateSummary = this.unwrapTextStringSpan(sumBodyLines.slice(0, i));
+      if (candidateSummary === null) continue;
+      const candidateBody = this.unwrapTextStringSpan(sumBodyLines.slice(i));
+      if (candidateBody !== null) {
+        summary = candidateSummary;
+        body = candidateBody;
         break;
       }
     }
-    if (splitIdx < 1) return null;
-
-    const summary = this.unwrapTextStringSpan(sumBodyLines.slice(0, splitIdx));
-    const body = this.unwrapTextStringSpan(sumBodyLines.slice(splitIdx));
     if (summary === null || body === null) return null;
 
     const actions: string[] = [];
+    const actionPrefix = '      string "';
     for (let i = actionsOpenIdx + 1; i < actionsCloseIdx; i++) {
-      const am = lines[i]!.match(/^      string "(.*)"$/);
-      if (am) actions.push(this.unescapeTextMonitorString(am[1]!));
+      const actionLine = lines[i]!;
+      if (
+        actionLine.startsWith(actionPrefix) &&
+        endsWithUnescapedQuote(actionLine, actionPrefix.length)
+      ) {
+        actions.push(
+          this.unescapeTextMonitorString(actionLine.slice(actionPrefix.length, -1))
+        );
+      }
     }
 
     const hints: Record<string, string | number | boolean> = {};
     const seenSecurityHintKeys = new Set<string>();
+    const hintKeyPrefix = '         string "';
     for (let i = hintsOpenIdx + 1; i < hintsCloseIdx - 1; i++) {
       if (lines[i] === '      dict entry(') {
-        const km = lines[i + 1]?.match(/^         string "(.*)"$/);
+        const keyLine = lines[i + 1];
+        const hasValidKeyLine =
+          typeof keyLine === 'string' &&
+          keyLine.startsWith(hintKeyPrefix) &&
+          endsWithUnescapedQuote(keyLine, hintKeyPrefix.length);
         const vm = lines[i + 2]?.match(/^         variant\s+(string|byte|int32|uint32|int64|boolean)\s+(.*)$/);
-        if (km) {
-          const key = this.unescapeTextMonitorString(km[1]!);
+        if (hasValidKeyLine && keyLine) {
+          const key = this.unescapeTextMonitorString(
+            keyLine.slice(hintKeyPrefix.length, -1)
+          );
           const isSecuritySensitiveKey =
             key === 'x-kde-origin-name' || key === 'desktop-entry';
           if (isSecuritySensitiveKey) {
@@ -1039,7 +1065,7 @@ export class DbusTextNotifyParser {
       vType !== 'string' ||
       vRaw.length < 2 ||
       !vRaw.startsWith('"') ||
-      !vRaw.endsWith('"') ||
+      !endsWithUnescapedQuote(vRaw, 1) ||
       closingLine !== '      )'
     ) {
       return null;
@@ -1050,8 +1076,11 @@ export class DbusTextNotifyParser {
   private unwrapTextStringSpan(span: string[]): string | null {
     if (span.length === 0) return null;
     const joined = span.join('\n');
-    if (!joined.startsWith('   string "') || !joined.endsWith('"')) return null;
-    return this.unescapeTextMonitorString(joined.slice('   string "'.length, -1));
+    const prefix = '   string "';
+    if (!joined.startsWith(prefix) || !endsWithUnescapedQuote(joined, prefix.length)) {
+      return null;
+    }
+    return this.unescapeTextMonitorString(joined.slice(prefix.length, -1));
   }
 
   private unescapeTextMonitorString(raw: string): string {
