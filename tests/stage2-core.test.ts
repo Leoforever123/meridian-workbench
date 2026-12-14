@@ -2498,6 +2498,56 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
             .split('\n')
             .filter(Boolean)
         ).toHaveLength(1);
+
+        // Round 28: Signal-terminated `.mjs` (`SIGTERM`, `code === null`) MUST NOT trigger a second carrier retry,
+        // and `EACCES` (non-executable `0o600` `.mjs`) with a failing carrier MUST run the carrier at most ONCE!
+        const sigCounterFile = path.join(fakeBinDir, 'sigterm-ver.log');
+        const sigTermScript = path.join(fakeBinDir, 'sigterm-dsh.mjs');
+        fs.writeFileSync(
+          sigTermScript,
+          [
+            `#!${process.execPath}`,
+            `import fs from 'node:fs';`,
+            `fs.appendFileSync(${JSON.stringify(sigCounterFile)}, 'sig\\n');`,
+            `process.kill(process.pid, 'SIGTERM');`,
+          ].join('\n'),
+          { mode: 0o755 }
+        );
+        process.env.MERIDIAN_DSH_BIN = sigTermScript;
+        const sigTermPre = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS);
+        expect(sigTermPre.ok).toBe(false);
+        expect(
+          fs
+            .readFileSync(sigCounterFile, 'utf8')
+            .split('\n')
+            .filter(Boolean)
+        ).toHaveLength(1);
+
+        const eaccesCounterFile = path.join(fakeBinDir, 'eacces-carrier.log');
+        const eaccesFailScript = path.join(fakeBinDir, 'eacces-fail-dsh.mjs');
+        fs.writeFileSync(
+          eaccesFailScript,
+          [
+            `import fs from 'node:fs';`,
+            `fs.appendFileSync(${JSON.stringify(eaccesCounterFile)}, 'carrier\\n');`,
+            `process.exit(1);`,
+          ].join('\n'),
+          { mode: 0o644 }
+        );
+        // Note: resolveExecutableOnDisk requires X_OK for lookup unless resolved directly, so verify via +x -> EACCES/ENOEXEC or bad shebang?
+        // With a non-existent interpreter shebang or 0o755, wait: resolveDshBinary falls back to 'dsh' if X_OK fails!
+        // Let's test bad-binary-header (`ENOEXEC`: `#!` missing on +x script in direct execve!) so resolveDshBinary accepts `+x` (`X_OK`) and kernel returns `ENOEXEC`!
+        fs.chmodSync(eaccesFailScript, 0o755);
+        process.env.MERIDIAN_DSH_BIN = eaccesFailScript;
+        const enoexecPre = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS);
+        expect(enoexecPre.ok).toBe(false);
+        const carrierRuns = fs.existsSync(eaccesCounterFile)
+          ? fs
+              .readFileSync(eaccesCounterFile, 'utf8')
+              .split('\n')
+              .filter(Boolean)
+          : [];
+        expect(carrierRuns.length).toBeLessThanOrEqual(1);
       } finally {
         if (prevDshBin === undefined) {
           delete process.env.MERIDIAN_DSH_BIN;

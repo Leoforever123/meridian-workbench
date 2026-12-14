@@ -2250,6 +2250,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         populateSpotifyScope(child);
         sawGrid = true;
         state.lastWasHeading = false;
+        state.fromPopulatedCardBanner = false;
         if (state.headingCls.hasAny) {
           state.crossedGrid = true;
         }
@@ -2258,6 +2259,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       if (childMeta.isSingleCard) {
         sawGrid = true;
         state.lastWasHeading = false;
+        state.fromPopulatedCardBanner = false;
         if (state.headingCls.hasAny) {
           state.crossedGrid = true;
         }
@@ -2282,13 +2284,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         sawGrid = sawGrid || sub.sawGrid;
         sawClosedBoundary = sawClosedBoundary || sub.sawClosedBoundary;
         const hasTrailingUnconsumedHeading =
-          sub.state.headingCls.hasAny && !sub.state.crossedGrid;
-        if (
-          sub.sawHeading &&
-          sub.sawGrid &&
-          !hasTrailingUnconsumedHeading &&
-          !sub.state.headingCls.hasNonLib
-        ) {
+          (sub.state.headingCls.hasAny && !sub.state.crossedGrid) ||
+          Boolean(sub.state.fromPopulatedCardBanner);
+        if (sub.sawHeading && sub.sawGrid && !hasTrailingUnconsumedHeading) {
           state = {
             headingCls: SP_H_NONE,
             lastWasHeading: false,
@@ -3199,15 +3197,23 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   };
   const minObservedTopByScroller = new Map();
   const maxCardHeightByScroller = new Map();
+  const measuredHeightByScrollerShow = new Map();
+  const lastNonEmptyWindowByScroller = new Map();
   const unverifiedCoverageScrollers = new Set();
   const inspectLiveScrollerGeometry = (scroller) => {
     let currentMaxH = 0;
     let sumDistinctRowH = 0;
     let liveAnchorCount = 0;
     const measuredRowEls = new Set();
+    const liveShowIds = new Set();
+    let showHeightMap = measuredHeightByScrollerShow.get(scroller);
+    if (!showHeightMap) {
+      showHeightMap = new Map();
+      measuredHeightByScrollerShow.set(scroller, showHeightMap);
+    }
     for (const [contEl, anchorMap] of validAnchorsByContainer.entries()) {
       if (!unrevokedContainers.has(contEl) || !anchorMap) continue;
-      for (const anchorSet of anchorMap.values()) {
+      for (const [sid, anchorSet] of anchorMap.entries()) {
         for (const anc of anchorSet) {
           if (
             !anc ||
@@ -3218,6 +3224,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             continue;
           }
           liveAnchorCount += 1;
+          liveShowIds.add(sid);
           let bestRowEl = anc;
           let bestH = 0;
           let cur = anc;
@@ -3251,6 +3258,10 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             measuredRowEls.add(bestRowEl);
             sumDistinctRowH += bestH;
           }
+          if (bestH > 0) {
+            const prevShH = showHeightMap.get(sid) || 0;
+            if (bestH > prevShH) showHeightMap.set(sid, bestH);
+          }
         }
       }
     }
@@ -3260,11 +3271,17 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         maxCardHeightByScroller.set(scroller, currentMaxH);
       }
     }
+    let cumulativeUniqueH = 0;
+    for (const hVal of showHeightMap.values()) {
+      cumulativeUniqueH += hVal;
+    }
     return {
       liveAnchorCount,
+      liveShowIds,
       currentMaxH,
       persistentMaxH: maxCardHeightByScroller.get(scroller) || 0,
       sumDistinctRowH,
+      cumulativeUniqueH,
     };
   };
   const recordObservedScrollerTops = (activeMain) => {
@@ -3285,10 +3302,40 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         if (ch > 0 && geom.persistentMaxH >= ch) {
           unverifiedCoverageScrollers.add(sc);
         }
-        // If a positive-range unmeasured virtualizer mounts zero cards at an intermediate scroll window,
-        // row height exceeds our unmeasured overlap assumption -> flag unverified coverage conservatively (P2-05)!
         if (sh > ch && sh > 0 && st > 0 && st + ch < sh - 1 && geom.liveAnchorCount === 0 && geom.persistentMaxH === 0) {
           unverifiedCoverageScrollers.add(sc);
+        }
+        if (geom.liveAnchorCount > 0) {
+          const prevWin = lastNonEmptyWindowByScroller.get(sc);
+          if (prevWin && st > prevWin.top) {
+            let sharedAny = false;
+            for (const sid of geom.liveShowIds) {
+              if (prevWin.showIds.has(sid)) {
+                sharedAny = true;
+                break;
+              }
+            }
+            // If consecutive non-empty windows share zero shows and the new scrollTop stepped strictly past the
+            // maximum possible vertical span prevWin.top + prevWin.sumH of the previous window (or rows are unmeasured),
+            // an intermediate row could fit in (prevWin.top + prevWin.sumH, st) -> flag unverified coverage (P2-05)!
+            const prevUpperBound = Math.max(
+              prevWin.top + prevWin.sumH,
+              prevWin.cumUniqueH || 0
+            );
+            if (
+              !sharedAny &&
+              (geom.persistentMaxH === 0 ||
+                (prevUpperBound > 0 && st > prevUpperBound + 1))
+            ) {
+              unverifiedCoverageScrollers.add(sc);
+            }
+          }
+          lastNonEmptyWindowByScroller.set(sc, {
+            top: st,
+            sumH: geom.sumDistinctRowH,
+            cumUniqueH: geom.cumulativeUniqueH,
+            showIds: geom.liveShowIds,
+          });
         }
       }
     }
@@ -3297,9 +3344,8 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (ch <= 0) return 300;
     const geom = inspectLiveScrollerGeometry(scroller);
     const persistentMaxH = geom.persistentMaxH;
-    // Retain maximum measured row height across harvests so intermediate 0-row windows (e.g. 410px rows in 600px viewport)
-    // NEVER forget the 410px height and revert to 300px, AND cap step by sumDistinctRowH when mounted rows leave an
-    // oversized unmounted trailing gap (e.g. variable 250px / 400px / 250px rows where only 250px fits at top=0) (P2-05)!
+    const st = typeof scroller.scrollTop === 'number' && Number.isFinite(scroller.scrollTop) ? scroller.scrollTop : 0;
+    const sh = typeof scroller.scrollHeight === 'number' && Number.isFinite(scroller.scrollHeight) ? scroller.scrollHeight : 0;
     const minRowOverlap = Math.max(
       Math.ceil(ch * 0.5),
       persistentMaxH > 0 && persistentMaxH < ch ? Math.ceil(persistentMaxH) : 0
@@ -3307,6 +3353,24 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     let step = Math.max(1, Math.min(480, ch - minRowOverlap));
     if (geom.sumDistinctRowH > 0 && geom.sumDistinctRowH < step) {
       step = Math.max(1, Math.floor(geom.sumDistinctRowH));
+    }
+    // When an intermediate window mounts zero complete rows ([200, 300, 410, 200] at top=300 where the next unseen row is
+    // taller than any row seen so far!), align directly to the exact trailing edge of previously mounted rows BEFORE jumping past it (P2-05)!
+    if (geom.liveAnchorCount === 0) {
+      const prevWin = lastNonEmptyWindowByScroller.get(scroller);
+      const candidates = [];
+      if (prevWin && prevWin.sumH > 0 && prevWin.top + prevWin.sumH > st) {
+        candidates.push(prevWin.top + prevWin.sumH - st);
+      }
+      if (geom.cumulativeUniqueH > st && (sh === 0 || geom.cumulativeUniqueH < sh)) {
+        candidates.push(geom.cumulativeUniqueH - st);
+      }
+      for (let i = 0; i < candidates.length; i++) {
+        const candDelta = Math.ceil(candidates[i]);
+        if (candDelta > 0 && candDelta < step) {
+          step = candDelta;
+        }
+      }
     }
     return step;
   };
@@ -3364,6 +3428,8 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (candidates.length === 0) break;
     const recordedBeforeStep = countRecordedDistinctShows();
     let advancedScroller = null;
+    let advancedPrevTop = 0;
+    let advancedStepDelta = 0;
     let attemptedAnyWrite = false;
     for (let ci = 0; ci < candidates.length; ci++) {
       const scroller = candidates[ci];
@@ -3386,10 +3452,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         scroller.scrollTop !== prevTop
       ) {
         if (scroller.scrollTop - prevTop > stepDelta) {
-          // Coarse scroll snapping jumped past our safe overlap window -> report incomplete coverage!
           unverifiedCoverageScrollers.add(scroller);
         }
         advancedScroller = scroller;
+        advancedPrevTop = prevTop;
+        advancedStepDelta = stepDelta;
         break;
       }
     }
@@ -3401,6 +3468,15 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       break;
     }
     await new Promise((r) => setTimeout(r, 85));
+    // Re-validate actual displacement AFTER asynchronous settling to catch delayed scroll snapping (P2-05)!
+    if (
+      typeof advancedScroller.scrollTop === 'number' &&
+      !Number.isNaN(advancedScroller.scrollTop) &&
+      (advancedScroller.scrollTop <= advancedPrevTop ||
+        advancedScroller.scrollTop - advancedPrevTop > advancedStepDelta)
+    ) {
+      unverifiedCoverageScrollers.add(advancedScroller);
+    }
     collectNow();
     recordObservedScrollerTops(pinnedCollectionMain);
     if (abortedBySurfaceDrift) break;
@@ -3991,6 +4067,35 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     return acc;
   };
 
+  const extractYtSubscribeButtonVisibleLabel = (el) => {
+    if (!el || exclusionBudgetExhausted) return '';
+    if (el.nodeType === 3) return el.nodeValue || '';
+    if (el.nodeType !== 1) return '';
+    if (isOwnYtNodeHidden(el)) return '';
+    if (!chargeYtOps(1)) return '';
+    const eTag = (el.tagName || '').toLowerCase();
+    const eRole = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+    // Isolate decorative icon subtrees (img alt="Plus", span role="img", svg, yt-icon)
+    // from visible subscribe-button text while preserving ordinary channel-title extraction (P1-10-B)!
+    if (
+      eTag === 'img' ||
+      eTag === 'area' ||
+      eTag === 'svg' ||
+      eTag === 'yt-icon' ||
+      eTag === 'iron-icon' ||
+      eRole === 'img'
+    ) {
+      return '';
+    }
+    let acc = '';
+    const cNodes = el.childNodes;
+    if (cNodes) {
+      for (let i = 0; i < cNodes.length; i++) {
+        acc += extractYtSubscribeButtonVisibleLabel(cNodes[i]);
+      }
+    }
+    return acc;
+  };
   const inspectYtRendererSubtree = (rendererEl) => {
     let cid = '';
     let linkText = '';
@@ -4037,12 +4142,14 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       if (nextInsideSubBtn && tag === 'button') {
         const btnLabelledBy = resolveYtAriaLabelledBy(node).join(' ').trim();
         const btnAria = ((node.getAttribute && node.getAttribute('aria-label')) || '').trim();
-        const btnPureText = extractVisibleYtSubtreeText(node).trim();
+        const btnIconFreeText = extractYtSubscribeButtonVisibleLabel(node)
+          .replace(/^[^A-Za-z\\u4e00-\\u9fff]+/, '')
+          .trim();
         const btnAccText = (getYtMeta(node).referencedRootHeadingText || '').trim();
         const btnTitle = ((node.getAttribute && node.getAttribute('title')) || '').trim();
-        // W3C AccName 1.2 precedence while keeping visible text uncontaminated by leading icon <img alt="Plus"> (P1-10-B):
+        // W3C AccName 1.2 precedence while keeping visible text uncontaminated by leading icon glyphs (P1-10-B):
         const subAria =
-          btnLabelledBy || btnAria || btnPureText || btnAccText || btnTitle;
+          btnLabelledBy || btnAria || btnIconFreeText || btnAccText || btnTitle;
         const pressedFalse = Boolean(
           node.getAttribute && node.getAttribute('aria-pressed') === 'false'
         );

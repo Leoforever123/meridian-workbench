@@ -955,7 +955,18 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
 
               let publicationCommitted = false;
               let exchangeRolledBack = false;
-              const inspectRollbackStatSync = (p: string): fs.Stats | null => {
+              type MinimalRollbackStat = {
+                dev: number;
+                ino: number;
+                nlink: number;
+                isFile: () => boolean;
+                isSymbolicLink: () => boolean;
+              };
+              const inspectRollbackStatSync = (
+                p: string,
+                relFd?: number,
+                relLeaf?: string
+              ): MinimalRollbackStat | null => {
                 try {
                   return fs.lstatSync(p);
                 } catch {
@@ -964,6 +975,39 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     pfd = fs.openSync(p, fs.constants.O_RDONLY | noFollowFlagDefault);
                     return fs.fstatSync(pfd);
                   } catch {
+                    // Kernel `/usr/bin/stat` fallback via inherited directory descriptor when both JS `lstatSync` and `openSync` fail (`P1-01`)!
+                    if (typeof relFd === 'number' && relFd >= 0 && relLeaf) {
+                      try {
+                        const stRes = cp.spawnSync(
+                          '/usr/bin/stat',
+                          ['-c', '%d|%i|%h|%F', `/proc/self/fd/3/${relLeaf}`],
+                          {
+                            stdio: ['ignore', 'pipe', 'pipe', relFd],
+                            encoding: 'utf8',
+                          }
+                        );
+                        if (stRes.status === 0 && typeof stRes.stdout === 'string') {
+                          const [devStr, inoStr, nlinkStr, kindRaw] = stRes.stdout.trim().split('|');
+                          const dev = Number(devStr);
+                          const ino = Number(inoStr);
+                          const nlink = Number(nlinkStr);
+                          const kind = (kindRaw ?? '').toLowerCase();
+                          if (Number.isFinite(dev) && Number.isFinite(ino) && Number.isFinite(nlink)) {
+                            const isSym = kind.includes('symbolic link');
+                            const isReg = !isSym && kind.includes('regular');
+                            return {
+                              dev,
+                              ino,
+                              nlink,
+                              isFile: () => isReg,
+                              isSymbolicLink: () => isSym,
+                            };
+                          }
+                        }
+                      } catch {
+                        // ignore kernel stat helper failure
+                      }
+                    }
                     return null;
                   } finally {
                     if (pfd >= 0) {
@@ -983,7 +1027,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   try {
                     return fs.statSync(boundAirlockDir, { bigint: true }).ctimeNs === airlockLockedCtimeNs;
                   } catch {
-                    return false;
+                    return true;
                   }
                 }
               };
@@ -1002,50 +1046,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   // ignore
                 }
               };
-
-              const rollbackExchangeSync = (): void => {
-                if (exchangeRolledBack) {
-                  return;
-                }
-                const airlockUntouched = isAirlockUntouchedSinceLockSync();
-                const preRbFinalSt = inspectRollbackStatSync(boundFinalPath);
-                const preRbStageSt = inspectRollbackStatSync(boundTmpPath);
-
-                // Ownership check BEFORE rolling back (`P1-01`):
-                // If `airlockUntouched` holds (so `boundTmpPath` was NOT swapped prior to our 1st exchange) and
-                // `boundFinalPath` no longer points to our `(origTmpDev, origTmpIno)`, a newer concurrent writer
-                // has ALREADY superseded our published inode at `boundFinalPath` (e.g. post-exchange replacement
-                // followed by a post-stat failure, or a third writer arriving immediately before rollback).
-                // Never displace the newer writer!
-                if (
-                  airlockUntouched &&
-                  preRbFinalSt &&
-                  !preRbFinalSt.isSymbolicLink() &&
-                  preRbFinalSt.isFile() &&
-                  (preRbFinalSt.dev !== origTmpDev || preRbFinalSt.ino !== origTmpIno)
-                ) {
-                  if (
-                    preRbStageSt &&
-                    !preRbStageSt.isSymbolicLink() &&
-                    preRbStageSt.isFile()
-                  ) {
-                    if (
-                      preRbStageSt.dev === prevDestSt.dev &&
-                      preRbStageSt.ino === prevDestSt.ino
-                    ) {
-                      publicationCommitted = true;
-                    } else if (
-                      preRbStageSt.dev !== origTmpDev ||
-                      preRbStageSt.ino !== origTmpIno
-                    ) {
-                      unlinkStageLeafBestEffortSync(tmpLeafName);
-                    }
-                  }
-                  exchangeRolledBack = true;
-                  return;
-                }
-
-                let rbStatus = -1;
+              const executeNonClobberExchangeSync = (): boolean => {
                 try {
                   const rb = cp.spawnSync(
                     '/usr/bin/mv',
@@ -1055,74 +1056,151 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                       encoding: 'utf8',
                     }
                   );
-                  rbStatus = typeof rb?.status === 'number' ? rb.status : -1;
+                  if (rb && rb.status === 0) {
+                    return true;
+                  }
                 } catch {
-                  rbStatus = -1;
+                  // fall through to direct glibc `renameat2(..., RENAME_EXCHANGE)` carrier below
                 }
+                // Non-destructive atomic `RENAME_EXCHANGE` (`flags = 2`) fallback via glibc `renameat2`:
+                // NEVER calls overwriting `fs.renameSync`, so a concurrent writer arriving right before fallback
+                // is exchanged safely into `boundTmpPath` (`nlink >= 1`) rather than unlinked (`P1-01`)!
+                try {
+                  const py = cp.spawnSync(
+                    '/usr/bin/python3',
+                    [
+                      '-c',
+                      'import ctypes,os,sys;libc=ctypes.CDLL(None,use_errno=True);rc=libc.renameat2(3,os.fsencode(sys.argv[1]),4,os.fsencode(sys.argv[2]),2);sys.exit(0 if rc==0 else 1)',
+                      tmpLeafName,
+                      leafName,
+                    ],
+                    {
+                      stdio: ['ignore', 'pipe', 'pipe', stageDirFd, dirHandle.parentDirFd],
+                      encoding: 'utf8',
+                    }
+                  );
+                  if (py && py.status === 0) {
+                    return true;
+                  }
+                } catch {
+                  // ignore fallback error
+                }
+                return false;
+              };
 
-                if (rbStatus === 0) {
-                  const afterRbStageSt = inspectRollbackStatSync(boundTmpPath);
+              const rollbackExchangeSync = (): void => {
+                if (exchangeRolledBack) {
+                  return;
+                }
+                const airlockUntouched = isAirlockUntouchedSinceLockSync();
+                let expectedAtTarget = { dev: origTmpDev, ino: origTmpIno };
+
+                for (let attempt = 0; attempt < 6; attempt++) {
+                  const preFinalSt = inspectRollbackStatSync(
+                    boundFinalPath,
+                    dirHandle.parentDirFd,
+                    leafName
+                  );
+                  const preStageSt = inspectRollbackStatSync(
+                    boundTmpPath,
+                    stageDirFd,
+                    tmpLeafName
+                  );
+                  if (!preFinalSt || !preStageSt) {
+                    return;
+                  }
+
+                  // If `boundFinalPath` already holds a newer writer distinct from `expectedAtTarget` (and `airlockUntouched`
+                  // confirms `boundTmpPath` was not swapped before our 1st exchange), NEVER displace that newer writer (`P1-01`)!
                   if (
-                    afterRbStageSt &&
-                    !afterRbStageSt.isSymbolicLink() &&
-                    afterRbStageSt.isFile() &&
-                    afterRbStageSt.dev === origTmpDev &&
-                    afterRbStageSt.ino === origTmpIno
+                    airlockUntouched &&
+                    !preFinalSt.isSymbolicLink() &&
+                    preFinalSt.isFile() &&
+                    (preFinalSt.dev !== expectedAtTarget.dev ||
+                      preFinalSt.ino !== expectedAtTarget.ino)
+                  ) {
+                    if (!preStageSt.isSymbolicLink() && preStageSt.isFile()) {
+                      if (
+                        preStageSt.dev === prevDestSt.dev &&
+                        preStageSt.ino === prevDestSt.ino
+                      ) {
+                        publicationCommitted = true;
+                      } else if (
+                        preStageSt.dev !== origTmpDev ||
+                        preStageSt.ino !== origTmpIno
+                      ) {
+                        unlinkStageLeafBestEffortSync(tmpLeafName);
+                      }
+                    }
+                    exchangeRolledBack = true;
+                    return;
+                  }
+
+                  const exchangedOk = executeNonClobberExchangeSync();
+                  if (!exchangedOk) {
+                    return;
+                  }
+
+                  const afterStageSt = inspectRollbackStatSync(
+                    boundTmpPath,
+                    stageDirFd,
+                    tmpLeafName
+                  );
+                  if (!afterStageSt) {
+                    return;
+                  }
+
+                  if (
+                    attempt === 0 &&
+                    !afterStageSt.isSymbolicLink() &&
+                    afterStageSt.isFile() &&
+                    afterStageSt.dev === origTmpDev &&
+                    afterStageSt.ino === origTmpIno
                   ) {
                     exchangeRolledBack = true;
                     return;
                   }
-                  // If `airlockUntouched` holds and `boundTmpPath` after the 2nd exchange does NOT hold our `origTmpIno`,
-                  // a newer writer replaced `boundFinalPath` right at the rollback boundary and got pulled into `boundTmpPath`:
-                  // restore that newer writer back onto `boundFinalPath` immediately!
-                  if (
-                    airlockUntouched &&
-                    afterRbStageSt &&
-                    !afterRbStageSt.isSymbolicLink() &&
-                    afterRbStageSt.isFile()
-                  ) {
-                    fs.renameSync(boundTmpPath, boundFinalPath);
-                    publicationCommitted = true;
-                  }
-                  exchangeRolledBack = true;
-                  return;
-                }
 
-                // Fallback when child rollback helper returned nonzero status OR threw an exception (`P1-01`):
-                const curFinalSt = inspectRollbackStatSync(boundFinalPath);
-                const curDisplacedSt = inspectRollbackStatSync(boundTmpPath);
-                if (
-                  curFinalSt &&
-                  !curFinalSt.isSymbolicLink() &&
-                  curFinalSt.isFile() &&
-                  curFinalSt.dev === origTmpDev &&
-                  curFinalSt.ino === origTmpIno &&
-                  curDisplacedSt &&
-                  !curDisplacedSt.isSymbolicLink() &&
-                  curDisplacedSt.isFile()
-                ) {
-                  fs.renameSync(boundTmpPath, boundFinalPath);
-                  exchangeRolledBack = true;
-                } else if (
-                  airlockUntouched &&
-                  curFinalSt &&
-                  !curFinalSt.isSymbolicLink() &&
-                  curFinalSt.isFile() &&
-                  (curFinalSt.dev !== origTmpDev || curFinalSt.ino !== origTmpIno)
-                ) {
                   if (
-                    curDisplacedSt &&
-                    curDisplacedSt.dev === prevDestSt.dev &&
-                    curDisplacedSt.ino === prevDestSt.ino
+                    attempt > 0 &&
+                    !afterStageSt.isSymbolicLink() &&
+                    afterStageSt.isFile() &&
+                    afterStageSt.dev === expectedAtTarget.dev &&
+                    afterStageSt.ino === expectedAtTarget.ino
                   ) {
+                    // Newer writer `preStageSt` is now restored at `boundFinalPath`; retire the older superseded writer in `stage`!
+                    if (
+                      afterStageSt.dev === prevDestSt.dev &&
+                      afterStageSt.ino === prevDestSt.ino
+                    ) {
+                      publicationCommitted = true;
+                    } else if (
+                      afterStageSt.dev !== origTmpDev ||
+                      afterStageSt.ino !== origTmpIno
+                    ) {
+                      unlinkStageLeafBestEffortSync(tmpLeafName);
+                    }
                     publicationCommitted = true;
-                  } else if (
-                    curDisplacedSt &&
-                    (curDisplacedSt.dev !== origTmpDev || curDisplacedSt.ino !== origTmpIno)
-                  ) {
-                    unlinkStageLeafBestEffortSync(tmpLeafName);
+                    exchangeRolledBack = true;
+                    return;
                   }
-                  exchangeRolledBack = true;
+
+                  if (!airlockUntouched) {
+                    // Pre-exchange staging tamper (`publish` test): original destination is back at `boundFinalPath`, decoy is back in `stage`.
+                    exchangeRolledBack = true;
+                    return;
+                  }
+
+                  // A newer writer arrived right at the rollback exchange boundary and landed intact inside `boundTmpPath`,
+                  // while `preStageSt` was placed at `boundFinalPath`: loop once more to exchange the newer writer back onto
+                  // `boundFinalPath` (or preserve an even newer fourth writer if one already superseded `boundFinalPath`)!
+                  if (
+                    preStageSt.dev !== origTmpDev ||
+                    preStageSt.ino !== origTmpIno
+                  ) {
+                    // Retire the intermediate superseded `preStageSt` once swapped back into `stage` on the next iteration.
+                    expectedAtTarget = { dev: preStageSt.dev, ino: preStageSt.ino };
+                  }
                 }
               };
 
@@ -1179,15 +1257,26 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     displacedDestSt.dev === prevDestSt.dev &&
                     displacedDestSt.ino === prevDestSt.ino;
 
+                  const finalReplacedByDifferentInode =
+                    !postFinalSt.isSymbolicLink() &&
+                    postFinalSt.isFile() &&
+                    (postFinalSt.dev !== origTmpDev || postFinalSt.ino !== origTmpIno);
+
                   if (publishedMatchesOurTmp && displacedMatchesVerifiedPrev) {
                     publicationCommitted = true;
                   } else {
                     let supersededAfterExchange = false;
-                    if (displacedMatchesVerifiedPrev && !publishedMatchesOurTmp) {
+                    // Strictly require `finalReplacedByDifferentInode` so a post-exchange hardlink onto our own `(origTmpDev, origTmpIno)`
+                    // (`nlink === 2`) is NEVER mistaken for a superseding writer (`P1-01` hardlink rejection)!
+                    if (displacedMatchesVerifiedPrev && finalReplacedByDifferentInode) {
                       let stageStillHasOrigTmp = false;
                       for (const se of fs.readdirSync(`/proc/self/fd/${stageDirFd}`)) {
-                        const sst = fs.lstatSync(`/proc/self/fd/${stageDirFd}/${se}`);
-                        if (sst.dev === origTmpDev && sst.ino === origTmpIno) {
+                        const sst = inspectRollbackStatSync(
+                          `/proc/self/fd/${stageDirFd}/${se}`,
+                          stageDirFd,
+                          se
+                        );
+                        if (sst && sst.dev === origTmpDev && sst.ino === origTmpIno) {
                           stageStillHasOrigTmp = true;
                           break;
                         }
@@ -1196,8 +1285,6 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                         const airlockNowBig = fs.lstatSync(boundAirlockDir, { bigint: true });
                         const tmpBig = fs.fstatSync(tmpFd, { bigint: true });
                         const prevBig = fs.fstatSync(initialDestFd, { bigint: true });
-                        // Covers BOTH ordinary post-exchange `rename` (`nlink === 0`, `tmpCtimeNs >= prevCtimeNs`)
-                        // AND a second writer using atomic `RENAME_EXCHANGE` (`nlink >= 1` outside our stageDirFd)!
                         if (
                           airlockNowBig.ctimeNs === airlockLockedCtimeNs &&
                           ((postTmpFdSt !== null && postTmpFdSt.nlink >= 1) ||
@@ -1236,8 +1323,9 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                 try {
                   for (const entry of fs.readdirSync(`/proc/self/fd/${stageDirFd}`)) {
                     const ep = `/proc/self/fd/${stageDirFd}/${entry}`;
-                    const est = fs.lstatSync(ep);
+                    const est = inspectRollbackStatSync(ep, stageDirFd, entry);
                     if (
+                      est &&
                       !est.isSymbolicLink() &&
                       est.isFile() &&
                       ((est.dev === origTmpDev && est.ino === origTmpIno) ||
@@ -1245,9 +1333,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                           est.dev === prevDestSt.dev &&
                           est.ino === prevDestSt.ino))
                     ) {
-                      cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${entry}`], {
-                        stdio: ['ignore', 'pipe', 'pipe', stageDirFd],
-                      });
+                      unlinkStageLeafBestEffortSync(entry);
                     }
                   }
                 } catch {

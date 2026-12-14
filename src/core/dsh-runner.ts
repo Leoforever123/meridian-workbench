@@ -1159,6 +1159,7 @@ export async function verifyDshZeroToolPreflight(
       ({ execBin, execPrefixArgs, execEnv } = buildNodeCarrierInvocation(bin, env));
     }
 
+    let carrierAttempted = execPrefixArgs.length > 0;
     let verRes: Awaited<ReturnType<typeof runProcessCapture>>;
     try {
       verRes = await runProcessCapture(execBin, [...execPrefixArgs, '--version'], {
@@ -1173,11 +1174,12 @@ export async function verifyDshZeroToolPreflight(
       const errCode = (verSpawnErr as NodeJS.ErrnoException)?.code;
       if (
         !options.spawnImpl &&
-        execPrefixArgs.length === 0 &&
+        !carrierAttempted &&
         (errCode === 'EACCES' || errCode === 'ENOEXEC') &&
         /\.(?:m|c)?js$/i.test(bin) &&
         fs.existsSync(bin)
       ) {
+        carrierAttempted = true;
         const carrier = buildNodeCarrierInvocation(bin, env);
         verRes = await runProcessCapture(carrier.execBin, [...carrier.execPrefixArgs, '--version'], {
           cwd: workspace.dir,
@@ -1198,13 +1200,15 @@ export async function verifyDshZeroToolPreflight(
     }
     if (
       !options.spawnImpl &&
-      execPrefixArgs.length === 0 &&
+      !carrierAttempted &&
       !verRes.aborted &&
       !verRes.timedOut &&
+      typeof verRes.code === 'number' &&
       verRes.code !== 0 &&
       /\.(?:m|c)?js$/i.test(bin) &&
       fs.existsSync(bin)
     ) {
+      carrierAttempted = true;
       const carrier = buildNodeCarrierInvocation(bin, env);
       const retryVer = await runProcessCapture(
         carrier.execBin,

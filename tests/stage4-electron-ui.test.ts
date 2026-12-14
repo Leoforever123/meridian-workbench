@@ -13207,14 +13207,24 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           `<!doctype html><html><body><main><div data-testid="showsGrid">${openWrappers}<a href="/show/showR27DEEP00001">${innerSpans}</a>${closeWrappers}</div></main></body></html>`
         );
         let childNodesReads = 0;
-        const elemProto = Object.getPrototypeOf(deepDom.document.querySelector('div')!);
-        const origDesc = Object.getOwnPropertyDescriptor(elemProto, 'childNodes');
-        if (origDesc?.get) {
-          Object.defineProperty(elemProto, 'childNodes', {
+        let protoCursor: object | null = Object.getPrototypeOf(
+          deepDom.document.querySelector('div')!
+        );
+        let origDesc: PropertyDescriptor | undefined;
+        while (protoCursor && !origDesc) {
+          origDesc = Object.getOwnPropertyDescriptor(protoCursor, 'childNodes');
+          if (!origDesc) {
+            protoCursor = Object.getPrototypeOf(protoCursor);
+          }
+        }
+        expect(origDesc?.get).toBeTypeOf('function');
+        if (protoCursor && origDesc?.get) {
+          const getterFn = origDesc.get;
+          Object.defineProperty(protoCursor, 'childNodes', {
             configurable: true,
             get() {
               childNodesReads += 1;
-              return origDesc.get!.call(this);
+              return getterFn.call(this);
             },
           });
         }
@@ -13229,10 +13239,11 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             deepDom.document
           )) as { entries: Array<{ title: string }> };
           expect(deepRes.entries.map((e) => e.title)).toEqual(['Saved Deep']);
-          expect(childNodesReads).toBeLessThan(2000);
+          expect(childNodesReads).toBeGreaterThan(0);
+          expect(childNodesReads).toBeLessThan(1000);
         } finally {
-          if (origDesc) {
-            Object.defineProperty(elemProto, 'childNodes', origDesc);
+          if (protoCursor && origDesc) {
+            Object.defineProperty(protoCursor, 'childNodes', origDesc);
           }
         }
       }
@@ -13351,6 +13362,372 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           snap: 500,
         });
         expect(rCoarseSnap.incompleteScroll).toBe(true);
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('Round 28 regressions: non-clobber RENAME_EXCHANGE rollback across throw-race / nonzero-race / after-rb-race / persist-lstat / hardlink (P1-01), <span role="img">+</span> Subscribe button icon glyph isolation (P1-10-B), completed wrapped promo grid before headed/labeled saved grid (P1-11-B), and [200,300,410,200] + delayed 550px snapping coverage (P2-05)', async () => {
+    const tmpBase =
+      process.env.MERIDIAN_TMP_DIR && fs.existsSync(process.env.MERIDIAN_TMP_DIR)
+        ? process.env.MERIDIAN_TMP_DIR
+        : os.tmpdir();
+    const tmpRoot = fs.mkdtempSync(path.join(tmpBase, 'meridian-r28-reg-'));
+    try {
+      // 1. P1-01: Full 10-scenario non-clobber rollback & hardlink rejection matrix!
+      {
+        const cpMod = (await import('node:child_process')).default;
+        const { writeDisposableVisualGateFixtureFileSync } = await import(
+          '../src/shared/visual-gate-policy.js'
+        );
+
+        for (const mode of [
+          'throw',
+          'nonzero',
+          'before-rb',
+          'fd-fallback',
+          'persist-lstat',
+          'throw-race',
+          'nonzero-race',
+          'after-rb-race',
+          'after-rb-stat-err',
+          'hardlinked',
+        ] as const) {
+          const root = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+          fs.writeFileSync(
+            path.join(root, '.meridian-disposable-visual-gate'),
+            'disposable-visual-gate\n',
+            { mode: 0o600 }
+          );
+          const target = path.join(root, 'sample.pdf');
+          const opts = {
+            targetPath: target,
+            disposableRootDir: root,
+            durableRoots: [path.join(tmpRoot, `dur-${mode}`)],
+            content: 'one',
+          };
+          writeDisposableVisualGateFixtureFileSync({ ...opts, content: 'old' });
+
+          const origSpawn = cpMod.spawnSync.bind(cpMod);
+          const origLstat = fs.lstatSync.bind(fs);
+          const origOpen = fs.openSync.bind(fs);
+          const origRename = fs.renameSync.bind(fs);
+          const fds: Record<string, number> = {};
+          let ex = 0;
+
+          const replaceWith = (val: string) => {
+            const p = path.join(tmpRoot, `w-${mode}-${val}`);
+            fs.writeFileSync(p, val, { mode: 0o600 });
+            fds[val] = origOpen(p, 'r');
+            origRename(p, target);
+          };
+
+          const spSpy = vi.spyOn(cpMod, 'spawnSync').mockImplementation(((
+            bin: string,
+            args?: readonly string[],
+            o?: unknown
+          ) => {
+            if (
+              bin === '/usr/bin/python3' &&
+              (mode === 'throw-race' || mode === 'nonzero-race') &&
+              !fds.three
+            ) {
+              replaceWith('three');
+              return origSpawn(bin, args as never, o as never);
+            }
+            if (!Array.isArray(args) || !args.includes('--exchange')) {
+              return origSpawn(bin, args as never, o as never);
+            }
+            ex += 1;
+            if (
+              ex === 1 &&
+              mode !== 'fd-fallback' &&
+              mode !== 'persist-lstat' &&
+              mode !== 'hardlinked'
+            ) {
+              replaceWith('two');
+            }
+            if (ex === 2 && mode.startsWith('nonzero')) {
+              return { status: 1 } as never;
+            }
+            if (ex === 2 && mode.startsWith('throw')) {
+              throw new Error('threw');
+            }
+            if (
+              ex === 2 &&
+              (mode === 'before-rb' || mode === 'after-rb-race' || mode === 'after-rb-stat-err')
+            ) {
+              replaceWith('three');
+            }
+            const res = origSpawn(bin, args as never, o as never);
+            if (ex === 1 && (mode === 'fd-fallback' || mode === 'persist-lstat')) {
+              replaceWith('three');
+            }
+            if (ex === 1 && mode === 'hardlinked') {
+              fs.linkSync(target, path.join(root, 'hardlink-extra'));
+            }
+            if (ex === 2 && mode === 'after-rb-race') {
+              replaceWith('four');
+            }
+            return res;
+          }) as typeof cpMod.spawnSync);
+
+          const lsSpy = vi.spyOn(fs, 'lstatSync').mockImplementation(((
+            p: fs.PathLike,
+            sOpts?: unknown
+          ) => {
+            const sp = String(p);
+            if (
+              ex === 1 &&
+              ((mode === 'fd-fallback' && sp.endsWith('/sample.pdf')) ||
+                (mode === 'persist-lstat' &&
+                  (sp.endsWith('/sample.pdf') || sp.includes('vg-tmp-'))))
+            ) {
+              throw new Error('stat fail');
+            }
+            if (ex === 2 && mode === 'after-rb-stat-err' && sp.includes('vg-tmp-')) {
+              throw new Error('stat fail');
+            }
+            return origLstat(p, sOpts as never);
+          }) as typeof fs.lstatSync);
+
+          const opSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+            p: fs.PathLike,
+            flags: fs.OpenMode,
+            m?: fs.Mode
+          ) => {
+            const sp = String(p);
+            if (ex === 2 && mode === 'after-rb-stat-err' && sp.includes('vg-tmp-')) {
+              throw new Error('open fail');
+            }
+            return origOpen(p, flags, m);
+          }) as typeof fs.openSync);
+
+          let caught = 'ok';
+          try {
+            try {
+              writeDisposableVisualGateFixtureFileSync(opts);
+            } catch (err) {
+              caught = err instanceof Error ? err.message : String(err);
+            }
+          } finally {
+            opSpy.mockRestore();
+            lsSpy.mockRestore();
+            spSpy.mockRestore();
+          }
+
+          expect(caught, mode).not.toBe('ok');
+          const leftovers = fs
+            .readdirSync(root, { recursive: true })
+            .map(String)
+            .filter((x) => x.includes('vg-tmp-'));
+          expect(leftovers, `leftovers for ${mode}`).toEqual([]);
+
+          const finalContent = fs.readFileSync(target, 'utf8');
+          expect(fs.lstatSync(target).nlink, `nlink for ${mode}`).toBe(1);
+
+          if (mode === 'hardlinked') {
+            expect(finalContent).toBe('old');
+          } else if (mode === 'throw' || mode === 'nonzero') {
+            expect(finalContent).toBe('two');
+            expect(fs.fstatSync(fds.two!).nlink).toBe(1);
+          } else if (mode === 'after-rb-race') {
+            expect(finalContent).toBe('four');
+            expect(fs.fstatSync(fds.four!).nlink).toBe(1);
+          } else {
+            expect(finalContent, `final for ${mode}`).toBe('three');
+            expect(fs.fstatSync(fds.three!).nlink).toBe(1);
+          }
+
+          for (const fd of Object.values(fds)) {
+            fs.closeSync(fd);
+          }
+        }
+      }
+
+      // 2. P1-10-B: Visible icon glyph `<span role="img" aria-label="Plus">+</span> Subscribe` inside `<button>`!
+      {
+        const ytR28Dom = parseHTML(`<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <section aria-label="Subscriptions">
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9860000000000000000001"><span id="text">Unsub Via Visible Role Img Glyph</span></a>
+                  <ytd-subscribe-button-renderer>
+                    <button><span role="img" aria-label="Plus">+</span> Subscribe</button>
+                  </ytd-subscribe-button-renderer>
+                </ytd-channel-renderer>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9860000000000000000002"><span id="text">Control Subscribed</span></a>
+                  <ytd-subscribe-button-renderer>
+                    <button><span role="img" aria-label="Check">✓</span> Subscribed</button>
+                  </ytd-subscribe-button-renderer>
+                </ytd-channel-renderer>
+              </section>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`);
+        const runYt = new Function(
+          'window',
+          'document',
+          'location',
+          `return (${STATIC_YOUTUBE_CHANNELS_DOM_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const ytRes = (await runYt(ytR28Dom.window, ytR28Dom.document, {
+          origin: 'https://www.youtube.com',
+          pathname: '/feed/channels',
+        })) as {
+          entries: Array<{ title: string }>;
+          excludedChannelIds: string[];
+        };
+        expect(ytRes.entries.map((e) => e.title)).toEqual(['Control Subscribed']);
+        expect(ytRes.excludedChannelIds).toContain('UC9860000000000000000001');
+      }
+
+      // 3. P1-11-B: Completed promotional grid inside neutral `<div>` followed by independently headed or `aria-label="Your Shows"` saved grids!
+      {
+        const evalSp = async (htmlBody: string) => {
+          const dom = parseHTML(`<!doctype html><html><body>${htmlBody}</body></html>`);
+          const fn = new Function(
+            'location',
+            'document',
+            `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+          );
+          return (await fn(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            dom.document
+          )) as { entries: Array<{ title: string }> };
+        };
+
+        const spAfterWrappedPromoGrid1 = await evalSp(`
+          <main>
+            <section aria-label="Your Shows">
+              <div data-testid="showsGrid"><article><a href="/show/showR28CTRL00001">Control</a></article></div>
+            </section>
+            <div>
+              <h2>Recommended</h2>
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR28FEATA0001">Featured A</a></article>
+                <article><a href="/show/showR28FEATB0002">Featured B</a></article>
+              </div>
+            </div>
+            <div data-testid="showsGrid" aria-label="Your Shows">
+              <article><a href="/show/showR28SAVED0003">Saved Labeled</a></article>
+            </div>
+          </main>
+        `);
+        expect(spAfterWrappedPromoGrid1.entries.map((e) => e.title)).toEqual([
+          'Control',
+          'Saved Labeled',
+        ]);
+
+        const spAfterWrappedPromoGrid2 = await evalSp(`
+          <main>
+            <section aria-label="Your Shows">
+              <div data-testid="showsGrid"><article><a href="/show/showR28CTRL00001">Control</a></article></div>
+            </section>
+            <div>
+              <h2>Recommended</h2>
+              <div data-testid="showsGrid">
+                <article><a href="/show/showR28FEATA0001">Featured A</a></article>
+              </div>
+            </div>
+            <div data-testid="showsGrid">
+              <h2>Your Shows</h2>
+              <article><a href="/show/showR28SAVED0004">Saved Headed</a></article>
+            </div>
+          </main>
+        `);
+        expect(spAfterWrappedPromoGrid2.entries.map((e) => e.title)).toEqual([
+          'Control',
+          'Saved Headed',
+        ]);
+      }
+
+      // 4. P2-05: `[200, 300, 410, 200]` harvests all 4/4 rows cleanly AND delayed 550px scroll snapping on `8 x 300px` rows reports `incompleteScroll = true`!
+      {
+        const runVirtualR28 = async (heights: number[], delayedSnap = 0) => {
+          const vh = 600;
+          const total = heights.reduce((a, b) => a + b, 0);
+          let top = 0;
+          const vDom = parseHTML(`<!doctype html><html><body>
+            <main>
+              <div id="v28-vp" data-overlayscrollbars-viewport="true">
+                <div id="v28-grid" data-testid="showsGrid"></div>
+              </div>
+            </main>
+          </body></html>`);
+          const render = () => {
+            const g = vDom.document.getElementById('v28-grid')!;
+            let y = 0;
+            const vis: number[] = [];
+            for (let i = 0; i < heights.length; i++) {
+              if (y >= top && y + heights[i]! <= top + vh) vis.push(i);
+              y += heights[i]!;
+            }
+            g.innerHTML = vis
+              .map(
+                (i) =>
+                  `<article><a href="/show/showR28VROW${String(i).padStart(5, '0')}">Row${i}</a></article>`
+              )
+              .join('');
+            Array.from(g.querySelectorAll('article')).forEach((el, k) => {
+              (
+                el as unknown as { getBoundingClientRect: () => { height: number } }
+              ).getBoundingClientRect = () => ({ height: heights[vis[k]!]! });
+            });
+          };
+          render();
+          Object.defineProperties(vDom.document.getElementById('v28-vp')!, {
+            clientHeight: { configurable: true, get: () => vh },
+            scrollHeight: { configurable: true, get: () => total },
+            scrollTop: {
+              configurable: true,
+              get: () => top,
+              set: (v: number) => {
+                const immediate = Math.min(Math.max(0, total - vh), Math.max(0, v));
+                if (immediate !== top) {
+                  top = immediate;
+                  render();
+                  if (delayedSnap > 0) {
+                    setTimeout(() => {
+                      const snapped = Math.min(
+                        Math.max(0, total - vh),
+                        Math.max(0, Math.round(v / delayedSnap) * delayedSnap)
+                      );
+                      if (snapped !== top) {
+                        top = snapped;
+                        render();
+                      }
+                    }, 10);
+                  }
+                }
+              },
+            },
+          });
+          const fn = new Function(
+            'location',
+            'document',
+            `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+          );
+          return (await fn(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            vDom.document
+          )) as { entries: Array<{ title: string }>; incompleteScroll: boolean };
+        };
+
+        const r200_300_410_200 = await runVirtualR28([200, 300, 410, 200], 0);
+        expect(r200_300_410_200.entries.map((e) => e.title)).toEqual([
+          'Row0',
+          'Row1',
+          'Row2',
+          'Row3',
+        ]);
+        expect(r200_300_410_200.incompleteScroll).toBe(false);
+
+        const rDelayedSnap = await runVirtualR28(Array(8).fill(300), 550);
+        expect(rDelayedSnap.incompleteScroll).toBe(true);
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
