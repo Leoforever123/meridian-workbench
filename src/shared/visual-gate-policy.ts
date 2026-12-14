@@ -193,8 +193,33 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
   let canonicalDir: string;
   let canonicalDirStat: fs.Stats;
   try {
-    canonicalDir = fs.realpathSync(untrimmedCandidateNoTrailingSlash);
+    const resolvedByPosixWalker = resolveCanonicalPathAllowingNonExistentLeaf(
+      untrimmedCandidateNoTrailingSlash
+    );
+    const resolvedByNativeRealpath =
+      typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native(untrimmedCandidateNoTrailingSlash)
+        : resolvedByPosixWalker;
+    if (
+      !resolvedByPosixWalker ||
+      !resolvedByNativeRealpath ||
+      resolvedByPosixWalker !== resolvedByNativeRealpath
+    ) {
+      return {
+        ok: false,
+        canonicalDir: null,
+        reason: 'candidate canonicalization disagreed across POSIX component walk and native realpath',
+      };
+    }
+    canonicalDir = resolvedByNativeRealpath;
     canonicalDirStat = fs.statSync(canonicalDir);
+    if (candLstat.dev !== canonicalDirStat.dev || candLstat.ino !== canonicalDirStat.ino) {
+      return {
+        ok: false,
+        canonicalDir: null,
+        reason: 'candidate directory identity mismatched canonical directory inode',
+      };
+    }
   } catch {
     return { ok: false, canonicalDir: null, reason: 'failed to resolve canonical directory' };
   }
@@ -210,58 +235,73 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
   const sentinelPath = path.join(canonicalDir, VISUAL_GATE_DISPOSABLE_SENTINEL);
   try {
     const sentLstat = fs.lstatSync(sentinelPath);
-    if (sentLstat.isSymbolicLink() || !sentLstat.isFile()) {
+    if (sentLstat.isSymbolicLink() || !sentLstat.isFile() || sentLstat.nlink !== 1) {
       return {
         ok: false,
         canonicalDir: null,
-        reason: 'disposable sentinel must be a regular non-symlink file',
+        reason: 'disposable sentinel must be an unlinked regular non-symlink file',
       };
     }
   } catch {
     return { ok: false, canonicalDir: null, reason: 'missing disposable sentinel file' };
   }
 
-  // Reject ANY symbolic link anywhere inside canonicalDir (including dangling symlinks for meridian.sqlite, -wal, -shm, -journal, etc.)
-  // and collect `(dev, ino)` for EVERY file inside canonicalDir (regardless of custom dbFilename)!
-  let dirEntries: string[];
-  try {
-    dirEntries = fs.readdirSync(canonicalDir);
-  } catch {
-    return { ok: false, canonicalDir: null, reason: 'unable to read candidate directory entries' };
-  }
+  // Recursively inspect EVERY entry in canonicalDir (including nested `pdfs/` and any subdirectories)
+  // to reject any symbolic link, multiply-linked file, or special file, and collect all `(dev, ino)` identities (`P1-01`).
   const candidateInodes: Array<{ dev: number; ino: number }> = [
     { dev: canonicalDirStat.dev, ino: canonicalDirStat.ino },
   ];
-  for (const entryName of dirEntries) {
-    const entryPath = path.join(canonicalDir, entryName);
+  const MAX_DISPOSABLE_TREE_DEPTH = 16;
+  const MAX_DISPOSABLE_TREE_ENTRIES = 4096;
+  let inspectedEntries = 0;
+
+  const inspectCandidateSubtree = (dirPath: string, relPrefix: string, depth: number): string | null => {
+    if (depth > MAX_DISPOSABLE_TREE_DEPTH) {
+      return 'disposable visual-gate directory exceeded maximum nesting depth';
+    }
+    let entries: string[];
     try {
-      const entryLstat = fs.lstatSync(entryPath);
+      entries = fs.readdirSync(dirPath);
+    } catch {
+      return `unable to read candidate directory entries at ${relPrefix || '.'}`;
+    }
+    for (const entryName of entries) {
+      inspectedEntries += 1;
+      if (inspectedEntries > MAX_DISPOSABLE_TREE_ENTRIES) {
+        return 'disposable visual-gate directory exceeded maximum entry count';
+      }
+      const relEntry = relPrefix ? `${relPrefix}/${entryName}` : entryName;
+      const entryPath = path.join(dirPath, entryName);
+      let entryLstat: fs.Stats;
+      try {
+        entryLstat = fs.lstatSync(entryPath);
+      } catch {
+        return `unable to lstat directory entry ${relEntry}`;
+      }
       if (entryLstat.isSymbolicLink()) {
-        return {
-          ok: false,
-          canonicalDir: null,
-          reason: `symbolic link ${entryName} is forbidden inside disposable visual-gate directory`,
-        };
+        return `symbolic link ${relEntry} is forbidden inside disposable visual-gate directory`;
       }
       if (entryLstat.isFile()) {
         if (entryLstat.nlink !== 1) {
-          return {
-            ok: false,
-            canonicalDir: null,
-            reason: `hardlinked file ${entryName} (nlink=${entryLstat.nlink}) is forbidden inside disposable visual-gate directory`,
-          };
+          return `hardlinked file ${relEntry} (nlink=${entryLstat.nlink}) is forbidden inside disposable visual-gate directory`;
         }
         candidateInodes.push({ dev: entryLstat.dev, ino: entryLstat.ino });
-      } else {
+      } else if (entryLstat.isDirectory()) {
         candidateInodes.push({ dev: entryLstat.dev, ino: entryLstat.ino });
+        const subErr = inspectCandidateSubtree(entryPath, relEntry, depth + 1);
+        if (subErr) {
+          return subErr;
+        }
+      } else {
+        return `special non-file/non-directory entry ${relEntry} is forbidden inside disposable visual-gate directory`;
       }
-    } catch {
-      return {
-        ok: false,
-        canonicalDir: null,
-        reason: `unable to lstat directory entry ${entryName}`,
-      };
     }
+    return null;
+  };
+
+  const treeErr = inspectCandidateSubtree(canonicalDir, '', 0);
+  if (treeErr) {
+    return { ok: false, canonicalDir: null, reason: treeErr };
   }
 
   const candidateDbFiles = [
@@ -390,6 +430,19 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     if (canonicalNestedLedger !== canonicalDurable) {
       durableDirsToInspect.push(canonicalNestedLedger);
     }
+    const nestedDurablePdfs = resolveCanonicalPathAllowingNonExistentLeaf(
+      `${canonicalNestedLedger === '/' ? '' : canonicalNestedLedger}/pdfs`
+    );
+    if (nestedDurablePdfs && !durableDirsToInspect.includes(nestedDurablePdfs)) {
+      if (pathsOverlapOrContain(canonicalDir, nestedDurablePdfs)) {
+        return {
+          ok: false,
+          canonicalDir: null,
+          reason: 'candidate directory overlaps durable pdf cache directory',
+        };
+      }
+      durableDirsToInspect.push(nestedDurablePdfs);
+    }
 
     for (const durDir of durableDirsToInspect) {
       const dirSelfAliasErr = inspectDurableEntryForAlias(durDir);
@@ -421,6 +474,122 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
   }
 
   return { ok: true, canonicalDir };
+}
+
+/**
+ * Safely writes a fixture file strictly inside a verified disposable visual-gate directory (`P1-01`).
+ * Refuses symbolic links anywhere along the ancestor chain or at `targetPath`, refuses multiply-linked
+ * files (`nlink !== 1`), and opens with `O_NOFOLLOW` so durable files can never be overwritten.
+ */
+export function writeDisposableVisualGateFixtureFileSync(options: {
+  targetPath: string;
+  content: Buffer | string;
+  disposableRootDir: string;
+  durableRoots?: string[];
+  mode?: number;
+}): void {
+  const verified = verifyCanonicalDisposableVisualGateDir({
+    candidateDir: options.disposableRootDir,
+    durableRoots: options.durableRoots,
+  });
+  if (!verified.ok || !verified.canonicalDir) {
+    throw new Error(
+      `Refusing to write visual-gate fixture into unverified directory: ${verified.reason ?? 'invalid disposable root'}`
+    );
+  }
+  const canonicalRoot = verified.canonicalDir;
+  const rawTargetNoSlash =
+    options.targetPath === '/' ? '/' : options.targetPath.replace(/\/+$/, '');
+  const resolvedTarget = resolveCanonicalPathAllowingNonExistentLeaf(rawTargetNoSlash);
+  if (
+    !resolvedTarget ||
+    resolvedTarget === canonicalRoot ||
+    !isPathInsideOrEqual(canonicalRoot, resolvedTarget)
+  ) {
+    throw new Error(
+      `Refusing to write visual-gate fixture outside disposable root: ${options.targetPath}`
+    );
+  }
+
+  // Verify every ancestor component from canonicalRoot to dirname(resolvedTarget) is a real non-symlink directory
+  const relToRoot = path.relative(canonicalRoot, resolvedTarget);
+  const segments = relToRoot.split(path.sep).filter(Boolean);
+  if (segments.length === 0) {
+    throw new Error('Invalid visual-gate fixture target path');
+  }
+  let curDir = canonicalRoot;
+  for (let i = 0; i < segments.length - 1; i++) {
+    curDir = path.join(curDir, segments[i]!);
+    const dirLstat = fs.lstatSync(curDir);
+    if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
+      throw new Error(`Refusing to traverse non-directory or symlink fixture parent: ${curDir}`);
+    }
+  }
+
+  const finalTargetPath = path.join(curDir, segments[segments.length - 1]!);
+  try {
+    const existingLstat = fs.lstatSync(finalTargetPath);
+    if (existingLstat.isSymbolicLink() || !existingLstat.isFile() || existingLstat.nlink !== 1) {
+      throw new Error(
+        `Refusing to overwrite symlink, special file, or hardlinked file at ${finalTargetPath}`
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  const openFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_TRUNC |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(finalTargetPath, openFlags, options.mode ?? 0o600);
+  try {
+    const openedStat = fs.fstatSync(fd);
+    if (!openedStat.isFile() || openedStat.nlink !== 1) {
+      throw new Error(`Refusing to write to non-regular or multiply-linked descriptor at ${finalTargetPath}`);
+    }
+    const buf =
+      typeof options.content === 'string'
+        ? Buffer.from(options.content, 'utf8')
+        : options.content;
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += fs.writeSync(fd, buf, offset, buf.length - offset);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function removeDisposableVisualGateFixtureFileSync(options: {
+  targetPath: string;
+  disposableRootDir: string;
+}): void {
+  const verified = verifyCanonicalDisposableVisualGateDir({
+    candidateDir: options.disposableRootDir,
+  });
+  if (!verified.ok || !verified.canonicalDir) {
+    return;
+  }
+  const resolvedTarget = resolveCanonicalPathAllowingNonExistentLeaf(options.targetPath);
+  if (
+    !resolvedTarget ||
+    resolvedTarget === verified.canonicalDir ||
+    !isPathInsideOrEqual(verified.canonicalDir, resolvedTarget)
+  ) {
+    return;
+  }
+  try {
+    const st = fs.lstatSync(resolvedTarget);
+    if (!st.isSymbolicLink() && st.isFile() && st.nlink === 1) {
+      fs.unlinkSync(resolvedTarget);
+    }
+  } catch {
+    // ignore missing temp fixture cleanup
+  }
 }
 
 export function resolveWorkbenchLedgerDataDir(options: {
@@ -472,7 +641,11 @@ export function resolveWorkbenchLedgerDataDir(options: {
       (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
     const canonicalBaseTmp =
       resolveCanonicalPathAllowingNonExistentLeaf(rawBaseTmp) ??
-      (fs.existsSync(rawBaseTmp) ? fs.realpathSync(rawBaseTmp) : path.resolve(rawBaseTmp));
+      (fs.existsSync(rawBaseTmp)
+        ? typeof fs.realpathSync.native === 'function'
+          ? fs.realpathSync.native(rawBaseTmp)
+          : fs.realpathSync(rawBaseTmp)
+        : path.resolve(rawBaseTmp));
     const disposableDir = fs.mkdtempSync(path.join(canonicalBaseTmp, VISUAL_GATE_DIR_PREFIX));
     fs.writeFileSync(
       path.join(disposableDir, VISUAL_GATE_DISPOSABLE_SENTINEL),

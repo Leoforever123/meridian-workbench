@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { type BrowserWindow, app, nativeImage } from 'electron';
+import {
+  removeDisposableVisualGateFixtureFileSync,
+  writeDisposableVisualGateFixtureFileSync,
+} from '../shared/visual-gate-policy.js';
 import type { BridgeManager } from '../bridges/bridge-manager.js';
 import type { LedgerWorkerClient } from '../core/ledger-client.js';
 import type { SourceRecord } from '../shared/types.js';
@@ -268,7 +272,8 @@ async function runContextStyleAudit(
 }
 
 export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> {
-  const { win, mediaViews, ledgerClient, bridgeManager, pdfCacheDir, outDir } = ctx;
+  const { win, mediaViews, ledgerClient, bridgeManager, dataDir, pdfCacheDir, outDir } = ctx;
+  const durableUserDataRoots = [app.getPath('userData')];
   fs.mkdirSync(outDir, { recursive: true });
 
   // 1. Enable headless CDP focus emulation so `:focus` & `:focus-visible` outlines paint in OSR captures
@@ -297,7 +302,13 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const pdfBytes = buildMinimalTwoPagePdfBytes();
   const pdfSha = crypto.createHash('sha256').update(pdfBytes).digest('hex');
   const localPdfPath = path.join(pdfCacheDir, `${pdfSha}.pdf`);
-  fs.writeFileSync(localPdfPath, pdfBytes, { mode: 0o600 });
+  writeDisposableVisualGateFixtureFileSync({
+    targetPath: localPdfPath,
+    content: pdfBytes,
+    disposableRootDir: dataDir,
+    durableRoots: durableUserDataRoots,
+    mode: 0o600,
+  });
 
   await ledgerClient.call('seedVisualGateFixtures', { localPdfPath, pdfSha }).catch(() => undefined);
 
@@ -955,7 +966,13 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const realOpmlDiskPath = path.join(pdfCacheDir, 'keyboard-selected-subscriptions.opml');
   const realOpmlXml =
     '<opml version="2.0"><body><outline text="Julia Evans Systems Blog" title="Julia Evans Systems Blog" type="rss" xmlUrl="https://jvns.ca/atom.xml" htmlUrl="https://jvns.ca" /></body></opml>';
-  fs.writeFileSync(realOpmlDiskPath, realOpmlXml, 'utf8');
+  writeDisposableVisualGateFixtureFileSync({
+    targetPath: realOpmlDiskPath,
+    content: realOpmlXml,
+    disposableRootDir: dataDir,
+    durableRoots: durableUserDataRoots,
+    mode: 0o600,
+  });
 
   let hostDbgAttachedHere = false;
   try {
@@ -1001,7 +1018,10 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     }
     await sleep(60);
   }
-  fs.rmSync(realOpmlDiskPath, { force: true });
+  removeDisposableVisualGateFixtureFileSync({
+    targetPath: realOpmlDiskPath,
+    disposableRootDir: dataDir,
+  });
 
   // Focus `#sources-batch-import-btn` (verifying SC 2.4.11 non-obscuration) and submit via REAL native Electron `Return` key!
   const submitBtnFocusAudit = await win.webContents.executeJavaScript(`

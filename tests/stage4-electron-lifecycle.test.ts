@@ -1254,6 +1254,105 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(afterListeners).toEqual(baselineListeners);
     mediaWc.loadHook = undefined;
 
+    // 12. Round 18 regressions (`P1-05` stale Video A in-page history/fragment events & `P2-03` pending initial `loadURL()` timeouts):
+    //     (a) Double abort followed by Video A emitting `did-navigate-in-page` (history pushState OR `#fragment` change) MUST reject (`P1-05`)!
+    for (const staleInPageUrl of [
+      'https://www.youtube.com/watch?v=AAAAAAAAAAA&t=42s',
+      'https://www.youtube.com/watch?v=AAAAAAAAAAA#chapter=2',
+    ]) {
+      await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
+        timeoutMs: 2000,
+      });
+      expect(manager.getSnapshot().currentUrl).toBe('https://www.youtube.com/watch?v=AAAAAAAAAAA');
+
+      mediaWc.loadHook = async (u) => {
+        if (u === 'https://www.youtube.com/watch?v=BBBBBBBBBBB') {
+          const repUrl = 'https://www.youtube.com/watch?v=BBBBBBBBBBB&themeRefresh=1';
+          mediaWc.emit('will-frame-navigate', {
+            url: repUrl,
+            isMainFrame: true,
+            preventDefault: () => {},
+          });
+          setTimeout(() => {
+            // Both Video B and replacement abort, then Video A emits same-document history/fragment event!
+            mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', repUrl, true);
+            mediaWc.currentUrl = staleInPageUrl;
+            mediaWc.emit('did-navigate-in-page', {}, staleInPageUrl, true);
+            mediaWc.loading = false;
+            mediaWc.emit('did-stop-loading');
+          }, 10);
+          throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repUrl}'`), {
+            errno: -3,
+            code: 'ERR_ABORTED',
+          });
+        }
+      };
+
+      await expect(
+        manager.safeLoadMediaURL('https://www.youtube.com/watch?v=BBBBBBBBBBB', { timeoutMs: 2000 })
+      ).rejects.toThrow(/ERR_ABORTED/);
+      expect(manager.getSnapshot().activeTarget).toBeNull();
+      expect(manager.mediaView.getVisible()).toBe(false);
+      await new Promise((r) => setTimeout(r, 15));
+      mediaWc.loadHook = undefined;
+    }
+
+    //     (b) Genuine replacement commit (`did-navigate` to Video B&themeRefresh=1) followed by post-commit `history.replaceState`
+    //         (`did-navigate-in-page` stripping `&themeRefresh=1`) SUCCEEDS cleanly!
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=CCCCCCCCCCC') {
+        const repUrl = 'https://www.youtube.com/watch?v=CCCCCCCCCCC&themeRefresh=1';
+        mediaWc.emit('will-frame-navigate', {
+          url: repUrl,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        setTimeout(() => {
+          mediaWc.currentUrl = repUrl;
+          mediaWc.emit('did-navigate', {}, repUrl);
+          mediaWc.currentUrl = u;
+          mediaWc.emit('did-navigate-in-page', {}, u, true);
+          mediaWc.loading = false;
+          mediaWc.emit('did-finish-load');
+          mediaWc.emit('did-stop-loading');
+        }, 10);
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repUrl}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    const cleanReplaceStateSnap = await manager.safeLoadMediaURL(
+      'https://www.youtube.com/watch?v=CCCCCCCCCCC',
+      { timeoutMs: 2000 }
+    );
+    expect(cleanReplaceStateSnap.committed).toBe(true);
+    expect(cleanReplaceStateSnap.activeTarget).toBe('media');
+    expect(cleanReplaceStateSnap.currentUrl).toBe('https://www.youtube.com/watch?v=CCCCCCCCCCC');
+    mediaWc.loadHook = undefined;
+
+    //     (c) Three consecutive PENDING initial `loadURL()` timeouts (never-settling promise!) MUST retain ZERO temporary listeners (`P2-03`)!
+    const beforeInitialTimeoutListeners = Object.fromEntries(
+      trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)])
+    );
+    mediaWc.loadHook = () =>
+      new Promise<void>(() => {
+        // Unsettled initial loadURL promise
+      });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await expect(
+        manager.safeLoadMediaURL(`https://www.youtube.com/watch?v=INITPEND00${attempt}`, {
+          timeoutMs: 25,
+        })
+      ).rejects.toThrow(/导航超时/);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    const afterInitialTimeoutListeners = Object.fromEntries(
+      trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)])
+    );
+    expect(afterInitialTimeoutListeners).toEqual(beforeInitialTimeoutListeners);
+    mediaWc.loadHook = undefined;
+
     manager.destroy();
   }, 20_000);
 

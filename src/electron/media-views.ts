@@ -69,18 +69,14 @@ async function loadMediaWebContentsAllowingRedirects(
 ): Promise<void> {
   let sawAllowedFollowUpMainFrameNav = false;
   let blockedMainFrameFollowUp = false;
-  let committedMainFrameDuringAttempt = false;
+  let hasCommittedCrossDocInAttempt = false;
   let committedLatestReplacement = false;
   let committedMainFrameUrl: string | null = null;
   let cancelRequested = false;
   let cancelInnerWait = null as (() => void) | null;
 
-  options.registerAbortCleanup?.(() => {
-    cancelRequested = true;
-    cancelInnerWait?.();
-  });
-
   const hasEventApi = typeof wc.on === 'function' && typeof wc.off === 'function';
+  let outerListenersAttached = false;
 
   const onWillNavigate = (
     event: unknown,
@@ -143,7 +139,7 @@ async function loadMediaWebContentsAllowingRedirects(
 
   const onDidNavigate = (_ev: unknown, navUrl: string) => {
     if (typeof navUrl === 'string' && navUrl !== 'about:blank' && options.isAllowedMainFrameUrl(navUrl)) {
-      committedMainFrameDuringAttempt = true;
+      hasCommittedCrossDocInAttempt = true;
       committedLatestReplacement = true;
       committedMainFrameUrl = navUrl;
       if (navUrl !== normalizedUrl) {
@@ -152,22 +148,44 @@ async function loadMediaWebContentsAllowingRedirects(
     }
   };
 
+  // Same-document history/fragment events (`did-navigate-in-page`) belong to the requested navigation chain
+  // ONLY AFTER a cross-document `did-navigate` has already committed during this attempt with no pending uncommitted replacement!
+  // Pre-existing documents (such as Video A emitting history/hash updates after Video B + replacement both aborted) are rejected (`P1-05`).
   const onDidNavigateInPage = (_ev: unknown, navUrl: string, isMainFrameArg?: boolean) => {
     if (isMainFrameArg === false) return;
+    if (!hasCommittedCrossDocInAttempt || !committedLatestReplacement) {
+      return;
+    }
     if (typeof navUrl === 'string' && navUrl !== 'about:blank' && options.isAllowedMainFrameUrl(navUrl)) {
-      committedMainFrameDuringAttempt = true;
-      committedLatestReplacement = true;
       committedMainFrameUrl = navUrl;
-      if (navUrl !== normalizedUrl) {
-        sawAllowedFollowUpMainFrameNav = true;
-      }
+    } else {
+      blockedMainFrameFollowUp = true;
+      committedLatestReplacement = false;
     }
   };
+
+  const detachOuterNavigationListeners = () => {
+    if (!outerListenersAttached) return;
+    outerListenersAttached = false;
+    if (hasEventApi && !wc.isDestroyed()) {
+      wc.off('will-navigate', onWillNavigate as never);
+      wc.off('will-redirect', onWillRedirect as never);
+      wc.off('will-frame-navigate', onWillFrameNavigate as never);
+      wc.off('did-navigate', onDidNavigate as never);
+      wc.off('did-navigate-in-page', onDidNavigateInPage as never);
+    }
+  };
+
+  options.registerAbortCleanup?.(() => {
+    cancelRequested = true;
+    detachOuterNavigationListeners();
+    cancelInnerWait?.();
+  });
 
   const hasPositivelyCommittedReplacement = (): boolean => {
     if (
       blockedMainFrameFollowUp ||
-      !committedMainFrameDuringAttempt ||
+      !hasCommittedCrossDocInAttempt ||
       !committedLatestReplacement ||
       !committedMainFrameUrl ||
       wc.isDestroyed()
@@ -189,11 +207,41 @@ async function loadMediaWebContentsAllowingRedirects(
     wc.on('will-frame-navigate', onWillFrameNavigate as never);
     wc.on('did-navigate', onDidNavigate as never);
     wc.on('did-navigate-in-page', onDidNavigateInPage as never);
+    outerListenersAttached = true;
   }
 
   try {
     try {
-      await wc.loadURL(normalizedUrl);
+      const rawInitialLoad = wc.loadURL(normalizedUrl);
+      void rawInitialLoad.catch(() => undefined);
+      await new Promise<void>((resolve, reject) => {
+        let settledInitial = false;
+        cancelInnerWait = () => {
+          if (settledInitial) return;
+          settledInitial = true;
+          cancelInnerWait = null;
+          detachOuterNavigationListeners();
+          reject(new Error('Navigation cancelled'));
+        };
+        if (cancelRequested) {
+          cancelInnerWait();
+          return;
+        }
+        rawInitialLoad.then(
+          () => {
+            if (settledInitial) return;
+            settledInitial = true;
+            cancelInnerWait = null;
+            resolve();
+          },
+          (loadErr) => {
+            if (settledInitial) return;
+            settledInitial = true;
+            cancelInnerWait = null;
+            reject(loadErr);
+          }
+        );
+      });
       return;
     } catch (err) {
       if (
@@ -214,6 +262,7 @@ async function loadMediaWebContentsAllowingRedirects(
         cancelInnerWait = () => {
           if (immediateDone) return;
           immediateDone = true;
+          detachOuterNavigationListeners();
           reject(err);
         };
         if (cancelRequested) {
@@ -237,7 +286,7 @@ async function loadMediaWebContentsAllowingRedirects(
         throw err;
       }
 
-      if (!sawAllowedFollowUpMainFrameNav && !committedMainFrameDuringAttempt) {
+      if (!sawAllowedFollowUpMainFrameNav && !hasCommittedCrossDocInAttempt) {
         throw err;
       }
 
@@ -265,6 +314,7 @@ async function loadMediaWebContentsAllowingRedirects(
         cancelInnerWait = () => {
           if (settled) return;
           cleanup();
+          detachOuterNavigationListeners();
           reject(err);
         };
         if (cancelRequested || options.isSuperseded()) {
@@ -304,7 +354,7 @@ async function loadMediaWebContentsAllowingRedirects(
             return;
           }
           if (errorCode === -3 && !blockedMainFrameFollowUp) {
-            // Replacement or chained client-side redirect aborted: require a subsequent main-frame commit before resolving.
+            // Replacement or chained client-side redirect aborted: require a subsequent cross-document commit before resolving.
             committedLatestReplacement = false;
             return;
           }
@@ -331,13 +381,7 @@ async function loadMediaWebContentsAllowingRedirects(
     }
   } finally {
     cancelInnerWait = null;
-    if (hasEventApi && !wc.isDestroyed()) {
-      wc.off('will-navigate', onWillNavigate as never);
-      wc.off('will-redirect', onWillRedirect as never);
-      wc.off('will-frame-navigate', onWillFrameNavigate as never);
-      wc.off('did-navigate', onDidNavigate as never);
-      wc.off('did-navigate-in-page', onDidNavigateInPage as never);
-    }
+    detachOuterNavigationListeners();
   }
 }
 
