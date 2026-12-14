@@ -872,10 +872,27 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
           if (
             linkedSt.isSymbolicLink() ||
             !linkedSt.isFile() ||
+            linkedSt.nlink !== 1 ||
             linkedSt.dev !== origTmpDev ||
             linkedSt.ino !== origTmpIno ||
-            (linkedFdSt !== null && linkedFdSt.nlink !== 1)
+            linkedFdSt === null ||
+            !linkedFdSt.isFile() ||
+            linkedFdSt.nlink !== 1 ||
+            linkedFdSt.dev !== origTmpDev ||
+            linkedFdSt.ino !== origTmpIno
           ) {
+            if (
+              !linkedSt.isSymbolicLink() &&
+              linkedSt.isFile() &&
+              linkedSt.dev === origTmpDev &&
+              linkedSt.ino === origTmpIno
+            ) {
+              try {
+                fs.unlinkSync(boundFinalPath);
+              } catch {
+                // best-effort cleanup of our own newly linked destination entry
+              }
+            }
             throw new Error(
               `Direct descriptor publication verification failed at ${displayFinalPath}`
             );
@@ -1046,7 +1063,20 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   // ignore
                 }
               };
-              const executeNonClobberExchangeSync = (): boolean => {
+              const inodeKey = (dev: number, ino: number): string => `${dev}:${ino}`;
+              // Track causal stage-retirement ownership persistently across all rollback/cleanup phases (`P1-01`):
+              // ONLY our own `O_TMPFILE` and inodes provably superseded by a strictly newer destination writer
+              // are ever eligible for stage unlinking; an unrecovered newer writer in staging is NEVER unlinked!
+              const retirableStageInodes = new Set<string>([inodeKey(origTmpDev, origTmpIno)]);
+              let expectedAtTarget = { dev: origTmpDev, ino: origTmpIno };
+              let rollbackBudgetRemaining = 16;
+              let rollbackExhaustedOrBlocked = false;
+
+              const executeNonClobberExchangeSync = (
+                preStageSt: MinimalRollbackStat,
+                preFinalSt: MinimalRollbackStat,
+                airlockUntouched: boolean
+              ): boolean => {
                 try {
                   const rb = cp.spawnSync(
                     '/usr/bin/mv',
@@ -1060,8 +1090,36 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     return true;
                   }
                 } catch {
-                  // fall through to direct glibc `renameat2(..., RENAME_EXCHANGE)` carrier below
+                  // reconcile disk state below before invoking Python `renameat2(..., RENAME_EXCHANGE)` fallback
                 }
+
+                // Reconcile actual post-`mv` inode identities before attempting fallback (`P1-01`):
+                // If `/usr/bin/mv --exchange` completed the kernel syscall and then terminated via signal (`ambiguous`),
+                // `boundTmpPath` already changed away from `preStageSt` — running a second exchange would undo rollback!
+                const midStageSt = inspectRollbackStatSync(boundTmpPath, stageDirFd, tmpLeafName);
+                const midFinalSt = inspectRollbackStatSync(
+                  boundFinalPath,
+                  dirHandle.parentDirFd,
+                  leafName
+                );
+                if (
+                  midStageSt &&
+                  (midStageSt.dev !== preStageSt.dev || midStageSt.ino !== preStageSt.ino)
+                ) {
+                  return true;
+                }
+                if (
+                  airlockUntouched &&
+                  midFinalSt &&
+                  !midFinalSt.isSymbolicLink() &&
+                  midFinalSt.isFile() &&
+                  (midFinalSt.dev !== preFinalSt.dev || midFinalSt.ino !== preFinalSt.ino) &&
+                  (midFinalSt.dev !== expectedAtTarget.dev ||
+                    midFinalSt.ino !== expectedAtTarget.ino)
+                ) {
+                  return true;
+                }
+
                 // Non-destructive atomic `RENAME_EXCHANGE` (`flags = 2`) fallback via glibc `renameat2`:
                 // NEVER calls overwriting `fs.renameSync`, so a concurrent writer arriving right before fallback
                 // is exchanged safely into `boundTmpPath` (`nlink >= 1`) rather than unlinked (`P1-01`)!
@@ -1083,19 +1141,27 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     return true;
                   }
                 } catch {
-                  // ignore fallback error
+                  // reconcile post-fallback inode identities below
                 }
-                return false;
+
+                const postPyStageSt = inspectRollbackStatSync(
+                  boundTmpPath,
+                  stageDirFd,
+                  tmpLeafName
+                );
+                return Boolean(
+                  postPyStageSt &&
+                    (postPyStageSt.dev !== preStageSt.dev || postPyStageSt.ino !== preStageSt.ino)
+                );
               };
 
               const rollbackExchangeSync = (): void => {
-                if (exchangeRolledBack) {
+                if (exchangeRolledBack || rollbackExhaustedOrBlocked) {
                   return;
                 }
                 const airlockUntouched = isAirlockUntouchedSinceLockSync();
-                let expectedAtTarget = { dev: origTmpDev, ino: origTmpIno };
 
-                for (let attempt = 0; attempt < 6; attempt++) {
+                while (rollbackBudgetRemaining > 0) {
                   const preFinalSt = inspectRollbackStatSync(
                     boundFinalPath,
                     dirHandle.parentDirFd,
@@ -1107,6 +1173,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     tmpLeafName
                   );
                   if (!preFinalSt || !preStageSt) {
+                    rollbackExhaustedOrBlocked = true;
                     return;
                   }
 
@@ -1120,6 +1187,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                       preFinalSt.ino !== expectedAtTarget.ino)
                   ) {
                     if (!preStageSt.isSymbolicLink() && preStageSt.isFile()) {
+                      retirableStageInodes.add(inodeKey(preStageSt.dev, preStageSt.ino));
                       if (
                         preStageSt.dev === prevDestSt.dev &&
                         preStageSt.ino === prevDestSt.ino
@@ -1136,8 +1204,14 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     return;
                   }
 
-                  const exchangedOk = executeNonClobberExchangeSync();
+                  rollbackBudgetRemaining -= 1;
+                  const exchangedOk = executeNonClobberExchangeSync(
+                    preStageSt,
+                    preFinalSt,
+                    airlockUntouched
+                  );
                   if (!exchangedOk) {
+                    rollbackExhaustedOrBlocked = true;
                     return;
                   }
 
@@ -1146,41 +1220,54 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     stageDirFd,
                     tmpLeafName
                   );
+                  const afterFinalSt = inspectRollbackStatSync(
+                    boundFinalPath,
+                    dirHandle.parentDirFd,
+                    leafName
+                  );
                   if (!afterStageSt) {
+                    rollbackExhaustedOrBlocked = true;
                     return;
                   }
 
+                  // If `boundTmpPath` stayed `preStageSt` because `executeNonClobberExchangeSync` detected a newer writer
+                  // at `boundFinalPath` after an unsuccessful `mv`, retire the superseded `preStageSt` without displacing `afterFinalSt`!
                   if (
-                    attempt === 0 &&
-                    !afterStageSt.isSymbolicLink() &&
-                    afterStageSt.isFile() &&
-                    afterStageSt.dev === origTmpDev &&
-                    afterStageSt.ino === origTmpIno
+                    airlockUntouched &&
+                    afterStageSt.dev === preStageSt.dev &&
+                    afterStageSt.ino === preStageSt.ino &&
+                    afterFinalSt &&
+                    !afterFinalSt.isSymbolicLink() &&
+                    afterFinalSt.isFile() &&
+                    (afterFinalSt.dev !== expectedAtTarget.dev ||
+                      afterFinalSt.ino !== expectedAtTarget.ino)
                   ) {
+                    if (!afterStageSt.isSymbolicLink() && afterStageSt.isFile()) {
+                      retirableStageInodes.add(inodeKey(afterStageSt.dev, afterStageSt.ino));
+                      if (
+                        afterStageSt.dev !== origTmpDev ||
+                        afterStageSt.ino !== origTmpIno
+                      ) {
+                        unlinkStageLeafBestEffortSync(tmpLeafName);
+                      }
+                    }
                     exchangeRolledBack = true;
                     return;
                   }
 
                   if (
-                    attempt > 0 &&
                     !afterStageSt.isSymbolicLink() &&
                     afterStageSt.isFile() &&
                     afterStageSt.dev === expectedAtTarget.dev &&
                     afterStageSt.ino === expectedAtTarget.ino
                   ) {
-                    // Newer writer `preStageSt` is now restored at `boundFinalPath`; retire the older superseded writer in `stage`!
+                    retirableStageInodes.add(inodeKey(afterStageSt.dev, afterStageSt.ino));
                     if (
-                      afterStageSt.dev === prevDestSt.dev &&
-                      afterStageSt.ino === prevDestSt.ino
-                    ) {
-                      publicationCommitted = true;
-                    } else if (
                       afterStageSt.dev !== origTmpDev ||
                       afterStageSt.ino !== origTmpIno
                     ) {
                       unlinkStageLeafBestEffortSync(tmpLeafName);
                     }
-                    publicationCommitted = true;
                     exchangeRolledBack = true;
                     return;
                   }
@@ -1192,16 +1279,15 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   }
 
                   // A newer writer arrived right at the rollback exchange boundary and landed intact inside `boundTmpPath`,
-                  // while `preStageSt` was placed at `boundFinalPath`: loop once more to exchange the newer writer back onto
-                  // `boundFinalPath` (or preserve an even newer fourth writer if one already superseded `boundFinalPath`)!
-                  if (
-                    preStageSt.dev !== origTmpDev ||
-                    preStageSt.ino !== origTmpIno
-                  ) {
-                    // Retire the intermediate superseded `preStageSt` once swapped back into `stage` on the next iteration.
-                    expectedAtTarget = { dev: preStageSt.dev, ino: preStageSt.ino };
-                  }
+                  // while `preStageSt` was placed onto `boundFinalPath`: mark `preStageSt` as retirable once displaced back
+                  // into `stage`, advance `expectedAtTarget` to `preStageSt`, and continue recovery (`P1-01`)!
+                  retirableStageInodes.add(inodeKey(preStageSt.dev, preStageSt.ino));
+                  expectedAtTarget = { dev: preStageSt.dev, ino: preStageSt.ino };
                 }
+
+                // Budget exhausted while an unrecovered newer writer still resides in `boundTmpPath`:
+                // preserve that external staging entry (`nlink >= 1`) rather than unlinking it (`P1-01`)!
+                rollbackExhaustedOrBlocked = true;
               };
 
               try {
@@ -1247,9 +1333,14 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   const publishedMatchesOurTmp =
                     !postFinalSt.isSymbolicLink() &&
                     postFinalSt.isFile() &&
+                    postFinalSt.nlink === 1 &&
                     postFinalSt.dev === origTmpDev &&
                     postFinalSt.ino === origTmpIno &&
-                    (postTmpFdSt === null || postTmpFdSt.nlink === 1);
+                    postTmpFdSt !== null &&
+                    postTmpFdSt.isFile() &&
+                    postTmpFdSt.nlink === 1 &&
+                    postTmpFdSt.dev === origTmpDev &&
+                    postTmpFdSt.ino === origTmpIno;
                   const displacedMatchesVerifiedPrev =
                     !displacedDestSt.isSymbolicLink() &&
                     displacedDestSt.isFile() &&
@@ -1260,14 +1351,16 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   const finalReplacedByDifferentInode =
                     !postFinalSt.isSymbolicLink() &&
                     postFinalSt.isFile() &&
+                    postFinalSt.nlink === 1 &&
                     (postFinalSt.dev !== origTmpDev || postFinalSt.ino !== origTmpIno);
 
                   if (publishedMatchesOurTmp && displacedMatchesVerifiedPrev) {
                     publicationCommitted = true;
+                    retirableStageInodes.add(inodeKey(prevDestSt.dev, prevDestSt.ino));
                   } else {
                     let supersededAfterExchange = false;
-                    // Strictly require `finalReplacedByDifferentInode` so a post-exchange hardlink onto our own `(origTmpDev, origTmpIno)`
-                    // (`nlink === 2`) is NEVER mistaken for a superseding writer (`P1-01` hardlink rejection)!
+                    // Strictly require `finalReplacedByDifferentInode` (`nlink === 1`) so a post-exchange hardlink onto
+                    // `(origTmpDev, origTmpIno)` (`nlink === 2`) is NEVER accepted even if fd inspection fails (`P1-01`)!
                     if (displacedMatchesVerifiedPrev && finalReplacedByDifferentInode) {
                       let stageStillHasOrigTmp = false;
                       for (const se of fs.readdirSync(`/proc/self/fd/${stageDirFd}`)) {
@@ -1297,6 +1390,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
 
                     if (supersededAfterExchange) {
                       publicationCommitted = true;
+                      retirableStageInodes.add(inodeKey(prevDestSt.dev, prevDestSt.ino));
                     } else {
                       rollbackExchangeSync();
                       if (!displacedMatchesVerifiedPrev) {
@@ -1328,10 +1422,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                       est &&
                       !est.isSymbolicLink() &&
                       est.isFile() &&
-                      ((est.dev === origTmpDev && est.ino === origTmpIno) ||
-                        (publicationCommitted &&
-                          est.dev === prevDestSt.dev &&
-                          est.ino === prevDestSt.ino))
+                      retirableStageInodes.has(inodeKey(est.dev, est.ino))
                     ) {
                       unlinkStageLeafBestEffortSync(entry);
                     }

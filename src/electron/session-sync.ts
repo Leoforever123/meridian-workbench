@@ -2188,19 +2188,31 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       ) {
         const hdrCls = classifyWrapperOrRegionHeading(child);
         if (hdrCls.hasAny) {
-          // A populated banner containing featured show links still governs an immediately following unheaded grid,
-          // while setting lastWasHeading: false so an explicit positive heading (<h2>Your Shows</h2>) after the banner
-          // cleanly starts the saved library section (P1-11-B)!
+          // A populated non-heading banner containing featured show links still governs an immediately following
+          // unheaded grid while allowing a subsequent grid with its own explicit positive heading or positive
+          // accessible label (P1-11-B)!
+          const isPopulatedLinkBanner =
+            Boolean(childMeta.hasShowLink) &&
+            child.tagName !== 'A' &&
+            !/^H[1-6]$/i.test(child.tagName || '') &&
+            childRole !== 'heading';
+          const effectiveHeadingCls = state.lastWasHeading
+            ? mergeSpHeadingClass(state.headingCls, hdrCls)
+            : hdrCls;
+          const treatAsPopulatedNegBanner = Boolean(
+            isPopulatedLinkBanner && effectiveHeadingCls.hasNonLib
+          );
           state = {
-            headingCls: state.lastWasHeading
-              ? mergeSpHeadingClass(state.headingCls, hdrCls)
-              : hdrCls,
+            headingCls: effectiveHeadingCls,
             lastWasHeading: !childMeta.hasShowLink,
-            crossedGrid: false,
-            crossedClosedSection: state.crossedClosedSection,
-            fromPopulatedCardBanner: false,
+            crossedGrid: treatAsPopulatedNegBanner,
+            crossedClosedSection: treatAsPopulatedNegBanner ? true : state.crossedClosedSection,
+            fromPopulatedCardBanner: treatAsPopulatedNegBanner,
           };
           sawHeading = true;
+          if (treatAsPopulatedNegBanner) {
+            sawClosedBoundary = true;
+          }
           continue;
         }
         if (child.tagName === 'HEADER') {
@@ -2250,7 +2262,6 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         populateSpotifyScope(child);
         sawGrid = true;
         state.lastWasHeading = false;
-        state.fromPopulatedCardBanner = false;
         if (state.headingCls.hasAny) {
           state.crossedGrid = true;
         }
@@ -2259,7 +2270,6 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       if (childMeta.isSingleCard) {
         sawGrid = true;
         state.lastWasHeading = false;
-        state.fromPopulatedCardBanner = false;
         if (state.headingCls.hasAny) {
           state.crossedGrid = true;
         }
@@ -2284,15 +2294,15 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         sawGrid = sawGrid || sub.sawGrid;
         sawClosedBoundary = sawClosedBoundary || sub.sawClosedBoundary;
         const hasTrailingUnconsumedHeading =
-          (sub.state.headingCls.hasAny && !sub.state.crossedGrid) ||
-          Boolean(sub.state.fromPopulatedCardBanner);
+          sub.state.headingCls.hasAny && !sub.state.crossedGrid;
         if (sub.sawHeading && sub.sawGrid && !hasTrailingUnconsumedHeading) {
+          const endedWithNonLib = Boolean(sub.state.headingCls.hasNonLib);
           state = {
-            headingCls: SP_H_NONE,
+            headingCls: endedWithNonLib ? SP_H_NONLIB : SP_H_NONE,
             lastWasHeading: false,
-            crossedGrid: false,
+            crossedGrid: endedWithNonLib,
             crossedClosedSection: true,
-            fromPopulatedCardBanner: false,
+            fromPopulatedCardBanner: endedWithNonLib,
           };
           sawClosedBoundary = true;
         } else {
@@ -3195,22 +3205,65 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     }
     return false;
   };
+  const gcdPositiveInts = (a, b) => {
+    let x = Math.abs(Math.trunc(a || 0));
+    let y = Math.abs(Math.trunc(b || 0));
+    while (y) {
+      const t = x % y;
+      x = y;
+      y = t;
+    }
+    return x;
+  };
+  const smallestDivisorAtLeast = (g, minVal) => {
+    if (g <= 0 || minVal > g) return minVal;
+    for (let d = minVal; d <= g; d++) {
+      if (g % d === 0) return d;
+    }
+    return minVal;
+  };
   const minObservedTopByScroller = new Map();
   const maxCardHeightByScroller = new Map();
-  const measuredHeightByScrollerShow = new Map();
+  const minColsByScroller = new Map();
+  const colGcdByScroller = new Map();
+  const seenShowIdsBeforeWinByScroller = new Map();
+  const minEndByGroupKeyByScroller = new Map();
+  const maxKnownMinEndYByScroller = new Map();
   const lastNonEmptyWindowByScroller = new Map();
+  const latestGeomByScroller = new Map();
   const unverifiedCoverageScrollers = new Set();
-  const inspectLiveScrollerGeometry = (scroller) => {
-    let currentMaxH = 0;
-    let sumDistinctRowH = 0;
-    let liveAnchorCount = 0;
-    const measuredRowEls = new Set();
-    const liveShowIds = new Set();
-    let showHeightMap = measuredHeightByScrollerShow.get(scroller);
-    if (!showHeightMap) {
-      showHeightMap = new Map();
-      measuredHeightByScrollerShow.set(scroller, showHeightMap);
+
+  const resetTopDownScrollerCoverageState = (scroller) => {
+    lastNonEmptyWindowByScroller.delete(scroller);
+    seenShowIdsBeforeWinByScroller.delete(scroller);
+    minEndByGroupKeyByScroller.delete(scroller);
+    maxKnownMinEndYByScroller.delete(scroller);
+    latestGeomByScroller.delete(scroller);
+  };
+
+  const getEffectiveMinColsForScroller = (scroller) => {
+    const mc = minColsByScroller.get(scroller) || 1;
+    const cg = colGcdByScroller.get(scroller) || 0;
+    return smallestDivisorAtLeast(cg, mc);
+  };
+
+  const recomputeLastWindowMaxSpanForScroller = (scroller) => {
+    const lw = lastNonEmptyWindowByScroller.get(scroller);
+    if (!lw || lw.exactRows || !lw.runs || lw.runs.length === 0) return;
+    const effMin = getEffectiveMinColsForScroller(scroller);
+    let recomputedMax = 0;
+    for (let i = 0; i < lw.runs.length; i++) {
+      recomputedMax += Math.ceil(lw.runs[i].count / effMin) * lw.runs[i].h;
     }
+    lw.maxSpan = recomputedMax;
+  };
+
+  const collectLiveScrollerCards = (scroller) => {
+    let currentMaxH = 0;
+    let liveAnchorCount = 0;
+    const liveShowIds = new Set();
+    const cardEntries = [];
+    const seenCardKeys = new Set();
     for (const [contEl, anchorMap] of validAnchorsByContainer.entries()) {
       if (!unrevokedContainers.has(contEl) || !anchorMap) continue;
       for (const [sid, anchorSet] of anchorMap.entries()) {
@@ -3225,17 +3278,28 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           }
           liveAnchorCount += 1;
           liveShowIds.add(sid);
-          let bestRowEl = anc;
+          let bestCardEl = anc;
+          let explicitRowEl = null;
           let bestH = 0;
+          let bestTop = null;
           let cur = anc;
           while (cur && cur !== scroller && cur !== document.body && cur !== document.documentElement) {
-            if (cur === anc || (cur.matches && cur.matches(CARD_ITEM_SEL))) {
+            const curRole = ((cur.getAttribute && cur.getAttribute('role')) || '').trim().toLowerCase();
+            const isRowAnc = cur.tagName === 'TR' || curRole === 'row';
+            if (isRowAnc && !explicitRowEl) {
+              explicitRowEl = cur;
+            }
+            if (cur === anc || isRowAnc || (cur.matches && cur.matches(CARD_ITEM_SEL))) {
               let rectH = 0;
+              let rectTop = null;
               if (typeof cur.getBoundingClientRect === 'function') {
                 try {
                   const r = cur.getBoundingClientRect();
                   if (r && typeof r.height === 'number' && Number.isFinite(r.height)) {
                     rectH = r.height;
+                  }
+                  if (r && typeof r.top === 'number' && Number.isFinite(r.top)) {
+                    rectTop = r.top;
                   }
                 } catch {
                   // ignore synthetic rect failure
@@ -3246,44 +3310,44 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
                   ? cur.offsetHeight
                   : 0;
               const h = Math.max(rectH, offH);
+              if (!isRowAnc && cur !== anc && bestCardEl === anc) {
+                bestCardEl = cur;
+              }
               if (h >= bestH && h > 0) {
                 bestH = h;
-                bestRowEl = cur;
+              }
+              if (rectTop !== null && bestTop === null) {
+                bestTop = rectTop;
               }
             }
             cur = cur.parentElement;
           }
           if (bestH > currentMaxH) currentMaxH = bestH;
-          if (bestH > 0 && !measuredRowEls.has(bestRowEl)) {
-            measuredRowEls.add(bestRowEl);
-            sumDistinctRowH += bestH;
-          }
-          if (bestH > 0) {
-            const prevShH = showHeightMap.get(sid) || 0;
-            if (bestH > prevShH) showHeightMap.set(sid, bestH);
+          if (!seenCardKeys.has(sid)) {
+            seenCardKeys.add(sid);
+            cardEntries.push({
+              sid,
+              cardEl: bestCardEl,
+              explicitRowEl,
+              h: bestH,
+              top: bestTop,
+            });
           }
         }
       }
     }
-    if (currentMaxH > 0) {
-      const prevMax = maxCardHeightByScroller.get(scroller) || 0;
-      if (currentMaxH > prevMax) {
-        maxCardHeightByScroller.set(scroller, currentMaxH);
+    cardEntries.sort((a, b) => {
+      if (a.cardEl === b.cardEl || !a.cardEl || !b.cardEl || typeof a.cardEl.compareDocumentPosition !== 'function') {
+        return 0;
       }
-    }
-    let cumulativeUniqueH = 0;
-    for (const hVal of showHeightMap.values()) {
-      cumulativeUniqueH += hVal;
-    }
-    return {
-      liveAnchorCount,
-      liveShowIds,
-      currentMaxH,
-      persistentMaxH: maxCardHeightByScroller.get(scroller) || 0,
-      sumDistinctRowH,
-      cumulativeUniqueH,
-    };
+      const pos = a.cardEl.compareDocumentPosition(b.cardEl);
+      if (pos & 4) return -1;
+      if (pos & 2) return 1;
+      return 0;
+    });
+    return { liveAnchorCount, liveShowIds, currentMaxH, cardEntries };
   };
+
   const recordObservedScrollerTops = (activeMain) => {
     const cands = resolveSpotifyScrollerCandidates(activeMain);
     for (let i = 0; i < cands.length; i++) {
@@ -3298,81 +3362,303 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         const sh = typeof sc.scrollHeight === 'number' && Number.isFinite(sc.scrollHeight) ? sc.scrollHeight : 0;
         const ch = typeof sc.clientHeight === 'number' && Number.isFinite(sc.clientHeight) ? sc.clientHeight : 0;
         const st = sc.scrollTop;
-        const geom = inspectLiveScrollerGeometry(sc);
-        if (ch > 0 && geom.persistentMaxH >= ch) {
+        const snap = collectLiveScrollerCards(sc);
+        if (snap.currentMaxH > 0) {
+          const prevMax = maxCardHeightByScroller.get(sc) || 0;
+          if (snap.currentMaxH > prevMax) {
+            maxCardHeightByScroller.set(sc, snap.currentMaxH);
+          }
+        }
+        const persistentMaxH = maxCardHeightByScroller.get(sc) || 0;
+        if (ch > 0 && persistentMaxH >= ch) {
           unverifiedCoverageScrollers.add(sc);
         }
-        if (sh > ch && sh > 0 && st > 0 && st + ch < sh - 1 && geom.liveAnchorCount === 0 && geom.persistentMaxH === 0) {
-          unverifiedCoverageScrollers.add(sc);
+
+        const prevWinBefore = lastNonEmptyWindowByScroller.get(sc);
+        if (
+          prevWinBefore &&
+          !prevWinBefore.exactRows &&
+          prevWinBefore.runs &&
+          prevWinBefore.runs.length > 0 &&
+          st > prevWinBefore.top
+        ) {
+          const r0 = prevWinBefore.runs[0];
+          const curMinCols = minColsByScroller.get(sc) || 1;
+          if (
+            r0 &&
+            r0.count > curMinCols &&
+            r0.h > 0 &&
+            st <= prevWinBefore.top + r0.h &&
+            (ch === 0 || r0.h <= ch) &&
+            r0.sids.every((s) => !snap.liveShowIds.has(s))
+          ) {
+            minColsByScroller.set(sc, Math.max(curMinCols, r0.count));
+            recomputeLastWindowMaxSpanForScroller(sc);
+          }
         }
-        if (geom.liveAnchorCount > 0) {
-          const prevWin = lastNonEmptyWindowByScroller.get(sc);
-          if (prevWin && st > prevWin.top) {
-            let sharedAny = false;
-            for (const sid of geom.liveShowIds) {
-              if (prevWin.showIds.has(sid)) {
-                sharedAny = true;
-                break;
+
+        if (snap.liveAnchorCount === 0) {
+          if (sh > ch && sh > 0 && (st === 0 || st + ch >= sh - 1 || persistentMaxH === 0)) {
+            unverifiedCoverageScrollers.add(sc);
+          }
+          latestGeomByScroller.set(sc, {
+            liveAnchorCount: 0,
+            persistentMaxH,
+            minSpan: 0,
+            maxSpan: 0,
+            candidateEnds: [],
+          });
+          continue;
+        }
+
+        let seenBefore = seenShowIdsBeforeWinByScroller.get(sc);
+        if (!seenBefore) {
+          seenBefore = new Set();
+          seenShowIdsBeforeWinByScroller.set(sc, seenBefore);
+        }
+        let minEndMap = minEndByGroupKeyByScroller.get(sc);
+        if (!minEndMap) {
+          minEndMap = new Map();
+          minEndByGroupKeyByScroller.set(sc, minEndMap);
+        }
+        let maxKnownMinEndY = maxKnownMinEndYByScroller.get(sc) || 0;
+
+        const allMeasured =
+          snap.cardEntries.length > 0 && snap.cardEntries.every((c) => c.h > 0);
+        const hasExplicitRowWrappers = snap.cardEntries.some((c) => Boolean(c.explicitRowEl));
+        let hasDistinctRectTops = false;
+        let minRectTop = Infinity;
+        let maxRectBottom = -Infinity;
+        if (allMeasured && snap.cardEntries.every((c) => c.top !== null)) {
+          let maxRectTop = -Infinity;
+          for (let ci = 0; ci < snap.cardEntries.length; ci++) {
+            const ct = snap.cardEntries[ci].top;
+            const cb = ct + snap.cardEntries[ci].h;
+            if (ct < minRectTop) minRectTop = ct;
+            if (ct > maxRectTop) maxRectTop = ct;
+            if (cb > maxRectBottom) maxRectBottom = cb;
+          }
+          if (maxRectTop - minRectTop > 2) {
+            hasDistinctRectTops = true;
+          }
+        }
+
+        let minSpan = 0;
+        let maxSpan = 0;
+        let exactRows = false;
+        let recordedRuns = [];
+        const candidateEndsSet = new Set();
+
+        if (allMeasured && (hasExplicitRowWrappers || hasDistinctRectTops)) {
+          exactRows = true;
+          const rowGroups = [];
+          if (hasExplicitRowWrappers) {
+            const byEl = new Map();
+            for (let ci = 0; ci < snap.cardEntries.length; ci++) {
+              const ce = snap.cardEntries[ci];
+              const keyEl = ce.explicitRowEl || ce.cardEl;
+              let grp = byEl.get(keyEl);
+              if (!grp) {
+                grp = { h: 0, sids: [] };
+                byEl.set(keyEl, grp);
+                rowGroups.push(grp);
+              }
+              if (ce.h > grp.h) grp.h = ce.h;
+              grp.sids.push(ce.sid);
+            }
+          } else {
+            for (let ci = 0; ci < snap.cardEntries.length; ci++) {
+              const ce = snap.cardEntries[ci];
+              let matched = null;
+              for (let gi = 0; gi < rowGroups.length; gi++) {
+                if (Math.abs(rowGroups[gi].top - ce.top) <= 2) {
+                  matched = rowGroups[gi];
+                  break;
+                }
+              }
+              if (!matched) {
+                matched = { top: ce.top, h: ce.h, sids: [ce.sid] };
+                rowGroups.push(matched);
+              } else {
+                if (ce.h > matched.h) matched.h = ce.h;
+                matched.sids.push(ce.sid);
               }
             }
-            // If consecutive non-empty windows share zero shows and the new scrollTop stepped strictly past the
-            // maximum possible vertical span prevWin.top + prevWin.sumH of the previous window (or rows are unmeasured),
-            // an intermediate row could fit in (prevWin.top + prevWin.sumH, st) -> flag unverified coverage (P2-05)!
-            const prevUpperBound = Math.max(
-              prevWin.top + prevWin.sumH,
-              prevWin.cumUniqueH || 0
-            );
-            if (
-              !sharedAny &&
-              (geom.persistentMaxH === 0 ||
-                (prevUpperBound > 0 && st > prevUpperBound + 1))
-            ) {
+          }
+          let exactSum = 0;
+          let runningEnd = st;
+          for (let gi = 0; gi < rowGroups.length; gi++) {
+            const grp = rowGroups[gi];
+            exactSum += grp.h;
+            const gk = grp.sids.slice().sort().join('|');
+            const isBrandNew = grp.sids.every((s) => !seenBefore.has(s));
+            const prevEnd = minEndMap.get(gk) || 0;
+            const baseStart =
+              gi === 0 ? (isBrandNew ? Math.max(st, maxKnownMinEndY) : st) : runningEnd;
+            runningEnd = Math.max(prevEnd, baseStart + grp.h);
+            minEndMap.set(gk, runningEnd);
+            if (runningEnd > maxKnownMinEndY) maxKnownMinEndY = runningEnd;
+            candidateEndsSet.add(runningEnd);
+          }
+          minSpan = exactSum;
+          maxSpan =
+            hasDistinctRectTops && maxRectBottom > minRectTop
+              ? Math.max(exactSum, Math.ceil(maxRectBottom - minRectTop) + 32)
+              : exactSum;
+          candidateEndsSet.add(st + exactSum);
+        } else if (allMeasured) {
+          let sumCardH = 0;
+          for (let ci = 0; ci < snap.cardEntries.length; ci++) {
+            const ce = snap.cardEntries[ci];
+            sumCardH += ce.h;
+            const lastRun = recordedRuns[recordedRuns.length - 1];
+            if (lastRun && lastRun.h === ce.h) {
+              lastRun.count += 1;
+              lastRun.sids.push(ce.sid);
+            } else {
+              recordedRuns.push({ h: ce.h, count: 1, sids: [ce.sid] });
+            }
+          }
+          if (ch > 0 && snap.currentMaxH < ch && sumCardH > ch) {
+            const prevMc = minColsByScroller.get(sc) || 1;
+            minColsByScroller.set(sc, Math.max(prevMc, Math.ceil(sumCardH / ch)));
+          }
+          const atBottom = sh > ch ? st + ch >= sh - 1 : true;
+          let curGcd = colGcdByScroller.get(sc) || 0;
+          for (let ri = 0; ri < recordedRuns.length; ri++) {
+            if (!atBottom || ri < recordedRuns.length - 1) {
+              curGcd = gcdPositiveInts(curGcd, recordedRuns[ri].count);
+            }
+          }
+          if (curGcd > 0) {
+            colGcdByScroller.set(sc, curGcd);
+          }
+          recomputeLastWindowMaxSpanForScroller(sc);
+
+          const effMin = getEffectiveMinColsForScroller(sc);
+          let maxRunCount = 1;
+          for (let ri = 0; ri < recordedRuns.length; ri++) {
+            if (recordedRuns[ri].count > maxRunCount) maxRunCount = recordedRuns[ri].count;
+          }
+          const effMaxCols =
+            curGcd > 0 && curGcd >= effMin ? curGcd : Math.max(effMin, maxRunCount);
+
+          for (let ri = 0; ri < recordedRuns.length; ri++) {
+            const r = recordedRuns[ri];
+            minSpan += Math.max(1, Math.ceil(r.count / effMaxCols)) * r.h;
+            maxSpan += Math.ceil(r.count / effMin) * r.h;
+          }
+
+          let runningEnd = st;
+          for (let ri = 0; ri < recordedRuns.length; ri++) {
+            const r = recordedRuns[ri];
+            const rMinH = Math.max(1, Math.ceil(r.count / effMaxCols)) * r.h;
+            const rk = r.sids.slice().sort().join('|');
+            const isBrandNew = r.sids.every((s) => !seenBefore.has(s));
+            const prevEnd = minEndMap.get(rk) || 0;
+            const baseStart =
+              ri === 0 ? (isBrandNew ? Math.max(st, maxKnownMinEndY) : st) : runningEnd;
+            runningEnd = Math.max(prevEnd, baseStart + rMinH);
+            minEndMap.set(rk, runningEnd);
+            if (runningEnd > maxKnownMinEndY) maxKnownMinEndY = runningEnd;
+            candidateEndsSet.add(runningEnd);
+          }
+
+          for (let cCand = effMin; cCand <= effMaxCols; cCand++) {
+            if (curGcd > 0 && curGcd >= effMin && curGcd % cCand !== 0) continue;
+            let sp = 0;
+            for (let ri = 0; ri < recordedRuns.length; ri++) {
+              sp += Math.ceil(recordedRuns[ri].count / cCand) * recordedRuns[ri].h;
+              candidateEndsSet.add(st + sp);
+            }
+          }
+        }
+
+        maxKnownMinEndYByScroller.set(sc, maxKnownMinEndY);
+
+        const prevWin = lastNonEmptyWindowByScroller.get(sc);
+        if (prevWin && st > prevWin.top) {
+          let sharedAny = false;
+          for (const sid of snap.liveShowIds) {
+            if (prevWin.showIds.has(sid)) {
+              sharedAny = true;
+              break;
+            }
+          }
+          if (!sharedAny) {
+            const prevUpper = prevWin.top + prevWin.maxSpan;
+            if (persistentMaxH === 0 || !allMeasured || (prevUpper > 0 && st > prevUpper + 1)) {
               unverifiedCoverageScrollers.add(sc);
             }
           }
-          lastNonEmptyWindowByScroller.set(sc, {
-            top: st,
-            sumH: geom.sumDistinctRowH,
-            cumUniqueH: geom.cumulativeUniqueH,
-            showIds: geom.liveShowIds,
-          });
         }
+
+        for (const sid of snap.liveShowIds) {
+          seenBefore.add(sid);
+        }
+        const candidateEnds = Array.from(candidateEndsSet).sort((a, b) => a - b);
+        lastNonEmptyWindowByScroller.set(sc, {
+          top: st,
+          exactRows,
+          runs: recordedRuns,
+          minSpan,
+          maxSpan,
+          candidateEnds,
+          showIds: snap.liveShowIds,
+        });
+        latestGeomByScroller.set(sc, {
+          liveAnchorCount: snap.liveAnchorCount,
+          persistentMaxH,
+          minSpan,
+          maxSpan,
+          candidateEnds,
+        });
       }
     }
   };
   const computeSafeScrollerStepDelta = (scroller, ch) => {
     if (ch <= 0) return 300;
-    const geom = inspectLiveScrollerGeometry(scroller);
-    const persistentMaxH = geom.persistentMaxH;
-    const st = typeof scroller.scrollTop === 'number' && Number.isFinite(scroller.scrollTop) ? scroller.scrollTop : 0;
-    const sh = typeof scroller.scrollHeight === 'number' && Number.isFinite(scroller.scrollHeight) ? scroller.scrollHeight : 0;
+    const geom = latestGeomByScroller.get(scroller);
+    const persistentMaxH =
+      (geom ? geom.persistentMaxH : maxCardHeightByScroller.get(scroller)) || 0;
+    const st =
+      typeof scroller.scrollTop === 'number' && Number.isFinite(scroller.scrollTop)
+        ? scroller.scrollTop
+        : 0;
+    const sh =
+      typeof scroller.scrollHeight === 'number' && Number.isFinite(scroller.scrollHeight)
+        ? scroller.scrollHeight
+        : 0;
     const minRowOverlap = Math.max(
       Math.ceil(ch * 0.5),
       persistentMaxH > 0 && persistentMaxH < ch ? Math.ceil(persistentMaxH) : 0
     );
-    let step = Math.max(1, Math.min(480, ch - minRowOverlap));
-    if (geom.sumDistinctRowH > 0 && geom.sumDistinctRowH < step) {
-      step = Math.max(1, Math.floor(geom.sumDistinctRowH));
+    const fallbackStep = Math.max(1, Math.min(480, ch - minRowOverlap));
+    const maxKnownMinEndY = maxKnownMinEndYByScroller.get(scroller) || 0;
+    if (geom && geom.liveAnchorCount > 0 && geom.minSpan > 0) {
+      const targetY = Math.max(st + geom.minSpan, maxKnownMinEndY);
+      return Math.max(1, Math.min(ch, Math.floor(targetY - st)));
     }
-    // When an intermediate window mounts zero complete rows ([200, 300, 410, 200] at top=300 where the next unseen row is
-    // taller than any row seen so far!), align directly to the exact trailing edge of previously mounted rows BEFORE jumping past it (P2-05)!
-    if (geom.liveAnchorCount === 0) {
-      const prevWin = lastNonEmptyWindowByScroller.get(scroller);
+    if (geom && geom.liveAnchorCount === 0) {
       const candidates = [];
-      if (prevWin && prevWin.sumH > 0 && prevWin.top + prevWin.sumH > st) {
-        candidates.push(prevWin.top + prevWin.sumH - st);
+      if (maxKnownMinEndY > st && (sh === 0 || maxKnownMinEndY < sh)) {
+        candidates.push(maxKnownMinEndY - st);
       }
-      if (geom.cumulativeUniqueH > st && (sh === 0 || geom.cumulativeUniqueH < sh)) {
-        candidates.push(geom.cumulativeUniqueH - st);
-      }
-      for (let i = 0; i < candidates.length; i++) {
-        const candDelta = Math.ceil(candidates[i]);
-        if (candDelta > 0 && candDelta < step) {
-          step = candDelta;
+      const prevWin = lastNonEmptyWindowByScroller.get(scroller);
+      if (prevWin && prevWin.candidateEnds) {
+        for (let i = 0; i < prevWin.candidateEnds.length; i++) {
+          const ce = prevWin.candidateEnds[i];
+          if (ce > st && (sh === 0 || ce < sh)) {
+            candidates.push(ce - st);
+          }
         }
       }
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => a - b);
+        return Math.max(1, Math.min(ch, Math.ceil(candidates[0])));
+      }
     }
-    return step;
+    return fallbackStep;
   };
   const hasRemainingPositiveScrollRangeForCollection = (activeMain) => {
     const checkList = resolveSpotifyScrollerCandidates(activeMain);
@@ -3412,6 +3698,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       sc.scrollTop = 0;
       if (typeof sc.scrollTop === 'number' && !Number.isNaN(sc.scrollTop) && sc.scrollTop < prevTop) {
         rewoundAny = true;
+        if (sc.scrollTop === 0) {
+          resetTopDownScrollerCoverageState(sc);
+        }
       }
     }
     if (rewoundAny) {

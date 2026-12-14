@@ -13733,4 +13733,444 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it('Round 29 regressions: rollback state preservation across unavailable/ambiguous/six/budget-exhaustion + fail-closed hardlink rejection without fd stat (P1-01), consumed Spotify banner scope across all 11 structures (P1-11-B), and multi-column physical-row coverage + unseen trailing gap detection (P2-05)', async () => {
+    const tmpBase =
+      process.env.MERIDIAN_TMP_DIR && fs.existsSync(process.env.MERIDIAN_TMP_DIR)
+        ? process.env.MERIDIAN_TMP_DIR
+        : os.tmpdir();
+    const tmpRoot = fs.mkdtempSync(path.join(tmpBase, 'meridian-r29-'));
+    try {
+      // 1. P1-01: unavailable, hard-no-fd, ambiguous, ambiguous-new, six, and 20-writer budget-exhaustion!
+      {
+        const cp = (await import('node:child_process')).default;
+        const { writeDisposableVisualGateFixtureFileSync } = await import(
+          '../src/shared/visual-gate-policy.js'
+        );
+        const origFs = {
+          lstatSync: fs.lstatSync.bind(fs),
+          statSync: fs.statSync.bind(fs),
+          fstatSync: fs.fstatSync.bind(fs),
+          openSync: fs.openSync.bind(fs),
+          writeFileSync: fs.writeFileSync.bind(fs),
+          renameSync: fs.renameSync.bind(fs),
+          linkSync: fs.linkSync.bind(fs),
+        };
+        const origSpawnSync = cp.spawnSync.bind(cp);
+
+        const runR29AirlockCase = (
+          mode:
+            | 'unavailable'
+            | 'hard-no-fd'
+            | 'ambiguous'
+            | 'ambiguous-new'
+            | 'six'
+            | 'twenty-exhaust'
+        ) => {
+          const dispDir = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+          const target = path.join(dispDir, 'sample.pdf');
+          fs.writeFileSync(
+            path.join(dispDir, '.meridian-disposable-visual-gate'),
+            'disposable-visual-gate\n',
+            { mode: 0o600 }
+          );
+          const durableDir = path.join(tmpRoot, 'durable-r29');
+          writeDisposableVisualGateFixtureFileSync({
+            targetPath: target,
+            content: 'old',
+            disposableRootDir: dispDir,
+            durableRoots: [durableDir],
+          });
+
+          let mvExCount = 0;
+          let pyCount = 0;
+          const writerFds: Record<string, number> = {};
+          const swapWriter = (label: string) => {
+            const p = path.join(tmpRoot, `w-${mode}-${label}-${Math.random().toString(16).slice(2)}`);
+            origFs.writeFileSync(p, label, { mode: 0o600 });
+            writerFds[label] = origFs.openSync(p, 'r');
+            origFs.renameSync(p, target);
+          };
+
+          const spawnSpy = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+            bin: string,
+            args?: readonly string[],
+            opts?: unknown
+          ) => {
+            const argList = Array.from(args ?? []).map(String);
+            if (bin === '/usr/bin/python3') {
+              pyCount += 1;
+              if (mode === 'unavailable') {
+                return {
+                  pid: 0,
+                  output: [],
+                  stdout: '',
+                  stderr: 'unavailable',
+                  status: null,
+                  signal: null,
+                  error: new Error('unavailable'),
+                } as unknown as ReturnType<typeof cp.spawnSync>;
+              }
+            }
+            if (!argList.includes('--exchange')) {
+              return origSpawnSync(bin, args as never, opts as never);
+            }
+            mvExCount += 1;
+            if (mvExCount === 1 && mode !== 'hard-no-fd') {
+              swapWriter('two');
+            }
+            if (mode === 'unavailable' && mvExCount === 3) {
+              return {
+                pid: 0,
+                output: [],
+                stdout: '',
+                stderr: 'mv failed',
+                status: 1,
+                signal: null,
+              } as unknown as ReturnType<typeof cp.spawnSync>;
+            }
+            if (
+              mvExCount === 2 &&
+              (mode === 'ambiguous-new' || mode === 'unavailable')
+            ) {
+              swapWriter('three');
+            }
+            if (mode === 'six' && mvExCount > 1 && mvExCount <= 7) {
+              swapWriter(`v${mvExCount}`);
+            }
+            if (mode === 'twenty-exhaust' && mvExCount > 1 && mvExCount <= 21) {
+              swapWriter(`v${mvExCount}`);
+            }
+            const realRes = origSpawnSync(bin, args as never, opts as never);
+            if (mvExCount === 1 && mode === 'hard-no-fd') {
+              origFs.linkSync(target, path.join(dispDir, 'extra-hardlink'));
+            }
+            if (
+              mvExCount === 2 &&
+              (mode === 'ambiguous' || mode === 'ambiguous-new')
+            ) {
+              return {
+                ...realRes,
+                status: null,
+                signal: 'SIGTERM',
+              } as unknown as ReturnType<typeof cp.spawnSync>;
+            }
+            return realRes;
+          }) as typeof cp.spawnSync);
+
+          const fstatSpy = vi.spyOn(fs, 'fstatSync').mockImplementation(((
+            fd: number,
+            ...rest: unknown[]
+          ) => {
+            if (
+              mvExCount === 1 &&
+              mode === 'hard-no-fd' &&
+              origFs.fstatSync(fd).ino === origFs.lstatSync(target).ino
+            ) {
+              throw new Error('fd stat failed');
+            }
+            return (origFs.fstatSync as (...a: unknown[]) => unknown)(fd, ...rest) as fs.Stats;
+          }) as typeof fs.fstatSync);
+
+          const statSpy = vi.spyOn(fs, 'statSync').mockImplementation(((
+            p: fs.PathLike,
+            ...rest: unknown[]
+          ) => {
+            if (
+              mvExCount === 1 &&
+              mode === 'hard-no-fd' &&
+              String(p).startsWith('/proc/self/fd/') &&
+              origFs.statSync(p).ino === origFs.lstatSync(target).ino
+            ) {
+              throw new Error('proc stat failed');
+            }
+            return (origFs.statSync as (...a: unknown[]) => unknown)(p, ...rest) as fs.Stats;
+          }) as typeof fs.statSync);
+
+          let threw = false;
+          try {
+            writeDisposableVisualGateFixtureFileSync({
+              targetPath: target,
+              content: 'one',
+              disposableRootDir: dispDir,
+              durableRoots: [durableDir],
+            });
+          } catch {
+            threw = true;
+          } finally {
+            spawnSpy.mockRestore();
+            fstatSpy.mockRestore();
+            statSpy.mockRestore();
+          }
+
+          const finalText = fs.readFileSync(target, 'utf8');
+          const finalNlink = fs.lstatSync(target).nlink;
+          const links: Record<string, number> = {};
+          for (const [k, fd] of Object.entries(writerFds)) {
+            links[k] = fs.fstatSync(fd).nlink;
+            fs.closeSync(fd);
+          }
+          const leftovers = (fs.readdirSync(dispDir, { recursive: true }) as string[])
+            .filter((rel) => rel.includes('.vg-tmp-'))
+            .map((rel) => fs.readFileSync(path.join(dispDir, rel), 'utf8'));
+          return { threw, finalText, finalNlink, links, leftovers, pyCount };
+        };
+
+        const rHardNoFd = runR29AirlockCase('hard-no-fd');
+        expect(rHardNoFd.threw).toBe(true);
+        expect(rHardNoFd.finalText).toBe('old');
+        expect(rHardNoFd.finalNlink).toBe(1);
+        expect(rHardNoFd.leftovers).toEqual([]);
+
+        const rAmbiguous = runR29AirlockCase('ambiguous');
+        expect(rAmbiguous.threw).toBe(true);
+        expect(rAmbiguous.pyCount).toBe(0);
+        expect(rAmbiguous.finalText).toBe('two');
+        expect(rAmbiguous.finalNlink).toBe(1);
+        expect(rAmbiguous.links.two).toBe(1);
+        expect(rAmbiguous.leftovers).toEqual([]);
+
+        const rAmbiguousNew = runR29AirlockCase('ambiguous-new');
+        expect(rAmbiguousNew.threw).toBe(true);
+        expect(rAmbiguousNew.pyCount).toBe(0);
+        expect(rAmbiguousNew.finalText).toBe('three');
+        expect(rAmbiguousNew.finalNlink).toBe(1);
+        expect(rAmbiguousNew.links.three).toBe(1);
+        expect(rAmbiguousNew.leftovers).toEqual([]);
+
+        const rSix = runR29AirlockCase('six');
+        expect(rSix.threw).toBe(true);
+        expect(rSix.finalText).toBe('v7');
+        expect(rSix.finalNlink).toBe(1);
+        expect(rSix.links.v7).toBe(1);
+        expect(rSix.leftovers).toEqual([]);
+
+        const rUnavailable = runR29AirlockCase('unavailable');
+        expect(rUnavailable.threw).toBe(true);
+        // Newer writer `three` displaced into staging when both `mv` and `python3` subsequently fail MUST NOT be unlinked!
+        expect(rUnavailable.links.three).toBe(1);
+        expect(rUnavailable.leftovers).toEqual(['three']);
+
+        const rExhaust = runR29AirlockCase('twenty-exhaust');
+        expect(rExhaust.threw).toBe(true);
+        // Latest displaced writer at recovery-budget exhaustion MUST retain `nlink === 1`!
+        const latestExhaustKey = Object.keys(rExhaust.links).pop()!;
+        expect(rExhaust.links[latestExhaustKey]).toBe(1);
+      }
+
+      // 2. P1-11-B: Consumed Spotify banner ownership across all 11 structures + production syncSpotifySavedPodcasts()!
+      {
+        const card = (name: string) =>
+          `<article><a href="/show/showR29${name.replace(/[^a-zA-Z0-9]/g, '').padEnd(9, '0').slice(0, 9)}">${name}</a></article>`;
+        const grid = (inner: string, attrs = '') =>
+          `<div data-testid="showsGrid"${attrs ? ` ${attrs}` : ''}>${inner}</div>`;
+        const control = `<section aria-label="Your Shows">${grid(card('Control'))}</section>`;
+        const banner = `<div title="Recommended">${card('FeatA')}${card('FeatB')}</div>`;
+        const featured = grid(card('Promo'));
+        const heading = '<h2>Recommended</h2>';
+        const cases: Record<string, { html: string; expected: string }> = {
+          completed: { html: `<div>${heading}${featured}</div>`, expected: '0111' },
+          direct: { html: `${heading}${featured}`, expected: '0001' },
+          pending: { html: banner, expected: '0111' },
+          unwrapped: { html: `${banner}${featured}`, expected: '0111' },
+          consumedCard: { html: `${banner}${card('Promo')}`, expected: '0111' },
+          wrappedConsumed: { html: `<div>${banner}${featured}</div>`, expected: '0111' },
+          wrappedCard: { html: `<div>${banner}${card('Promo')}</div>`, expected: '0111' },
+          crossed: { html: `<div>${banner}</div>${featured}`, expected: '0111' },
+          wrappedTail: { html: `${banner}<div>${featured}</div>`, expected: '0111' },
+          firstWrap: { html: `<div>${heading}</div><div>${featured}</div>`, expected: '0001' },
+          trailing: { html: `<div>${heading}${featured}${banner}</div>`, expected: '0111' },
+        };
+        const targets = [
+          grid(card('Saved')),
+          grid(card('Saved'), 'aria-label="Your Shows"'),
+          grid(`<h2>Your Shows</h2>${card('Saved')}`),
+          `<h2>Your Shows</h2>${grid(card('Saved'))}`,
+        ];
+        const fn = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        for (const [caseName, spec] of Object.entries(cases)) {
+          const bits: string[] = [];
+          for (const tgt of targets) {
+            const dom = parseHTML(`<!doctype html><html><body><main>${control}${spec.html}${tgt}</main></body></html>`);
+            const res = (await fn(
+              { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+              dom.document
+            )) as { entries: Array<{ title: string }> };
+            bits.push(res.entries.some((e) => e.title === 'Saved') ? '1' : '0');
+          }
+          expect(bits.join(''), caseName).toBe(spec.expected);
+        }
+
+        // Verify via production syncSpotifySavedPodcasts() on `banner -> grid -> labeled` and `banner -> card -> headed`!
+        for (const prodHtml of [
+          `<!doctype html><html><body><main>${control}${banner}${featured}${targets[1]}</main></body></html>`,
+          `<!doctype html><html><body><main>${control}${banner}${card('Promo')}${targets[2]}</main></body></html>`,
+        ]) {
+          let prodTitles: string[] = [];
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({ committed: true }) as never,
+              withBackgroundMediaDocument: async (_url, cb) =>
+                cb({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (code: string) => {
+                    const dom = parseHTML(prodHtml);
+                    const runner = new Function(
+                      'location',
+                      'document',
+                      `return (${code.trim().replace(/;$/, '')});`
+                    );
+                    return runner(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      dom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async (_op: string, param: unknown) => {
+                prodTitles = ((param as { entries: Array<{ title: string }> })?.entries ?? []).map(
+                  (e) => e.title
+                );
+                return {
+                  platform: 'spotify',
+                  authenticated: true,
+                  imported: prodTitles.length,
+                  updated: 0,
+                  skipped: 0,
+                  ambiguous: [],
+                  warnings: [],
+                } as never;
+              },
+            }
+          );
+          expect(prodTitles).toEqual(['Control', 'Saved']);
+          expect(rep.warnings).toEqual([]);
+        }
+      }
+
+      // 3. P2-05: Multi-column physical-row coverage (2-col flat [200,300,410,200], 2-col [role="row"] [150,300,200,550,150])
+      //    AND unseen trailing/middle oversized gap warnings ([200,300,650], 2-col [200,650,150,150])!
+      {
+        const runProdVirtualR29 = async (
+          heights: number[],
+          cols = 1,
+          wrapRow = false
+        ): Promise<{ titles: string[]; warnings: string[] }> => {
+          const vh = 600;
+          const total = heights.reduce((a, b) => a + b, 0);
+          let top = 0;
+          const vDom = parseHTML(`<!doctype html><html><body>
+            <main>
+              <div id="v29-vp" data-overlayscrollbars-viewport="true">
+                <div id="v29-grid" data-testid="showsGrid"></div>
+              </div>
+            </main>
+          </body></html>`);
+          const render = () => {
+            const g = vDom.document.getElementById('v29-grid')!;
+            let y = 0;
+            const visRows: number[] = [];
+            for (let i = 0; i < heights.length; i++) {
+              if (y >= top && y + heights[i]! <= top + vh) visRows.push(i);
+              y += heights[i]!;
+            }
+            g.innerHTML = visRows
+              .map((rIdx) => {
+                const rowCards = Array.from({ length: cols }, (_, cIdx) => {
+                  const idNum = rIdx * cols + cIdx;
+                  return `<article><a href="/show/showR29V${String(idNum).padStart(6, '0')}">Row${idNum}</a></article>`;
+                }).join('');
+                return wrapRow ? `<div role="row">${rowCards}</div>` : rowCards;
+              })
+              .join('');
+            Array.from(g.querySelectorAll('article')).forEach((el, k) => {
+              const rIdx = visRows[Math.floor(k / cols)]!;
+              (
+                el as unknown as { getBoundingClientRect: () => { height: number } }
+              ).getBoundingClientRect = () => ({ height: heights[rIdx]! });
+            });
+          };
+          render();
+          Object.defineProperties(vDom.document.getElementById('v29-vp')!, {
+            clientHeight: { configurable: true, get: () => vh },
+            scrollHeight: { configurable: true, get: () => total },
+            scrollTop: {
+              configurable: true,
+              get: () => top,
+              set: (v: number) => {
+                const clamped = Math.min(Math.max(0, total - vh), Math.max(0, v));
+                if (clamped !== top) {
+                  top = clamped;
+                  render();
+                }
+              },
+            },
+          });
+          let importedTitles: string[] = [];
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({ committed: true }) as never,
+              withBackgroundMediaDocument: async (_url, cb) =>
+                cb({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (code: string) => {
+                    const runner = new Function(
+                      'location',
+                      'document',
+                      `return (${code.trim().replace(/;$/, '')});`
+                    );
+                    return runner(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      vDom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async (_op: string, param: unknown) => {
+                importedTitles = (
+                  (param as { entries: Array<{ title: string }> })?.entries ?? []
+                ).map((e) => e.title);
+                return {
+                  platform: 'spotify',
+                  authenticated: true,
+                  imported: importedTitles.length,
+                  updated: 0,
+                  skipped: 0,
+                  ambiguous: [],
+                  warnings: [],
+                } as never;
+              },
+            }
+          );
+          return { titles: importedTitles, warnings: rep.warnings };
+        };
+
+        const r2ColFlat = await runProdVirtualR29([200, 300, 410, 200], 2, false);
+        expect(r2ColFlat.titles).toEqual(Array.from({ length: 8 }, (_, i) => `Row${i}`));
+        expect(r2ColFlat.warnings).toEqual([]);
+
+        const r2ColWrap = await runProdVirtualR29([150, 300, 200, 550, 150], 2, true);
+        expect(r2ColWrap.titles).toEqual(Array.from({ length: 10 }, (_, i) => `Row${i}`));
+        expect(r2ColWrap.warnings).toEqual([]);
+
+        const rTrailing650 = await runProdVirtualR29([200, 300, 650], 1, false);
+        expect(rTrailing650.titles).toEqual(['Row0', 'Row1']);
+        expect(rTrailing650.warnings.length).toBe(1);
+
+        const rMid2Col650 = await runProdVirtualR29([200, 650, 150, 150], 2, false);
+        expect(rMid2Col650.titles).toEqual(['Row0', 'Row1', 'Row4', 'Row5', 'Row6', 'Row7']);
+        expect(rMid2Col650.warnings.length).toBe(1);
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
 });
