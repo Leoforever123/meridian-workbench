@@ -42,6 +42,234 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+function isChromiumErrAborted(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { errno?: unknown; code?: unknown; message?: unknown };
+  return (
+    candidate.errno === -3 ||
+    candidate.code === 'ERR_ABORTED' ||
+    (typeof candidate.message === 'string' && candidate.message.includes('ERR_ABORTED'))
+  );
+}
+
+/**
+ * Loads `normalizedUrl` into `wc` while gracefully following legitimate in-tab allowed client-side
+ * redirects (such as YouTube's dark-mode `?v=...&themeRefresh=1` replacement navigation, which aborts
+ * Chromium's initial `NavigationRequest` with `ERR_ABORTED (-3)` while immediately starting an allowed
+ * main-frame navigation). Never calls `wc.stop()` re-entrantly inside Chromium's `BeginNavigation` stack.
+ */
+async function loadMediaWebContentsAllowingRedirects(
+  wc: Electron.WebContents,
+  normalizedUrl: string,
+  options: {
+    isAllowedMainFrameUrl: (targetUrl: string) => boolean;
+    isSuperseded: () => boolean;
+    registerAbortCleanup?: (abortWait: () => void) => void;
+  }
+): Promise<void> {
+  const preLoadUrl = wc.isDestroyed() ? '' : wc.getURL();
+  let sawAllowedFollowUpMainFrameNav = false;
+  let blockedMainFrameFollowUp = false;
+
+  const hasEventApi = typeof wc.on === 'function' && typeof wc.off === 'function';
+
+  const onWillNavigate = (
+    event: unknown,
+    targetUrl: string,
+    _isInPlace?: boolean,
+    isMainFrameArg?: boolean
+  ) => {
+    const isMainFrame =
+      typeof isMainFrameArg === 'boolean'
+        ? isMainFrameArg
+        : typeof (event as { isMainFrame?: unknown })?.isMainFrame === 'boolean'
+          ? Boolean((event as { isMainFrame?: boolean }).isMainFrame)
+          : true;
+    if (!isMainFrame) return;
+    if (options.isAllowedMainFrameUrl(targetUrl)) {
+      if (targetUrl !== normalizedUrl) {
+        sawAllowedFollowUpMainFrameNav = true;
+      }
+    } else {
+      blockedMainFrameFollowUp = true;
+    }
+  };
+
+  const onWillRedirect = (
+    event: unknown,
+    targetUrl: string,
+    _isInPlace?: boolean,
+    isMainFrameArg?: boolean
+  ) => {
+    const isMainFrame =
+      typeof isMainFrameArg === 'boolean'
+        ? isMainFrameArg
+        : typeof (event as { isMainFrame?: unknown })?.isMainFrame === 'boolean'
+          ? Boolean((event as { isMainFrame?: boolean }).isMainFrame)
+          : false;
+    if (!isMainFrame) return;
+    if (options.isAllowedMainFrameUrl(targetUrl)) {
+      sawAllowedFollowUpMainFrameNav = true;
+    } else {
+      blockedMainFrameFollowUp = true;
+    }
+  };
+
+  const onWillFrameNavigate = (details: { url: string; isMainFrame: boolean }) => {
+    if (!details?.isMainFrame) return;
+    if (options.isAllowedMainFrameUrl(details.url)) {
+      if (details.url !== normalizedUrl) {
+        sawAllowedFollowUpMainFrameNav = true;
+      }
+    } else {
+      blockedMainFrameFollowUp = true;
+    }
+  };
+
+  const onDidNavigate = (_ev: unknown, navUrl: string) => {
+    if (typeof navUrl === 'string' && options.isAllowedMainFrameUrl(navUrl)) {
+      if (navUrl !== normalizedUrl || navUrl !== preLoadUrl) {
+        sawAllowedFollowUpMainFrameNav = true;
+      }
+    }
+  };
+
+  if (hasEventApi) {
+    wc.on('will-navigate', onWillNavigate as never);
+    wc.on('will-redirect', onWillRedirect as never);
+    wc.on('will-frame-navigate', onWillFrameNavigate as never);
+    wc.on('did-navigate', onDidNavigate as never);
+  }
+
+  try {
+    try {
+      await wc.loadURL(normalizedUrl);
+      return;
+    } catch (err) {
+      if (
+        !isChromiumErrAborted(err) ||
+        options.isSuperseded() ||
+        blockedMainFrameFollowUp ||
+        wc.isDestroyed()
+      ) {
+        throw err;
+      }
+
+      // Yield out of the V8 microtask checkpoint inside Chromium's `NavigationRequest::BeginNavigation()`
+      // so `WebContentsImpl::DidStartNavigation()` and `ElectronNavigationThrottle::WillStartRequest()`
+      // finish cleanly on the C++ stack before inspecting replacement navigation state.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      if (options.isSuperseded() || blockedMainFrameFollowUp || wc.isDestroyed()) {
+        throw err;
+      }
+
+      const postAbortUrl = wc.getURL();
+      const postAbortUrlChangedAndAllowed = Boolean(
+        postAbortUrl &&
+          postAbortUrl !== 'about:blank' &&
+          postAbortUrl !== preLoadUrl &&
+          options.isAllowedMainFrameUrl(postAbortUrl)
+      );
+
+      if (!sawAllowedFollowUpMainFrameNav && !postAbortUrlChangedAndAllowed) {
+        throw err;
+      }
+
+      if (!wc.isLoading()) {
+        const settledUrl = wc.getURL();
+        if (settledUrl && settledUrl !== 'about:blank' && options.isAllowedMainFrameUrl(settledUrl)) {
+          return;
+        }
+        throw err;
+      }
+
+      // Follow up to 3 chained allowed in-tab redirects until the main frame settles.
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          if (settled) return;
+          settled = true;
+          if (hasEventApi && !wc.isDestroyed()) {
+            wc.off('did-finish-load', onFinishOrStop);
+            wc.off('did-stop-loading', onFinishOrStop);
+            wc.off('did-fail-load', onFailLoad as never);
+          }
+        };
+
+        options.registerAbortCleanup?.(() => {
+          cleanup();
+        });
+
+        const onFinishOrStop = () => {
+          setImmediate(() => {
+            if (settled) return;
+            if (options.isSuperseded() || wc.isDestroyed()) {
+              cleanup();
+              reject(err);
+              return;
+            }
+            if (wc.isLoading()) {
+              return;
+            }
+            const finalUrl = wc.getURL();
+            if (
+              !blockedMainFrameFollowUp &&
+              finalUrl &&
+              finalUrl !== 'about:blank' &&
+              options.isAllowedMainFrameUrl(finalUrl)
+            ) {
+              cleanup();
+              resolve();
+            } else {
+              cleanup();
+              reject(err);
+            }
+          });
+        };
+
+        const onFailLoad = (
+          _ev: unknown,
+          errorCode: number,
+          errorDescription: string,
+          validatedURL: string,
+          isMainFrame?: boolean
+        ) => {
+          if (isMainFrame === false) {
+            return;
+          }
+          if (errorCode === -3 && !blockedMainFrameFollowUp) {
+            // Chained allowed client-side redirect: wait for the replacement navigation's finish/stop.
+            return;
+          }
+          cleanup();
+          reject(
+            new Error(
+              `${errorDescription || 'ERR_FAILED'} (${errorCode}) loading '${validatedURL || normalizedUrl}'`
+            )
+          );
+        };
+
+        if (hasEventApi) {
+          wc.on('did-finish-load', onFinishOrStop);
+          wc.on('did-stop-loading', onFinishOrStop);
+          wc.on('did-fail-load', onFailLoad as never);
+        } else {
+          cleanup();
+          resolve();
+        }
+      });
+    }
+  } finally {
+    if (hasEventApi && !wc.isDestroyed()) {
+      wc.off('will-navigate', onWillNavigate as never);
+      wc.off('will-redirect', onWillRedirect as never);
+      wc.off('will-frame-navigate', onWillFrameNavigate as never);
+      wc.off('did-navigate', onDidNavigate as never);
+    }
+  }
+}
+
 function reapOrphanedEphemeralPdfDirs(ramTmpRoot: string): void {
   try {
     for (const entry of fs.readdirSync(ramTmpRoot)) {
@@ -78,6 +306,7 @@ export class MediaViewsManager {
   private foregroundTargetEpoch = 0;
   private lastRendererNavSeq: number | null = null;
   private googleAuthFlowActive = false;
+  private pendingMediaMainFrameUrl: string | null = null;
   private mediaFocused = false;
   private pdfFocused = false;
   private lastRect: CssSlotRect = { x: 0, y: 0, width: 0, height: 0, visible: false };
@@ -273,9 +502,13 @@ export class MediaViewsManager {
     const currentUrl = this.mediaView.webContents.isDestroyed()
       ? ''
       : this.mediaView.webContents.getURL();
-    if (currentUrl && isGoogleAuthFlowUrl(targetUrl)) {
+    const effectiveOriginUrl =
+      currentUrl && currentUrl !== 'about:blank'
+        ? currentUrl
+        : (this.pendingMediaMainFrameUrl ?? '');
+    if (effectiveOriginUrl && isGoogleAuthFlowUrl(targetUrl)) {
       try {
-        const curHost = new URL(currentUrl).hostname.toLowerCase();
+        const curHost = new URL(effectiveOriginUrl).hostname.toLowerCase();
         if (curHost === 'youtube.com' || curHost.endsWith('.youtube.com')) {
           this.googleAuthFlowActive = true;
           return true;
@@ -313,7 +546,9 @@ export class MediaViewsManager {
             : true;
       if (!this.checkMediaNavigationAllowed(targetUrl, resolvedMainFrame)) {
         event.preventDefault();
-        this.recordBlockedNavigation(targetUrl);
+        if (resolvedMainFrame) {
+          this.recordBlockedNavigation(targetUrl);
+        }
       }
     });
 
@@ -327,7 +562,9 @@ export class MediaViewsManager {
             : false;
       if (!this.checkMediaNavigationAllowed(targetUrl, resolvedMainFrame)) {
         event.preventDefault();
-        this.recordBlockedNavigation(targetUrl);
+        if (resolvedMainFrame) {
+          this.recordBlockedNavigation(targetUrl);
+        }
       }
     });
 
@@ -337,7 +574,9 @@ export class MediaViewsManager {
       }
       if (!this.checkMediaNavigationAllowed(details.url, details.isMainFrame)) {
         details.preventDefault();
-        this.recordBlockedNavigation(details.url);
+        if (details.isMainFrame) {
+          this.recordBlockedNavigation(details.url);
+        }
       }
     });
 
@@ -354,9 +593,23 @@ export class MediaViewsManager {
       }
       const normalized = normalizeMediaStageUrl(popupUrl);
       if (this.checkMediaNavigationAllowed(normalized, true)) {
-        void this.safeLoadMediaURL(normalized, {
-          allowGoogleAuth: this.googleAuthFlowActive || isGoogleAuthFlowUrl(normalized),
-        }).catch(() => undefined);
+        const allowPopupAuth = this.googleAuthFlowActive || isGoogleAuthFlowUrl(normalized);
+        const popupExpectedEpoch = this.foregroundTargetEpoch;
+        setImmediate(() => {
+          if (
+            !this.destroyed &&
+            this.stageMode === 'embed' &&
+            this.activeTarget === 'media' &&
+            this.occlusionCount === 0 &&
+            this.mediaView.getVisible()
+          ) {
+            void this.safeLoadMediaURL(normalized, {
+              allowGoogleAuth: allowPopupAuth,
+              expectedEpoch: popupExpectedEpoch,
+              timeoutMs: 25_000,
+            }).catch(() => undefined);
+          }
+        });
       } else {
         this.recordBlockedNavigation(popupUrl);
       }
@@ -511,12 +764,14 @@ export class MediaViewsManager {
     const prevDesiredTarget = this.desiredGeometryTarget;
     const prevStageMode = this.stageMode;
     this.googleAuthFlowActive = allowAuth && isGoogleAuthFlowUrl(normalized);
+    this.pendingMediaMainFrameUrl = normalized;
     this.lastBlockedUrl = null;
     let didResetOwnedMediaStage = false;
 
-    const rollbackOrResetFailedMediaLoad = () => {
+    const rollbackOrResetFailedMediaLoad = (opts?: { deferNativeStop?: boolean }) => {
       if (!this.destroyed && this.navigationSeq === seq) {
         this.navigationSeq += 1;
+        const rollbackFloorSeq = this.navigationSeq;
         this.googleAuthFlowActive = false;
         if (prevTarget === 'pdf') {
           // Preserve an already-open PDF document when foreground media/login navigation fails (`P1-05`)
@@ -530,7 +785,24 @@ export class MediaViewsManager {
           this.activeTarget = null;
           this.desiredGeometryTarget = null;
         }
-        if (!this.mediaView.webContents.isDestroyed() && this.mediaView.webContents.isLoading()) {
+        if (opts?.deferNativeStop) {
+          // Defer `webContents.stop()` out of `loadURL` rejection microtasks so Chromium never
+          // mutates `FrameTreeNode` re-entrantly during `NavigationRequest::BeginNavigation()`.
+          const mediaWc = this.mediaView.webContents;
+          setImmediate(() => {
+            if (
+              !this.destroyed &&
+              this.navigationSeq === rollbackFloorSeq &&
+              !mediaWc.isDestroyed() &&
+              mediaWc.isLoading()
+            ) {
+              mediaWc.stop();
+            }
+          });
+        } else if (
+          !this.mediaView.webContents.isDestroyed() &&
+          this.mediaView.webContents.isLoading()
+        ) {
           this.mediaView.webContents.stop();
         }
         this.recomputeAndApplyBounds();
@@ -539,7 +811,19 @@ export class MediaViewsManager {
     };
 
     let timedOutBySelf = false;
-    const loadPromise = this.mediaView.webContents.loadURL(normalized);
+    let abortRedirectWait = null as (() => void) | null;
+    const loadPromise = loadMediaWebContentsAllowingRedirects(
+      this.mediaView.webContents,
+      normalized,
+      {
+        isAllowedMainFrameUrl: (u) =>
+          isAllowedMediaUrl(u, { allowGoogleAuth: allowAuth || this.googleAuthFlowActive }),
+        isSuperseded: () => this.destroyed || timedOutBySelf || this.navigationSeq !== seq,
+        registerAbortCleanup: (fn) => {
+          abortRedirectWait = fn;
+        },
+      }
+    );
     try {
       if (options.timeoutMs && options.timeoutMs > 0) {
         let timer: ReturnType<typeof setTimeout> | null = null;
@@ -548,9 +832,10 @@ export class MediaViewsManager {
             loadPromise,
             new Promise<never>((_resolve, reject) => {
               timer = setTimeout(() => {
+                abortRedirectWait?.();
                 if (!this.destroyed && this.navigationSeq === seq) {
                   timedOutBySelf = true;
-                  rollbackOrResetFailedMediaLoad();
+                  rollbackOrResetFailedMediaLoad({ deferNativeStop: false });
                 }
                 reject(new Error(`媒体视图导航超时 (${options.timeoutMs}ms): ${normalized}`));
               }, options.timeoutMs);
@@ -563,6 +848,7 @@ export class MediaViewsManager {
         await loadPromise;
       }
     } catch (err) {
+      abortRedirectWait?.();
       // If `loadURL` rejected (e.g. `ERR_ABORTED`) because a newer stage transition incremented
       // `this.navigationSeq` (and called `stop()`), classify cleanly as superseded (`committed: false`)
       // rather than an actionable navigation error (`P1-06`).
@@ -570,12 +856,16 @@ export class MediaViewsManager {
         this.recomputeAndApplyBounds();
         return { ...this.getSnapshot(), committed: false };
       }
-      rollbackOrResetFailedMediaLoad();
+      rollbackOrResetFailedMediaLoad({ deferNativeStop: !timedOutBySelf });
       if (err && typeof err === 'object') {
         (err as Error & { stageResetToReader?: boolean }).stageResetToReader =
           didResetOwnedMediaStage;
       }
       throw err;
+    } finally {
+      if (this.pendingMediaMainFrameUrl === normalized) {
+        this.pendingMediaMainFrameUrl = null;
+      }
     }
 
     if (this.destroyed || this.navigationSeq !== seq) {
@@ -699,9 +989,18 @@ export class MediaViewsManager {
       }
     });
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let timedOutBg = false;
+    let exitedViaMicrotaskError = false;
+    let abortBgRedirectWait = null as (() => void) | null;
     try {
       const workPromise = (async () => {
-        await bgView.webContents.loadURL(normalized);
+        await loadMediaWebContentsAllowingRedirects(bgView.webContents, normalized, {
+          isAllowedMainFrameUrl: (u) => isAllowedMediaUrl(u, { allowGoogleAuth: false }),
+          isSuperseded: () => this.destroyed || timedOutBg || bgView.webContents.isDestroyed(),
+          registerAbortCleanup: (fn) => {
+            abortBgRedirectWait = fn;
+          },
+        });
         return await fn(bgView.webContents);
       })();
       if (timeoutMs <= 0) {
@@ -709,12 +1008,23 @@ export class MediaViewsManager {
       }
       const timeoutPromise = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
+          timedOutBg = true;
+          abortBgRedirectWait?.();
           reject(new Error(`后台媒体同步超时 (${timeoutMs}ms): ${normalized}`));
         }, timeoutMs);
       });
       return await Promise.race([workPromise, timeoutPromise]);
+    } catch (err) {
+      if (!timedOutBg) {
+        exitedViaMicrotaskError = true;
+      }
+      throw err;
     } finally {
       if (timer) clearTimeout(timer);
+      abortBgRedirectWait?.();
+      if (exitedViaMicrotaskError) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
       try {
         if (!bgView.webContents.isDestroyed()) {
           if (bgView.webContents.isLoading()) {

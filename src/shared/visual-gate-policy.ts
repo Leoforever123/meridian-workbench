@@ -41,22 +41,76 @@ export function resolveActiveVisualGateOutDir(rawEnvValue: string | undefined): 
  * Resolves a path through `fs.realpathSync` on its deepest existing ancestor so symlinks in parent components
  * cannot disguise overlap with a not-yet-created `userData/ledger` directory.
  */
-export function resolveCanonicalPathAllowingNonExistentLeaf(targetPath: string): string {
-  const abs = path.resolve(targetPath);
-  const trailingSegments: string[] = [];
-  let cursor = abs;
-  while (!fs.existsSync(cursor)) {
-    const parent = path.dirname(cursor);
-    if (parent === cursor) {
-      break;
+export function resolveCanonicalPathAllowingNonExistentLeaf(
+  targetPath: string,
+  maxSymlinkHops = 40
+): string | null {
+  let current = path.resolve(targetPath);
+  for (let hop = 0; hop <= maxSymlinkHops; hop++) {
+    const trailingSegments: string[] = [];
+    let cursor = current;
+    let cursorLstat: fs.Stats | null = null;
+    while (true) {
+      try {
+        cursorLstat = fs.lstatSync(cursor);
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          return null;
+        }
+        const parent = path.dirname(cursor);
+        if (parent === cursor) {
+          break;
+        }
+        trailingSegments.unshift(path.basename(cursor));
+        cursor = parent;
+      }
     }
-    trailingSegments.unshift(path.basename(cursor));
-    cursor = parent;
+    if (cursorLstat && cursorLstat.isSymbolicLink()) {
+      if (hop === maxSymlinkHops) {
+        return null;
+      }
+      try {
+        const rawLink = fs.readlinkSync(cursor);
+        const resolvedLink = path.resolve(path.dirname(cursor), rawLink);
+        current =
+          trailingSegments.length > 0
+            ? path.join(resolvedLink, ...trailingSegments)
+            : resolvedLink;
+        continue;
+      } catch {
+        return null;
+      }
+    }
+    try {
+      const canonicalBase = cursorLstat ? fs.realpathSync(cursor) : cursor;
+      return trailingSegments.length > 0
+        ? path.join(canonicalBase, ...trailingSegments)
+        : canonicalBase;
+    } catch {
+      return null;
+    }
   }
-  const canonicalBase = fs.existsSync(cursor) ? fs.realpathSync(cursor) : cursor;
-  return trailingSegments.length > 0
-    ? path.join(canonicalBase, ...trailingSegments)
-    : canonicalBase;
+  return null;
+}
+
+function isPathInsideOrEqual(parentPath: string, childPath: string): boolean {
+  const rel = path.relative(parentPath, childPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function pathsOverlapOrContain(pathA: string, pathB: string): boolean {
+  return isPathInsideOrEqual(pathA, pathB) || isPathInsideOrEqual(pathB, pathA);
+}
+
+function resolveSymlinkTargetCanonicalPath(symlinkPath: string): string | null {
+  try {
+    const rawTarget = fs.readlinkSync(symlinkPath);
+    const absTarget = path.resolve(path.dirname(symlinkPath), rawTarget);
+    return resolveCanonicalPathAllowingNonExistentLeaf(absTarget);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -132,13 +186,16 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
   }
 
   // Reject ANY symbolic link anywhere inside canonicalDir (including dangling symlinks for meridian.sqlite, -wal, -shm, -journal, etc.)
-  // BEFORE any SQLite capability check or database open can follow a dangling symlink!
+  // and collect `(dev, ino)` for EVERY file inside canonicalDir (regardless of custom dbFilename)!
   let dirEntries: string[];
   try {
     dirEntries = fs.readdirSync(canonicalDir);
   } catch {
     return { ok: false, canonicalDir: null, reason: 'unable to read candidate directory entries' };
   }
+  const candidateInodes: Array<{ dev: number; ino: number }> = [
+    { dev: canonicalDirStat.dev, ino: canonicalDirStat.ino },
+  ];
   for (const entryName of dirEntries) {
     const entryPath = path.join(canonicalDir, entryName);
     try {
@@ -149,6 +206,18 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
           canonicalDir: null,
           reason: `symbolic link ${entryName} is forbidden inside disposable visual-gate directory`,
         };
+      }
+      if (entryLstat.isFile()) {
+        if (entryLstat.nlink !== 1) {
+          return {
+            ok: false,
+            canonicalDir: null,
+            reason: `hardlinked file ${entryName} (nlink=${entryLstat.nlink}) is forbidden inside disposable visual-gate directory`,
+          };
+        }
+        candidateInodes.push({ dev: entryLstat.dev, ino: entryLstat.ino });
+      } else {
+        candidateInodes.push({ dev: entryLstat.dev, ino: entryLstat.ino });
       }
     } catch {
       return {
@@ -165,7 +234,6 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     `${dbFilename}-shm`,
     `${dbFilename}-journal`,
   ];
-  const candidateDbInodes: Array<{ dev: number; ino: number }> = [];
   for (const fname of candidateDbFiles) {
     const fpath = path.join(canonicalDir, fname);
     try {
@@ -177,7 +245,6 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
           reason: `database file ${fname} must be an unlinked regular non-symlink file`,
         };
       }
-      candidateDbInodes.push({ dev: flstat.dev, ino: flstat.ino });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
         continue;
@@ -186,52 +253,130 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     }
   }
 
+  const standardDurableDbNames = new Set<string>([
+    'meridian.sqlite',
+    'meridian.sqlite-wal',
+    'meridian.sqlite-shm',
+    'meridian.sqlite-journal',
+    ...candidateDbFiles,
+  ]);
+
+  const inspectDurableEntryForAlias = (durEntryPath: string): string | null => {
+    let dlstat: fs.Stats;
+    try {
+      dlstat = fs.lstatSync(durEntryPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return null;
+      }
+      return `unable to lstat durable entry ${durEntryPath}`;
+    }
+
+    if (dlstat.isSymbolicLink()) {
+      const canonLinkTarget = resolveSymlinkTargetCanonicalPath(durEntryPath);
+      if (!canonLinkTarget) {
+        return `unable to resolve durable symbolic link ${durEntryPath}`;
+      }
+      if (pathsOverlapOrContain(canonicalDir, canonLinkTarget)) {
+        return `durable symbolic link ${durEntryPath} points into disposable visual-gate directory`;
+      }
+      try {
+        const targetStat = fs.statSync(durEntryPath);
+        if (
+          candidateInodes.some(
+            (id) => id.dev === targetStat.dev && id.ino === targetStat.ino
+          )
+        ) {
+          return `durable symbolic link target ${durEntryPath} shares inode with disposable ledger`;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          return `failed to stat durable symbolic link target ${durEntryPath}`;
+        }
+      }
+      return null;
+    }
+
+    if (candidateInodes.some((id) => id.dev === dlstat.dev && id.ino === dlstat.ino)) {
+      return `durable entry ${durEntryPath} shares inode with disposable ledger`;
+    }
+    return null;
+  };
+
   for (const rawDurable of options.durableRoots ?? []) {
     // Use `.trim()` strictly to detect blank strings; preserve exact path characters (including trailing spaces) for resolution!
     if (typeof rawDurable !== 'string' || rawDurable.trim().length === 0) continue;
+    const absRawDurable = path.resolve(rawDurable);
+    const rawSelfAliasErr = inspectDurableEntryForAlias(absRawDurable);
+    if (rawSelfAliasErr) {
+      return { ok: false, canonicalDir: null, reason: rawSelfAliasErr };
+    }
+
     const canonicalDurable = resolveCanonicalPathAllowingNonExistentLeaf(rawDurable);
-    if (
-      canonicalDir === canonicalDurable ||
-      canonicalDir.startsWith(`${canonicalDurable}${path.sep}`) ||
-      canonicalDurable.startsWith(`${canonicalDir}${path.sep}`)
-    ) {
+    if (!canonicalDurable) {
+      return {
+        ok: false,
+        canonicalDir: null,
+        reason: 'unable to resolve canonical durable storage path',
+      };
+    }
+    if (pathsOverlapOrContain(canonicalDir, canonicalDurable)) {
       return {
         ok: false,
         canonicalDir: null,
         reason: 'candidate directory overlaps durable storage path',
       };
     }
-    if (fs.existsSync(canonicalDurable)) {
-      try {
-        const durStat = fs.statSync(canonicalDurable);
-        if (durStat.dev === canonicalDirStat.dev && durStat.ino === canonicalDirStat.ino) {
-          return {
-            ok: false,
-            canonicalDir: null,
-            reason: 'candidate directory shares inode with durable storage',
-          };
-        }
-      } catch {
-        return { ok: false, canonicalDir: null, reason: 'failed to stat durable storage root' };
+
+    const durableDirsToInspect = [canonicalDurable];
+    const nestedLedgerRaw = path.join(canonicalDurable, 'ledger');
+    const nestedLedgerSelfErr = inspectDurableEntryForAlias(nestedLedgerRaw);
+    if (nestedLedgerSelfErr) {
+      return { ok: false, canonicalDir: null, reason: nestedLedgerSelfErr };
+    }
+    const canonicalNestedLedger = resolveCanonicalPathAllowingNonExistentLeaf(nestedLedgerRaw);
+    if (!canonicalNestedLedger) {
+      return {
+        ok: false,
+        canonicalDir: null,
+        reason: 'unable to resolve canonical durable ledger subdirectory',
+      };
+    }
+    if (pathsOverlapOrContain(canonicalDir, canonicalNestedLedger)) {
+      return {
+        ok: false,
+        canonicalDir: null,
+        reason: 'candidate directory overlaps durable ledger subdirectory',
+      };
+    }
+    if (canonicalNestedLedger !== canonicalDurable) {
+      durableDirsToInspect.push(canonicalNestedLedger);
+    }
+
+    for (const durDir of durableDirsToInspect) {
+      const dirSelfAliasErr = inspectDurableEntryForAlias(durDir);
+      if (dirSelfAliasErr) {
+        return { ok: false, canonicalDir: null, reason: dirSelfAliasErr };
       }
-      for (const fname of candidateDbFiles) {
-        const durFile = path.join(canonicalDurable, fname);
-        if (!fs.existsSync(durFile)) continue;
-        try {
-          const durFileStat = fs.statSync(durFile);
-          if (
-            candidateDbInodes.some(
-              (id) => id.dev === durFileStat.dev && id.ino === durFileStat.ino
-            )
-          ) {
-            return {
-              ok: false,
-              canonicalDir: null,
-              reason: `candidate database file shares inode with durable ${fname}`,
-            };
+
+      const namesToInspect = new Set<string>(standardDurableDbNames);
+      try {
+        const durStat = fs.lstatSync(durDir);
+        if (!durStat.isSymbolicLink() && durStat.isDirectory()) {
+          for (const dName of fs.readdirSync(durDir)) {
+            namesToInspect.add(dName);
           }
-        } catch {
-          return { ok: false, canonicalDir: null, reason: `failed to stat durable ${fname}` };
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          return { ok: false, canonicalDir: null, reason: 'failed to inspect durable storage directory' };
+        }
+      }
+
+      for (const dName of namesToInspect) {
+        const aliasErr = inspectDurableEntryForAlias(path.join(durDir, dName));
+        if (aliasErr) {
+          return { ok: false, canonicalDir: null, reason: aliasErr };
         }
       }
     }

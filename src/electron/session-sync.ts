@@ -1317,7 +1317,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   };
 
   const isSectionBoundaryTag = (el) => {
-    if (!el) return false;
+    if (!el || isSingleShowCardNode(el)) return false;
     const t = el.tagName;
     return (
       t === 'SECTION' ||
@@ -1332,137 +1332,162 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     );
   };
 
-  const isHeadingUnenclosedInSpotifyWrapper = (hEl, wrapperEl) => {
-    let cur = hEl ? hEl.parentElement : null;
-    while (cur && cur !== wrapperEl && cur !== document.body) {
-      if (isDisallowedLandmarkNode(cur) || isSectionBoundaryTag(cur) || isGridLikeNode(cur)) {
-        return false;
-      }
-      const rawTid = ((cur.getAttribute && cur.getAttribute('data-testid')) || '').trim();
-      if (isNegativeTestId(rawTid)) {
-        return false;
-      }
-      if (!isRegionHeadingElement(cur) && extractElementAccessibleLabels(cur).length > 0) {
-        return false;
-      }
-      cur = cur.parentElement;
+  const isInteractiveOrHiddenSpotifyControl = (el) => {
+    if (!el) return false;
+    const t = el.tagName;
+    if (t === 'BUTTON' || t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA' || t === 'A') {
+      return true;
+    }
+    return Boolean(
+      el.hasAttribute &&
+        (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true')
+    );
+  };
+
+  const isNonGridClosedSectionElement = (el) => {
+    if (!el || isGridLikeNode(el) || isSingleShowCardNode(el) || isRegionHeadingElement(el)) {
+      return false;
+    }
+    if (isInteractiveOrHiddenSpotifyControl(el)) {
+      return false;
+    }
+    if (isSectionBoundaryTag(el) || isDisallowedLandmarkNode(el)) {
+      return true;
+    }
+    const role = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+    if (role === 'region') {
+      return true;
+    }
+    const rawTid = ((el.getAttribute && el.getAttribute('data-testid')) || '').trim();
+    if (isNegativeTestId(rawTid)) {
+      return true;
+    }
+    return extractElementAccessibleLabels(el).length > 0;
+  };
+
+  const isNeutralSpotifyWrapper = (el) => {
+    if (!el) return false;
+    if (
+      isGridLikeNode(el) ||
+      isSingleShowCardNode(el) ||
+      isRegionHeadingElement(el) ||
+      isInteractiveOrHiddenSpotifyControl(el) ||
+      isNonGridClosedSectionElement(el)
+    ) {
+      return false;
     }
     return true;
   };
 
-  const findUnenclosedHeaderWrapperHeadings = (wrapperEl) => {
-    const out = [];
-    if (!wrapperEl || !wrapperEl.querySelectorAll) return out;
-    for (const h of Array.from(wrapperEl.querySelectorAll(HEADING_SEL))) {
-      if (isRegionHeadingElement(h) && isHeadingUnenclosedInSpotifyWrapper(h, wrapperEl)) {
-        for (const t of extractHeadingTexts(h)) {
-          if (t && !out.includes(t)) out.push(t);
+  // Per-harvest top-down streaming section-heading state machine (P1-11-B):
+  // - Evaluates direct & neutral-wrapped headings in document order;
+  // - Applies identical closed-boundary rules (including negative data-testid) to direct siblings and wrapper children;
+  // - Stops outer structural classification cleanly at descendant grid boundaries and individual <article> show cards;
+  // - Streams shared section headings across neutral wrappers while closing self-contained wrapper pairs (heading + grid).
+  let spNodeGovMap = new WeakMap();
+  const cloneSpGovState = (st) => ({
+    headings: st.headings.slice(),
+    crossedGrid: st.crossedGrid,
+    crossedClosedSection: st.crossedClosedSection,
+  });
+
+  const walkSpotifyScopeChildren = (containerEl, initialState) => {
+    let state = {
+      headings: initialState.headings.slice(),
+      lastWasHeading: initialState.lastWasHeading,
+      crossedGrid: initialState.crossedGrid,
+      crossedClosedSection: initialState.crossedClosedSection,
+    };
+    let sawHeading = false;
+    let sawGrid = false;
+    let sawClosedBoundary = false;
+
+    if (!containerEl || !containerEl.children) {
+      return { state, sawHeading, sawGrid, sawClosedBoundary };
+    }
+
+    for (const child of Array.from(containerEl.children)) {
+      if (isDisallowedLandmarkNode(child)) {
+        spNodeGovMap.set(child, cloneSpGovState(state));
+        continue;
+      }
+      if (isInteractiveOrHiddenSpotifyControl(child) && !isRegionHeadingElement(child) && !isGridLikeNode(child)) {
+        continue;
+      }
+      if (isGridLikeNode(child)) {
+        spNodeGovMap.set(child, cloneSpGovState(state));
+        sawGrid = true;
+        state.lastWasHeading = false;
+        if (state.headings.length > 0) {
+          state.crossedGrid = true;
         }
+        continue;
+      }
+      if (!containsGridOrShowLink(child) && isRegionHeadingElement(child)) {
+        const hTexts = extractHeadingTexts(child);
+        if (hTexts.length > 0) {
+          if (!state.lastWasHeading) {
+            state.headings = [];
+            state.crossedGrid = false;
+          }
+          for (const t of hTexts) {
+            if (t && !state.headings.includes(t)) state.headings.push(t);
+          }
+          state.lastWasHeading = true;
+          sawHeading = true;
+        }
+        continue;
+      }
+      if (isSingleShowCardNode(child)) {
+        sawGrid = true;
+        state.lastWasHeading = false;
+        if (state.headings.length > 0) {
+          state.crossedGrid = true;
+        }
+        continue;
+      }
+      if (isNonGridClosedSectionElement(child)) {
+        spNodeGovMap.set(child, cloneSpGovState(state));
+        populateSpotifyScope(child);
+        state = {
+          headings: [],
+          lastWasHeading: false,
+          crossedGrid: false,
+          crossedClosedSection: true,
+        };
+        sawClosedBoundary = true;
+        continue;
+      }
+      if (isNeutralSpotifyWrapper(child)) {
+        const sub = walkSpotifyScopeChildren(child, state);
+        sawHeading = sawHeading || sub.sawHeading;
+        sawGrid = sawGrid || sub.sawGrid;
+        sawClosedBoundary = sawClosedBoundary || sub.sawClosedBoundary;
+        if (sub.sawHeading && sub.sawGrid) {
+          // Self-contained wrapper pairing its own heading + grid closes its internal heading upon exit
+          state = {
+            headings: [],
+            lastWasHeading: false,
+            crossedGrid: false,
+            crossedClosedSection: true,
+          };
+          sawClosedBoundary = true;
+        } else {
+          state = sub.state;
+        }
+        continue;
       }
     }
-    return out;
+    return { state, sawHeading, sawGrid, sawClosedBoundary };
   };
 
-  const containsDescendantClosedSectionBoundary = (wrapperEl) => {
-    if (!wrapperEl || !wrapperEl.querySelectorAll) return false;
-    if (
-      wrapperEl.querySelector(
-        'section, article, aside, nav, footer, header, search, form, dialog, [role="region"]'
-      )
-    ) {
-      return true;
-    }
-    for (const sub of Array.from(
-      wrapperEl.querySelectorAll('[aria-label], [aria-labelledby], [data-testid]')
-    )) {
-      if (isSingleShowCardNode(sub) || isRegionHeadingElement(sub)) continue;
-      const subTid = ((sub.getAttribute && sub.getAttribute('data-testid')) || '').trim();
-      if (isNegativeTestId(subTid)) return true;
-      if (!isGridLikeNode(sub) && extractElementAccessibleLabels(sub).length > 0) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  // Memoized per-harvest top-to-bottom section-heading state machine inside parent.children (P1-11-B):
-  // - Evaluates genuine heading elements BEFORE closed-container classification;
-  // - Propagates active section headings across sibling grids sharing the same section;
-  // - Terminates active headings whenever a direct or wrapper-nested closed non-grid section boundary closes before targetChild.
-  let spParentGovCache = new WeakMap();
-  const getGoverningHeadingGroupInParent = (parent, targetChild) => {
-    const emptyRes = { headings: [], crossedGrid: false, crossedClosedSection: false };
-    if (!parent || !parent.children) return emptyRes;
-    let childMap = spParentGovCache.get(parent);
-    if (!childMap) {
-      childMap = new Map();
-      let activeHeadings = [];
-      let lastWasHeading = false;
-      let crossedGrid = false;
-      let crossedClosedSection = false;
-      for (const child of Array.from(parent.children)) {
-        childMap.set(child, {
-          headings: activeHeadings.slice(),
-          crossedGrid,
-          crossedClosedSection,
-        });
-        if (isDisallowedLandmarkNode(child)) {
-          continue;
-        }
-        const childIsGrid = isGridLikeNode(child);
-        const isDirectHeading = !childIsGrid && !containsGridOrShowLink(child) && isRegionHeadingElement(child);
-        if (isDirectHeading) {
-          const hTexts = extractHeadingTexts(child);
-          if (hTexts.length > 0) {
-            if (!lastWasHeading) {
-              activeHeadings = [];
-              crossedGrid = false;
-            }
-            for (const t of hTexts) {
-              if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
-            }
-            lastWasHeading = true;
-            continue;
-          }
-        }
-
-        const isSectionTag = isSectionBoundaryTag(child);
-        const hasDescendantBoundary = !childIsGrid && !isSectionTag && containsDescendantClosedSectionBoundary(child);
-        if (!childIsGrid && !isSectionTag && !hasDescendantBoundary && !containsGridOrShowLink(child)) {
-          const wrapperHTexts = findUnenclosedHeaderWrapperHeadings(child);
-          if (wrapperHTexts.length > 0) {
-            if (!lastWasHeading) {
-              activeHeadings = [];
-              crossedGrid = false;
-            }
-            for (const t of wrapperHTexts) {
-              if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
-            }
-            lastWasHeading = true;
-            continue;
-          }
-        }
-
-        lastWasHeading = false;
-        const isClosedSectionBoundary =
-          !childIsGrid &&
-          (isSectionTag ||
-            hasDescendantBoundary ||
-            extractElementAccessibleLabels(child).length > 0 ||
-            findRegionHeadingsInsideHeaderWrapper(child).length > 0);
-        if (isClosedSectionBoundary) {
-          activeHeadings = [];
-          crossedGrid = false;
-          crossedClosedSection = true;
-          continue;
-        }
-        if (containsGridOrShowLink(child) && activeHeadings.length > 0) {
-          crossedGrid = true;
-        }
-      }
-      spParentGovCache.set(parent, childMap);
-    }
-    return childMap.get(targetChild) || emptyRes;
+  const populateSpotifyScope = (scopeRoot) => {
+    walkSpotifyScopeChildren(scopeRoot, {
+      headings: [],
+      lastWasHeading: false,
+      crossedGrid: false,
+      crossedClosedSection: false,
+    });
   };
 
   // Used inside an accepted collection grid to detect inline sub-section headings placed among show links or cards (P1-11).
@@ -1624,35 +1649,37 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         foundPositiveEvidence = true;
       }
 
-      if (!isMainRoot && cur.parentElement) {
-        const gov = getGoverningHeadingGroupInParent(cur.parentElement, cur);
-        if (!gov.crossedGrid) {
-          if (gov.headings.some(isNonLibraryLabel)) {
-            return false;
+      if (!isMainRoot) {
+        const gov = spNodeGovMap.get(cur);
+        if (gov) {
+          if (!gov.crossedGrid) {
+            if (gov.headings.some(isNonLibraryLabel)) {
+              return false;
+            }
+            if (
+              !crossedAnyClosedSection &&
+              gov.headings.length > 0 &&
+              gov.headings.every(isPositiveLibraryLabel)
+            ) {
+              foundPositiveEvidence = true;
+              establishedIndependentSection = true;
+            }
+          } else if (!establishedIndependentSection) {
+            if (gov.headings.some(isNonLibraryLabel)) {
+              return false;
+            }
+            if (
+              !crossedAnyClosedSection &&
+              gov.headings.length > 0 &&
+              gov.headings.every(isPositiveLibraryLabel)
+            ) {
+              foundPositiveEvidence = true;
+              establishedIndependentSection = true;
+            }
           }
-          if (
-            !crossedAnyClosedSection &&
-            gov.headings.length > 0 &&
-            gov.headings.every(isPositiveLibraryLabel)
-          ) {
-            foundPositiveEvidence = true;
-            establishedIndependentSection = true;
+          if (gov.crossedClosedSection) {
+            crossedAnyClosedSection = true;
           }
-        } else if (!establishedIndependentSection) {
-          if (gov.headings.some(isNonLibraryLabel)) {
-            return false;
-          }
-          if (
-            !crossedAnyClosedSection &&
-            gov.headings.length > 0 &&
-            gov.headings.every(isPositiveLibraryLabel)
-          ) {
-            foundPositiveEvidence = true;
-            establishedIndependentSection = true;
-          }
-        }
-        if (gov.crossedClosedSection) {
-          crossedAnyClosedSection = true;
         }
       }
 
@@ -1664,21 +1691,49 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return reachedMain && foundPositiveEvidence;
   };
 
-  // Track observations per originating container (Map<Element, Map<showId, Entry>>) and track all seen containers
-  // (knownContainers) so invalidated/mutated containers (even those losing grid identity) have their contributions
-  // revoked cleanly without suppressing independently verified saved-library observations of the same show!
+  // Track observations and verified anchor elements per originating container:
+  // - Preserves independently verified observations across saved subregions (regardless of promotional duplicates in the same grid)
+  //   and across legitimate virtualized unmounting;
+  // - Revokes shows only on confirmed container invalidation or in-place mutation of all previously valid anchors for that show;
+  // - Records full per-container duplicate ownership and applies the 250-distinct-show cap only during final deduplication.
   const contributionsByContainer = new Map();
+  const validAnchorsByContainer = new Map();
+  const ancestorsByContainer = new Map();
   const knownContainers = new Set();
+  const unrevokedContainers = new Set();
   let latestValidContainers = [];
 
-  const countDistinctCollectedShows = () => {
-    const ids = new Set();
-    for (const cMap of contributionsByContainer.values()) {
-      for (const sid of cMap.keys()) {
-        ids.add(sid);
+  const captureAncestorsToMain = (el) => {
+    const chain = [];
+    let cur = el ? el.parentElement : null;
+    while (cur && cur !== document.body) {
+      chain.push(cur);
+      if (cur.tagName === 'MAIN') break;
+      cur = cur.parentElement;
+    }
+    return chain;
+  };
+
+  const hasDisconnectedContainerContextInvalidated = (cand) => {
+    const liveMain = document.querySelector('main');
+    if (!liveMain) return true;
+    const chain = ancestorsByContainer.get(cand) || [];
+    for (const anc of chain) {
+      const ancConnected = Boolean(
+        document.documentElement && document.documentElement.contains(anc)
+      );
+      if (!ancConnected) continue;
+      if (isDisallowedLandmarkNode(anc)) return true;
+      const ancTid = ((anc.getAttribute && anc.getAttribute('data-testid')) || '').trim();
+      if (isNegativeTestId(ancTid)) return true;
+      if (extractElementAccessibleLabels(anc).some(isNonLibraryLabel)) return true;
+      if (anc.tagName !== 'MAIN') {
+        if (findLeadingDirectHeadingTexts(anc).some(isNonLibraryLabel)) return true;
+        const gov = spNodeGovMap.get(anc);
+        if (gov && gov.headings.some(isNonLibraryLabel)) return true;
       }
     }
-    return ids.size;
+    return false;
   };
 
   const buildDeduplicatedEntries = () => {
@@ -1694,7 +1749,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   };
 
   const collectNow = () => {
-    spParentGovCache = new WeakMap();
+    spNodeGovMap = new WeakMap();
+    const curMain = document.querySelector('main');
+    if (curMain) {
+      populateSpotifyScope(curMain);
+    }
     const liveGrids = Array.from(
       document.querySelectorAll('main [role="grid"], main [data-testid]')
     ).filter(isGridLikeNode);
@@ -1707,16 +1766,24 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       const stillConnected = Boolean(
         document.documentElement && document.documentElement.contains(cand)
       );
-      if (
-        stillConnected &&
-        isGridLikeNode(cand) &&
-        isPositivelyIdentifiedSavedLibraryContainer(cand)
-      ) {
-        acceptedNow.push(cand);
-      } else {
-        // Container lost its grid identity, disconnected, or mutated into a non-library/promotional region:
-        // revoke all shows previously attributed to this container!
-        contributionsByContainer.delete(cand);
+      if (stillConnected) {
+        if (isGridLikeNode(cand) && isPositivelyIdentifiedSavedLibraryContainer(cand)) {
+          acceptedNow.push(cand);
+          unrevokedContainers.add(cand);
+          ancestorsByContainer.set(cand, captureAncestorsToMain(cand));
+        } else {
+          // Confirmed in-DOM invalidation (lost grid identity or mutated into promotional/non-library region)
+          contributionsByContainer.delete(cand);
+          validAnchorsByContainer.delete(cand);
+          unrevokedContainers.delete(cand);
+        }
+      } else if (unrevokedContainers.has(cand)) {
+        // Disconnected during virtualized scrolling: preserve unless enclosing live context mutated to non-library
+        if (hasDisconnectedContainerContextInvalidated(cand)) {
+          contributionsByContainer.delete(cand);
+          validAnchorsByContainer.delete(cand);
+          unrevokedContainers.delete(cand);
+        }
       }
     }
 
@@ -1728,6 +1795,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       if (!containerMap) {
         containerMap = new Map();
         contributionsByContainer.set(root, containerMap);
+      }
+      let anchorMap = validAnchorsByContainer.get(root);
+      if (!anchorMap) {
+        anchorMap = new Map();
+        validAnchorsByContainer.set(root, anchorMap);
       }
       const showAnchors = Array.from(root.querySelectorAll('a[href*="/show/"]'));
       for (const anchor of showAnchors) {
@@ -1742,19 +1814,34 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         const showId = idMatch ? idMatch[1] : '';
         if (!showId) continue;
         if (isExcludedSubRegionInsideRoot(anchor, nearestGrid)) {
-          containerMap.delete(showId);
+          const prevValidSet = anchorMap.get(showId);
+          if (prevValidSet && prevValidSet.has(anchor)) {
+            prevValidSet.delete(anchor);
+            if (prevValidSet.size === 0) {
+              anchorMap.delete(showId);
+              containerMap.delete(showId);
+            }
+          }
           continue;
         }
         const card = anchor.closest('[data-encore-id="card"], [role="row"], [role="gridcell"], li, article') || anchor.parentElement;
         const rawTitle = (anchor.textContent || '').trim();
         const subtitleNode = card ? card.querySelector('p:nth-of-type(2), span[data-encore-id="text"]:nth-of-type(2), [data-testid*="subtitle"]') : null;
         const publisher = subtitleNode ? (subtitleNode.textContent || '').trim() : '';
-        if (rawTitle && rawTitle.length <= 240 && !containerMap.has(showId) && countDistinctCollectedShows() < 250) {
-          containerMap.set(showId, {
-            showId,
-            title: rawTitle,
-            publisher: publisher !== rawTitle ? publisher.slice(0, 240) : '',
-          });
+        if (rawTitle && rawTitle.length <= 240) {
+          let validSet = anchorMap.get(showId);
+          if (!validSet) {
+            validSet = new Set();
+            anchorMap.set(showId, validSet);
+          }
+          validSet.add(anchor);
+          if (!containerMap.has(showId) && containerMap.size < 2000) {
+            containerMap.set(showId, {
+              showId,
+              title: rawTitle,
+              publisher: publisher !== rawTitle ? publisher.slice(0, 240) : '',
+            });
+          }
         }
       }
     }
@@ -1779,7 +1866,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (scroller.scrollTop === prevTop) break;
   }
   const finalEntries = buildDeduplicatedEntries();
-  if (finalEntries.length === 0 && latestValidContainers.length === 0) {
+  if (finalEntries.length === 0 && unrevokedContainers.size === 0) {
     return { signedOut: false, invalidDocument: true, entries: [] };
   }
   return { signedOut: false, invalidDocument: false, entries: finalEntries };
@@ -1877,325 +1964,512 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     return out;
   };
 
-  const collectYtHeadingTexts = (hEl) => {
-    const out = [];
-    if (!hEl) return out;
-    const aria = ((hEl.getAttribute && hEl.getAttribute('aria-label')) || '').trim();
-    if (aria) out.push(aria);
-    for (const lbl of resolveYtAriaLabelledBy(hEl)) {
-      if (!out.includes(lbl)) out.push(lbl);
-    }
-    const txt = (hEl.textContent || '').trim();
-    if (txt && !out.includes(txt)) out.push(txt);
-    return out;
-  };
+  const MAX_YT_DOM_TRAVERSAL_OPS = 100000;
+  const MAX_DOM_RENDERER_INSPECT_BUDGET = 10000;
+  let ytTraversalOps = 0;
 
-  const containsYtChannelRenderer = (el) =>
-    Boolean(
-      el &&
-        ((el.matches && el.matches('ytd-channel-renderer, ytd-grid-channel-renderer')) ||
-          (el.querySelector && el.querySelector('ytd-channel-renderer, ytd-grid-channel-renderer')))
-    );
-
-  const isYtHeadingElement = (el) =>
-    Boolean(
-      el &&
-        el.matches &&
-        el.matches(YT_HEADING_QUERY_SEL) &&
-        !containsYtChannelRenderer(el)
-    );
-
-  const isYtStructuralBoundaryElement = (el) => {
-    if (!el) return false;
-    const t = (el.tagName || '').toLowerCase();
-    if (t === 'ytd-channel-renderer' || t === 'ytd-grid-channel-renderer') {
+  const chargeYtOps = (n = 1) => {
+    ytTraversalOps += n;
+    if (ytTraversalOps > MAX_YT_DOM_TRAVERSAL_OPS) {
+      exclusionBudgetExhausted = true;
+      found.clear();
       return false;
-    }
-    if (isYtHeadingElement(el)) {
-      return false;
-    }
-    if (
-      t === 'section' ||
-      t === 'article' ||
-      t.startsWith('ytd-') ||
-      isYtDisallowedLandmark(el) ||
-      (el.matches && el.matches(YT_DISALLOWED_LANDMARK_SEL))
-    ) {
-      return true;
-    }
-    const role = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
-    if (role === 'region') {
-      return true;
-    }
-    return Boolean(
-      el.getAttribute &&
-        ((el.getAttribute('aria-label') || '').trim() ||
-          (el.getAttribute('aria-labelledby') || '').trim())
-    );
-  };
-
-  const isYtHeadingUnenclosedInWrapper = (hEl, wrapperEl) => {
-    let cur = hEl ? hEl.parentElement : null;
-    while (cur && cur !== wrapperEl && cur !== document.body) {
-      if (isYtStructuralBoundaryElement(cur)) {
-        return false;
-      }
-      cur = cur.parentElement;
     }
     return true;
   };
 
-  const wrapperContainsYtClosedBoundary = (wrapperEl) => {
-    if (!wrapperEl || !wrapperEl.querySelectorAll) return false;
-    for (const sub of Array.from(wrapperEl.querySelectorAll('*'))) {
-      ytTraversalOps += 1;
-      if (ytTraversalOps > MAX_YT_DOM_TRAVERSAL_OPS) {
-        exclusionBudgetExhausted = true;
-        return true;
-      }
-      if (isYtStructuralBoundaryElement(sub)) {
-        return true;
-      }
-    }
-    return false;
-  };
+  // Compact zero-copy immutable heading states (P2: 0 array copies, O(1) transitions)
+  const H_NONE = Object.freeze({ hasPositive: false, hasNegative: false });
+  const H_POS = Object.freeze({ hasPositive: true, hasNegative: false });
+  const H_NEG = Object.freeze({ hasPositive: false, hasNegative: true });
+  const H_BOTH = Object.freeze({ hasPositive: true, hasNegative: true });
+  const makeYtHeadingState = (hasPos, hasNeg) =>
+    hasPos ? (hasNeg ? H_BOTH : H_POS) : hasNeg ? H_NEG : H_NONE;
+  const mergeYtHeadingState = (a, b) =>
+    makeYtHeadingState(a.hasPositive || b.hasPositive, a.hasNegative || b.hasNegative);
 
-  const MAX_YT_DOM_TRAVERSAL_OPS = 100000;
-  let ytTraversalOps = 0;
-  let ytParentGovCache = new WeakMap();
-
-  // Memoized O(deg(parent)) heading state machine:
-  // - Evaluates genuine heading elements (including <h2 aria-label>, <h2 aria-labelledby>, <div role="heading">) BEFORE closed-container classification;
-  // - Prevents descendant heading extraction from crossing closed <section>/<article>/ytd-* boundaries inside generic wrappers;
-  // - Precomputes child state once per parent per harvest to eliminate O(N^2) sibling scans (P2).
-  const getYtGoverningHeadingsInParent = (parent, targetChild) => {
-    const emptyRes = { headings: [], crossedRenderer: false };
-    if (!parent || !parent.children) return emptyRes;
-    let childMap = ytParentGovCache.get(parent);
-    if (!childMap) {
-      childMap = new Map();
-      let activeHeadings = [];
-      let lastWasHeading = false;
-      let crossedRenderer = false;
-      for (const child of Array.from(parent.children)) {
-        ytTraversalOps += 1;
-        if (ytTraversalOps > MAX_YT_DOM_TRAVERSAL_OPS) {
-          exclusionBudgetExhausted = true;
-          break;
-        }
-        childMap.set(child, {
-          headings: activeHeadings.slice(),
-          crossedRenderer,
-        });
-        if (
-          isYtDisallowedLandmark(child) ||
-          (child.matches && child.matches(YT_DISALLOWED_LANDMARK_SEL))
-        ) {
-          continue;
-        }
-
-        // 1. Genuine heading element MUST be evaluated BEFORE closed-container classification (P1-10-B)
-        if (isYtHeadingElement(child)) {
-          const hTexts = collectYtHeadingTexts(child);
-          if (hTexts.length > 0) {
-            if (!lastWasHeading) {
-              activeHeadings = [];
-              crossedRenderer = false;
-            }
-            for (const t of hTexts) {
-              if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
-            }
-            lastWasHeading = true;
-            continue;
-          }
-        }
-
-        const childTag = (child.tagName || '').toLowerCase();
-        const childIsClosedContainer = isYtStructuralBoundaryElement(child);
-        const childHasRenderers = containsYtChannelRenderer(child);
-        const hasNestedClosedBoundary =
-          !childIsClosedContainer &&
-          !childHasRenderers &&
-          wrapperContainsYtClosedBoundary(child);
-
-        if (!childIsClosedContainer && !hasNestedClosedBoundary && !childHasRenderers) {
-          const extracted = [];
-          if (child.querySelectorAll) {
-            for (const nh of Array.from(child.querySelectorAll(YT_HEADING_QUERY_SEL))) {
-              if (nh.closest && nh.closest(YT_DISALLOWED_LANDMARK_SEL)) continue;
-              if (!isYtHeadingUnenclosedInWrapper(nh, child)) continue;
-              extracted.push(...collectYtHeadingTexts(nh));
-            }
-          }
-          if (extracted.length > 0) {
-            if (!lastWasHeading) {
-              activeHeadings = [];
-              crossedRenderer = false;
-            }
-            for (const t of extracted) {
-              if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
-            }
-            lastWasHeading = true;
-            continue;
-          }
-        }
-
-        lastWasHeading = false;
-        if (
-          hasNestedClosedBoundary ||
-          (childIsClosedContainer &&
-            (childTag === 'section' ||
-              childTag === 'article' ||
-              Boolean(child.querySelector && child.querySelector(YT_HEADING_QUERY_SEL)) ||
-              Boolean(
-                child.getAttribute &&
-                  ((child.getAttribute('aria-label') || '').trim() ||
-                    (child.getAttribute('aria-labelledby') || '').trim())
-              )))
-        ) {
-          activeHeadings = [];
-          crossedRenderer = false;
-          continue;
-        }
-        if (childHasRenderers && activeHeadings.length > 0) {
-          crossedRenderer = true;
-        }
-      }
-      ytParentGovCache.set(parent, childMap);
-    }
-    return childMap.get(targetChild) || emptyRes;
-  };
-
-  const hasDisallowedShelfAncestor = (channelNode) => {
-    let anc = channelNode;
-    let establishedPositiveSubsSection = false;
-    while (anc && anc !== document.body) {
-      const tag = (anc.tagName || '').toLowerCase();
-      if (isYtDisallowedLandmark(anc)) {
-        return true;
-      }
-      if (tag.includes('-') && !ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS.has(tag)) {
-        return true;
-      }
-      const rawId = ((anc.getAttribute && anc.getAttribute('id')) || '').trim().toLowerCase();
-      const rawSlot = ((anc.getAttribute && anc.getAttribute('slot')) || '').trim().toLowerCase();
+  const isYtHiddenOrDisallowedNode = (el) => {
+    if (!el) return false;
+    if (isYtDisallowedLandmark(el)) return true;
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'ytd-guide-renderer' || tag === 'ytd-mini-guide-renderer') return true;
+    if (el.getAttribute) {
+      const rawId = (el.getAttribute('id') || '').trim().toLowerCase();
+      const rawSlot = (el.getAttribute('slot') || '').trim().toLowerCase();
       if (rawId === 'secondary' || rawId === 'secondary-inner' || rawSlot === 'secondary') {
         return true;
       }
-      if (anc !== channelNode) {
-        const rawAria = ((anc.getAttribute && anc.getAttribute('aria-label')) || '').trim();
-        const rawTitleAttr = ((anc.getAttribute && anc.getAttribute('title')) || '').trim();
-        if (rawAria && !POSITIVE_SUBS_HEADING_RE.test(rawAria)) {
-          return true;
-        }
-        if (rawTitleAttr && !POSITIVE_SUBS_HEADING_RE.test(rawTitleAttr)) {
-          return true;
-        }
-        const ariaRefs = resolveYtAriaLabelledBy(anc);
-        for (const ariaRefText of ariaRefs) {
-          if (ariaRefText && !POSITIVE_SUBS_HEADING_RE.test(ariaRefText)) {
-            return true;
-          }
-        }
-        if (
-          (rawAria && POSITIVE_SUBS_HEADING_RE.test(rawAria)) ||
-          (ariaRefs.length > 0 && ariaRefs.every((r) => POSITIVE_SUBS_HEADING_RE.test(r)))
-        ) {
-          establishedPositiveSubsSection = true;
-        }
-      }
-      const rawTid = ((anc.getAttribute && anc.getAttribute('target-id')) || '').trim();
-      const rawSid = ((anc.getAttribute && anc.getAttribute('section-identifier')) || '').trim();
-      if (rawTid && (NEGATIVE_YT_TARGET_RE.test(rawTid) || !POSITIVE_YT_TARGET_RE.test(rawTid))) {
-        return true;
-      }
-      if (rawSid && (NEGATIVE_YT_TARGET_RE.test(rawSid) || !POSITIVE_YT_TARGET_RE.test(rawSid))) {
-        return true;
-      }
-      if (rawTid && rawSid && rawTid !== rawSid) {
-        return true;
-      }
-      if (anc !== mainContainer && anc.parentElement) {
-        const gov = getYtGoverningHeadingsInParent(anc.parentElement, anc);
-        if (!gov.crossedRenderer || !establishedPositiveSubsSection) {
-          for (const ht of gov.headings) {
-            if (ht && !POSITIVE_SUBS_HEADING_RE.test(ht)) {
-              return true;
-            }
-          }
-        }
-        if (
-          (!gov.crossedRenderer || anc !== channelNode) &&
-          gov.headings.length > 0 &&
-          gov.headings.every((ht) => POSITIVE_SUBS_HEADING_RE.test(ht))
-        ) {
-          establishedPositiveSubsSection = true;
-        }
-      }
-      if (anc === mainContainer) {
-        break;
-      }
-      anc = anc.parentElement;
-      ytTraversalOps += 1;
-      if (ytTraversalOps > MAX_YT_DOM_TRAVERSAL_OPS) {
-        exclusionBudgetExhausted = true;
-        return true;
-      }
+      if (el.hasAttribute && el.hasAttribute('hidden')) return true;
+      if (el.getAttribute('aria-hidden') === 'true') return true;
     }
     return false;
   };
-  const MAX_DOM_RENDERER_INSPECT_BUDGET = 10000;
-  const harvest = () => {
-    ytParentGovCache = new WeakMap();
-    const renderers = Array.from(document.querySelectorAll('ytd-channel-renderer, ytd-grid-channel-renderer'));
-    if (renderers.length > MAX_DOM_RENDERER_INSPECT_BUDGET) {
-      exclusionBudgetExhausted = true;
-      found.clear();
-      return;
+
+  const isYtHeadingCandidate = (el) => {
+    if (!el) return false;
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') {
+      return true;
     }
-    for (const node of renderers) {
-      const link = node.querySelector && node.querySelector('a[href*="/channel/UC"]');
-      const href = link ? link.getAttribute('href') || '' : '';
-      const m = href.match(/\\/channel\\/(UC[a-zA-Z0-9_-]{20,28})/);
-      const cid = m ? m[1] : '';
+    if (el.getAttribute) {
+      const id = (el.getAttribute('id') || '').trim();
+      if (id === 'title' || id === 'title-text') return true;
+      const role = (el.getAttribute('role') || '').trim().toLowerCase();
+      if (role === 'heading') return true;
+    }
+    return false;
+  };
 
-      const outsideMain = !mainContainer.contains(node);
-      const inExcludedRegion = Boolean(
-        node.closest && node.closest(YT_DISALLOWED_LANDMARK_SEL)
-      );
-      const explicitAttrUnsub = Boolean(
-        (node.getAttribute &&
-          (node.getAttribute('subscribed') === 'false' ||
-            node.getAttribute('data-subscribed') === 'false' ||
-            node.getAttribute('is-subscribed') === 'false')) ||
-        (node.querySelector &&
-          node.querySelector('[subscribed="false"], [data-subscribed="false"], [is-subscribed="false"]'))
-      );
-      const subBtn = node.querySelector ? node.querySelector('#subscribe-button button, ytd-subscribe-button-renderer button') : null;
-      const subAria = subBtn ? (subBtn.getAttribute('aria-label') || subBtn.textContent || '').trim() : '';
-      const subBtnPressedFalse = Boolean(subBtn && subBtn.getAttribute && subBtn.getAttribute('aria-pressed') === 'false');
-      const explicitBtnUnsub = subBtnPressedFalse || /^subscribe(\\b|\\s|$)/i.test(subAria) || /^订阅$/.test(subAria);
+  const isYtInteractiveControl = (el) => {
+    if (!el) return false;
+    const tag = (el.tagName || '').toLowerCase();
+    return tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'a';
+  };
 
+  const extractVisibleYtTextSkippingHidden = (root) => {
+    let acc = '';
+    const visit = (node) => {
+      if (!node || exclusionBudgetExhausted) return;
+      if (node.nodeType === 3) {
+        acc += node.nodeValue || '';
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (!chargeYtOps(1)) return;
       if (
-        outsideMain ||
-        inExcludedRegion ||
-        explicitAttrUnsub ||
-        explicitBtnUnsub ||
-        hasDisallowedShelfAncestor(node)
+        (node.hasAttribute && node.hasAttribute('hidden')) ||
+        (node.getAttribute && node.getAttribute('aria-hidden') === 'true')
       ) {
-        if (cid) {
-          domExcluded.add(cid);
-          found.delete(cid);
+        return;
+      }
+      const cNodes = node.childNodes;
+      if (cNodes) {
+        for (let i = 0; i < cNodes.length; i++) {
+          visit(cNodes[i]);
         }
-        continue;
       }
-      if (!cid || domExcluded.has(cid)) continue;
-      // Continue scanning ALL remaining renderers for exclusion evidence even after reaching the 400-channel positive cap!
-      if (!found.has(cid) && found.size < 400) {
-        const titleNode = node.querySelector ? node.querySelector('#text, yt-formatted-string#text') : null;
-        const title = ((titleNode && titleNode.textContent) || (link && link.textContent) || cid).trim().slice(0, 200);
-        found.set(cid, { channelId: cid, title: title || cid });
+    };
+    visit(root);
+    return acc.trim();
+  };
+
+  const subtreeContainsYtChannelRenderer = (root) => {
+    const ch = root && root.children;
+    if (!ch || ch.length === 0) return false;
+    for (let i = 0; i < ch.length; i++) {
+      if (!chargeYtOps(1)) return true;
+      const c = ch[i];
+      const t = (c.tagName || '').toLowerCase();
+      if (t === 'ytd-channel-renderer' || t === 'ytd-grid-channel-renderer') return true;
+      if (subtreeContainsYtChannelRenderer(c)) return true;
+    }
+    return false;
+  };
+
+  const classifyYtHeadingElement = (hEl) => {
+    let hasPos = false;
+    let hasNeg = false;
+    let count = 0;
+    const consider = (raw) => {
+      const s = (raw || '').trim();
+      if (!s) return;
+      if (!chargeYtOps(1)) return;
+      count += 1;
+      if (POSITIVE_SUBS_HEADING_RE.test(s)) {
+        hasPos = true;
+      } else {
+        hasNeg = true;
       }
+    };
+    if (hEl.getAttribute) {
+      consider(hEl.getAttribute('aria-label'));
+      const rawIds = (hEl.getAttribute('aria-labelledby') || '').trim();
+      if (rawIds) {
+        for (const id of rawIds.split(/\\s+/)) {
+          if (!id) continue;
+          if (!chargeYtOps(1)) break;
+          const refEl = document.getElementById(id);
+          if (refEl) {
+            consider(refEl.getAttribute && refEl.getAttribute('aria-label'));
+            consider(refEl.textContent);
+          }
+        }
+      }
+    }
+    consider(extractVisibleYtTextSkippingHidden(hEl));
+    return { count, state: makeYtHeadingState(hasPos, hasNeg) };
+  };
+
+  const inspectYtRendererSubtree = (rendererEl) => {
+    let cid = '';
+    let linkText = '';
+    let titleText = '';
+    let explicitAttrUnsub = false;
+    let explicitBtnUnsub = false;
+
+    const checkUnsubAttrs = (node) => {
+      if (!node || !node.getAttribute) return;
+      if (
+        node.getAttribute('subscribed') === 'false' ||
+        node.getAttribute('data-subscribed') === 'false' ||
+        node.getAttribute('is-subscribed') === 'false'
+      ) {
+        explicitAttrUnsub = true;
+      }
+    };
+
+    const walkInner = (node, insideSubBtnContainer) => {
+      if (!node || exclusionBudgetExhausted) return;
+      if (!chargeYtOps(1)) return;
+      checkUnsubAttrs(node);
+      const tag = (node.tagName || '').toLowerCase();
+      const rawId = ((node.getAttribute && node.getAttribute('id')) || '').trim();
+      const nextInsideSubBtn =
+        insideSubBtnContainer ||
+        rawId === 'subscribe-button' ||
+        tag === 'ytd-subscribe-button-renderer';
+
+      if (!cid && tag === 'a' && node.getAttribute) {
+        const href = node.getAttribute('href') || '';
+        if (href.indexOf('/channel/UC') !== -1) {
+          const m = href.match(/\\/channel\\/(UC[a-zA-Z0-9_-]{20,28})/);
+          if (m) {
+            cid = m[1];
+            linkText = (node.textContent || '').trim();
+          }
+        }
+      }
+      if (!titleText && rawId === 'text') {
+        titleText = (node.textContent || '').trim();
+      }
+      if (nextInsideSubBtn && tag === 'button') {
+        const subAria = (
+          (node.getAttribute && node.getAttribute('aria-label')) ||
+          node.textContent ||
+          ''
+        ).trim();
+        const pressedFalse = Boolean(
+          node.getAttribute && node.getAttribute('aria-pressed') === 'false'
+        );
+        if (pressedFalse || /^subscribe(\\b|\\s|$)/i.test(subAria) || /^订阅$/.test(subAria)) {
+          explicitBtnUnsub = true;
+        }
+      }
+      const ch = node.children;
+      if (ch) {
+        for (let i = 0; i < ch.length; i++) {
+          walkInner(ch[i], nextInsideSubBtn);
+        }
+      }
+    };
+
+    walkInner(rendererEl, false);
+    const finalTitle = (titleText || linkText || cid).trim().slice(0, 200);
+    return { cid, title: finalTitle || cid, explicitAttrUnsub, explicitBtnUnsub };
+  };
+
+  // Single-pass top-down O(N) document-order tree walk (P1-10-B & P2):
+  // - Accesses el.children at most ONCE per element per harvest;
+  // - Decorative [aria-hidden="true"]/[hidden] nodes and interactive <button>/<a> controls never invalidate headings;
+  // - Closed <section>/<article>/ARIA/headed ytd-* containers terminate headings regardless of renderer presence while owning their inner renderers.
+  const harvest = () => {
+    let seenRenderersInHarvest = 0;
+
+    const walkDisallowedSubtreeForExclusions = (root) => {
+      if (!root || exclusionBudgetExhausted) return;
+      if (!chargeYtOps(1)) return;
+      const tag = (root.tagName || '').toLowerCase();
+      if (tag === 'ytd-channel-renderer' || tag === 'ytd-grid-channel-renderer') {
+        seenRenderersInHarvest += 1;
+        if (seenRenderersInHarvest > MAX_DOM_RENDERER_INSPECT_BUDGET) {
+          exclusionBudgetExhausted = true;
+          found.clear();
+          return;
+        }
+        const info = inspectYtRendererSubtree(root);
+        if (info.cid) {
+          domExcluded.add(info.cid);
+          found.delete(info.cid);
+        }
+        return;
+      }
+      const ch = root.children;
+      if (ch) {
+        for (let i = 0; i < ch.length; i++) {
+          walkDisallowedSubtreeForExclusions(ch[i]);
+        }
+      }
+    };
+
+    const walkYtElement = (el, scopeCtx, stream) => {
+      const unchanged = {
+        nextStream: stream,
+        sawRenderer: false,
+        sawHeading: false,
+        sawClosedBoundary: false,
+      };
+      if (!el || exclusionBudgetExhausted) return unchanged;
+      if (!chargeYtOps(1)) return unchanged;
+
+      // 1. Disallowed landmarks & hidden nodes: harvest exclusions only, never perturb active sibling heading state!
+      if (isYtHiddenOrDisallowedNode(el)) {
+        const ch = el.children;
+        if (ch) {
+          for (let i = 0; i < ch.length; i++) {
+            walkDisallowedSubtreeForExclusions(ch[i]);
+          }
+        }
+        return unchanged;
+      }
+
+      const tag = (el.tagName || '').toLowerCase();
+
+      // 2. Channel renderer leaf
+      if (tag === 'ytd-channel-renderer' || tag === 'ytd-grid-channel-renderer') {
+        seenRenderersInHarvest += 1;
+        if (seenRenderersInHarvest > MAX_DOM_RENDERER_INSPECT_BUDGET) {
+          exclusionBudgetExhausted = true;
+          found.clear();
+          return unchanged;
+        }
+        const rawTid = ((el.getAttribute && el.getAttribute('target-id')) || '').trim();
+        const rawSid = ((el.getAttribute && el.getAttribute('section-identifier')) || '').trim();
+        const badTarget =
+          Boolean(rawTid && (NEGATIVE_YT_TARGET_RE.test(rawTid) || !POSITIVE_YT_TARGET_RE.test(rawTid))) ||
+          Boolean(rawSid && (NEGATIVE_YT_TARGET_RE.test(rawSid) || !POSITIVE_YT_TARGET_RE.test(rawSid))) ||
+          Boolean(rawTid && rawSid && rawTid !== rawSid);
+        const info = inspectYtRendererSubtree(el);
+        const clearedSoftNeg = stream.heading.hasPositive && !stream.heading.hasNegative;
+        const isDisqualified =
+          !scopeCtx.insideMain ||
+          scopeCtx.hardDisallowed ||
+          badTarget ||
+          stream.heading.hasNegative ||
+          (scopeCtx.inheritedSoftNeg && !clearedSoftNeg) ||
+          info.explicitAttrUnsub ||
+          info.explicitBtnUnsub;
+
+        if (isDisqualified) {
+          if (info.cid) {
+            domExcluded.add(info.cid);
+            found.delete(info.cid);
+          }
+        } else if (info.cid && !domExcluded.has(info.cid) && !found.has(info.cid) && found.size < 400) {
+          found.set(info.cid, { channelId: info.cid, title: info.title });
+        }
+        return {
+          nextStream: {
+            heading: stream.heading,
+            lastWasHeading: false,
+            crossedRenderer: stream.heading !== H_NONE ? true : stream.crossedRenderer,
+          },
+          sawRenderer: true,
+          sawHeading: false,
+          sawClosedBoundary: false,
+        };
+      }
+
+      // 3. Above mainContainer: walk downward cleanly until reaching mainContainer (recording any outside-main renderers in domExcluded)
+      if (!scopeCtx.insideMain && el !== mainContainer) {
+        const ch = el.children;
+        if (ch) {
+          for (let i = 0; i < ch.length; i++) {
+            walkYtElement(ch[i], scopeCtx, {
+              heading: H_NONE,
+              lastWasHeading: false,
+              crossedRenderer: false,
+            });
+          }
+        }
+        return unchanged;
+      }
+
+      // 4. Genuine heading element (evaluated BEFORE ARIA/container boundary classification!)
+      if (el !== mainContainer && isYtHeadingCandidate(el) && !subtreeContainsYtChannelRenderer(el)) {
+        const hInfo = classifyYtHeadingElement(el);
+        if (hInfo.count > 0) {
+          const nextHeading = stream.lastWasHeading
+            ? mergeYtHeadingState(stream.heading, hInfo.state)
+            : hInfo.state;
+          return {
+            nextStream: {
+              heading: nextHeading,
+              lastWasHeading: true,
+              crossedRenderer: false,
+            },
+            sawRenderer: false,
+            sawHeading: true,
+            sawClosedBoundary: false,
+          };
+        }
+        return unchanged;
+      }
+
+      // 5. Interactive controls (<button>, <input>, <a>, etc.): never act as section boundaries or overwrite active headings!
+      if (el !== mainContainer && isYtInteractiveControl(el)) {
+        const ch = el.children;
+        if (ch) {
+          for (let i = 0; i < ch.length; i++) {
+            walkDisallowedSubtreeForExclusions(ch[i]);
+          }
+        }
+        return unchanged;
+      }
+
+      // 6. Inspect container attributes on el
+      const rawAria = ((el.getAttribute && el.getAttribute('aria-label')) || '').trim();
+      const rawTitleAttr = ((el.getAttribute && el.getAttribute('title')) || '').trim();
+      const ariaRefs = resolveYtAriaLabelledBy(el);
+      chargeYtOps(ariaRefs.length);
+      const hasOwnLabel = Boolean(rawAria || rawTitleAttr || ariaRefs.length > 0);
+
+      const rawTid = ((el.getAttribute && el.getAttribute('target-id')) || '').trim();
+      const rawSid = ((el.getAttribute && el.getAttribute('section-identifier')) || '').trim();
+
+      let ownAttrDisallowed = false;
+      if (tag.includes('-') && !ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS.has(tag)) {
+        ownAttrDisallowed = true;
+      }
+      if (el !== mainContainer) {
+        if (rawAria && !POSITIVE_SUBS_HEADING_RE.test(rawAria)) ownAttrDisallowed = true;
+        if (rawTitleAttr && !POSITIVE_SUBS_HEADING_RE.test(rawTitleAttr)) ownAttrDisallowed = true;
+        for (const r of ariaRefs) {
+          if (r && !POSITIVE_SUBS_HEADING_RE.test(r)) {
+            ownAttrDisallowed = true;
+            break;
+          }
+        }
+      }
+      if (rawTid && (NEGATIVE_YT_TARGET_RE.test(rawTid) || !POSITIVE_YT_TARGET_RE.test(rawTid))) {
+        ownAttrDisallowed = true;
+      }
+      if (rawSid && (NEGATIVE_YT_TARGET_RE.test(rawSid) || !POSITIVE_YT_TARGET_RE.test(rawSid))) {
+        ownAttrDisallowed = true;
+      }
+      if (rawTid && rawSid && rawTid !== rawSid) {
+        ownAttrDisallowed = true;
+      }
+
+      const hasPositiveOwnAria =
+        !ownAttrDisallowed &&
+        el !== mainContainer &&
+        (Boolean(rawAria && POSITIVE_SUBS_HEADING_RE.test(rawAria)) ||
+          (ariaRefs.length > 0 && ariaRefs.every((r) => POSITIVE_SUBS_HEADING_RE.test(r))));
+
+      const role = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+      const isScopedContainer =
+        el === mainContainer ||
+        tag === 'section' ||
+        tag === 'article' ||
+        tag.includes('-') ||
+        role === 'region' ||
+        hasOwnLabel ||
+        ownAttrDisallowed;
+
+      if (isScopedContainer) {
+        const immediatelyNegGoverned =
+          el !== mainContainer && !stream.crossedRenderer && stream.heading.hasNegative;
+        const clearedSoftNegByPosHeading =
+          stream.heading.hasPositive && !stream.heading.hasNegative;
+        const childHardDisallowed =
+          scopeCtx.hardDisallowed || ownAttrDisallowed || immediatelyNegGoverned;
+        const childSoftNeg =
+          !childHardDisallowed &&
+          !hasPositiveOwnAria &&
+          !clearedSoftNegByPosHeading &&
+          (scopeCtx.inheritedSoftNeg ||
+            (el !== mainContainer && stream.crossedRenderer && stream.heading.hasNegative));
+
+        const childCtx = {
+          insideMain: true,
+          hardDisallowed: childHardDisallowed,
+          inheritedSoftNeg: childSoftNeg,
+        };
+        let localStream = {
+          heading: H_NONE,
+          lastWasHeading: false,
+          crossedRenderer: false,
+        };
+        let subSawRenderer = false;
+        let subSawHeading = false;
+        let subSawClosedBoundary = false;
+
+        const ch = el.children;
+        if (ch) {
+          for (let i = 0; i < ch.length; i++) {
+            const subRes = walkYtElement(ch[i], childCtx, localStream);
+            localStream = subRes.nextStream;
+            subSawRenderer = subSawRenderer || subRes.sawRenderer;
+            subSawHeading = subSawHeading || subRes.sawHeading;
+            subSawClosedBoundary = subSawClosedBoundary || subRes.sawClosedBoundary;
+          }
+        }
+
+        const closesParentHeading =
+          tag === 'section' ||
+          tag === 'article' ||
+          role === 'region' ||
+          hasOwnLabel ||
+          ownAttrDisallowed ||
+          subSawHeading ||
+          subSawClosedBoundary;
+
+        if (closesParentHeading) {
+          return {
+            nextStream: {
+              heading: H_NONE,
+              lastWasHeading: false,
+              crossedRenderer: false,
+            },
+            sawRenderer: subSawRenderer,
+            sawHeading: false,
+            sawClosedBoundary: true,
+          };
+        }
+
+        return {
+          nextStream: {
+            heading: stream.heading,
+            lastWasHeading: false,
+            crossedRenderer:
+              subSawRenderer && stream.heading !== H_NONE ? true : stream.crossedRenderer,
+          },
+          sawRenderer: subSawRenderer,
+          sawHeading: false,
+          sawClosedBoundary: false,
+        };
+      }
+
+      // 7. Neutral transparent wrapper (<div>, <main>, <span>, <hgroup>): stream active heading state directly through children!
+      let curStream = stream;
+      let wrapSawRenderer = false;
+      let wrapSawHeading = false;
+      let wrapSawClosedBoundary = false;
+      const ch = el.children;
+      if (ch) {
+        for (let i = 0; i < ch.length; i++) {
+          const subRes = walkYtElement(ch[i], scopeCtx, curStream);
+          curStream = subRes.nextStream;
+          wrapSawRenderer = wrapSawRenderer || subRes.sawRenderer;
+          wrapSawHeading = wrapSawHeading || subRes.sawHeading;
+          wrapSawClosedBoundary = wrapSawClosedBoundary || subRes.sawClosedBoundary;
+        }
+      }
+      return {
+        nextStream: curStream,
+        sawRenderer: wrapSawRenderer,
+        sawHeading: wrapSawHeading,
+        sawClosedBoundary: wrapSawClosedBoundary,
+      };
+    };
+
+    const rootNode = document.body || document.documentElement;
+    if (rootNode) {
+      walkYtElement(
+        rootNode,
+        { insideMain: false, hardDisallowed: false, inheritedSoftNeg: false },
+        { heading: H_NONE, lastWasHeading: false, crossedRenderer: false }
+      );
     }
   };
   harvest();

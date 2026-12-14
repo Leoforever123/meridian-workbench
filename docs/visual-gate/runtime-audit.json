@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-14T09:29:26.735Z",
+  "generatedAt": "2026-12-14T13:39:57.198Z",
   "electronVersion": "40.10.6",
   "chromeVersion": "144.0.7559.236",
   "nodeVersion": "24.15.0",
@@ -830,37 +830,37 @@
   "screenshots": [
     {
       "filename": "01-dark-1440-all-stream.png",
-      "bytes": 352532,
+      "bytes": 284778,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "02-dark-1440-videos-partition.png",
-      "bytes": 344397,
+      "bytes": 276557,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "03-dark-1440-podcast-audiobar.png",
-      "bytes": 334953,
+      "bytes": 336307,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "04-dark-1440-newsletter-gfm-katex.png",
-      "bytes": 316498,
+      "bytes": 316767,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "05-dark-1440-paper-grounded-digest.png",
-      "bytes": 336906,
+      "bytes": 336995,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "06-dark-1440-paper-pdfium-stage.png",
-      "bytes": 241190,
+      "bytes": 241269,
       "width": 1440,
       "height": 920
     },
@@ -872,19 +872,19 @@
     },
     {
       "filename": "06c-dark-1440-composed-pdfium-stage.png",
-      "bytes": 254411,
+      "bytes": 254490,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "07-dark-1440-command-palette-occlusion.png",
-      "bytes": 243907,
+      "bytes": 243951,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "08-dark-1440-discovery-simplex.png",
-      "bytes": 255319,
+      "bytes": 255318,
       "width": 1440,
       "height": 920
     },
@@ -902,55 +902,55 @@
     },
     {
       "filename": "11-paper-1440-editorial-papers.png",
-      "bytes": 346911,
+      "bytes": 344344,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "12-paper-1440-settings-vault.png",
-      "bytes": 322886,
+      "bytes": 322992,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "13-paper-1280-compact-reader.png",
-      "bytes": 270535,
+      "bytes": 270788,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "14-dark-1280-copilot-drawer.png",
-      "bytes": 254227,
+      "bytes": 254532,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "15-paper-860-icon-rail-reflow.png",
-      "bytes": 182177,
+      "bytes": 182352,
       "width": 860,
       "height": 720
     },
     {
       "filename": "16-dark-1440-zoom-200pct.png",
-      "bytes": 222091,
+      "bytes": 222357,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "17-paper-1440-discovery-zoom-200pct.png",
-      "bytes": 194285,
+      "bytes": 194403,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "17b-paper-1440-discovery-zoom-200pct-scrolled.png",
-      "bytes": 206563,
+      "bytes": 206697,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "18-dark-320px-wcag-reflow.png",
-      "bytes": 77020,
+      "bytes": 77134,
       "width": 640,
       "height": 920
     },

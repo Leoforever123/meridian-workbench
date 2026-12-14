@@ -1103,6 +1103,83 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(manager.getSnapshot().activeTarget).toBeNull();
     mediaWc.loadHook = undefined;
 
+    // 10. Regression (Desktop ANR / SIGSEGV fix): YouTube dark-mode client-side `&themeRefresh=1` replacement
+    //     navigation (`ERR_ABORTED (-3)`) completes cleanly without re-entrant `stop()`, and blocked passive
+    //     background SSO subframes do NOT trigger false-positive `lastBlockedUrl` danger badges.
+    let stopCalledSynchronouslyInLoadHook = false;
+    let inThemeRefreshAbort = false;
+    const origStop = mediaWc.stop.bind(mediaWc);
+    mediaWc.stop = () => {
+      if (inThemeRefreshAbort) {
+        stopCalledSynchronouslyInLoadHook = true;
+      }
+      origStop();
+    };
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=pcAHBLaR3jY') {
+        const refreshed = 'https://www.youtube.com/watch?v=pcAHBLaR3jY&themeRefresh=1';
+        mediaWc.emit('will-frame-navigate', {
+          url: refreshed,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        // Passive background Google SSO iframe blocked in subframe -> MUST NOT set `lastBlockedUrl`!
+        let passiveSsoBlocked = false;
+        mediaWc.emit('will-frame-navigate', {
+          url: 'https://accounts.google.com/ServiceLogin?service=youtube&passive=true',
+          isMainFrame: false,
+          preventDefault: () => {
+            passiveSsoBlocked = true;
+          },
+        });
+        expect(passiveSsoBlocked).toBe(true);
+        setTimeout(() => {
+          mediaWc.currentUrl = refreshed;
+          mediaWc.loading = false;
+          mediaWc.emit('did-navigate', {}, refreshed);
+          mediaWc.emit('did-finish-load');
+          mediaWc.emit('did-stop-loading');
+        }, 10);
+        inThemeRefreshAbort = true;
+        try {
+          const abortErr = Object.assign(
+            new Error(`ERR_ABORTED (-3) loading '${refreshed}'`),
+            { errno: -3, code: 'ERR_ABORTED' }
+          );
+          throw abortErr;
+        } finally {
+          Promise.resolve().then(() => {
+            inThemeRefreshAbort = false;
+          });
+        }
+      }
+    };
+    const ytThemeSnap = await manager.safeLoadMediaURL(
+      'https://www.youtube.com/watch?v=pcAHBLaR3jY',
+      { timeoutMs: 2000 }
+    );
+    expect(stopCalledSynchronouslyInLoadHook).toBe(false);
+    expect(ytThemeSnap.committed).toBe(true);
+    expect(ytThemeSnap.activeTarget).toBe('media');
+    expect(ytThemeSnap.currentUrl).toBe(
+      'https://www.youtube.com/watch?v=pcAHBLaR3jY&themeRefresh=1'
+    );
+    expect(ytThemeSnap.lastBlockedUrl).toBeNull();
+    mediaWc.loadHook = undefined;
+    mediaWc.stop = origStop;
+
+    // Main-frame disallowed navigation STILL populates `lastBlockedUrl`!
+    let mainDisallowedPrevented = false;
+    mediaWc.emit('will-frame-navigate', {
+      url: 'https://evil.example/phish',
+      isMainFrame: true,
+      preventDefault: () => {
+        mainDisallowedPrevented = true;
+      },
+    });
+    expect(mainDisallowedPrevented).toBe(true);
+    expect(manager.getSnapshot().lastBlockedUrl).toBe('https://evil.example/phish');
+
     manager.destroy();
   }, 20_000);
 

@@ -655,7 +655,7 @@ function registerAllIpcHandlers(): void {
         throw new Error('Media stage manager unavailable');
       }
       if (target === 'media') {
-        return mediaViews.safeLoadMediaURL(targetUrl);
+        return mediaViews.safeLoadMediaURL(targetUrl, { timeoutMs: 25_000 });
       }
       return mediaViews.safeLoadPdfURL(targetUrl);
     }

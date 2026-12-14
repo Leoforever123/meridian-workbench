@@ -65,6 +65,14 @@ export async function downloadAndExtractPaperPdf(
   pdfCacheDir: string,
   fetchOptions: SafeFetchOptions = {}
 ): Promise<{ localPdfPath: string; sha256: string; pages: PaperPage[] }> {
+  if (
+    !pdfCacheDir ||
+    pdfCacheDir.trim().length === 0 ||
+    pdfCacheDir === ':memory:' ||
+    pdfCacheDir.split(/[\\/]/).includes(':memory:')
+  ) {
+    throw new Error('Filesystem PDF caching is disabled for pure in-memory (:memory:) ledgers');
+  }
   fs.mkdirSync(pdfCacheDir, { recursive: true });
   const response = await safeFetchBytes(pdfUrl, {
     maxBytes: MAX_PDF_BYTES,

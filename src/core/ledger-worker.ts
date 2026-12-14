@@ -406,6 +406,9 @@ async function dispatch(
     }
 
     case 'fetchAndExtractPaperPdf': {
+      if (isMemoryLedger || db.dbPath === ':memory:' || db.dataDir === ':memory:') {
+        throw new Error('纯内存账本 (:memory:) 已禁用本地磁盘 PDF 缓存与全文提取');
+      }
       const itemId = String(params.itemId);
       const item = db.getItemById(itemId);
       if (!item) throw new Error(`Paper item not found: ${itemId}`);

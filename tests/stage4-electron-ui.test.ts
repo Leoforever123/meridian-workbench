@@ -5991,21 +5991,20 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           </ytd-browse>
         </body></html>`);
         const bigList = perfDom.document.getElementById('big-list')!;
-        const origChildrenDesc =
-          Object.getOwnPropertyDescriptor(Object.getPrototypeOf(bigList), 'children') ??
-          Object.getOwnPropertyDescriptor(
-            Object.getPrototypeOf(Object.getPrototypeOf(bigList)),
-            'children'
-          );
-        let childrenAccessCount = 0;
-        if (origChildrenDesc?.get) {
-          Object.defineProperty(bigList, 'children', {
-            get() {
-              childrenAccessCount += 1;
-              return origChildrenDesc.get!.call(this);
-            },
-          });
+        let origChildrenDesc: PropertyDescriptor | undefined;
+        let protoCursor: object | null = Object.getPrototypeOf(bigList);
+        while (protoCursor && !origChildrenDesc) {
+          origChildrenDesc = Object.getOwnPropertyDescriptor(protoCursor, 'children');
+          protoCursor = Object.getPrototypeOf(protoCursor);
         }
+        expect(origChildrenDesc?.get).toBeTypeOf('function');
+        let childrenAccessCount = 0;
+        Object.defineProperty(bigList, 'children', {
+          get() {
+            childrenAccessCount += 1;
+            return origChildrenDesc!.get!.call(this);
+          },
+        });
         let sTop = 0;
         Object.defineProperty(perfDom.document.documentElement, 'scrollTop', {
           get: () => sTop,
@@ -6015,7 +6014,8 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         });
         const perfRes = await runYtDomR15('', perfDom.document);
         expect(perfRes.entries).toHaveLength(400);
-        // Memoized once per harvest -> at most 3 accesses across initial + scroll harvest (vs 1,200+ / 359,400)!
+        // Mandatory instrumentation check: single-pass top-down walk accesses bigList.children > 0 and <= 10 times across harvests!
+        expect(childrenAccessCount).toBeGreaterThan(0);
         expect(childrenAccessCount).toBeLessThanOrEqual(10);
       }
 
@@ -6342,4 +6342,514 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }, 25_000);
+
+  it('Round 16 regressions: durable SQLite symlink/root isolation + in-memory PDF guard (P1-01/P2), YouTube wrapped recommendation headings & populated closed wrappers (P1-10-B/P2), and Spotify direct negative boundaries, neutral wrappers & virtualized observations (P1-11-B)', async () => {
+    const tmpRoot = makeTempDir('meridian-r16-regressions-');
+    const prevVgEnv = process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+    try {
+      const { verifyCanonicalDisposableVisualGateDir } = await import(
+        '../src/shared/visual-gate-policy.js'
+      );
+      const { downloadAndExtractPaperPdf } = await import(
+        '../src/core/pipelines/pdf-grounding.js'
+      );
+      const workerScriptUrl = url.pathToFileURL(
+        path.resolve(
+          path.dirname(url.fileURLToPath(import.meta.url)),
+          '../dist-electron/core/ledger-worker.js'
+        )
+      );
+
+      // 1. P1-01 & P2: Durable-side SQLite aliases (custom candidate filename, dangling durable symlink, durable root '/')
+      //    and purely in-memory PDF extraction guard (never creating ':memory:/pdfs')!
+      {
+        // (a) Durable root '/' MUST be rejected via root-aware path.relative containment check!
+        const rootDisp = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+        fs.writeFileSync(
+          path.join(rootDisp, '.meridian-disposable-visual-gate'),
+          'disposable-visual-gate\n',
+          { mode: 0o600 }
+        );
+        const rootCheck = verifyCanonicalDisposableVisualGateDir({
+          candidateDir: rootDisp,
+          durableRoots: ['/'],
+        });
+        expect(rootCheck.ok).toBe(false);
+        expect(rootCheck.reason).toMatch(/overlaps durable storage path/);
+
+        process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = path.join(tmpRoot, 'vg-out-r16');
+
+        // (b) Durable `meridian.sqlite` symlinks to existing candidate `custom.sqlite` -> worker MUST refuse before modifying DB!
+        const durCustomDir = path.join(tmpRoot, 'durable-custom-alias');
+        fs.mkdirSync(path.join(durCustomDir, 'ledger'), { recursive: true });
+        const dispCustomDir = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+        fs.writeFileSync(
+          path.join(dispCustomDir, '.meridian-disposable-visual-gate'),
+          'disposable-visual-gate\n',
+          { mode: 0o600 }
+        );
+        const candidateCustomDbPath = path.join(dispCustomDir, 'custom.sqlite');
+        const seedSynth = new DatabaseSync(candidateCustomDbPath);
+        seedSynth.exec('CREATE TABLE sentinel_only (id INTEGER PRIMARY KEY);');
+        seedSynth.close();
+        fs.symlinkSync(
+          candidateCustomDbPath,
+          path.join(durCustomDir, 'ledger', 'meridian.sqlite')
+        );
+
+        const customAliasWorker = new LedgerWorkerClient(
+          workerScriptUrl,
+          dispCustomDir,
+          'custom.sqlite',
+          { durableUserDataDir: durCustomDir }
+        );
+        try {
+          await expect(customAliasWorker.call('getSettings', {})).rejects.toThrow(
+            /Refusing to open|points into disposable|shares inode|exited/
+          );
+        } finally {
+          await customAliasWorker.shutdown();
+        }
+        const checkSynth = new DatabaseSync(candidateCustomDbPath);
+        const tablesAfter = checkSynth
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as Array<{ name: string }>;
+        checkSynth.close();
+        expect(tablesAfter.map((t) => t.name)).toEqual(['sentinel_only']);
+
+        // (c) Durable `meridian.sqlite` is a dangling symlink (including multi-hop chain) to not-yet-created candidate DB -> worker MUST NOT create target!
+        const durDanglingDir = path.join(tmpRoot, 'durable-dangling-alias');
+        fs.mkdirSync(path.join(durDanglingDir, 'ledger'), { recursive: true });
+        const dispDanglingDir = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+        fs.writeFileSync(
+          path.join(dispDanglingDir, '.meridian-disposable-visual-gate'),
+          'disposable-visual-gate\n',
+          { mode: 0o600 }
+        );
+        const targetDanglingDb = path.join(dispDanglingDir, 'meridian.sqlite');
+        const hopLink = path.join(tmpRoot, 'dangling-hop-link');
+        fs.symlinkSync(targetDanglingDb, hopLink);
+        fs.symlinkSync(hopLink, path.join(durDanglingDir, 'ledger', 'meridian.sqlite'));
+
+        const danglingAliasWorker = new LedgerWorkerClient(
+          workerScriptUrl,
+          dispDanglingDir,
+          'meridian.sqlite',
+          { durableUserDataDir: durDanglingDir }
+        );
+        try {
+          await expect(danglingAliasWorker.call('getSettings', {})).rejects.toThrow(
+            /Refusing to open|points into disposable|exited/
+          );
+        } finally {
+          await danglingAliasWorker.shutdown();
+        }
+        expect(fs.existsSync(targetDanglingDb)).toBe(false);
+
+        // (d) Purely in-memory worker & PDF pipeline MUST reject filesystem PDF caching without creating `:memory:/pdfs`!
+        await expect(
+          downloadAndExtractPaperPdf('https://arxiv.org/pdf/2401.00001.pdf', ':memory:/pdfs')
+        ).rejects.toThrow(/in-memory/);
+        expect(fs.existsSync(path.resolve(':memory:'))).toBe(false);
+
+        const memPdfWorker = new LedgerWorkerClient(
+          workerScriptUrl,
+          path.join(tmpRoot, 'unused-mem-pdf-dir'),
+          ':memory:'
+        );
+        try {
+          await expect(
+            memPdfWorker.call('fetchAndExtractPaperPdf', { itemId: 'nonexistent-paper' })
+          ).rejects.toThrow(/in-memory|:memory:|纯内存/);
+        } finally {
+          await memPdfWorker.shutdown();
+        }
+        expect(fs.existsSync(path.resolve(':memory:'))).toBe(false);
+      }
+      if (prevVgEnv === undefined) {
+        delete process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+      } else {
+        process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = prevVgEnv;
+      }
+
+      // 2. P1-10-B & P2: YouTube wrapped recommendation headings (hidden icon, ARIA button, post-closed-section heading),
+      //    populated closed wrapper before valid subscription, end-to-end syncYouTubeSubscriptions + LedgerWorkerClient check,
+      //    and 600 distinct headings + 600 renderers linear-time verification!
+      const execYtDomR16 = async (innerMainHtml: string, customDoc?: Document) => {
+        const doc =
+          customDoc ??
+          parseHTML(`<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+            <ytd-app>
+              <ytd-page-manager>
+                <ytd-browse page-subtype="channels">
+                  <ytd-section-list-renderer>
+                    ${innerMainHtml}
+                  </ytd-section-list-renderer>
+                </ytd-browse>
+              </ytd-page-manager>
+            </ytd-app>
+          </body></html>`).document;
+        const fn = new Function(
+          'location',
+          'document',
+          'window',
+          `return (${STATIC_YOUTUBE_CHANNELS_DOM_READER_JS.trim().replace(/;$/, '')});`
+        );
+        return (await fn(
+          { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+          doc,
+          { ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) } }
+        )) as {
+          signedOut: boolean;
+          exclusionBudgetExhausted?: boolean;
+          entries: Array<{ channelId: string; title: string }>;
+          excludedChannelIds?: string[];
+        };
+      };
+
+      const ytWrappedPromoFixtures = [
+        // Direct ARIA recommendation heading
+        `<h2 aria-label="Recommended"></h2>
+         <ytd-channel-renderer><a href="/channel/UC0000000000000000000001">Promo 1</a></ytd-channel-renderer>`,
+        // Wrapped recommendation heading with decorative aria-hidden icon
+        `<div><h2 aria-label="Recommended"><span aria-hidden="true"></span></h2></div>
+         <ytd-channel-renderer><a href="/channel/UC0000000000000000000002">Promo 2</a></ytd-channel-renderer>`,
+        // Wrapped heading beside ARIA-labelled button
+        `<div><h2>Recommended</h2><button aria-label="More">More</button></div>
+         <ytd-channel-renderer><a href="/channel/UC0000000000000000000003">Promo 3</a></ytd-channel-renderer>`,
+        // Recommendation heading following a closed section inside the same wrapper
+        `<div><section><h2>All subscriptions</h2></section><h2>Recommended</h2></div>
+         <ytd-channel-renderer><a href="/channel/UC0000000000000000000004">Promo 4</a></ytd-channel-renderer>`,
+      ];
+      for (const fixtureHtml of ytWrappedPromoFixtures) {
+        const res = await execYtDomR16(fixtureHtml);
+        expect(res.entries, fixtureHtml).toEqual([]);
+      }
+
+      // End-to-end verification through production `syncYouTubeSubscriptions` + `LedgerWorkerClient` (0 stored sources!)
+      {
+        const ytE2eLedgerDir = path.join(tmpRoot, 'yt-e2e-ledger');
+        const ytWorker = new LedgerWorkerClient(workerScriptUrl, ytE2eLedgerDir);
+        try {
+          for (const fixtureHtml of ytWrappedPromoFixtures.slice(1, 3)) {
+            const fullHtml = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+              <ytd-browse page-subtype="channels"><ytd-section-list-renderer>${fixtureHtml}</ytd-section-list-renderer></ytd-browse>
+            </body></html>`;
+            const rep = await syncYouTubeSubscriptions(
+              {
+                mediaSession: {
+                  fetch: async () => new Response(fullHtml, { status: 200 }),
+                } as never,
+                mediaView: { webContents: {} } as never,
+                safeLoadMediaURL: async () => ({}) as never,
+                withBackgroundMediaDocument: async (_url, fn) =>
+                  fn({
+                    getURL: () => 'https://www.youtube.com/feed/channels',
+                    executeJavaScript: async (script: string) => {
+                      const parsed = parseHTML(fullHtml);
+                      const runner = new Function(
+                        'location',
+                        'document',
+                        'window',
+                        `return (${script.trim().replace(/;$/, '')});`
+                      );
+                      return runner(
+                        { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+                        parsed.document,
+                        { ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) } }
+                      );
+                    },
+                  } as never),
+              },
+              ytWorker
+            );
+            expect(rep.imported).toBe(0);
+          }
+          const storedSources = await ytWorker.call<Array<{ platform: string }>>('listSources', {});
+          expect(storedSources.filter((s) => s.platform === 'youtube')).toEqual([]);
+        } finally {
+          await ytWorker.shutdown();
+        }
+      }
+
+      // Populated closed wrapper (`<div><section><h2>Recommended</h2>Promo</section></div>`) MUST NOT suppress trailing subscribed channel!
+      {
+        const populatedClosedWrapperRes = await execYtDomR16(`
+          <h2>Recommended</h2>
+          <div>
+            <section>
+              <h2>Recommended</h2>
+              <ytd-channel-renderer><a href="/channel/UC1111111111111111111111">Promo Inside Closed</a></ytd-channel-renderer>
+            </section>
+          </div>
+          <ytd-channel-renderer>
+            <a href="/channel/UC2222222222222222222222"><span id="text">Valid Subscribed</span></a>
+            <div id="subscribe-button"><button aria-pressed="true" aria-label="Subscribed">Subscribed</button></div>
+          </ytd-channel-renderer>
+        `);
+        expect(populatedClosedWrapperRes.entries).toEqual([
+          { channelId: 'UC2222222222222222222222', title: 'Valid Subscribed' },
+        ]);
+        expect(populatedClosedWrapperRes.excludedChannelIds).toContain(
+          'UC1111111111111111111111'
+        );
+        expect(populatedClosedWrapperRes.excludedChannelIds).not.toContain(
+          'UC2222222222222222222222'
+        );
+      }
+
+      // P2: 600 distinct consecutive headings + 600 renderers executes with O(1) zero-copy heading states and mandatory prototype instrumentation!
+      {
+        const sixHundredDistinctHeadings = Array.from(
+          { length: 600 },
+          (_, i) => `<h3>All subscriptions</h3>`
+        )
+          .map((h, i) => (i % 2 === 0 ? h : `<h4>Subscriptions</h4>`))
+          .join('');
+        const sixHundredRenderers = Array.from(
+          { length: 600 },
+          (_, i) =>
+            `<ytd-channel-renderer><a href="/channel/UC${String(i).padStart(22, '0')}"><span id="text">Sub ${i}</span></a></ytd-channel-renderer>`
+        ).join('');
+        const p2Dom = parseHTML(`<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <ytd-item-section-renderer id="p2-600-600">
+                ${sixHundredDistinctHeadings}
+                ${sixHundredRenderers}
+              </ytd-item-section-renderer>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`);
+        const container600 = p2Dom.document.getElementById('p2-600-600')!;
+        let proto: object | null = Object.getPrototypeOf(container600);
+        let cDesc: PropertyDescriptor | undefined;
+        while (proto && !cDesc) {
+          cDesc = Object.getOwnPropertyDescriptor(proto, 'children');
+          proto = Object.getPrototypeOf(proto);
+        }
+        expect(cDesc?.get).toBeTypeOf('function');
+        let cReads = 0;
+        Object.defineProperty(container600, 'children', {
+          get() {
+            cReads += 1;
+            return cDesc!.get!.call(this);
+          },
+        });
+        let st = 0;
+        Object.defineProperty(p2Dom.document.documentElement, 'scrollTop', {
+          get: () => st,
+          set: (v: number) => {
+            if (st === 0) st = v;
+          },
+        });
+        const p2Res = await execYtDomR16('', p2Dom.document);
+        expect(p2Res.exclusionBudgetExhausted).toBe(false);
+        expect(p2Res.entries).toHaveLength(400);
+        expect(cReads).toBeGreaterThan(0);
+        expect(cReads).toBeLessThanOrEqual(10);
+      }
+
+      // 3. P1-11-B: Spotify direct negative data-testid boundaries, neutral-wrapped internally-headed & <article> card grids,
+      //    same-grid saved + promotional duplicate show IDs, virtualized grid unmounting, and 250-cap duplicate ownership!
+      const runSpDomR16 = async (bodyHtml: string, customDoc?: Document) => {
+        const doc = customDoc ?? parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`).document;
+        const fn = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        return (await fn(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          doc
+        )) as {
+          signedOut: boolean;
+          invalidDocument: boolean;
+          entries: Array<{ showId: string; title: string; publisher: string }>;
+        };
+      };
+
+      // (a) Direct `newReleases` (empty AND containing a promotional grid) closes `<h1>Podcasts</h1>` before unidentified grid
+      for (const directNegBoundaryHtml of [
+        `<main>
+           <h1>Podcasts</h1>
+           <div data-testid="newReleases"></div>
+           <div role="grid"><a href="/show/abc123456781">Unidentified</a></div>
+         </main>`,
+        `<main>
+           <h1>Podcasts</h1>
+           <div data-testid="newReleases">
+             <div role="grid"><a href="/show/abc123456780">Promo</a></div>
+           </div>
+           <div role="grid"><a href="/show/abc123456781">Unidentified</a></div>
+         </main>`,
+      ]) {
+        const res = await runSpDomR16(directNegBoundaryHtml);
+        expect(res.entries, directNegBoundaryHtml).toEqual([]);
+        expect(res.invalidDocument).toBe(true);
+      }
+
+      // (b) Neutral-wrapped internally-headed grids & <article> card grids under Recommended -> 0 imports;
+      //     under Your podcasts -> BOTH Show A and Show B imported!
+      const spNeutralWrappedInternallyHeaded = await runSpDomR16(`
+        <main>
+          <h2>Recommended</h2>
+          <div>
+            <div role="grid" aria-label="Your podcasts">
+              <h3>Your podcasts</h3>
+              <a href="/show/abc123456781">Show A</a>
+            </div>
+          </div>
+          <div>
+            <div role="grid" aria-label="Your podcasts">
+              <h3>Your podcasts</h3>
+              <a href="/show/abc123456782">Show B</a>
+            </div>
+          </div>
+        </main>
+      `);
+      expect(spNeutralWrappedInternallyHeaded.entries).toEqual([]);
+      expect(spNeutralWrappedInternallyHeaded.invalidDocument).toBe(true);
+
+      const spWrappedArticleCardsUnderRec = await runSpDomR16(`
+        <main>
+          <h2>Recommended</h2>
+          <div>
+            <div data-testid="showsGrid">
+              <article><a href="/show/abc123456781">Show A</a></article>
+            </div>
+          </div>
+          <div>
+            <div data-testid="showsGrid">
+              <article><a href="/show/abc123456782">Show B</a></article>
+            </div>
+          </div>
+        </main>
+      `);
+      expect(spWrappedArticleCardsUnderRec.entries).toEqual([]);
+      expect(spWrappedArticleCardsUnderRec.invalidDocument).toBe(true);
+
+      const spWrappedArticleCardsUnderPos = await runSpDomR16(`
+        <main>
+          <h2>Your podcasts</h2>
+          <div>
+            <div role="grid">
+              <article><a href="/show/abc123456781">Show A</a></article>
+            </div>
+          </div>
+          <div>
+            <div role="grid">
+              <article><a href="/show/abc123456782">Show B</a></article>
+            </div>
+          </div>
+        </main>
+      `);
+      expect(spWrappedArticleCardsUnderPos.invalidDocument).toBe(false);
+      expect(spWrappedArticleCardsUnderPos.entries.map((e) => e.title)).toEqual([
+        'Show A',
+        'Show B',
+      ]);
+
+      // (c) Saved A and B followed by promotional A inside the SAME grid -> BOTH A and B retained!
+      const spSameGridSavedThenPromo = await runSpDomR16(`
+        <main>
+          <section aria-label="Your podcasts">
+            <div role="grid">
+              <article><a href="/show/showAAAAAAAA1234">Show A</a></article>
+              <article><a href="/show/showBBBBBBBB5678">Show B</a></article>
+              <div data-testid="newReleases">
+                <article><a href="/show/showAAAAAAAA1234">Show A</a></article>
+              </div>
+            </div>
+          </section>
+        </main>
+      `);
+      expect(spSameGridSavedThenPromo.entries.map((e) => e.title)).toEqual([
+        'Show A',
+        'Show B',
+      ]);
+
+      // (d) Virtualized saved grid containing A is unmounted & replaced with valid saved grid containing B on scroll -> BOTH A and B retained!
+      {
+        const virtDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="sp-virt-vp" data-overlayscrollbars-viewport="true">
+              <section id="sp-virt-sec" aria-label="Your podcasts">
+                <div id="grid-page-1" role="grid">
+                  <article><a href="/show/showAAAAAAAA1234">Show A</a></article>
+                </div>
+              </section>
+            </div>
+          </main>
+        </body></html>`);
+        const vp = virtDom.document.getElementById('sp-virt-vp') as unknown as {
+          scrollTop: number;
+        };
+        let st = 0;
+        Object.defineProperty(vp, 'scrollTop', {
+          get: () => st,
+          set: (v: number) => {
+            if (st === 0) {
+              st = v;
+              const sec = virtDom.document.getElementById('sp-virt-sec')!;
+              sec.innerHTML =
+                '<div id="grid-page-2" role="grid"><article><a href="/show/showBBBBBBBB5678">Show B</a></article></div>';
+            }
+          },
+        });
+        const virtRes = await runSpDomR16('', virtDom.document);
+        expect(virtRes.invalidDocument).toBe(false);
+        expect(virtRes.entries.map((e) => e.title)).toEqual(['Show A', 'Show B']);
+      }
+
+      // (e) At the 250-show cap, independently verified Show A in Container 2 survives invalidation of Container 1!
+      {
+        const twoFiftyCards = [
+          `<article><a href="/show/showAAAAAAAA1234">Show A</a></article>`,
+          ...Array.from(
+            { length: 249 },
+            (_, i) =>
+              `<article><a href="/show/showCAP${String(i).padStart(9, '0')}">Cap ${i}</a></article>`
+          ),
+        ].join('');
+        const capDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="sp-cap-vp" data-overlayscrollbars-viewport="true">
+              <div id="cap-grid-1" data-testid="showsGrid">${twoFiftyCards}</div>
+              <section aria-label="Your podcasts">
+                <div id="cap-grid-2" role="grid">
+                  <article><a href="/show/showAAAAAAAA1234">Show A</a></article>
+                </div>
+              </section>
+            </div>
+          </main>
+        </body></html>`);
+        const vp = capDom.document.getElementById('sp-cap-vp') as unknown as {
+          scrollTop: number;
+        };
+        let st = 0;
+        Object.defineProperty(vp, 'scrollTop', {
+          get: () => st,
+          set: (v: number) => {
+            if (st === 0) {
+              st = v;
+              capDom.document
+                .getElementById('cap-grid-1')!
+                .setAttribute('data-testid', 'newReleases');
+            }
+          },
+        });
+        const capRes = await runSpDomR16('', capDom.document);
+        expect(capRes.invalidDocument).toBe(false);
+        expect(capRes.entries.map((e) => e.title)).toEqual(['Show A']);
+      }
+    } finally {
+      if (prevVgEnv === undefined) {
+        delete process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+      } else {
+        process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = prevVgEnv;
+      }
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

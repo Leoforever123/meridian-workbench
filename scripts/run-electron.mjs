@@ -37,8 +37,14 @@ const child = spawn(electronBin, args, {
 
 child.on('exit', (code, signal) => {
   if (signal) {
-    process.kill(process.pid, signal);
-    return;
+    if (signal === 'SIGINT') {
+      process.exit(130);
+    }
+    if (signal === 'SIGTERM') {
+      process.exit(143);
+    }
+    console.error(`[Meridian] Electron process exited with signal ${signal}`);
+    process.exit(1);
   }
   process.exit(code ?? 0);
 });
