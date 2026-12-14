@@ -3879,6 +3879,14 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
           `string "\n         variant             uint32 1${r12TailH.slice(0, 8)}`
         ),
     };
+    r13Mixups.nestedVariant2 = r13Mixups.value!.replace(
+      'variant             string "\n',
+      'variant             variant             string "\n'
+    );
+    r13Mixups.nestedVariant3 = r13Mixups.value!.replace(
+      'variant             string "\n',
+      'variant             variant             variant             string "\n'
+    );
     for (const [mName, mixStream] of Object.entries(r13Mixups)) {
       for (const oneByte of [false, true]) {
         const prefixUpToSignal = Buffer.from(
@@ -4038,6 +4046,59 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     const lex320 = stepMeasures.get('320:true')!.lexSteps;
     const lex640 = stepMeasures.get('640:true')!.lexSteps;
     expect(lex640 / lex320).toBeLessThan(2.05);
+
+    // (H2 — 4.2) Repeated multiline body lines ending in unescaped `"` MUST reuse decoded body chunks in `O(1)`
+    //            without re-unescaping prior lines (`unescapedCharCount` grows ~2.0x on 640 -> 1280, NEVER 4x)!
+    const reopenCharCounts = new Map<number, number>();
+    for (const repLines of [160, 320, 640, 1280] as const) {
+      const quotedLinesBody = Array.from({ length: repLines }, (_, i) => `seg${i}"`).join('\n');
+      const rawText = [
+        r12Header(40),
+        '   string "WeChat"',
+        '   uint32 0',
+        '   string "icon"',
+        '   string "Summary 40"',
+        `   string "${quotedLinesBody}"`,
+        '   array [',
+        '   ]',
+        '   array [',
+        r12Desk,
+        '   ]',
+        '   int32 100',
+        '',
+      ].join('\n');
+      const out: ParsedDbusNotification[] = [];
+      const p = new DbusTextNotifyParser((n) => out.push(n));
+      p.push(rawText);
+      p.flush();
+      expect(out.length).toBe(1);
+      expect(out[0]!.body).toBe(quotedLinesBody);
+      reopenCharCounts.set(repLines, p.unescapedCharCount);
+    }
+    expect(reopenCharCounts.get(1280)! / reopenCharCounts.get(640)!).toBeLessThan(2.1);
+
+    // (H2 — 4.3) 1-byte streaming over long single-line payloads MUST search only newly appended chunks (`O(N)` `newlineSearchSpan`)!
+    for (const bodyLen of [2048, 8192, 16384] as const) {
+      const longBody = 'x'.repeat(bodyLen);
+      const longFrameBuf = Buffer.from(r12Frame(50, { body: longBody, hints: [r12Desk] }), 'utf8');
+      const wholeOut: ParsedDbusNotification[] = [];
+      const wholeP = new DbusTextNotifyParser((n) => wholeOut.push(n));
+      wholeP.push(longFrameBuf);
+      wholeP.flush();
+
+      const byteOut: ParsedDbusNotification[] = [];
+      const byteP = new DbusTextNotifyParser((n) => byteOut.push(n));
+      for (let i = 0; i < longFrameBuf.length; i++) {
+        byteP.push(longFrameBuf.subarray(i, i + 1));
+      }
+      byteP.flush();
+
+      expect(wholeOut.length).toBe(1);
+      expect(byteOut.length).toBe(1);
+      expect(byteOut[0]!.body.length).toBe(bodyLen);
+      // 1-byte cumulative newline search span MUST equal whole-stream span (linear `O(N)`, zero re-scanning from offset 0)!
+      expect(byteP.newlineSearchSpan).toBe(wholeP.newlineSearchSpan);
+    }
 
     // 6. M2: Narrow match rules (zero `type='method_return'`), all 5 text stream boundaries asserted BEFORE `b.stop()`
     //    with `autoDestroy: false` so `stdout.end()` and `stdout.destroy()` are independently mutation-tested!

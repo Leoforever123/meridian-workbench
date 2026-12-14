@@ -733,9 +733,9 @@ type ParsedTextVariantValue =
   | { kind: 'other' };
 
 // Rejects ambiguous structural D-Bus string-field openings encountered on continuation lines of an unclosed string literal
-// (e.g. `      string "` when a preceding field omitted its closing quote before a leading-LF multiline field).
+// (including arbitrarily nested `variant` prefixes, e.g. `variant variant string "`).
 const AMBIGUOUS_CONTINUATION_FIELD_OPEN_RE =
-  /^ {3,}(?:string "|object path "|signature "|array of bytes "|variant\s+(?:string|object path|signature|array of bytes) ")/;
+  /^ {3,}(?:variant\s+)*(?:string|object path|signature|array of bytes) "/;
 
 const MAX_TEXT_FRAME_LINES = 8192;
 
@@ -758,13 +758,13 @@ type IncrementalPhase =
   | 'invalid';
 
 interface OpenStringState {
-  accum: string;
-  rawBodyAccum: string;
+  accumParts: string[];
+  hasNul: boolean;
   isBody: boolean;
   allowNulSuffix: boolean;
   lineCount: number;
   hadBoundaryInside: boolean;
-  onComplete: (val: string, singleLine: boolean, rawSlice: string, hadBoundary: boolean) => void;
+  onComplete: (parts: string[], singleLine: boolean, hadBoundary: boolean) => void;
 }
 
 interface ContainerFrame {
@@ -781,21 +781,25 @@ interface ContainerFrame {
 }
 
 /**
- * True `O(1)`-per-line incremental streaming push parser for `dbus-monitor --session` text output frames
+ * True end-to-end `O(N)` linear incremental streaming push parser for `dbus-monitor --session` text output frames
  * (`org.freedesktop.Notifications.Notify` `(susssasa{sv}i)`):
- * - Preserves incremental lexer & container-stack grammar state across incoming lines (zero prefix re-scans!).
- * - Scopes tentative top-level header replay strictly to the currently open string literal and retires it the instant
- *   that string closes validly.
- * - Rejects interior unescaped quotes and ambiguous structural field openings inside continuation lines, automatically
- *   re-synchronizing to buffered top-level boundaries so subsequent valid notifications are never lost.
+ * - Searches only newly appended bytes for `\n` (`partialLineChunks`) so 1-byte streaming is strictly `O(N)`.
+ * - Preserves decoded `bodyDecodedParts` across tentative body reopens (`O(1)` reopen without re-unescaping prior lines).
+ * - Preserves incremental lexer & container-stack grammar state across incoming lines (zero prefix re-scans).
+ * - Scopes tentative top-level header replay strictly to the currently open string literal and retires it immediately upon close.
  */
 export class DbusTextNotifyParser {
   public stringLexSteps = 0;
   public structuralLineSteps = 0;
+  public unescapedCharCount = 0;
+  public newlineSearchSpan = 0;
 
   private decoder = new StringDecoder('utf8');
-  private lineBuf = '';
-  private replayQueue: string[] = [];
+  private partialLineChunks: string[] = [];
+  // Reversed replay stack: top of stack (`pop()`) is always the next replayed line (`O(1)` prepend & pop!).
+  private replayRevStack: string[] = [];
+  private incomingFifo: string[] = [];
+  private incomingHead = 0;
   private processingQueue = false;
 
   private currentHeader: {
@@ -814,8 +818,7 @@ export class DbusTextNotifyParser {
   private replacesId = 0;
   private appIcon = '';
   private summary = '';
-  private body = '';
-  private rawBodySlice = '';
+  private bodyDecodedParts: string[] = [];
   private bodyClosedWithBoundary = false;
   private actions: string[] = [];
   private hints: Record<string, string | number | boolean> = {};
@@ -828,13 +831,9 @@ export class DbusTextNotifyParser {
   constructor(private readonly onNotification: (notif: ParsedDbusNotification) => void) {}
 
   push(chunk: string | Buffer): void {
-    this.lineBuf += typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
-    let nl = this.lineBuf.indexOf('\n');
-    while (nl >= 0) {
-      const rawLine = this.lineBuf.slice(0, nl).replace(/\r$/, '');
-      this.lineBuf = this.lineBuf.slice(nl + 1);
-      this.enqueueLine(rawLine);
-      nl = this.lineBuf.indexOf('\n');
+    const piece = typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
+    if (piece.length > 0) {
+      this.consumeDecodedPiece(piece);
     }
   }
 
@@ -844,26 +843,58 @@ export class DbusTextNotifyParser {
    */
   flush(): void {
     const trailing = this.decoder.end();
-    if (trailing) this.lineBuf += trailing;
     this.decoder = new StringDecoder('utf8');
-    if (this.lineBuf.length > 0) {
-      let nl = this.lineBuf.indexOf('\n');
-      while (nl >= 0) {
-        const rawLine = this.lineBuf.slice(0, nl).replace(/\r$/, '');
-        this.lineBuf = this.lineBuf.slice(nl + 1);
-        this.enqueueLine(rawLine);
-        nl = this.lineBuf.indexOf('\n');
+    if (trailing.length > 0) {
+      this.consumeDecodedPiece(trailing);
+    }
+    if (this.partialLineChunks.length > 0) {
+      let lastLine =
+        this.partialLineChunks.length === 1
+          ? this.partialLineChunks[0]!
+          : this.partialLineChunks.join('');
+      this.partialLineChunks.length = 0;
+      if (lastLine.endsWith('\r')) {
+        lastLine = lastLine.slice(0, -1);
       }
-      if (this.lineBuf.length > 0) {
-        this.enqueueLine(this.lineBuf.replace(/\r$/, ''));
-        this.lineBuf = '';
-      }
+      this.enqueueLine(lastLine);
     }
     this.finalizeAtEof();
   }
 
+  private consumeDecodedPiece(piece: string): void {
+    this.newlineSearchSpan += piece.length;
+    let start = 0;
+    let nl = piece.indexOf('\n', start);
+    while (nl >= 0) {
+      const seg = piece.slice(start, nl);
+      let fullLine: string;
+      if (this.partialLineChunks.length === 0) {
+        fullLine = seg;
+      } else {
+        if (seg.length > 0) this.partialLineChunks.push(seg);
+        fullLine = this.partialLineChunks.join('');
+        this.partialLineChunks.length = 0;
+      }
+      if (fullLine.endsWith('\r')) {
+        fullLine = fullLine.slice(0, -1);
+      }
+      this.enqueueLine(fullLine);
+      start = nl + 1;
+      nl = piece.indexOf('\n', start);
+    }
+    if (start < piece.length) {
+      this.partialLineChunks.push(start === 0 ? piece : piece.slice(start));
+    }
+  }
+
+  private prependReplayLines(linesToReplay: string[]): void {
+    for (let i = linesToReplay.length - 1; i >= 0; i--) {
+      this.replayRevStack.push(linesToReplay[i]!);
+    }
+  }
+
   private enqueueLine(line: string): void {
-    this.replayQueue.push(line);
+    this.incomingFifo.push(line);
     this.drainQueue();
   }
 
@@ -871,8 +902,21 @@ export class DbusTextNotifyParser {
     if (this.processingQueue) return;
     this.processingQueue = true;
     try {
-      while (this.replayQueue.length > 0) {
-        const next = this.replayQueue.shift()!;
+      while (
+        this.replayRevStack.length > 0 ||
+        this.incomingHead < this.incomingFifo.length
+      ) {
+        let next: string;
+        if (this.replayRevStack.length > 0) {
+          next = this.replayRevStack.pop()!;
+        } else {
+          next = this.incomingFifo[this.incomingHead]!;
+          this.incomingHead += 1;
+          if (this.incomingHead === this.incomingFifo.length) {
+            this.incomingFifo.length = 0;
+            this.incomingHead = 0;
+          }
+        }
         this.stepSingleLine(next);
       }
     } finally {
@@ -889,7 +933,7 @@ export class DbusTextNotifyParser {
       if (this.stringReplayQueue && this.stringReplayQueue.length > 0) {
         const toReplay = this.stringReplayQueue;
         this.resetCurrentFrame();
-        this.replayQueue.unshift(...toReplay);
+        this.prependReplayLines(toReplay);
         this.drainQueue();
         continue;
       }
@@ -921,8 +965,7 @@ export class DbusTextNotifyParser {
     this.replacesId = 0;
     this.appIcon = '';
     this.summary = '';
-    this.body = '';
-    this.rawBodySlice = '';
+    this.bodyDecodedParts = [];
     this.bodyClosedWithBoundary = false;
     this.actions = [];
     this.hints = {};
@@ -937,7 +980,7 @@ export class DbusTextNotifyParser {
     const toReplay = this.stringReplayQueue;
     this.resetCurrentFrame();
     if (toReplay && toReplay.length > 0) {
-      this.replayQueue.unshift(...toReplay);
+      this.prependReplayLines(toReplay);
     }
   }
 
@@ -955,6 +998,10 @@ export class DbusTextNotifyParser {
     if (!this.currentHeader) return;
     const hdr = this.currentHeader;
     const wasPoisoned = this.currentFramePoisoned;
+    const finalBody =
+      this.bodyDecodedParts.length === 1
+        ? this.bodyDecodedParts[0]!
+        : this.bodyDecodedParts.join('\n');
     const notif: ParsedDbusNotification = {
       serial: hdr.serial,
       senderBusName: hdr.sender,
@@ -962,7 +1009,7 @@ export class DbusTextNotifyParser {
       replacesId: this.replacesId,
       appIcon: this.appIcon,
       summary: this.summary,
-      body: this.body,
+      body: finalBody,
       actions: [...this.actions],
       hints: { ...this.hints },
       expireTimeout: this.expireTimeout,
@@ -1051,8 +1098,8 @@ export class DbusTextNotifyParser {
 
     switch (this.phase) {
       case 'expect_app_name': {
-        this.startQuotedStringOnLine(line, '   string "', false, false, (val) => {
-          this.appName = val;
+        this.startQuotedStringOnLine(line, '   string "', false, false, (parts) => {
+          this.appName = parts.length === 1 ? parts[0]! : parts.join('\n');
           this.phase = 'expect_replaces_id';
         });
         return;
@@ -1070,16 +1117,16 @@ export class DbusTextNotifyParser {
       }
 
       case 'expect_app_icon': {
-        this.startQuotedStringOnLine(line, '   string "', false, false, (val) => {
-          this.appIcon = val;
+        this.startQuotedStringOnLine(line, '   string "', false, false, (parts) => {
+          this.appIcon = parts.length === 1 ? parts[0]! : parts.join('\n');
           this.phase = 'expect_summary';
         });
         return;
       }
 
       case 'expect_summary': {
-        this.startQuotedStringOnLine(line, '   string "', false, false, (val) => {
-          this.summary = val;
+        this.startQuotedStringOnLine(line, '   string "', false, false, (parts) => {
+          this.summary = parts.length === 1 ? parts[0]! : parts.join('\n');
           this.phase = 'expect_body';
         });
         return;
@@ -1091,9 +1138,8 @@ export class DbusTextNotifyParser {
           '   string "',
           true,
           false,
-          (val, _single, rawSlice, hadBoundary) => {
-            this.body = val;
-            this.rawBodySlice = rawSlice;
+          (parts, _single, hadBoundary) => {
+            this.bodyDecodedParts = parts;
             this.bodyClosedWithBoundary = hadBoundary;
             this.phase = 'expect_actions_open';
           }
@@ -1106,9 +1152,10 @@ export class DbusTextNotifyParser {
           this.phase = 'in_actions';
           return;
         }
-        // Unescaped EOL quote mid-body followed by ordinary non-header body text: resume open body!
+        // Unescaped EOL quote mid-body followed by ordinary non-header body text: resume open body in O(1)
+        // without re-unescaping or re-joining previously decoded body lines!
         if (!this.bodyClosedWithBoundary && !AMBIGUOUS_CONTINUATION_FIELD_OPEN_RE.test(line)) {
-          this.reopenUnescapedBodyWith(`${this.rawBodySlice}"`, line);
+          this.reopenUnescapedBodyWith('"', line);
           return;
         }
         this.markInvalid();
@@ -1120,8 +1167,8 @@ export class DbusTextNotifyParser {
           this.phase = 'expect_hints_open';
           return;
         }
-        this.startQuotedStringOnLine(line, '      string "', false, false, (val) => {
-          this.actions.push(val);
+        this.startQuotedStringOnLine(line, '      string "', false, false, (parts) => {
+          this.actions.push(parts.length === 1 ? parts[0]! : parts.join('\n'));
           this.phase = 'in_actions';
         });
         return;
@@ -1150,8 +1197,8 @@ export class DbusTextNotifyParser {
       }
 
       case 'expect_hint_key': {
-        this.startQuotedStringOnLine(line, '         string "', false, false, (val) => {
-          this.pendingHintKey = val;
+        this.startQuotedStringOnLine(line, '         string "', false, false, (parts) => {
+          this.pendingHintKey = parts.length === 1 ? parts[0]! : parts.join('\n');
           this.phase = 'expect_hint_variant';
         });
         return;
@@ -1211,8 +1258,8 @@ export class DbusTextNotifyParser {
           this.hintEntryCount === 0 &&
           !AMBIGUOUS_CONTINUATION_FIELD_OPEN_RE.test(line)
         ) {
-          const fakeTailBlock = `${this.rawBodySlice}"\n   array [\n   ]\n   array [\n   ]\n   int32 ${this.expireTimeout}`;
-          this.reopenUnescapedBodyWith(fakeTailBlock, line);
+          const fakeTailDecodedSuffix = `"\n   array [\n   ]\n   array [\n   ]\n   int32 ${this.expireTimeout}`;
+          this.reopenUnescapedBodyWith(fakeTailDecodedSuffix, line);
           return;
         }
         this.markInvalid();
@@ -1221,17 +1268,22 @@ export class DbusTextNotifyParser {
     }
   }
 
-  private reopenUnescapedBodyWith(priorRawBody: string, nextLine: string): void {
+  private reopenUnescapedBodyWith(restoredDecodedSuffix: string, nextLine: string): void {
+    const parts = this.bodyDecodedParts;
+    if (parts.length > 0) {
+      parts[parts.length - 1] = `${parts[parts.length - 1]!}${restoredDecodedSuffix}`;
+    } else {
+      parts.push(restoredDecodedSuffix);
+    }
     this.openString = {
-      accum: this.unescapeTextMonitorString(priorRawBody),
-      rawBodyAccum: priorRawBody,
+      accumParts: parts,
+      hasNul: this.currentFramePoisoned,
       isBody: true,
       allowNulSuffix: false,
-      lineCount: 2,
+      lineCount: parts.length,
       hadBoundaryInside: false,
-      onComplete: (val, _single, rawSlice, hadBoundary) => {
-        this.body = val;
-        this.rawBodySlice = rawSlice;
+      onComplete: (doneParts, _single, hadBoundary) => {
+        this.bodyDecodedParts = doneParts;
         this.bodyClosedWithBoundary = hadBoundary;
         this.phase = 'expect_actions_open';
       },
@@ -1380,7 +1432,8 @@ export class DbusTextNotifyParser {
         `${linePrefix}string "`,
         false,
         false,
-        (val, singleLine) => {
+        (parts, singleLine) => {
+          const val = parts.length === 1 ? parts[0]! : parts.join('\n');
           finishValue(
             isTopVariant ? { kind: 'direct_string', value: val, singleLine } : { kind: 'other' }
           );
@@ -1470,7 +1523,7 @@ export class DbusTextNotifyParser {
     openPrefix: string,
     isBody: boolean,
     allowNulSuffix: boolean,
-    onComplete: (val: string, singleLine: boolean, rawSlice: string, hadBoundary: boolean) => void
+    onComplete: (parts: string[], singleLine: boolean, hadBoundary: boolean) => void
   ): void {
     this.stringLexSteps += 1;
     if (!line.startsWith(openPrefix)) {
@@ -1481,13 +1534,14 @@ export class DbusTextNotifyParser {
     if (isBody) {
       if (endsWithUnescapedQuote(line, openPrefix.length)) {
         const rawSlice = line.slice(openPrefix.length, -1);
-        onComplete(this.unescapeTextMonitorString(rawSlice), true, rawSlice, false);
+        onComplete([this.unescapeTextMonitorString(rawSlice)], true, false);
         return;
       }
       const rawOpen = line.slice(openPrefix.length);
+      const firstDecoded = this.unescapeTextMonitorString(rawOpen);
       this.openString = {
-        accum: this.unescapeTextMonitorString(rawOpen),
-        rawBodyAccum: rawOpen,
+        accumParts: [firstDecoded],
+        hasNul: firstDecoded.includes('\u0000'),
         isBody: true,
         allowNulSuffix: false,
         lineCount: 1,
@@ -1498,34 +1552,42 @@ export class DbusTextNotifyParser {
       return;
     }
 
-    let out = '';
+    const outSegs: string[] = [];
     let col = openPrefix.length;
+    this.unescapedCharCount += line.length - col;
     while (col < line.length) {
+      const runStart = col;
+      while (col < line.length && line[col] !== '\\' && line[col] !== '"') {
+        col += 1;
+      }
+      if (col > runStart) {
+        outSegs.push(line.slice(runStart, col));
+      }
+      if (col >= line.length) break;
       const ch = line[col]!;
       if (ch === '\\') {
         if (col + 1 < line.length && (line[col + 1] === '"' || line[col + 1] === '\\')) {
-          out += line[col + 1]!;
+          outSegs.push(line[col + 1]!);
           col += 2;
         } else {
-          out += '\\';
+          outSegs.push('\\');
           col += 1;
         }
-      } else if (ch === '"') {
+      } else {
         if (col === line.length - 1 || (allowNulSuffix && line.slice(col + 1) === ' + \\0')) {
-          onComplete(out, true, '', false);
+          const out = outSegs.length === 1 ? outSegs[0]! : outSegs.join('');
+          onComplete([out], true, false);
           return;
         }
         this.markInvalid();
         return;
-      } else {
-        out += ch;
-        col += 1;
       }
     }
 
+    const out = outSegs.length === 1 ? outSegs[0]! : outSegs.join('');
     this.openString = {
-      accum: out,
-      rawBodyAccum: '',
+      accumParts: [out],
+      hasNul: out.includes('\u0000'),
       isBody: false,
       allowNulSuffix,
       lineCount: 1,
@@ -1551,65 +1613,78 @@ export class DbusTextNotifyParser {
     if (state.isBody) {
       if (endsWithUnescapedQuote(line, 0)) {
         const lineWithoutClose = line.slice(0, -1);
-        const fullRaw = `${state.rawBodyAccum}\n${lineWithoutClose}`;
-        const fullVal = `${state.accum}\n${this.unescapeTextMonitorString(lineWithoutClose)}`;
+        const decodedTail = this.unescapeTextMonitorString(lineWithoutClose);
+        if (decodedTail.includes('\u0000')) state.hasNul = true;
+        state.accumParts.push(decodedTail);
         const hadBoundary = state.hadBoundaryInside;
         const cb = state.onComplete;
-        if (fullVal.includes('\u0000')) {
+        if (state.hasNul) {
           this.currentFramePoisoned = true;
         }
         // Retire tentative boundary replay queue IMMEDIATELY upon valid string termination!
         this.openString = null;
         this.stringReplayQueue = null;
-        cb(fullVal, false, fullRaw, hadBoundary);
+        cb(state.accumParts, false, hadBoundary);
         return;
       }
-      state.rawBodyAccum = `${state.rawBodyAccum}\n${line}`;
-      state.accum = `${state.accum}\n${this.unescapeTextMonitorString(line)}`;
+      const decodedLine = this.unescapeTextMonitorString(line);
+      if (decodedLine.includes('\u0000')) state.hasNul = true;
+      state.accumParts.push(decodedLine);
       return;
     }
 
-    let out = '\n';
+    const outSegs: string[] = [];
     let col = 0;
+    this.unescapedCharCount += line.length;
     while (col < line.length) {
+      const runStart = col;
+      while (col < line.length && line[col] !== '\\' && line[col] !== '"') {
+        col += 1;
+      }
+      if (col > runStart) {
+        outSegs.push(line.slice(runStart, col));
+      }
+      if (col >= line.length) break;
       const ch = line[col]!;
       if (ch === '\\') {
         if (col + 1 < line.length && (line[col + 1] === '"' || line[col + 1] === '\\')) {
-          out += line[col + 1]!;
+          outSegs.push(line[col + 1]!);
           col += 2;
         } else {
-          out += '\\';
+          outSegs.push('\\');
           col += 1;
         }
-      } else if (ch === '"') {
+      } else {
         if (
           col === line.length - 1 ||
           (state.allowNulSuffix && line.slice(col + 1) === ' + \\0')
         ) {
-          const fullVal = state.accum + out;
+          const out = outSegs.length === 1 ? outSegs[0]! : outSegs.join('');
+          if (out.includes('\u0000')) state.hasNul = true;
+          state.accumParts.push(out);
           const hadBoundary = state.hadBoundaryInside;
           const cb = state.onComplete;
-          if (fullVal.includes('\u0000')) {
+          if (state.hasNul) {
             this.currentFramePoisoned = true;
           }
           // Retire tentative boundary replay queue IMMEDIATELY upon valid string termination!
           this.openString = null;
           this.stringReplayQueue = null;
-          cb(fullVal, false, '', hadBoundary);
+          cb(state.accumParts, false, hadBoundary);
           return;
         }
         this.markInvalid();
         return;
-      } else {
-        out += ch;
-        col += 1;
       }
     }
 
-    state.accum += out;
+    const out = outSegs.length === 1 ? outSegs[0]! : outSegs.join('');
+    if (out.includes('\u0000')) state.hasNul = true;
+    state.accumParts.push(out);
   }
 
   private unescapeTextMonitorString(raw: string): string {
+    this.unescapedCharCount += raw.length;
     return raw.replace(/\\(["\\])/g, '$1');
   }
 }
