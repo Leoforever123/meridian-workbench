@@ -45,18 +45,22 @@ const initData = (workerData ?? {}) as {
   maintenanceIntervalMs?: number;
 };
 
-// Enforce canonical visual-gate ledger isolation BEFORE opening SQLite whenever a durable `userData` root is known
+// Enforce canonical visual-gate ledger isolation UNCONDITIONALLY BEFORE opening SQLite for any file-backed worker
+// whenever visual-gate mode is active! Require durable `userData` root metadata so incomplete initialization fails closed.
 if (
   resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) !== null &&
-  initData.durableUserDataDir &&
   initData.dataDir !== ':memory:'
 ) {
+  const rawDurableUserData =
+    typeof initData.durableUserDataDir === 'string' ? initData.durableUserDataDir.trim() : '';
+  if (rawDurableUserData.length === 0) {
+    throw new Error(
+      'Refusing to open file-backed ledger database in visual-gate mode without durableUserDataDir isolation metadata'
+    );
+  }
   const preOpenVerify = verifyCanonicalDisposableVisualGateDir({
     candidateDir: initData.dataDir,
-    durableRoots: [
-      initData.durableUserDataDir,
-      path.join(initData.durableUserDataDir, 'ledger'),
-    ],
+    durableRoots: [rawDurableUserData, path.join(rawDurableUserData, 'ledger')],
     dbFilename: initData.dbFilename ?? 'meridian.sqlite',
   });
   if (!preOpenVerify.ok) {

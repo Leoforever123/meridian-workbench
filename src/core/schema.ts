@@ -467,11 +467,13 @@ function normalizeOrRecoverThreadMessagesRaw(
  * (`P1-15-B`), where equivalent UTC instants formatted with different timezone offsets (e.g. `07:54:12.111Z` vs `15:54:12.111+08:00`)
  * sorted all `Z` assistant replies ahead of `+08:00` user prompts while preserving intra-role relative order.
  *
- * Safe recovery policy:
- * - Only repairs unambiguous runs within an equal-instant group where `M >= 1` non-envelope `assistant` turns are immediately
- *   followed by `M` `user` turns AND each `assistant[k].createdAt` is lexicographically strictly less than `user[k].createdAt`.
- * - Ambiguous equal-instant groups (e.g. unequal role counts or same-role messages with unknown causal precedence) are preserved
- *   unchanged with all turn evidence intact.
+ * Whole-group classification recovery policy:
+ * - Classifies each contiguous equal-instant group `group` AS A WHOLE before modifying its order.
+ * - Repairs `group` IFF `group.length === 2 * N` (`N >= 1`), the entire first half consists of `N` non-envelope `assistant` turns,
+ *   the entire second half consists of `N` `user` turns, AND every `assistant[k].createdAt` is lexicographically strictly less
+ *   than `user[k].createdAt`.
+ * - Any ambiguous equal-instant group (`A U U`, `A A U`, `A A A U U`, `A U A`, same-role groups, etc.) is preserved completely
+ *   unchanged as a whole without partial suffix reordering.
  */
 function repairEqualInstantLocaleCompareInversions(
   sortedMessages: Array<Record<string, unknown>>
@@ -499,63 +501,30 @@ function repairEqualInstantLocaleCompareInversions(
       j += 1;
     }
     const group = sortedMessages.slice(i, j);
-    if (group.length < 2) {
-      out.push(...group);
-      i = j;
-      continue;
-    }
-
-    let p = 0;
-    while (p < group.length) {
-      const cur = group[p]!;
-      const next = group[p + 1];
-      // Keep already-valid (user -> assistant) pairs intact
-      if (
-        cur.role === 'user' &&
-        next &&
-        next.role === 'assistant' &&
-        !isRecoveryEnvelopeRecord(next)
-      ) {
-        out.push(cur, next);
-        p += 2;
+    if (group.length >= 2 && group.length % 2 === 0) {
+      const half = group.length / 2;
+      const assistants = group.slice(0, half);
+      const users = group.slice(half);
+      const allFirstHalfAssistants = assistants.every(
+        (m) => m.role === 'assistant' && !isRecoveryEnvelopeRecord(m)
+      );
+      const allSecondHalfUsers = users.every((m) => m.role === 'user');
+      const matchesWholeGroupLexicalInversion =
+        allFirstHalfAssistants &&
+        allSecondHalfUsers &&
+        assistants.every(
+          (aMsg, idx) =>
+            String(aMsg.createdAt ?? '').localeCompare(String(users[idx]!.createdAt ?? '')) < 0
+        );
+      if (matchesWholeGroupLexicalInversion) {
+        for (let k = 0; k < half; k += 1) {
+          out.push(users[k]!, assistants[k]!);
+        }
+        i = j;
         continue;
       }
-
-      if (cur.role === 'assistant' && !isRecoveryEnvelopeRecord(cur)) {
-        let aEnd = p;
-        while (
-          aEnd < group.length &&
-          group[aEnd]!.role === 'assistant' &&
-          !isRecoveryEnvelopeRecord(group[aEnd]!)
-        ) {
-          aEnd += 1;
-        }
-        const mCount = aEnd - p;
-        let uEnd = aEnd;
-        while (uEnd < group.length && group[uEnd]!.role === 'user') {
-          uEnd += 1;
-        }
-        const uCount = uEnd - aEnd;
-        if (mCount >= 1 && uCount === mCount) {
-          const assistants = group.slice(p, aEnd);
-          const users = group.slice(aEnd, uEnd);
-          const matchesLexicalInversion = assistants.every(
-            (aMsg, idx) =>
-              String(aMsg.createdAt ?? '').localeCompare(String(users[idx]!.createdAt ?? '')) < 0
-          );
-          if (matchesLexicalInversion) {
-            for (let k = 0; k < mCount; k += 1) {
-              out.push(users[k]!, assistants[k]!);
-            }
-            p = uEnd;
-            continue;
-          }
-        }
-      }
-
-      out.push(cur);
-      p += 1;
     }
+    out.push(...group);
     i = j;
   }
   return out;
@@ -1368,7 +1337,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) {
+  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;

@@ -9,6 +9,7 @@ import {
   session,
 } from 'electron';
 import type { GlobalShortcutAction, StageStateSnapshotPayload } from '../shared/ipc-contract.js';
+import { resolveActiveVisualGateOutDir } from '../shared/visual-gate-policy.js';
 import {
   type CssSlotRect,
   LINUX_RAMFS_MAGIC,
@@ -84,6 +85,7 @@ export class MediaViewsManager {
   private destroyed = false;
   private readonly ephemeralPdfSessionDir: string | null;
   private readonly onProcessExitCleanup: (() => void) | null;
+  private readonly isOffscreenGate: boolean;
   private readonly onDisplayMetricsChanged = () => {
     this.recomputeAndApplyBounds();
     this.emitSnapshot();
@@ -93,8 +95,12 @@ export class MediaViewsManager {
     private readonly mainWindow: BrowserWindow,
     private readonly pdfCacheDir: string,
     private readonly onShortcut: (action: GlobalShortcutAction) => void,
-    private readonly onStateChanged: (snapshot: StageStateSnapshot) => void
+    private readonly onStateChanged: (snapshot: StageStateSnapshot) => void,
+    options?: { isOffscreenGate?: boolean }
   ) {
+    this.isOffscreenGate =
+      options?.isOffscreenGate ??
+      resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) !== null;
     this.mediaSession = session.fromPartition(MEDIA_PARTITION);
     const verifiedRamRoot =
       typeof session.fromPath === 'function' ? resolveVerifiedRamTmpfsRoot('/dev/shm') : null;
@@ -125,7 +131,6 @@ export class MediaViewsManager {
     this.configureMediaSessionSecurity();
     this.configurePdfSessionSecurity();
 
-    const isOffscreenGate = Boolean(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR);
     this.mediaView = new WebContentsView({
       webPreferences: {
         session: this.mediaSession,
@@ -135,7 +140,7 @@ export class MediaViewsManager {
         webSecurity: true,
         allowRunningInsecureContent: false,
         navigateOnDragDrop: false,
-        offscreen: isOffscreenGate,
+        offscreen: this.isOffscreenGate,
       },
     });
     this.pdfView = new WebContentsView({
@@ -148,7 +153,7 @@ export class MediaViewsManager {
         allowRunningInsecureContent: false,
         navigateOnDragDrop: false,
         plugins: true,
-        offscreen: isOffscreenGate,
+        offscreen: this.isOffscreenGate,
       },
     });
 
@@ -657,7 +662,6 @@ export class MediaViewsManager {
     if (!isAllowedMediaUrl(normalized, { allowGoogleAuth: false })) {
       throw new Error(`Blocked background sync navigation outside allowlist: ${targetUrl.slice(0, 140)}`);
     }
-    const isOffscreenGate = Boolean(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR);
     const bgView = new WebContentsView({
       webPreferences: {
         session: this.mediaSession,
@@ -667,7 +671,7 @@ export class MediaViewsManager {
         webSecurity: true,
         allowRunningInsecureContent: false,
         navigateOnDragDrop: false,
-        offscreen: isOffscreenGate,
+        offscreen: this.isOffscreenGate,
       },
     });
     bgView.setVisible(false);

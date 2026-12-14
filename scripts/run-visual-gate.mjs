@@ -6,8 +6,12 @@ import path from 'node:path';
 import url from 'node:url';
 
 const rootDir = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
+const rawVisualOutEnv =
+  typeof process.env.MERIDIAN_VISUAL_GATE_OUT_DIR === 'string'
+    ? process.env.MERIDIAN_VISUAL_GATE_OUT_DIR.trim()
+    : '';
 const outDir = path.resolve(
-  process.env.MERIDIAN_VISUAL_GATE_OUT_DIR ?? path.join(rootDir, 'docs/visual-gate')
+  rawVisualOutEnv.length > 0 ? rawVisualOutEnv : path.join(rootDir, 'docs/visual-gate')
 );
 const baseTmp = fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir();
 const tempDataDir = fs.mkdtempSync(path.join(baseTmp, 'meridian-visual-gate-ledger-'));

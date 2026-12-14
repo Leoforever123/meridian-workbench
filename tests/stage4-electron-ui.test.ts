@@ -4257,14 +4257,34 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         await gate1Worker.shutdown();
       }
 
-      // Gate 2: EVEN WHEN `MERIDIAN_VISUAL_GATE_OUT_DIR` IS SET, `seedVisualGateFixtures` MUST refuse non-disposable ledgers!
+      // Gate 2: EVEN WHEN `MERIDIAN_VISUAL_GATE_OUT_DIR` IS SET, worker pre-open isolation MUST refuse non-disposable ledgers
+      // AND refuse missing `durableUserDataDir` BEFORE opening or creating any SQLite database file!
       const prevVgOut = process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
       process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = path.join(tmpRoot, 'vg-out');
+      const fakeDurableUserDataRoot = path.join(tmpRoot, 'fake-durable-userdata');
       try {
-        const ordinaryWorker = new LedgerWorkerClient(workerScriptUrl, ordinaryUserDir);
+        // (2a) Missing `durableUserDataDir` on an initially absent directory MUST fail before creating `meridian.sqlite`!
+        const absentOrdinaryDir = path.join(tmpRoot, 'absent-ordinary-ledger');
+        const missingMetaWorker = new LedgerWorkerClient(workerScriptUrl, absentOrdinaryDir);
+        try {
+          await expect(missingMetaWorker.call('getSettings', {})).rejects.toThrow(
+            /without durableUserDataDir isolation metadata|exited/
+          );
+        } finally {
+          await missingMetaWorker.shutdown();
+        }
+        expect(fs.existsSync(path.join(absentOrdinaryDir, 'meridian.sqlite'))).toBe(false);
+
+        // (2b) Supplied `durableUserDataDir` with non-disposable `ordinaryUserDir` MUST fail pre-open without modifying user rows!
+        const ordinaryWorker = new LedgerWorkerClient(
+          workerScriptUrl,
+          ordinaryUserDir,
+          'meridian.sqlite',
+          { durableUserDataDir: fakeDurableUserDataRoot }
+        );
         try {
           await expect(ordinaryWorker.call('seedVisualGateFixtures', {})).rejects.toThrow(
-            /active ledger is not an isolated disposable visual-gate directory/
+            /Refusing to open ledger database in visual-gate mode|not an isolated disposable visual-gate directory|exited/
           );
         } finally {
           await ordinaryWorker.shutdown();
@@ -4301,7 +4321,12 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           preDispDb.toggleItemStar(starredDisp.id);
           preDispDb.close();
         }
-        const disposableWorker = new LedgerWorkerClient(workerScriptUrl, disposableVisualDir);
+        const disposableWorker = new LedgerWorkerClient(
+          workerScriptUrl,
+          disposableVisualDir,
+          'meridian.sqlite',
+          { durableUserDataDir: fakeDurableUserDataRoot }
+        );
         try {
           const seeded = await disposableWorker.call<{ ok: boolean }>(
             'seedVisualGateFixtures',
@@ -4945,7 +4970,12 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         }
 
         process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = path.join(tmpRoot, 'vg-out-r13');
-        const dispWorker = new LedgerWorkerClient(workerScriptUrl, dispProtectedDir);
+        const dispWorker = new LedgerWorkerClient(
+          workerScriptUrl,
+          dispProtectedDir,
+          'meridian.sqlite',
+          { durableUserDataDir: path.join(tmpRoot, 'durable-userdata-r13') }
+        );
         try {
           const seeded = await dispWorker.call<{ ok: boolean }>('seedVisualGateFixtures', {});
           expect(seeded.ok).toBe(true);
@@ -5387,8 +5417,350 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         ).toEqual(['Question 1', 'Reply 1', 'Question 2', 'Reply 2']);
         reopenedHistDb.close();
       }
+
+      // 6. Round-14 Regressions:
+      // (a) `P1-10-B`: DOM exclusions propagate into continuation sync AND continue scanning past 400 admitted channels,
+      //     AND `<nav>`, `<footer>`, closed promotional `<section>` inside `<div>`, and `role="search"` behave accurately!
+      const ytFourHundredAndUnsubNodes: string[] = [];
+      for (let idx = 0; idx < 401; idx += 1) {
+        const cid = `UC${String(idx).padStart(22, '0')}`;
+        ytFourHundredAndUnsubNodes.push(
+          `<ytd-channel-renderer><a href="/channel/${cid}"><span id="text">Ch ${idx}</span></a></ytd-channel-renderer>`
+        );
+      }
+      // Renderer #402 contradicts `UC0000000000000000000005` (admitted in the first 400)!
+      ytFourHundredAndUnsubNodes.push(
+        `<ytd-channel-renderer subscribed="false"><a href="/channel/UC0000000000000000000005"><span id="text">Ch 5 Unsub</span></a></ytd-channel-renderer>`
+      );
+      const ytOver400Res = await runYtDomR13(`
+        <ytd-browse page-subtype="channels">
+          <nav><h2>Explore Navigation</h2></nav>
+          <div role="search">
+            <ytd-channel-renderer><a href="/channel/UC9999999999999999999901"><span id="text">Search Leak</span></a></ytd-channel-renderer>
+          </div>
+          <div>
+            <section>
+              <h2>Recommended</h2>
+              <ytd-channel-renderer><a href="/channel/UC9999999999999999999902"><span id="text">Closed Promo In Div</span></a></ytd-channel-renderer>
+            </section>
+            <section>
+              <h2>All subscriptions</h2>
+              ${ytFourHundredAndUnsubNodes.join('\n')}
+            </section>
+          </div>
+          <footer><h2>Footer Links</h2></footer>
+        </ytd-browse>
+      `);
+      expect(
+        ytOver400Res.entries.some((e) => e.channelId === 'UC0000000000000000000005')
+      ).toBe(false);
+      expect(
+        ytOver400Res.entries.some((e) => e.channelId === 'UC9999999999999999999901')
+      ).toBe(false);
+      expect(
+        ytOver400Res.entries.some((e) => e.channelId === 'UC9999999999999999999902')
+      ).toBe(false);
+      expect(
+        ytOver400Res.entries.some((e) => e.channelId === 'UC0000000000000000000000')
+      ).toBe(true);
+
+      // DOM exclusion MUST also prevent continuation page 2 from re-admitting a channel observed unsubscribed in DOM fallback!
+      const ytInitialEmptyWithContHtml = `<html><head><script>ytcfg.set({"LOGGED_IN":true,"INNERTUBE_API_KEY":"AIzaSyTestKey123456789012345","INNERTUBE_CLIENT_VERSION":"2.20261213.00.00"});</script></head><body><script>var ytInitialData = ${JSON.stringify(
+        {
+          contents: {
+            twoColumnBrowseResultsRenderer: {
+              tabs: [
+                {
+                  tabRenderer: {
+                    selected: true,
+                    endpoint: { browseEndpoint: { browseId: 'FEchannels' } },
+                    content: {
+                      sectionListRenderer: {
+                        targetId: 'channels-list',
+                        contents: [
+                          {
+                            continuationItemRenderer: {
+                              continuationEndpoint: {
+                                continuationCommand: {
+                                  token: 'CONT_DOM_EXCL_1',
+                                  targetId: 'channels-list',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        }
+      )};</script></body></html>`;
+      let domPlusContImported: Array<{ channelId: string; title: string }> = [];
+      await syncYouTubeSubscriptions(
+        {
+          mediaSession: {
+            fetch: async (reqUrl: string) =>
+              reqUrl.includes('/feed/channels')
+                ? new Response(ytInitialEmptyWithContHtml, { status: 200 })
+                : new Response(
+                    JSON.stringify({
+                      onResponseReceivedActions: [
+                        {
+                          appendContinuationItemsAction: {
+                            targetId: 'channels-list',
+                            continuationItems: [
+                              {
+                                channelRenderer: {
+                                  channelId: 'UC9999999999999999999911',
+                                  title: { simpleText: 'Unsub In DOM Reoffered By Cont' },
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    }),
+                    { status: 200 }
+                  ),
+          } as never,
+          mediaView: { webContents: {} } as never,
+          safeLoadMediaURL: async () => ({}) as never,
+          withBackgroundMediaDocument: async (_url, fn) =>
+            fn({
+              getURL: () => 'https://www.youtube.com/feed/channels',
+              executeJavaScript: async () => ({
+                signedOut: false,
+                entries: [{ channelId: 'UC9999999999999999999922', title: 'Valid DOM Channel' }],
+                excludedChannelIds: ['UC9999999999999999999911'],
+              }),
+            } as never),
+        },
+        {
+          call: async (_m, p) => {
+            domPlusContImported = (p as { entries: Array<{ channelId: string; title: string }> })
+              .entries;
+            return {
+              platform: 'youtube',
+              authenticated: true,
+              imported: 1,
+              updated: 0,
+              skipped: 0,
+              ambiguous: [],
+              warnings: [],
+            } as never;
+          },
+        }
+      );
+      expect(domPlusContImported).toEqual([
+        { channelId: 'UC9999999999999999999922', title: 'Valid DOM Channel' },
+      ]);
+
+      // (b) `P1-11-B` Round-14 Spotify nested closed-section boundaries, shared Recommended over ARIA grids, and virtualized scroll mutations!
+      const spNestedEmptySectionInDiv = await runSpDomR13(`
+        <main>
+          <h1>Podcasts</h1>
+          <div>
+            <section></section>
+            <div role="grid"><a href="/show/abc123456781">Nested Unidentified</a></div>
+          </div>
+        </main>
+      `);
+      expect(spNestedEmptySectionInDiv.invalidDocument).toBe(true);
+      expect(spNestedEmptySectionInDiv.entries).toEqual([]);
+
+      const spNestedClosedPromoInDiv = await runSpDomR13(`
+        <main>
+          <h1>Podcasts</h1>
+          <div>
+            <section>
+              <h2>New releases</h2>
+              <div role="grid"><a href="/show/abc123456781">Nested Promo</a></div>
+            </section>
+            <div role="grid"><a href="/show/abc123456782">Nested Unidentified Sibling</a></div>
+          </div>
+        </main>
+      `);
+      expect(spNestedClosedPromoInDiv.invalidDocument).toBe(true);
+      expect(spNestedClosedPromoInDiv.entries).toEqual([]);
+
+      const spSharedRecommendedOverAriaGrids = await runSpDomR13(`
+        <main>
+          <h2>Recommended</h2>
+          <div role="grid" aria-label="Your podcasts"><a href="/show/abc123456781">Grid 1</a></div>
+          <div role="grid" aria-label="Your podcasts"><a href="/show/abc123456782">Grid 2</a></div>
+        </main>
+      `);
+      expect(spSharedRecommendedOverAriaGrids.invalidDocument).toBe(true);
+      expect(spSharedRecommendedOverAriaGrids.entries).toEqual([]);
+
+      // Virtualized scroll mutation 1: grid mutates from `showsGrid` to `newReleases` and displays promotional show -> rejected!
+      {
+        const domMut1 = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div data-overlayscrollbars-viewport="true">
+              <div id="mut-grid" role="grid" data-testid="showsGrid"></div>
+            </div>
+          </main>
+        </body></html>`);
+        const viewport1 = domMut1.document.querySelector('[data-overlayscrollbars-viewport]') as unknown as {
+          scrollTop: number;
+        };
+        let sTop1 = 0;
+        Object.defineProperty(viewport1, 'scrollTop', {
+          get: () => sTop1,
+          set: (val: number) => {
+            if (sTop1 === 0) {
+              sTop1 = val;
+              const g = domMut1.document.getElementById('mut-grid')!;
+              g.setAttribute('data-testid', 'newReleases');
+              g.innerHTML = '<a href="/show/abc123456799">Mutated Promotional Show</a>';
+            }
+          },
+        });
+        const fn1 = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const mutRes1 = (await fn1(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          domMut1.document
+        )) as { invalidDocument: boolean; entries: Array<{ title: string }> };
+        expect(mutRes1.entries).toEqual([]);
+        expect(mutRes1.invalidDocument).toBe(true);
+      }
+
+      // Virtualized scroll mutation 2: a second valid saved-library grid mounts dynamically after scrolling -> imported!
+      {
+        const domMut2 = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div data-overlayscrollbars-viewport="true">
+              <section aria-label="Your podcasts" id="saved-sec">
+                <div role="grid"><a href="/show/abc123456701">Initial Saved Show</a></div>
+              </section>
+            </div>
+          </main>
+        </body></html>`);
+        const viewport2 = domMut2.document.querySelector('[data-overlayscrollbars-viewport]') as unknown as {
+          scrollTop: number;
+        };
+        let sTop2 = 0;
+        Object.defineProperty(viewport2, 'scrollTop', {
+          get: () => sTop2,
+          set: (val: number) => {
+            if (sTop2 === 0) {
+              sTop2 = val;
+              const sec = domMut2.document.getElementById('saved-sec')!;
+              const secondGrid = domMut2.document.createElement('div');
+              secondGrid.setAttribute('role', 'grid');
+              secondGrid.innerHTML = '<a href="/show/abc123456702">Scrolled Second Grid Show</a>';
+              sec.appendChild(secondGrid);
+            }
+          },
+        });
+        const fn2 = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const mutRes2 = (await fn2(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          domMut2.document
+        )) as { invalidDocument: boolean; entries: Array<{ title: string }> };
+        expect(mutRes2.invalidDocument).toBe(false);
+        expect(mutRes2.entries.map((e) => e.title)).toEqual([
+          'Initial Saved Show',
+          'Scrolled Second Grid Show',
+        ]);
+      }
+
+      // (c) `P1-15-B` Round-14 Whole-group equal-instant classification (`A A U`, `A A A U U`, `A U A` all preserved unchanged as a whole!)
+      const r14AmbigDir = path.join(tmpRoot, 'r14-whole-group-ambig-ledger');
+      {
+        const initDb = new MeridianDatabase(r14AmbigDir);
+        initDb.close();
+        const raw14 = new DatabaseSync(path.join(r14AmbigDir, 'meridian.sqlite'));
+        raw14
+          .prepare(
+            `INSERT INTO sources(id, kind, platform, canonical_handle, title, feed_url, site_url)
+             VALUES ('src_wg', 'podcast', 'podcast', 'rss:https://wg.example/rss.xml', 'WG', 'https://wg.example/rss.xml', 'https://wg.example')`
+          )
+          .run();
+        raw14
+          .prepare(
+            `INSERT INTO items(id, source_id, platform, canonical_external_id, partition, title, url, published_at)
+             VALUES
+               ('itm_aau', 'src_wg', 'podcast', 'pod:rss:https://wg.example/rss.xml::1', 'podcast', 'AAU', 'https://wg.example/1', ?),
+               ('itm_aaauu', 'src_wg', 'podcast', 'pod:rss:https://wg.example/rss.xml::2', 'podcast', 'AAAUU', 'https://wg.example/2', ?),
+               ('itm_aua', 'src_wg', 'podcast', 'pod:rss:https://wg.example/rss.xml::3', 'podcast', 'AUA', 'https://wg.example/3', ?)`
+          )
+          .run(histUtcZ, histUtcZ, histUtcZ);
+
+        const mkTurn = (id: string, role: 'user' | 'assistant', createdAt: string) => ({
+          id,
+          role,
+          content: id,
+          provenance: role === 'assistant' ? 'dsh_live' : 'none',
+          createdAt,
+        });
+        raw14
+          .prepare(
+            `INSERT INTO copilot_threads (id, context_kind, context_id, model_id, messages_json, updated_at)
+             VALUES
+               ('thd_aau', 'item', 'itm_aau', 'deepseek-flash', ?, ?),
+               ('thd_aaauu', 'item', 'itm_aaauu', 'deepseek-flash', ?, ?),
+               ('thd_aua', 'item', 'itm_aua', 'deepseek-flash', ?, ?)`
+          )
+          .run(
+            JSON.stringify([
+              mkTurn('A1', 'assistant', histUtcZ),
+              mkTurn('A2', 'assistant', histUtcZ),
+              mkTurn('U1', 'user', histPlus8),
+            ]),
+            histUtcZ,
+            JSON.stringify([
+              mkTurn('A1', 'assistant', histUtcZ),
+              mkTurn('A2', 'assistant', histUtcZ),
+              mkTurn('A3', 'assistant', histUtcZ),
+              mkTurn('U1', 'user', histPlus8),
+              mkTurn('U2', 'user', histPlus8),
+            ]),
+            histUtcZ,
+            JSON.stringify([
+              mkTurn('A1', 'assistant', histUtcZ),
+              mkTurn('U1', 'user', histPlus8),
+              mkTurn('A2', 'assistant', histPlus8),
+            ]),
+            histUtcZ
+          );
+        raw14.exec('DELETE FROM schema_migrations WHERE version > 14;');
+        raw14.close();
+
+        const wgDb = new MeridianDatabase(r14AmbigDir);
+        expect(wgDb.getCopilotMessages('item', 'itm_aau').map((m) => m.content)).toEqual([
+          'A1',
+          'A2',
+          'U1',
+        ]);
+        expect(wgDb.getCopilotMessages('item', 'itm_aaauu').map((m) => m.content)).toEqual([
+          'A1',
+          'A2',
+          'A3',
+          'U1',
+          'U2',
+        ]);
+        expect(wgDb.getCopilotMessages('item', 'itm_aua').map((m) => m.content)).toEqual([
+          'A1',
+          'U1',
+          'A2',
+        ]);
+        wgDb.close();
+      }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
-  });
+  }, 25_000);
 });

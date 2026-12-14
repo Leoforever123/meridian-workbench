@@ -82,6 +82,7 @@ const createdViews: Array<{
   visible: boolean;
   bounds: { x: number; y: number; width: number; height: number };
   webContents: MockWebContents;
+  ctorOptions?: Record<string, unknown>;
 }> = [];
 const screenEmitter = new EventEmitter();
 const ipcHandlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>();
@@ -92,6 +93,9 @@ let nextLoadFileHook: ((win: MockBrowserWindowInstance, filePath: string) => Pro
 
 interface MockBrowserWindowInstance extends EventEmitter {
   destroyed: boolean;
+  visible: boolean;
+  showCalls: number;
+  ctorOptions: Record<string, unknown>;
   webContents: MockWebContents & {
     mainFrame: { url: string };
     sentEvents: Array<{ channel: string; payload: unknown }>;
@@ -104,6 +108,7 @@ interface MockBrowserWindowInstance extends EventEmitter {
     removeChildView: () => void;
   };
   isDestroyed: () => boolean;
+  isVisible: () => boolean;
   getContentBounds: () => { x: number; y: number; width: number; height: number };
   show: () => void;
   loadFile: (filePath: string) => Promise<void>;
@@ -149,7 +154,9 @@ vi.mock('electron', () => {
     visible = false;
     bounds = { x: 0, y: 0, width: 0, height: 0 };
     webContents = new MockWebContents();
-    constructor(_opts: unknown) {
+    ctorOptions?: Record<string, unknown>;
+    constructor(opts: unknown) {
+      this.ctorOptions = (opts ?? {}) as Record<string, unknown>;
       createdViews.push(this);
     }
     setVisible(v: boolean): void {
@@ -165,14 +172,19 @@ vi.mock('electron', () => {
 
   class BrowserWindow extends EventEmitter {
     destroyed = false;
+    visible = false;
+    showCalls = 0;
+    ctorOptions: Record<string, unknown>;
     webContents: MockBrowserWindowInstance['webContents'];
     contentView = {
       addChildView() {},
       removeChildView() {},
     };
 
-    constructor(_opts: unknown) {
+    constructor(opts: unknown) {
       super();
+      this.ctorOptions = (opts ?? {}) as Record<string, unknown>;
+      this.visible = this.ctorOptions.show !== false;
       const sentEvents: Array<{ channel: string; payload: unknown }> = [];
       const baseWc = new MockWebContents();
       this.webContents = Object.assign(baseWc, {
@@ -191,11 +203,18 @@ vi.mock('electron', () => {
       return this.destroyed;
     }
 
+    isVisible(): boolean {
+      return this.visible;
+    }
+
     getContentBounds() {
       return { x: 0, y: 0, width: 1440, height: 900 };
     }
 
-    show(): void {}
+    show(): void {
+      this.visible = true;
+      this.showCalls += 1;
+    }
 
     async loadFile(filePath: string): Promise<void> {
       const fileUrl = url.pathToFileURL(filePath).toString();
@@ -1726,7 +1745,74 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     });
     expect(hardlinkVerify.ok).toBe(false);
 
+    // (d) Round-14 Dangling SQLite / WAL / SHM symlinks MUST be rejected BEFORE any SQLite capability check or open!
+    for (const danglingName of ['meridian.sqlite', 'meridian.sqlite-wal', 'meridian.sqlite-shm']) {
+      const danglingDir = fs.mkdtempSync(path.join(baseTmp, 'meridian-visual-gate-ledger-'));
+      cleanupDirs.push(danglingDir);
+      fs.writeFileSync(
+        path.join(danglingDir, mainMod.VISUAL_GATE_DISPOSABLE_SENTINEL),
+        'disposable-visual-gate\n'
+      );
+      const nonExistentTarget = path.join(
+        fakeUserData,
+        `dangling-target-${danglingName}-${Date.now()}`
+      );
+      fs.symlinkSync(nonExistentTarget, path.join(danglingDir, danglingName));
+      const dangVerify = mainMod.verifyCanonicalDisposableVisualGateDir({
+        candidateDir: danglingDir,
+        durableRoots: [fakeUserData, durableLedger],
+      });
+      expect(dangVerify.ok, `dangling ${danglingName}`).toBe(false);
+      expect(fs.existsSync(nonExistentTarget), `target untouched for ${danglingName}`).toBe(false);
+    }
+
     await mainMod.shutdownGracefully();
     mainMod.resetMainStateForTesting();
-  });
+
+    // (e) Round-14 P0 Native Startup Window Visibility Regression across unset, empty, and whitespace-only visual-gate env!
+    nextLoadFileHook = null;
+    const prevVgVisibilityEnv = process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+    try {
+      for (const envCase of [
+        { label: 'unset', value: undefined, expectOffscreen: false, expectShow: true },
+        { label: 'empty', value: '', expectOffscreen: false, expectShow: true },
+        { label: 'whitespace', value: '   \t\n  ', expectOffscreen: false, expectShow: true },
+      ]) {
+        createdWindows.length = 0;
+        createdViews.length = 0;
+        ipcHandlers.clear();
+        if (envCase.value === undefined) {
+          delete process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+        } else {
+          process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = envCase.value;
+        }
+        mainMod.configureMainTestOverrides({
+          ledgerClient: mockLedger as never,
+          bridgeManager: mockBridgeMgr as never,
+        });
+        await mainMod.bootMeridianApp();
+        expect(createdWindows, envCase.label).toHaveLength(1);
+        const bootedWin = createdWindows[0]!;
+        expect(bootedWin.ctorOptions.paintWhenInitiallyHidden, envCase.label).toBe(true);
+        const winPrefs = (bootedWin.ctorOptions.webPreferences ?? {}) as Record<string, unknown>;
+        expect(winPrefs.offscreen, envCase.label).toBe(envCase.expectOffscreen);
+        expect(bootedWin.visible, envCase.label).toBe(envCase.expectShow);
+        expect(bootedWin.showCalls, envCase.label).toBe(1);
+        for (const cv of createdViews) {
+          const vp = (cv.ctorOptions?.webPreferences ?? {}) as Record<string, unknown>;
+          expect(vp.offscreen, `${envCase.label} WebContentsView offscreen`).toBe(false);
+        }
+        await mainMod.shutdownGracefully();
+        mainMod.resetMainStateForTesting();
+      }
+      } finally {
+        if (prevVgVisibilityEnv === undefined) {
+          delete process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+        } else {
+          process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = prevVgVisibilityEnv;
+        }
+      }
+    },
+    25_000
+  );
 });

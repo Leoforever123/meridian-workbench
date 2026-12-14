@@ -105,15 +105,47 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     return { ok: false, canonicalDir: null, reason: 'missing disposable sentinel file' };
   }
 
+  // Reject ANY symbolic link anywhere inside canonicalDir (including dangling symlinks for meridian.sqlite, -wal, -shm, -journal, etc.)
+  // BEFORE any SQLite capability check or database open can follow a dangling symlink!
+  let dirEntries: string[];
+  try {
+    dirEntries = fs.readdirSync(canonicalDir);
+  } catch {
+    return { ok: false, canonicalDir: null, reason: 'unable to read candidate directory entries' };
+  }
+  for (const entryName of dirEntries) {
+    const entryPath = path.join(canonicalDir, entryName);
+    try {
+      const entryLstat = fs.lstatSync(entryPath);
+      if (entryLstat.isSymbolicLink()) {
+        return {
+          ok: false,
+          canonicalDir: null,
+          reason: `symbolic link ${entryName} is forbidden inside disposable visual-gate directory`,
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        canonicalDir: null,
+        reason: `unable to lstat directory entry ${entryName}`,
+      };
+    }
+  }
+
   const dbFilename = options.dbFilename ?? 'meridian.sqlite';
-  const candidateDbFiles = [dbFilename, `${dbFilename}-wal`, `${dbFilename}-shm`];
+  const candidateDbFiles = [
+    dbFilename,
+    `${dbFilename}-wal`,
+    `${dbFilename}-shm`,
+    `${dbFilename}-journal`,
+  ];
   const candidateDbInodes: Array<{ dev: number; ino: number }> = [];
   for (const fname of candidateDbFiles) {
     const fpath = path.join(canonicalDir, fname);
-    if (!fs.existsSync(fpath)) continue;
     try {
       const flstat = fs.lstatSync(fpath);
-      if (flstat.isSymbolicLink() || !flstat.isFile() || flstat.nlink > 1) {
+      if (flstat.isSymbolicLink() || !flstat.isFile() || flstat.nlink !== 1) {
         return {
           ok: false,
           canonicalDir: null,
@@ -121,7 +153,10 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
         };
       }
       candidateDbInodes.push({ dev: flstat.dev, ino: flstat.ino });
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        continue;
+      }
       return { ok: false, canonicalDir: null, reason: `unable to inspect database file ${fname}` };
     }
   }

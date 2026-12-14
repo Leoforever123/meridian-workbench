@@ -704,8 +704,10 @@ function registerAllIpcHandlers(): void {
   );
 }
 
-async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow> {
-  const isVisualGate = Boolean(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR);
+async function createWorkbenchWindow(
+  pdfCacheDir: string,
+  isVisualGate: boolean
+): Promise<BrowserWindow> {
   const authorizedDocTarget = trustedDevServerOrigin ?? allowedDistIndexFileUrl;
   const win = new BrowserWindow({
     width: 1440,
@@ -716,7 +718,9 @@ async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow
     backgroundColor: '#0c0d10',
     autoHideMenuBar: true,
     show: false,
-    paintWhenInitiallyHidden: isVisualGate,
+    // Electron 40 requires `paintWhenInitiallyHidden: true` (the default) whenever `show: false` so initial
+    // painting proceeds and `ready-to-show` fires reliably on desktop startup!
+    paintWhenInitiallyHidden: true,
     webPreferences: {
       preload: preloadCjsPath,
       additionalArguments: [`--meridian-trusted-doc=${authorizedDocTarget}`],
@@ -805,15 +809,27 @@ async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow
     },
     (stageSnapshot: StageStateSnapshot) => {
       sendToMainWindow('meridian:event:stageState', stageSnapshot);
-    }
+    },
+    { isOffscreenGate: isVisualGate }
   );
 
   registerMeridianPdfProtocol(mediaViews.pdfSession, pdfCacheDir);
 
-  win.once('ready-to-show', () => {
-    if (!isVisualGate) {
-      win.show();
+  let hasRevealedWindow = false;
+  const revealWindowIfDesktopMode = () => {
+    if (isVisualGate || hasRevealedWindow || win.isDestroyed()) {
+      return;
     }
+    if (typeof win.isVisible === 'function' && win.isVisible()) {
+      hasRevealedWindow = true;
+      return;
+    }
+    hasRevealedWindow = true;
+    win.show();
+  };
+
+  win.once('ready-to-show', () => {
+    revealWindowIfDesktopMode();
   });
 
   try {
@@ -828,6 +844,10 @@ async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow
     }
     throw loadErr;
   }
+
+  // Guarantee ordinary desktop window visibility immediately upon trusted document load completion,
+  // even if `ready-to-show` fired synchronously or was deferred by a Wayland compositor.
+  revealWindowIfDesktopMode();
 
   return win;
 }
@@ -1034,7 +1054,7 @@ export async function bootMeridianApp(): Promise<void> {
   );
 
   registerAllIpcHandlers();
-  const win = await createWorkbenchWindow(pdfCacheDir);
+  const win = await createWorkbenchWindow(pdfCacheDir, activeVisualGateOutDir !== null);
   await bridgeManager.start().catch((err) => {
     console.warn('[Meridian BridgeManager startup warning]', err);
   });
