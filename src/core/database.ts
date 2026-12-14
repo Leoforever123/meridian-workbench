@@ -10,6 +10,7 @@ import {
   DiscoverySettingsSchema,
   type FeedItem,
   type FulltextStatus,
+  type ItemDigestGrounding,
   type ItemPartition,
   type MessagePlatform,
   type MessageRecord,
@@ -244,7 +245,15 @@ export class MeridianDatabase {
     this.db.close();
   }
 
-  upsertSource(input: UpsertSourceInput): { record: SourceRecord; created: boolean } {
+  upsertSource(rawInput: UpsertSourceInput): { record: SourceRecord; created: boolean } {
+    const normalizedPlatform =
+      rawInput.kind === 'podcast' && rawInput.platform === 'podcast_rss'
+        ? 'podcast'
+        : rawInput.platform;
+    const input: UpsertSourceInput = {
+      ...rawInput,
+      platform: normalizedPlatform,
+    };
     const existing = this.db
       .prepare('SELECT id, subscribed FROM sources WHERE platform = ? AND canonical_handle = ?')
       .get(input.platform, input.canonicalHandle) as { id: string; subscribed: number } | undefined;
@@ -664,10 +673,46 @@ export class MeridianDatabase {
     return this.getItemById(itemId);
   }
 
-  saveItemDigest(itemId: string, digestMd: string, provenance: AiProvenance): FeedItem | null {
+  saveItemDigest(
+    itemId: string,
+    digestMd: string,
+    provenance: AiProvenance,
+    modelId?: string | null,
+    grounding?: ItemDigestGrounding | null
+  ): FeedItem | null {
+    const current = this.getItemById(itemId);
+    const resolvedModelId =
+      modelId !== undefined
+        ? modelId
+        : provenance === 'local_extractive'
+          ? 'local-extractive'
+          : provenance === 'dsh_live'
+            ? this.getWorkbenchSettings().dshModel
+            : null;
+    const resolvedGrounding: ItemDigestGrounding | null =
+      grounding !== undefined
+        ? grounding
+        : current && provenance !== 'none'
+          ? {
+              fulltextStatus: current.fulltextStatus,
+              pagesCount: current.pagesCount,
+              localPdfPath: current.localPdfPath,
+              generatedAt: new Date().toISOString(),
+            }
+          : null;
     this.db
-      .prepare('UPDATE items SET ai_digest_md = ?, ai_provenance = ? WHERE id = ?')
-      .run(digestMd, provenance, itemId);
+      .prepare(
+        `UPDATE items
+         SET ai_digest_md = ?, ai_provenance = ?, ai_model_id = ?, ai_grounding_json = ?
+         WHERE id = ?`
+      )
+      .run(
+        digestMd,
+        provenance,
+        resolvedModelId,
+        resolvedGrounding ? JSON.stringify(resolvedGrounding) : null,
+        itemId
+      );
     return this.getItemById(itemId);
   }
 
@@ -699,7 +744,9 @@ export class MeridianDatabase {
                content_md = summary_text,
                fulltext_status = 'abstract_only',
                ai_digest_md = NULL,
-               ai_provenance = 'none'
+               ai_provenance = 'none',
+               ai_model_id = NULL,
+               ai_grounding_json = NULL
            WHERE id = ?`
         )
         .run(localPdfPath, itemId);
@@ -795,6 +842,13 @@ export class MeridianDatabase {
     return rows.map((r) => this.mapMessageRow(r));
   }
 
+  getMessageById(messageId: string): MessageRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM messages WHERE id = ?')
+      .get(messageId) as Record<string, unknown> | undefined;
+    return row ? this.mapMessageRow(row) : null;
+  }
+
   markMessageRead(messageId: string): MessageRecord | null {
     this.db.prepare('UPDATE messages SET is_unread = 0 WHERE id = ?').run(messageId);
     const row = this.db
@@ -807,15 +861,24 @@ export class MeridianDatabase {
     messageId: string,
     aiSummary: string,
     aiDraftReply: string,
-    provenance: AiProvenance
+    provenance: AiProvenance,
+    modelId?: string | null
   ): MessageRecord | null {
+    const resolvedModelId =
+      modelId !== undefined
+        ? modelId
+        : provenance === 'local_extractive'
+          ? 'local-extractive'
+          : provenance === 'dsh_live'
+            ? this.getWorkbenchSettings().dshModel
+            : null;
     this.db
       .prepare(
         `UPDATE messages
-         SET ai_summary = ?, ai_draft_reply = ?, ai_provenance = ?, is_unread = 0
+         SET ai_summary = ?, ai_draft_reply = ?, ai_provenance = ?, ai_model_id = ?, is_unread = 0
          WHERE id = ?`
       )
-      .run(aiSummary, aiDraftReply, provenance, messageId);
+      .run(aiSummary, aiDraftReply, provenance, resolvedModelId, messageId);
     const row = this.db
       .prepare('SELECT * FROM messages WHERE id = ?')
       .get(messageId) as Record<string, unknown> | undefined;
@@ -1097,6 +1160,10 @@ export class MeridianDatabase {
         : null,
       aiDigestMd: row.ai_digest_md ? String(row.ai_digest_md) : null,
       aiProvenance: (row.ai_provenance as AiProvenance) ?? 'none',
+      aiModelId: row.ai_model_id ? String(row.ai_model_id) : null,
+      aiGrounding: row.ai_grounding_json
+        ? safeJsonParse<ItemDigestGrounding | null>(String(row.ai_grounding_json), null)
+        : null,
       isRead: Number(row.is_read) === 1,
       isStarred: Number(row.is_starred) === 1,
       createdAt: String(row.created_at),
@@ -1118,6 +1185,7 @@ export class MeridianDatabase {
       aiSummary: row.ai_summary ? String(row.ai_summary) : null,
       aiDraftReply: row.ai_draft_reply ? String(row.ai_draft_reply) : null,
       aiProvenance: (row.ai_provenance as AiProvenance) ?? 'none',
+      aiModelId: row.ai_model_id ? String(row.ai_model_id) : null,
       dedupeKey: String(row.dedupe_key),
       meta: safeJsonParse<Record<string, unknown>>(String(row.meta_json ?? '{}'), {}),
     };

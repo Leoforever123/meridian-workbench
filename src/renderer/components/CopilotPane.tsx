@@ -14,6 +14,8 @@ import { useDialogFocusTrap } from './Overlays.js';
 export interface CopilotPaneProps {
   isOpen: boolean;
   isDrawerMode: boolean;
+  isTopmostOverlay: boolean;
+  stackZIndex?: number;
   selectedItem: FeedItem | null;
   contextMode: 'item' | 'global';
   thread: CopilotMessage[];
@@ -30,9 +32,9 @@ export interface CopilotPaneProps {
 function getQuickPromptsForItem(item: FeedItem | null, contextMode: 'item' | 'global'): string[] {
   if (contextMode === 'global' || !item) {
     return [
-      '梳理我今天最值得优先精读的 3 条技术更新',
-      '总结近期系统领域论文的核心架构趋势',
-      '对比我订阅流中提到的 AI 推理加速路线',
+      '梳理当前账本最值得优先精读的 3 条技术更新',
+      '总结已同步系统论文的核心架构趋势',
+      '对比当前订阅流中的工程与研究脉络',
     ];
   }
   if (item.partition === 'paper') {
@@ -63,6 +65,8 @@ function getQuickPromptsForItem(item: FeedItem | null, contextMode: 'item' | 'gl
 export const CopilotPane: React.FC<CopilotPaneProps> = ({
   isOpen,
   isDrawerMode,
+  isTopmostOverlay,
+  stackZIndex = 45,
   selectedItem,
   contextMode,
   thread,
@@ -79,10 +83,10 @@ export const CopilotPane: React.FC<CopilotPaneProps> = ({
   const messagesEndRef = React.useRef<HTMLDivElement | null>(null);
   const paneRef = React.useRef<HTMLElement | null>(null);
 
-  useDialogFocusTrap(isOpen && isDrawerMode, paneRef);
+  useDialogFocusTrap(isOpen && isDrawerMode, isTopmostOverlay, paneRef);
 
   React.useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ block: 'end' });
+    messagesEndRef.current?.scrollIntoView?.({ block: 'end' });
   }, [thread.length, isAsking]);
 
   if (!isOpen) {
@@ -105,17 +109,26 @@ export const CopilotPane: React.FC<CopilotPaneProps> = ({
       className={`copilot-pane ${isDrawerMode ? 'is-drawer' : ''}`}
       role={isDrawerMode ? 'dialog' : 'complementary'}
       aria-modal={isDrawerMode ? true : undefined}
+      aria-hidden={isDrawerMode && !isTopmostOverlay ? true : undefined}
       aria-label="DeepSeek Harness 研究副驾"
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (isDrawerMode && isTopmostOverlay && e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+        }
+      }}
     >
       <header className="copilot-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <Bot size={16} style={{ color: 'var(--accent-signal)' }} />
-          <strong style={{ fontSize: '13.5px' }}>DSH 研究副驾</strong>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+          <Bot size={15} style={{ color: 'var(--accent-signal)', flexShrink: 0 }} />
+          <strong style={{ fontSize: '13px', whiteSpace: 'nowrap' }}>DSH 研究副驾</strong>
           <span
             className={`prov-pill ${dshStatus?.zeroToolVerified ? 'verified' : 'info'}`}
-            title={dshStatus?.detail ?? '零工具沙箱状态'}
+            title={dshStatus?.detail ?? '0-Tool Sandbox Verified'}
           >
-            {dshStatus?.zeroToolVerified ? '0-Tool Sandbox' : 'Local Safe'}
+            {dshStatus?.zeroToolVerified ? '0-Tool' : 'Local'}
           </span>
         </div>
 
@@ -180,7 +193,7 @@ export const CopilotPane: React.FC<CopilotPaneProps> = ({
         >
           {contextMode === 'item' && selectedItem
             ? `${selectedItem.venue ? `[${selectedItem.venue}] ` : ''}${selectedItem.title}`
-            : '跨分区全局技术分析（零工具只读隔离）'}
+            : '跨分区全局订阅账本分析（零工具只读隔离）'}
         </div>
       </div>
 
@@ -252,7 +265,11 @@ export const CopilotPane: React.FC<CopilotPaneProps> = ({
       </div>
 
       <form className="copilot-composer" onSubmit={handleSubmit}>
+        <label className="form-label" htmlFor="copilot-prompt-textarea">
+          向 DSH 研究副驾提问
+        </label>
         <textarea
+          id="copilot-prompt-textarea"
           className="copilot-textarea"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
@@ -286,8 +303,12 @@ export const CopilotPane: React.FC<CopilotPaneProps> = ({
     return (
       <div
         className="copilot-drawer-backdrop"
+        style={{
+          zIndex: stackZIndex,
+          pointerEvents: isTopmostOverlay ? 'auto' : 'none',
+        }}
         onMouseDown={(e) => {
-          if (e.target === e.currentTarget) {
+          if (isTopmostOverlay && e.target === e.currentTarget) {
             onClose();
           }
         }}

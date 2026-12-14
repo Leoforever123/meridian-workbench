@@ -82,6 +82,13 @@ export interface DiscoveryMeta {
   dshRationale: string;
 }
 
+export interface ItemDigestGrounding {
+  fulltextStatus: FulltextStatus;
+  pagesCount: number;
+  localPdfPath: string | null;
+  generatedAt: string;
+}
+
 export interface FeedItem {
   id: string;
   sourceId: string | null;
@@ -110,6 +117,8 @@ export interface FeedItem {
   discovery: DiscoveryMeta | null;
   aiDigestMd: string | null;
   aiProvenance: AiProvenance;
+  aiModelId?: string | null;
+  aiGrounding?: ItemDigestGrounding | null;
   isRead: boolean;
   isStarred: boolean;
   createdAt: string;
@@ -148,6 +157,7 @@ export interface MessageRecord {
   aiSummary: string | null;
   aiDraftReply: string | null;
   aiProvenance: AiProvenance;
+  aiModelId?: string | null;
   dedupeKey: string;
   meta: Record<string, unknown>;
 }
@@ -174,6 +184,8 @@ export const WorkbenchSettingsSchema = z.object({
 export type WorkbenchSettings = z.infer<typeof WorkbenchSettingsSchema>;
 
 export interface AmbiguousPodcastCandidate {
+  candidateId: string;
+  spotifyShowId?: string;
   spotifyTitle: string;
   spotifyPublisher: string;
   options: Array<{
@@ -194,6 +206,15 @@ export interface SessionSyncReport {
   skipped: number;
   ambiguous: AmbiguousPodcastCandidate[];
   warnings: string[];
+  unreadCounts?: Record<PartitionId, number>;
+}
+
+export interface SeedSyncReport {
+  seededSources: number;
+  syncedSources: number;
+  totalItems: number;
+  upsertedItems: number;
+  errors: string[];
 }
 
 export interface CopilotMessage {

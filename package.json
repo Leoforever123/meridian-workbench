@@ -14,7 +14,8 @@
     "dev:renderer": "vite --port 5179 --strictPort",
     "pretest": "npm run build:electron",
     "test": "vitest run --pool=threads --no-cache",
-    "test:electron-sqlite": "env -u NODE_OPTIONS ELECTRON_RUN_AS_NODE=1 /usr/lib/electron40/electron scripts/verify-electron-sqlite.mjs"
+    "test:electron-sqlite": "env -u NODE_OPTIONS ELECTRON_RUN_AS_NODE=1 /usr/lib/electron40/electron scripts/verify-electron-sqlite.mjs",
+    "test:visual-gate": "npm run build && node scripts/run-visual-gate.mjs"
   },
   "dependencies": {
     "@fontsource-variable/newsreader": "^5.2.5",

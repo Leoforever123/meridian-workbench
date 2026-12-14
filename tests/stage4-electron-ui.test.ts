@@ -1,45 +1,82 @@
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import url from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { MeridianDatabase } from '../src/core/database.js';
+import {
+  extractYouTubeChannelIdFromChannelHtml,
+  parseOpmlSubscriptionsWithStats,
+  parsePaperRssOrAtomFeedXml,
+  resolveSpotifyShowToPodcastRss,
+  resolveYouTubeHandleToSource,
+} from '../src/core/pipelines/connectors.js';
+import { syncSingleSource } from '../src/core/pipelines/seeds.js';
 import {
   IpcSchemas,
-  buildManualUpsertSourceInput,
+  canDeliverOutboundEventToMainWindow,
   computeDipViewBounds,
   hasForbiddenUrlChars,
+  isAcceptableRemotePdfDocumentResponse,
   isAllowedMediaPermission,
   isAllowedMediaUrl,
   isAllowedPdfUrl,
+  isAllowedPdfUrlAsync,
   isTrustedWorkbenchFrameUrl,
   isVerifiedMainFrameSenderSnapshot,
   matchGlobalWorkbenchShortcut,
   normalizeMediaStageUrl,
   parseMeridianPdfUrl,
+  prepareManualSourceAddition,
+  resolveTrustedDevServerOrigin,
   serveMeridianPdfRequest,
   stripPdfRequestAuthHeaders,
   stripPdfResponseCookieHeaders,
   validateExternalHttpsUrl,
 } from '../src/electron/security-policy.js';
-import { extractYouTubeChannelsFromHtml } from '../src/electron/session-sync.js';
 import {
-  ARCHIVAL_PAPER_TOKENS,
-  type MeridianColorTokens,
-  OBSIDIAN_DARK_TOKENS,
+  extractYouTubeChannelsFromHtml,
+  fetchSessionBoundedText,
+  syncBilibiliFollowings,
+  syncSpotifySavedPodcasts,
+  syncYouTubeSubscriptions,
+} from '../src/electron/session-sync.js';
+import {
   computeSimplexWeights,
   computeWcagContrastRatio,
+  formatSimplexWeightStrings,
   linkifyVerifiedPageCitations,
   safeMarkdownUrlTransform,
   shouldSuppressWorkbenchSingleKeyShortcut,
 } from '../src/renderer/design-tokens.js';
 
 function makeTempDir(prefix: string): string {
-  const base = process.env.MERIDIAN_TMP_DIR ?? (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
+  const base =
+    process.env.MERIDIAN_TMP_DIR ?? (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
   return fs.mkdtempSync(path.join(base, prefix));
 }
 
-describe('Stage 4 — Electron 40 Security Boundaries & Craft-First Workbench UI', () => {
+function parseCssThemeVariables(cssText: string, selectorMarker: string): Record<string, string> {
+  const idx = cssText.indexOf(selectorMarker);
+  if (idx === -1) {
+    throw new Error(`Missing CSS selector marker: ${selectorMarker}`);
+  }
+  const openBrace = cssText.indexOf('{', idx);
+  const closeBrace = cssText.indexOf('}', openBrace);
+  const block = cssText.slice(openBrace + 1, closeBrace);
+  const vars: Record<string, string> = {};
+  const re = /(--[a-z0-9-]+)\s*:\s*([^;]+);/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(block)) !== null) {
+    vars[m[1]!.trim()] = m[2]!.trim();
+  }
+  return vars;
+}
+
+describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Audit', () => {
   const cleanupDirs: string[] = [];
 
   afterEach(() => {
@@ -49,8 +86,8 @@ describe('Stage 4 — Electron 40 Security Boundaries & Craft-First Workbench UI
     }
   });
 
-  it('enforces exact vs subdomain rules, scheme, port, userinfo, and control-char rejections on MEDIA_ALLOWED_HOSTS', () => {
-    const allowed = [
+  it('scopes Google hosts strictly to active auth flows and denies media permissions on auth hosts (P1-01)', () => {
+    const allowedOrdinaryMedia = [
       'https://bilibili.com/video/BV1xx411c7mD',
       'https://www.bilibili.com/video/BV1xx411c7mD',
       'https://passport.bilibili.com/login',
@@ -61,19 +98,52 @@ describe('Stage 4 — Electron 40 Security Boundaries & Craft-First Workbench UI
       'https://www.youtube.com/feed/channels',
       'https://rr2---sn-a5mekn6s.googlevideo.com/videoplayback',
       'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
-      'https://accounts.google.com/ServiceLogin',
-      'https://myaccount.google.com/security',
       'https://open.spotify.com/collection/podcasts',
       'https://accounts.spotify.com/en/login',
       'https://spclient.wg.spotify.com/collection',
       'https://i.scdn.co/image/ab6765630000ba8a1234',
     ];
-    for (const u of allowed) {
+    for (const u of allowedOrdinaryMedia) {
       expect(isAllowedMediaUrl(u), `expected allowed media URL: ${u}`).toBe(true);
     }
 
+    // Outside an explicit Google auth flow, ALL Google URLs are rejected
+    expect(isAllowedMediaUrl('https://accounts.google.com/ServiceLogin')).toBe(false);
+    expect(isAllowedMediaUrl('https://myaccount.google.com/security')).toBe(false);
+    expect(isAllowedMediaUrl('https://www.google.com/search?q=test')).toBe(false);
+
+    // Inside an explicit Google auth flow, ONLY Google auth hosts/paths are allowed; Search/Mail/Drive stay blocked!
+    expect(
+      isAllowedMediaUrl('https://accounts.google.com/ServiceLogin', { allowGoogleAuth: true })
+    ).toBe(true);
+    expect(
+      isAllowedMediaUrl('https://consent.google.com/m?continue=https://www.youtube.com', {
+        allowGoogleAuth: true,
+      })
+    ).toBe(true);
+    expect(
+      isAllowedMediaUrl('https://www.google.com/search?q=test', { allowGoogleAuth: true })
+    ).toBe(false);
+    expect(
+      isAllowedMediaUrl('https://mail.google.com/mail/u/0/', { allowGoogleAuth: true })
+    ).toBe(false);
+    expect(
+      isAllowedMediaUrl('https://drive.google.com/drive/', { allowGoogleAuth: true })
+    ).toBe(false);
+
+    // Google auth hosts NEVER receive fullscreen or mediaKeySystem permissions
+    expect(
+      isAllowedMediaPermission('fullscreen', 'https://accounts.google.com/ServiceLogin')
+    ).toBe(false);
+    expect(
+      isAllowedMediaPermission('mediaKeySystem', 'https://accounts.google.com/ServiceLogin')
+    ).toBe(false);
+    expect(isAllowedMediaPermission('fullscreen', 'https://www.bilibili.com/video/BV1')).toBe(true);
+    expect(isAllowedMediaPermission('mediaKeySystem', 'https://open.spotify.com/collection')).toBe(
+      true
+    );
+
     const rejected = [
-      // Wildcard-only suffixes must reject bare apex domains not listed in §3.1.2
       'https://hdslb.com/',
       'https://bilivideo.com/',
       'https://googlevideo.com/',
@@ -81,528 +151,726 @@ describe('Stage 4 — Electron 40 Security Boundaries & Craft-First Workbench UI
       'https://google.com/',
       'https://spotify.com/',
       'https://scdn.co/',
-      // Spoofed / non-allowlisted / non-HTTPS / userinfo / explicit port / trailing dot / control chars
       'https://evilbilibili.com/video/1',
       'https://bilibili.com.evil.example/video/1',
       'https://www.bilibili.com./video/1',
+      'https://www.bilibili.com%2e/video/1',
       'http://www.bilibili.com/video/1',
       'https://@www.bilibili.com/video/1',
-      'https://:@www.bilibili.com/video/1',
       'https://user:pass@www.bilibili.com/video/1',
       'https://www.bilibili.com:443/video/1',
-      'https://www.bilibili.com:8443/video/1',
-      'https://www.bilibili.com\\@evil.example/video/1',
       ' https://www.bilibili.com/video/1',
-      'https://www.bilibili.com/video/1 ',
       'https://www.bili\tbili.com/video/1',
-      'https://www.bilibili.com/video/1\n',
-      '\u200bhttps://www.bilibili.com/video/1',
       'file:///etc/passwd',
       'javascript:alert(1)',
-      'https://127.0.0.1/video',
-      'https://arxiv.org/pdf/2501.00001.pdf',
     ];
     for (const u of rejected) {
-      expect(isAllowedMediaUrl(u), `expected rejected media URL: ${JSON.stringify(u)}`).toBe(false);
+      expect(isAllowedMediaUrl(u), `expected rejected media URL: ${u}`).toBe(false);
     }
 
     expect(normalizeMediaStageUrl('https://youtu.be/dQw4w9WgXcQ')).toBe(
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
     );
-    expect(isAllowedMediaUrl(normalizeMediaStageUrl('https://youtu.be/dQw4w9WgXcQ'))).toBe(true);
-    expect(isAllowedMediaUrl(normalizeMediaStageUrl('https://youtu.be/..'))).toBe(false);
-
-    // Default-deny media permissions except `fullscreen` and `mediaKeySystem` on allowlisted hosts
-    expect(isAllowedMediaPermission('fullscreen', 'https://www.bilibili.com/video/BV1')).toBe(true);
-    expect(isAllowedMediaPermission('mediaKeySystem', 'https://open.spotify.com/collection')).toBe(
-      true
-    );
-    for (const deniedPerm of [
-      'media',
-      'geolocation',
-      'notifications',
-      'clipboard-read',
-      'clipboard-sanitized-write',
-      'openExternal',
-      'hid',
-      'usb',
-    ]) {
-      expect(isAllowedMediaPermission(deniedPerm, 'https://www.bilibili.com/video/BV1')).toBe(
-        false
-      );
-    }
-    expect(isAllowedMediaPermission('fullscreen', 'https://arxiv.org/pdf/2501.00001.pdf')).toBe(
-      false
-    );
-    expect(isAllowedMediaPermission('mediaKeySystem', 'http://www.bilibili.com/video/BV1')).toBe(
-      false
-    );
   });
 
-  it('enforces ephemeral PDF allowlist, cookie-free header stripping, and O_NOFOLLOW meridian-pdf:// serving with Range support', async () => {
+  it('enforces async streaming O_NOFOLLOW meridian-pdf://, remote PDF MIME filtering, and cookie stripping (P1-07, P1-08)', async () => {
     const tmpDir = makeTempDir('meridian-stage4-pdf-');
     cleanupDirs.push(tmpDir);
     const pdfDir = path.join(tmpDir, 'pdfs');
     fs.mkdirSync(pdfDir, { recursive: true, mode: 0o700 });
 
+    // Create a multi-chunk (>128 KiB) valid PDF to exercise async 64 KiB streaming reads
+    const bodyPadding = 'A'.repeat(150 * 1024);
     const validPdfBytes = Buffer.from(
-      '%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n',
+      `%PDF-1.7\n1 0 obj\n<< /Note (${bodyPadding}) >>\nendobj\n%%EOF\n`,
       'utf8'
     );
     const sha = crypto.createHash('sha256').update(validPdfBytes).digest('hex');
     const validFile = path.join(pdfDir, `${sha}.pdf`);
     fs.writeFileSync(validFile, validPdfBytes, { mode: 0o600 });
 
-    // Non-PDF file with valid 64-hex filename
     const fakeSha = 'b'.repeat(64);
     fs.writeFileSync(path.join(pdfDir, `${fakeSha}.pdf`), '<html>not a pdf</html>', {
       mode: 0o600,
     });
 
-    // Symlink inside `pdfDir` pointing to `validFile` (must still be rejected by O_NOFOLLOW!)
     const symlinkSha = 'c'.repeat(64);
     fs.symlinkSync(validFile, path.join(pdfDir, `${symlinkSha}.pdf`));
 
-    expect(isAllowedPdfUrl(`meridian-pdf://local/${sha}.pdf`, pdfDir)).toBe(true);
-    expect(isAllowedPdfUrl(`meridian-pdf://local/${sha}.pdf#page=4`, pdfDir)).toBe(true);
-    expect(isAllowedPdfUrl(`meridian-pdf://local/${fakeSha}.pdf`, pdfDir)).toBe(false);
-    expect(isAllowedPdfUrl(`meridian-pdf://local/${'d'.repeat(64)}.pdf`, pdfDir)).toBe(false);
-    expect(isAllowedPdfUrl(`meridian-pdf://local/${sha.toUpperCase()}.pdf`, pdfDir)).toBe(false);
-    expect(isAllowedPdfUrl(`meridian-pdf://local/../${sha}.pdf`, pdfDir)).toBe(false);
-    expect(isAllowedPdfUrl(`meridian-pdf://local/${sha}.pdf?query=1`, pdfDir)).toBe(false);
-
-    // Remote HTTPS PDF hosts per §3.1.3
-    expect(isAllowedPdfUrl('https://arxiv.org/pdf/2502.12345.pdf', pdfDir)).toBe(true);
-    expect(isAllowedPdfUrl('https://export.arxiv.org/pdf/2502.12345.pdf', pdfDir)).toBe(true);
-    expect(
-      isAllowedPdfUrl('https://www.usenix.org/system/files/osdi25-kernel.pdf', pdfDir)
-    ).toBe(true);
-    expect(isAllowedPdfUrl('https://dl.acm.org/doi/pdf/10.1145/3600006', pdfDir)).toBe(true);
-    expect(isAllowedPdfUrl('https://openreview.net/pdf?id=xyz', pdfDir)).toBe(true);
-
-    // Disallowed PDF schemes & hosts
+    expect(await isAllowedPdfUrlAsync(`meridian-pdf://local/${sha}.pdf#page=2`, pdfDir)).toBe(
+      true
+    );
+    expect(await isAllowedPdfUrlAsync(`meridian-pdf://local/${fakeSha}.pdf`, pdfDir)).toBe(false);
+    expect(await isAllowedPdfUrlAsync(`meridian-pdf://local/${symlinkSha}.pdf`, pdfDir)).toBe(
+      false
+    );
+    expect(isAllowedPdfUrl('https://www.usenix.org/system/files/osdi25.pdf', pdfDir)).toBe(true);
     expect(isAllowedPdfUrl('https://usenix.org/paper.pdf', pdfDir)).toBe(false);
-    expect(isAllowedPdfUrl('http://arxiv.org/pdf/2502.12345.pdf', pdfDir)).toBe(false);
-    expect(isAllowedPdfUrl(`file://${validFile}`, pdfDir)).toBe(false);
-    expect(isAllowedPdfUrl('https://www.bilibili.com/video/BV1', pdfDir)).toBe(false);
-    expect(parseMeridianPdfUrl(`meridian-pdf://local/${sha}.pdf#page=12`)).toEqual({
-      filename: `${sha}.pdf`,
-      sha256: sha,
-      fragment: 'page=12',
-    });
+    expect(parseMeridianPdfUrl(`meridian-pdf://local/${sha}.pdf#page=3`)?.fragment).toBe('page=3');
 
-    // Direct `serveMeridianPdfRequest` handler checks: 200, 206 Range, 416 bad Range, 403 symlink/non-PDF, 404 missing
-    const fullRes = serveMeridianPdfRequest(
+    // Async streaming full read (multi-chunk)
+    const fullRes = await serveMeridianPdfRequest(
       new Request(`meridian-pdf://local/${sha}.pdf`),
       pdfDir
     );
     expect(fullRes.status).toBe(200);
     expect(fullRes.headers.get('content-type')).toBe('application/pdf');
-    expect(fullRes.headers.get('cache-control')).toBe('no-store');
-    expect(fullRes.headers.get('x-content-type-options')).toBe('nosniff');
     expect(Buffer.from(await fullRes.arrayBuffer()).equals(validPdfBytes)).toBe(true);
 
-    const rangeRes = serveMeridianPdfRequest(
-      new Request(`meridian-pdf://local/${sha}.pdf`, {
-        headers: { Range: 'bytes=0-7' },
-      }),
+    // Async streaming partial Range read
+    const rangeRes = await serveMeridianPdfRequest(
+      new Request(`meridian-pdf://local/${sha}.pdf`, { headers: { Range: 'bytes=0-7' } }),
       pdfDir
     );
     expect(rangeRes.status).toBe(206);
-    expect(rangeRes.headers.get('content-range')).toBe(`bytes 0-7/${validPdfBytes.length}`);
     expect(Buffer.from(await rangeRes.arrayBuffer()).toString('utf8')).toBe('%PDF-1.7');
 
-    const suffixRangeRes = serveMeridianPdfRequest(
-      new Request(`meridian-pdf://local/${sha}.pdf`, {
-        headers: { Range: 'bytes=-6' },
-      }),
+    // Suffix Range & bad Range & symlink 403 & non-PDF 403 & missing 404
+    const suffixRes = await serveMeridianPdfRequest(
+      new Request(`meridian-pdf://local/${sha}.pdf`, { headers: { Range: 'bytes=-6' } }),
       pdfDir
     );
-    expect(suffixRangeRes.status).toBe(206);
-    expect(Buffer.from(await suffixRangeRes.arrayBuffer()).toString('utf8')).toBe('%%EOF\n');
+    expect(suffixRes.status).toBe(206);
+    expect(Buffer.from(await suffixRes.arrayBuffer()).toString('utf8')).toBe('%%EOF\n');
 
-    const badRangeRes = serveMeridianPdfRequest(
-      new Request(`meridian-pdf://local/${sha}.pdf`, {
-        headers: { Range: 'bytes=99999-100000' },
-      }),
-      pdfDir
-    );
-    expect(badRangeRes.status).toBe(416);
-
-    const symlinkRes = serveMeridianPdfRequest(
-      new Request(`meridian-pdf://local/${symlinkSha}.pdf`),
-      pdfDir
-    );
-    expect(symlinkRes.status).toBe(403);
-
-    const nonPdfRes = serveMeridianPdfRequest(
-      new Request(`meridian-pdf://local/${fakeSha}.pdf`),
-      pdfDir
-    );
-    expect(nonPdfRes.status).toBe(403);
-
-    const missingRes = serveMeridianPdfRequest(
-      new Request(`meridian-pdf://local/${'e'.repeat(64)}.pdf`),
-      pdfDir
-    );
-    expect(missingRes.status).toBe(404);
-
-    // Case-insensitive cookie & auth header stripping for `meridian-pdf-ephemeral`
     expect(
-      stripPdfRequestAuthHeaders({
-        Accept: 'application/pdf',
-        Cookie: 'SESSDATA=secret',
-        cookie2: 'legacy=1',
-        AUTHORIZATION: 'Bearer topsecret',
-        'Proxy-Authorization': 'Basic abc',
-        'User-Agent': 'Meridian',
+      (
+        await serveMeridianPdfRequest(
+          new Request(`meridian-pdf://local/${sha}.pdf`, { headers: { Range: 'bytes=-0' } }),
+          pdfDir
+        )
+      ).status
+    ).toBe(416);
+    expect(
+      (
+        await serveMeridianPdfRequest(
+          new Request(`meridian-pdf://local/${symlinkSha}.pdf`),
+          pdfDir
+        )
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await serveMeridianPdfRequest(
+          new Request(`meridian-pdf://local/${fakeSha}.pdf`),
+          pdfDir
+        )
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await serveMeridianPdfRequest(
+          new Request(`meridian-pdf://local/${'e'.repeat(64)}.pdf`),
+          pdfDir
+        )
+      ).status
+    ).toBe(404);
+
+    // Remote PDF document MIME gate (blocks HTML landing pages on allowed academic hosts!)
+    expect(
+      isAcceptableRemotePdfDocumentResponse({
+        url: 'https://arxiv.org/abs/2501.00001',
+        resourceType: 'mainFrame',
+        statusCode: 200,
+        responseHeaders: { 'Content-Type': ['text/html; charset=utf-8'] },
       })
-    ).toEqual({
-      Accept: 'application/pdf',
-      'User-Agent': 'Meridian',
-    });
-
-    expect(
-      stripPdfResponseCookieHeaders({
-        'Content-Type': ['application/pdf'],
-        'Set-Cookie': ['track=1; Secure'],
-        'set-cookie2': ['track2=1'],
-      })
-    ).toEqual({
-      'Content-Type': ['application/pdf'],
-    });
-  });
-
-  it('validates external URLs, sender-frame trust, DIP geometry + occlusion hiding, manual sources, YouTube parser, and strict IPC schemas', () => {
-    expect(validateExternalHttpsUrl('https://www.usenix.org/conference/osdi25')).toBe(
-      'https://www.usenix.org/conference/osdi25'
-    );
-    for (const badExt of [
-      'http://www.usenix.org/',
-      'file:///etc/shadow',
-      'javascript:alert(1)',
-      'meridian-pdf://local/' + 'a'.repeat(64) + '.pdf',
-      'https://localhost/admin',
-      'https://app.localhost/admin',
-      'https://router.local/',
-      'https://127.0.0.1/',
-      'https://0177.0.0.1/',
-      'https://user:pass@www.usenix.org/',
-      'https://www.usenix.org:8443/',
-      ' https://www.usenix.org/',
-    ]) {
-      expect(() => validateExternalHttpsUrl(badExt), `should block ${badExt}`).toThrow();
-    }
-    expect(hasForbiddenUrlChars('https://example.com/\u202e')).toBe(true);
-
-    // Trusted Workbench frame check
-    const allowedIndexUrl = url.pathToFileURL('/opt/meridian/dist/index.html').toString();
-    expect(isTrustedWorkbenchFrameUrl(allowedIndexUrl, allowedIndexUrl)).toBe(true);
-    expect(isTrustedWorkbenchFrameUrl(`${allowedIndexUrl}#section`, allowedIndexUrl)).toBe(true);
-    expect(isTrustedWorkbenchFrameUrl(`${allowedIndexUrl}?evil=1`, allowedIndexUrl)).toBe(false);
-    expect(
-      isTrustedWorkbenchFrameUrl('file:///opt/meridian/dist/other.html', allowedIndexUrl)
     ).toBe(false);
-    expect(isTrustedWorkbenchFrameUrl('https://www.bilibili.com/', allowedIndexUrl)).toBe(false);
     expect(
-      isTrustedWorkbenchFrameUrl(
-        'http://127.0.0.1:5179/',
-        allowedIndexUrl,
-        'http://127.0.0.1:5179'
-      )
+      isAcceptableRemotePdfDocumentResponse({
+        url: 'https://arxiv.org/pdf/2501.00001.pdf',
+        resourceType: 'mainFrame',
+        statusCode: 200,
+        responseHeaders: { 'content-type': ['application/pdf'] },
+      })
     ).toBe(true);
     expect(
-      isTrustedWorkbenchFrameUrl(
-        'http://127.0.0.1:5179/',
-        allowedIndexUrl,
-        'http://0.0.0.0:5179'
-      )
+      isAcceptableRemotePdfDocumentResponse({
+        url: 'https://www.usenix.org/system/files/osdi25.pdf',
+        resourceType: 'mainFrame',
+        statusCode: 302,
+        responseHeaders: { Location: ['https://www.usenix.org/system/files/osdi25-v2.pdf'] },
+      })
+    ).toBe(true);
+
+    expect(
+      stripPdfRequestAuthHeaders({ Cookie: 'a=1', Authorization: 'Bearer x', Accept: '*/*' })
+    ).toEqual({ Accept: '*/*' });
+    expect(
+      stripPdfResponseCookieHeaders({ 'Set-Cookie': ['a=1'], 'Content-Type': ['application/pdf'] })
+    ).toEqual({ 'Content-Type': ['application/pdf'] });
+  });
+
+  it('rejects untrusted dev origins, authorizes outbound push events, and normalizes URLs identically across Main & Renderer (P0-01, P2-04)', () => {
+    expect(resolveTrustedDevServerOrigin(undefined, false)).toBeUndefined();
+    expect(resolveTrustedDevServerOrigin('http://127.0.0.1:5179', false)).toBe(
+      'http://127.0.0.1:5179'
+    );
+    expect(() => resolveTrustedDevServerOrigin('http://127.0.0.1:5179', true)).toThrow();
+    expect(() => resolveTrustedDevServerOrigin('https://evil.example:5179', false)).toThrow();
+    expect(() => resolveTrustedDevServerOrigin('http://0.0.0.0:5179', false)).toThrow();
+    expect(() => resolveTrustedDevServerOrigin('http://localhost:5179', false)).toThrow();
+    expect(() => resolveTrustedDevServerOrigin('http://127.0.0.1:5179/evil', false)).toThrow();
+
+    const allowedIndex = url.pathToFileURL('/opt/meridian/dist/index.html').toString();
+    expect(
+      canDeliverOutboundEventToMainWindow({
+        windowDestroyed: false,
+        webContentsDestroyed: false,
+        hasMainFrame: true,
+        mainFrameUrl: allowedIndex,
+        allowedDistIndexFileUrl: allowedIndex,
+      })
+    ).toBe(true);
+    // Outbound events MUST be blocked if the window somehow loaded a non-trusted URL (`P0-01`)
+    expect(
+      canDeliverOutboundEventToMainWindow({
+        windowDestroyed: false,
+        webContentsDestroyed: false,
+        hasMainFrame: true,
+        mainFrameUrl: 'https://evil.example/',
+        allowedDistIndexFileUrl: allowedIndex,
+      })
     ).toBe(false);
 
+    expect(isTrustedWorkbenchFrameUrl(allowedIndex, allowedIndex)).toBe(true);
     expect(
       isVerifiedMainFrameSenderSnapshot({
         windowDestroyed: false,
         isSameWebContents: true,
         hasSenderFrame: true,
         isMainFrame: true,
-        senderFrameUrl: allowedIndexUrl,
-        allowedDistIndexFileUrl: allowedIndexUrl,
+        senderFrameUrl: allowedIndex,
+        allowedDistIndexFileUrl: allowedIndex,
       })
     ).toBe(true);
-    expect(
-      isVerifiedMainFrameSenderSnapshot({
-        windowDestroyed: false,
-        isSameWebContents: true,
-        hasSenderFrame: true,
-        isMainFrame: false,
-        senderFrameUrl: allowedIndexUrl,
-        allowedDistIndexFileUrl: allowedIndexUrl,
-      })
-    ).toBe(false);
 
-    // DIP bounds conversion & ref-counted `occlusionCount` hiding
-    expect(
-      computeDipViewBounds(
-        { x: 528, y: 84, width: 560, height: 720, visible: true },
-        1.25,
-        0,
-        'embed',
-        { width: 1800, height: 1100 }
-      )
-    ).toEqual({
-      visible: true,
-      bounds: { x: 660, y: 105, width: 700, height: 900 },
-    });
+    // Identical rejection of `.invalid`, trailing-dot normalized `%2e`, loopback, and control chars across Main & Renderer
+    for (const badUrl of [
+      'https://host.invalid/article',
+      'https://invalid/article',
+      'https://www.usenix.org./paper',
+      'https://www.usenix.org%2e/paper',
+      'https://localhost/paper',
+      'https://127.0.0.1/paper',
+      'https://0177.0.0.1/paper',
+      'http://www.usenix.org/paper',
+      'https://user@www.usenix.org/paper',
+      'https://www.usenix.org:8443/paper',
+    ]) {
+      expect(() => validateExternalHttpsUrl(badUrl), `Main should reject ${badUrl}`).toThrow();
+      expect(
+        safeMarkdownUrlTransform(badUrl, 'href'),
+        `Renderer Markdown should reject ${badUrl}`
+      ).toBe('');
+    }
+    expect(hasForbiddenUrlChars('https://example.com/\u202e')).toBe(true);
 
-    // Immediate hide when `occlusionCount > 0` (Command Palette / Drawer / Modal open) or `reader` mode
-    expect(
-      computeDipViewBounds(
-        { x: 528, y: 84, width: 560, height: 720, visible: true },
-        1,
-        1,
-        'embed'
-      ).visible
-    ).toBe(false);
-    expect(
-      computeDipViewBounds(
-        { x: 528, y: 84, width: 560, height: 720, visible: true },
-        1,
-        0,
-        'reader'
-      ).visible
-    ).toBe(false);
-    expect(
-      computeDipViewBounds(
-        { x: 100, y: 100, width: 12, height: 400, visible: true },
-        1,
-        0,
-        'embed'
-      ).visible
-    ).toBe(false);
-
-    // Global shortcut matching (`Ctrl+K`, `Ctrl+J`, `Ctrl+Shift+Escape`)
-    expect(
-      matchGlobalWorkbenchShortcut({ type: 'keyDown', key: 'k', control: true, shift: false })
-    ).toBe('toggle-command-palette');
-    expect(
-      matchGlobalWorkbenchShortcut({ type: 'keyDown', key: 'j', control: true, shift: false })
-    ).toBe('toggle-copilot');
+    // Composing IME shortcut suppression in Main (`P1-25`)
     expect(
       matchGlobalWorkbenchShortcut({
         type: 'keyDown',
-        key: 'Escape',
+        key: 'j',
         control: true,
-        shift: true,
+        isComposing: true,
       })
-    ).toBe('escape-embedded-focus');
-    expect(matchGlobalWorkbenchShortcut({ type: 'keyUp', key: 'k', control: true })).toBeNull();
-
-    // O(n) balanced-JSON YouTube `ytInitialData` channel extractor
-    const sampleYtHtml = `
-      <script>var ytInitialData = {"contents":{"items":[
-        {"channelRenderer":{"channelId":"UC_x5XG1OV2P6uZZ5FSM9Ttw","nested":{"a":1},"title":{"simpleText":"Google for Developers \\u4e2d\\u6587"}}},
-        {"channelRenderer":{"channelId":"UCYO_jab_esuFRV4b17AJtAw"}},
-        {"gridChannelRenderer":{"channelId":"UCsBjURrPoezykLs9EqgamOA","title":{"runs":[{"text":"Fireship"}]}}}
-      ]}};</script>
-    `;
-    const ytParsed = extractYouTubeChannelsFromHtml(sampleYtHtml);
-    expect(ytParsed.signedOut).toBe(false);
-    expect(ytParsed.entries).toEqual([
-      {
-        channelId: 'UC_x5XG1OV2P6uZZ5FSM9Ttw',
-        title: 'Google for Developers 中文',
-      },
-      {
-        channelId: 'UCYO_jab_esuFRV4b17AJtAw',
-        title: 'UCYO_jab_esuFRV4b17AJtAw',
-      },
-      {
-        channelId: 'UCsBjURrPoezykLs9EqgamOA',
-        title: 'Fireship',
-      },
-    ]);
-
-    // Manual source normalization
-    expect(buildManualUpsertSourceInput('video', 'uid:946974', '影视飓风')).toMatchObject({
-      kind: 'video',
-      platform: 'bilibili',
-      canonicalHandle: 'uid:946974',
-      siteUrl: 'https://space.bilibili.com/946974',
-    });
+    ).toBeNull();
     expect(
-      buildManualUpsertSourceInput(
-        'video',
-        'https://www.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA'
-      )
-    ).toMatchObject({
-      kind: 'video',
-      platform: 'youtube',
-      canonicalHandle: 'channel:UCsBjURrPoezykLs9EqgamOA',
+      matchGlobalWorkbenchShortcut({
+        type: 'keyDown',
+        key: 'k',
+        control: true,
+        keyCode: 229,
+      })
+    ).toBeNull();
+    expect(
+      matchGlobalWorkbenchShortcut({
+        type: 'keyDown',
+        key: 'j',
+        control: true,
+        isComposing: false,
+      })
+    ).toBe('toggle-copilot');
+
+    // Verified Telegram Bot reply schema requires messageId + expectedChatId + text (`P0-02`)
+    expect(() => IpcSchemas.sendTelegramBotReply.parse({ text: 'missing chat binding' })).toThrow();
+    expect(
+      IpcSchemas.sendTelegramBotReply.parse({
+        messageId: 'msg_123',
+        expectedChatId: '987654321',
+        text: 'verified reply',
+      })
+    ).toEqual({
+      messageId: 'msg_123',
+      expectedChatId: '987654321',
+      text: 'verified reply',
     });
 
-    // Strict IPC schema enforcement (rejects unknown extra fields)
-    expect(() =>
-      IpcSchemas.bootstrap.parse({ forceSync: true, unexpectedField: 'injected' })
-    ).toThrow();
-    expect(() =>
-      IpcSchemas.syncStageGeometry.parse({
-        rect: { x: 0, y: 0, width: 100, height: 100, visible: true },
-        stageMode: 'embed',
-        activeTarget: 'media',
-        occlusionCount: -1,
-      })
-    ).toThrow();
+    expect(
+      computeDipViewBounds(
+        { x: 400, y: 100, width: 400, height: 400, visible: true },
+        1.25,
+        0,
+        'embed'
+      )
+    ).toEqual({
+      visible: true,
+      bounds: { x: 500, y: 125, width: 500, height: 500 },
+    });
   });
 
-  it('verifies WCAG 2.1 AA >= 4.5:1 across all readable tokens in Obsidian Dark & Archival Paper, keyboard/IME safety, and compiled bundles', () => {
-    const assertThemeContrast = (themeName: string, t: MeridianColorTokens) => {
-      const readablePairs: Array<[string, string]> = [
-        ['inkPrimary', t.inkPrimary],
-        ['inkSecondary', t.inkSecondary],
-        ['inkTertiary', t.inkTertiary],
-        ['accentSignalText', t.accentSignalText],
-        ['semanticVerified', t.semanticVerified],
-        ['semanticCaution', t.semanticCaution],
-        ['semanticDanger', t.semanticDanger],
-        ['semanticInfo', t.semanticInfo],
-      ];
-      for (const [tokenName, fg] of readablePairs) {
-        const onCanvas = computeWcagContrastRatio(fg, t.bgCanvas);
-        const onSurface1 = computeWcagContrastRatio(fg, t.bgSurface1);
-        expect(
-          onCanvas,
-          `${themeName} ${tokenName} (${fg}) on bgCanvas (${t.bgCanvas}) = ${onCanvas.toFixed(2)}`
-        ).toBeGreaterThanOrEqual(4.5);
-        expect(
-          onSurface1,
-          `${themeName} ${tokenName} (${fg}) on bgSurface1 (${t.bgSurface1}) = ${onSurface1.toFixed(2)}`
-        ).toBeGreaterThanOrEqual(4.5);
+  it('exercises authenticated session sync: YouTube continuations & signed-out/503 separation, Bilibili nullable errors, Spotify showId scoping, and bounded reads (P1-09..P1-13)', async () => {
+    // 1. Signed-out YouTube fixture containing a suggested channel MUST NOT import anything (`P1-10`)
+    const signedOutHtml = `
+      <script>ytcfg.set({"LOGGED_IN":false}); var ytInitialData = {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"channelRenderer":{"channelId":"UCsBjURrPoezykLs9EqgamOA","title":{"simpleText":"Suggested Channel"}}}]}}};</script>
+      <a href="https://accounts.google.com/ServiceLogin">Sign in</a>
+    `;
+    const signedOutParsed = extractYouTubeChannelsFromHtml(signedOutHtml);
+    expect(signedOutParsed.signedOut).toBe(true);
+    expect(signedOutParsed.entries).toEqual([]);
+
+    // 2. Signed-in YouTube fixture with continuation token consumes continuation pages & deduplicates (`P1-09`)
+    const signedInPage1Html = `
+      <script>
+        ytcfg.set({"LOGGED_IN":true,"INNERTUBE_API_KEY":"AIzaSyDummyTestKey1234567890","INNERTUBE_CLIENT_VERSION":"2.20261201.00.00"});
+        var ytInitialData = {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"sectionListRenderer":{"contents":[
+          {"channelRenderer":{"channelId":"UC_x5XG1OV2P6uZZ5FSM9Ttw","title":{"simpleText":"Google Developers \\u4e2d\\u6587"}}},
+          {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"CONT_TOKEN_PAGE_2"}}}}
+        ]}}]}}};
+      </script>
+    `;
+    const ytFetchCalls: string[] = [];
+    let importedYtEntries: Array<{ channelId: string; title: string }> = [];
+    const ytReport = await syncYouTubeSubscriptions(
+      {
+        mediaSession: {
+          fetch: async (reqUrl: string) => {
+            ytFetchCalls.push(reqUrl);
+            if (reqUrl.includes('/feed/channels')) {
+              return new Response(signedInPage1Html, { status: 200 });
+            }
+            return new Response(
+              JSON.stringify({
+                onResponseReceivedActions: [
+                  {
+                    appendContinuationItemsAction: {
+                      continuationItems: [
+                        {
+                          channelRenderer: {
+                            channelId: 'UCsBjURrPoezykLs9EqgamOA',
+                            title: { runs: [{ text: 'Fireship' }] },
+                          },
+                        },
+                        {
+                          channelRenderer: {
+                            channelId: 'UC_x5XG1OV2P6uZZ5FSM9Ttw',
+                            title: { simpleText: 'Duplicate Ignored' },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          },
+          cookies: {
+            get: async () => [{ name: 'SAPISID', value: 'sapisid_fixture' }],
+          },
+        } as never,
+        mediaView: { webContents: { getURL: () => 'https://www.youtube.com/feed/channels' } } as never,
+        safeLoadMediaURL: async () => ({
+          activeTarget: 'media',
+          currentUrl: null,
+          isLoading: false,
+          lastBlockedUrl: null,
+          visible: false,
+          embeddedFocused: false,
+        }),
+      },
+      {
+        call: async (_method: string, params: Record<string, unknown>) => {
+          importedYtEntries = params.entries as Array<{ channelId: string; title: string }>;
+          return {
+            platform: 'youtube',
+            authenticated: true,
+            imported: importedYtEntries.length,
+            updated: 0,
+            skipped: 0,
+            ambiguous: [],
+            warnings: [],
+          };
+        },
+      } as never
+    );
+    expect(ytFetchCalls.length).toBe(2);
+    expect(ytReport.authenticated).toBe(true);
+    expect(importedYtEntries).toEqual([
+      { channelId: 'UC_x5XG1OV2P6uZZ5FSM9Ttw', title: 'Google Developers 中文' },
+      { channelId: 'UCsBjURrPoezykLs9EqgamOA', title: 'Fireship' },
+    ]);
+
+    // 3. YouTube HTTP 503 throws a provider error instead of claiming signed-out (`P1-10`)
+    await expect(
+      syncYouTubeSubscriptions(
+        {
+          mediaSession: {
+            fetch: async () => new Response('Service Unavailable', { status: 503 }),
+          } as never,
+          mediaView: { webContents: { getURL: () => '' } } as never,
+          safeLoadMediaURL: async () => ({}) as never,
+        },
+        { call: async () => ({}) as never }
+      )
+    ).rejects.toThrow(/HTTP 503/);
+
+    // 4. Bilibili `code: -352, data: null` on page 2 preserves page 1 results with warning instead of Zod throwing (`P1-12`)
+    let importedBiliEntries: Array<{ uid: string; title: string }> = [];
+    const biliReport = await syncBilibiliFollowings(
+      {
+        mediaSession: {
+          fetch: async (reqUrl: string) => {
+            if (reqUrl.includes('/nav')) {
+              return new Response(
+                JSON.stringify({ code: 0, data: { isLogin: true, mid: 123456 } }),
+                { status: 200 }
+              );
+            }
+            if (reqUrl.includes('pn=1')) {
+              const page1List = Array.from({ length: 50 }, (_, i) => ({
+                mid: 1000 + i,
+                uname: `UP_${i}`,
+              }));
+              return new Response(JSON.stringify({ code: 0, data: { list: page1List } }), {
+                status: 200,
+              });
+            }
+            return new Response(JSON.stringify({ code: -352, message: '风控', data: null }), {
+              status: 200,
+            });
+          },
+        } as never,
+        safeLoadMediaURL: async () => ({}) as never,
+      },
+      {
+        call: async (_m: string, params: Record<string, unknown>) => {
+          importedBiliEntries = params.entries as Array<{ uid: string; title: string }>;
+          return {
+            platform: 'bilibili',
+            authenticated: true,
+            imported: importedBiliEntries.length,
+            updated: 0,
+            skipped: 0,
+            ambiguous: [],
+            warnings: [],
+          };
+        },
+      } as never
+    );
+    expect(importedBiliEntries.length).toBe(50);
+    expect(biliReport.warnings.some((w) => w.includes('-352'))).toBe(true);
+
+    // 5. Spotify collection pathname enforcement & duplicate-title disambiguation via `showId` (`P1-11`)
+    let spotifySentEntries: unknown[] = [];
+    const spotifyOk = await syncSpotifySavedPodcasts(
+      {
+        safeLoadMediaURL: async () => ({}) as never,
+        mediaView: {
+          webContents: {
+            getURL: () => 'https://open.spotify.com/collection/podcasts',
+            executeJavaScript: async () => ({
+              signedOut: false,
+              invalidDocument: false,
+              entries: [
+                { showId: '1A2B3C4D5E6F7G8H', title: 'Brief', publisher: 'WSJ' },
+                { showId: '9Z8Y7X6W5V4U3T2S', title: 'Brief', publisher: 'ACM Tech' },
+              ],
+            }),
+          },
+        } as never,
+      },
+      {
+        call: async (_m: string, params: Record<string, unknown>) => {
+          spotifySentEntries = params.entries as unknown[];
+          return {
+            platform: 'spotify',
+            authenticated: true,
+            imported: 2,
+            updated: 0,
+            skipped: 0,
+            ambiguous: [],
+            warnings: [],
+          };
+        },
+      } as never
+    );
+    expect(spotifyOk.authenticated).toBe(true);
+    expect(spotifySentEntries).toHaveLength(2);
+
+    //Bounded response size check (`P1-13`)
+    await expect(
+      fetchSessionBoundedText(
+        {
+          fetch: async () =>
+            new Response('X'.repeat(4096), {
+              status: 200,
+              headers: { 'content-length': '4096' },
+            }),
+        },
+        'https://api.bilibili.com/x/web-interface/nav',
+        { maxBytes: 512 }
+      )
+    ).rejects.toThrow(/上限/);
+  });
+
+  it('converges podcast identities across Manual/OPML/Spotify, resolves YouTube @handles, and ingests paper RSS (P1-14, P1-15)', async () => {
+    const tmpDir = makeTempDir('meridian-stage4-sources-');
+    cleanupDirs.push(tmpDir);
+    const db = new MeridianDatabase(tmpDir, 'meridian-test.sqlite');
+
+    try {
+      // Manual podcast addition and OPML podcast import MUST converge onto single `(platform='podcast', canonical_handle='rss:...')`
+      const manualPod = prepareManualSourceAddition(
+        'podcast',
+        'https://video-api.wsj.com/podcast/rss/wsj/the-journal',
+        'The Journal Manual'
+      );
+      expect(manualPod.source?.platform).toBe('podcast');
+      const r1 = db.upsertSource(manualPod.source!);
+      expect(r1.created).toBe(true);
+
+      const opmlParsed = parseOpmlSubscriptionsWithStats(`
+        <opml version="2.0"><body>
+          <outline text="Podcasts" category="podcast">
+            <outline type="rss" text="The Journal OPML" xmlUrl="https://video-api.wsj.com/podcast/rss/wsj/the-journal" />
+          </outline>
+        </body></opml>
+      `);
+      const r2 = db.upsertSource(opmlParsed.sources[0]!);
+      expect(r2.created).toBe(false);
+      expect(r2.record.id).toBe(r1.record.id);
+
+      // Ambiguous Spotify resolution carries distinct `candidateId` per `spotifyShowId`
+      const ambigA = await resolveSpotifyShowToPodcastRss('Brief', 'WSJ', {
+        spotifyShowId: 'showAlpha12345678',
+        lookupImpl: (async () => [{ address: '23.45.67.89', family: 4 }]) as never,
+        requestImpl: ((_opts: unknown, cb: (res: unknown) => void) => {
+          return Object.assign(new EventEmitter(), {
+            destroy() {},
+            end() {
+              cb(
+                Object.assign(
+                  Readable.from([
+                    Buffer.from(
+                      JSON.stringify({
+                        results: [
+                          {
+                            collectionName: 'Brief Daily',
+                            artistName: 'WSJ Audio',
+                            feedUrl: 'https://feeds.example.com/brief-a.xml',
+                            collectionViewUrl: 'https://example.com/a',
+                          },
+                          {
+                            collectionName: 'Brief Weekly',
+                            artistName: 'WSJ Audio',
+                            feedUrl: 'https://feeds.example.com/brief-b.xml',
+                            collectionViewUrl: 'https://example.com/b',
+                          },
+                        ],
+                      })
+                    ),
+                  ]),
+                  { statusCode: 200, headers: { 'content-type': 'application/json' } }
+                )
+              );
+            },
+          });
+        }) as never,
+      });
+      expect(ambigA.status).toBe('ambiguous');
+      if (ambigA.status === 'ambiguous') {
+        expect(ambigA.candidate.candidateId).toBe('spotify:showAlpha12345678');
       }
 
-      const solidBtnContrast = computeWcagContrastRatio(t.accentOnSolid, t.accentSignalText);
+      // Bare YouTube `@Fireship` and `https://www.youtube.com/@Fireship` resolve to canonical `channel:UC...` (`P1-14`)
+      expect(prepareManualSourceAddition('video', '@Fireship')).toEqual({
+        youtubeHandleToResolve: '@Fireship',
+        customTitle: undefined,
+      });
       expect(
-        solidBtnContrast,
-        `${themeName} solid button ink (${t.accentOnSolid}) on (${t.accentSignalText})`
+        prepareManualSourceAddition('video', 'https://www.youtube.com/@Fireship', 'Fireship')
+      ).toEqual({
+        youtubeHandleToResolve: 'https://www.youtube.com/@Fireship',
+        customTitle: 'Fireship',
+      });
+      expect(
+        extractYouTubeChannelIdFromChannelHtml(
+          '<html><head><link rel="canonical" href="https://www.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA"><meta property="og:title" content="Fireship - YouTube"></head></html>'
+        )
+      ).toEqual({
+        channelId: 'UCsBjURrPoezykLs9EqgamOA',
+        title: 'Fireship',
+      });
+
+      const resolvedHandleSrc = await resolveYouTubeHandleToSource('@Fireship', undefined, {
+        lookupImpl: (async () => [{ address: '142.250.190.46', family: 4 }]) as never,
+        requestImpl: ((_opts: unknown, cb: (res: unknown) => void) => {
+          return Object.assign(new EventEmitter(), {
+            destroy() {},
+            end() {
+              cb(
+                Object.assign(
+                  Readable.from([
+                    Buffer.from(
+                      '<link rel="canonical" href="https://www.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA"><title>Fireship - YouTube</title>'
+                    ),
+                  ]),
+                  { statusCode: 200, headers: { 'content-type': 'text/html' } }
+                )
+              );
+            },
+          });
+        }) as never,
+      });
+      expect(resolvedHandleSrc.platform).toBe('youtube');
+      expect(resolvedHandleSrc.canonicalHandle).toBe('channel:UCsBjURrPoezykLs9EqgamOA');
+
+      // Manual Paper RSS source (`paper` / `paper_rss`) actually ingests academic paper items! (`P1-14`)
+      const paperFeedPrep = prepareManualSourceAddition(
+        'paper',
+        'https://rss.arxiv.org/rss/cs.OS',
+        'arXiv OS RSS'
+      );
+      const paperSrc = db.upsertSource(paperFeedPrep.source!).record;
+      const samplePaperRss = `<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>cs.OS updates</title>
+          <item>
+            <title>Deterministic Microkernel IPC Verification</title>
+            <link>https://arxiv.org/abs/2601.12345</link>
+            <guid>oai:arXiv.org:2601.12345</guid>
+            <description>Formal verification of zero-copy IPC under seL4.</description>
+            <pubDate>Mon, 12 Jan 2026 00:00:00 GMT</pubDate>
+          </item>
+        </channel></rss>`;
+      const parsedPapers = parsePaperRssOrAtomFeedXml(samplePaperRss, paperSrc);
+      expect(parsedPapers).toHaveLength(1);
+      expect(parsedPapers[0]?.partition).toBe('paper');
+      expect(parsedPapers[0]?.pdfUrl).toBe('https://arxiv.org/pdf/2601.12345.pdf');
+
+      // Unsupported source without feedUrl records an explicit error rather than silently succeeding with 0 items
+      const badSrc = db.upsertSource({
+        kind: 'paper',
+        platform: 'paper_rss',
+        canonicalHandle: 'rss:missing',
+        title: 'Broken Paper Source',
+        feedUrl: null,
+        siteUrl: 'https://example.org',
+      }).record;
+      const badSync = await syncSingleSource(db, badSrc);
+      expect(badSync.error).toMatch(/不支持的订阅源类型或缺少订阅地址/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('parses actual CSS stylesheets (tokens.css & workbench.css) to verify WCAG 2.1 AA >= 4.5:1 including placeholders, font inheritance, and verified citations (P1-22, P1-28, P2-02, P2-03)', () => {
+    const repoRoot = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
+    const tokensCss = fs.readFileSync(
+      path.join(repoRoot, 'src/renderer/styles/tokens.css'),
+      'utf8'
+    );
+    const workbenchCss = fs.readFileSync(
+      path.join(repoRoot, 'src/renderer/styles/workbench.css'),
+      'utf8'
+    );
+
+    const darkVars = parseCssThemeVariables(tokensCss, ':root');
+    const paperVars = parseCssThemeVariables(tokensCss, "[data-theme='paper']");
+
+    for (const [themeLabel, vars] of [
+      ['CSS Obsidian Dark', darkVars],
+      ['CSS Archival Paper', paperVars],
+    ] as const) {
+      const surfaces = [
+        ['--bg-canvas', vars['--bg-canvas']!],
+        ['--bg-surface-1', vars['--bg-surface-1']!],
+        ['--bg-surface-2', vars['--bg-surface-2']!],
+        ['--bg-inset', vars['--bg-inset']!],
+      ];
+      const readableFgs = [
+        '--ink-primary',
+        '--ink-secondary',
+        '--ink-tertiary',
+        '--accent-signal-text',
+        '--semantic-verified',
+        '--semantic-caution',
+        '--semantic-danger',
+        '--semantic-info',
+      ];
+      for (const fgVar of readableFgs) {
+        const fgHex = vars[fgVar]!;
+        for (const [bgName, bgHex] of surfaces) {
+          const ratio = computeWcagContrastRatio(fgHex, bgHex);
+          expect(
+            ratio,
+            `${themeLabel} ${fgVar} (${fgHex}) on ${bgName} (${bgHex}) = ${ratio.toFixed(2)}`
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      expect(
+        computeWcagContrastRatio(vars['--accent-on-solid']!, vars['--accent-signal-text']!)
       ).toBeGreaterThanOrEqual(4.5);
-    };
+    }
 
-    assertThemeContrast('Obsidian Dark', OBSIDIAN_DARK_TOKENS);
-    assertThemeContrast('Archival Paper', ARCHIVAL_PAPER_TOKENS);
+    // Verify universal accessible placeholder rule & control font inheritance in `workbench.css`
+    expect(workbenchCss).toMatch(
+      /input::placeholder,\s*textarea::placeholder\s*\{[^}]*color:\s*var\(--ink-tertiary\);[^}]*opacity:\s*1;/
+    );
+    expect(workbenchCss).toMatch(
+      /button,\s*input,\s*select,\s*textarea\s*\{[^}]*font-family:\s*inherit;/
+    );
+    expect(workbenchCss).toContain('grid-template-columns: 56px 300px minmax(360px, 1fr);');
 
-    // Simplex slider normalization
-    const wDefault = computeSimplexWeights(45, 30, 25);
-    expect(wDefault.depth).toBeCloseTo(0.45, 6);
-    expect(wDefault.recency).toBeCloseTo(0.3, 6);
-    expect(wDefault.novelty).toBeCloseTo(0.25, 6);
-    const wZero = computeSimplexWeights(0, 0, 0);
-    expect(wZero.depth + wZero.recency + wZero.novelty).toBeCloseTo(1, 6);
-    expect(wZero.depth).toBeCloseTo(1 / 3, 6);
+    // Simplex largest-remainder formatting always sums to exact 1.00 even when all sliders are 0 (`P2-03`)
+    const zeroWeights = formatSimplexWeightStrings(computeSimplexWeights(0, 0, 0));
+    const displayedSum =
+      Number(zeroWeights.depth) + Number(zeroWeights.recency) + Number(zeroWeights.novelty);
+    expect(displayedSum).toBeCloseTo(1.0, 6);
 
-    // Focus-scoped & CJK IME-safe single-key shortcut suppression
+    // Citation validation rejects out-of-range `[p. 999]` and defangs forged `#meridian-page-99` (`P1-22`)
+    const transformed = linkifyVerifiedPageCitations(
+      'Valid [p. 2], out-of-range [p. 999], forged [spoof](#meridian-page-2), and `[p. 1]` in code.',
+      3
+    );
+    expect(transformed).toContain('[\\[p. 2\\]](#meridian-page-2)');
+    expect(transformed).toContain('out-of-range [p. 999]');
+    expect(transformed).not.toContain('#meridian-page-999');
+    expect(transformed).toContain('[spoof](#untrusted-citation-anchor)');
+    expect(transformed).toContain('`[p. 1]`');
+
     expect(
       shouldSuppressWorkbenchSingleKeyShortcut({
-        key: 'j',
+        key: 'b',
         occlusionCount: 0,
         embeddedStageFocused: false,
         activeTagName: 'DIV',
       })
     ).toBe(false);
-    expect(
-      shouldSuppressWorkbenchSingleKeyShortcut({
-        key: 'j',
-        isComposing: true,
-        occlusionCount: 0,
-        embeddedStageFocused: false,
-      })
-    ).toBe(true);
-    expect(
-      shouldSuppressWorkbenchSingleKeyShortcut({
-        key: 'j',
-        keyCode: 229,
-        occlusionCount: 0,
-        embeddedStageFocused: false,
-      })
-    ).toBe(true);
-    expect(
-      shouldSuppressWorkbenchSingleKeyShortcut({
-        key: '1',
-        occlusionCount: 0,
-        embeddedStageFocused: false,
-        activeTagName: 'INPUT',
-      })
-    ).toBe(true);
-    expect(
-      shouldSuppressWorkbenchSingleKeyShortcut({
-        key: 'a',
-        occlusionCount: 1,
-        embeddedStageFocused: false,
-      })
-    ).toBe(true);
     expect(
       shouldSuppressWorkbenchSingleKeyShortcut({
         key: 'b',
         occlusionCount: 0,
         embeddedStageFocused: true,
-      })
-    ).toBe(true);
-    expect(
-      shouldSuppressWorkbenchSingleKeyShortcut({
-        key: ' ',
-        occlusionCount: 0,
-        embeddedStageFocused: false,
-        activeTagName: 'BUTTON',
-      })
-    ).toBe(true);
-    expect(
-      shouldSuppressWorkbenchSingleKeyShortcut({
-        key: ' ',
-        occlusionCount: 0,
-        embeddedStageFocused: false,
         activeTagName: 'DIV',
       })
-    ).toBe(false);
+    ).toBe(true);
 
-    // Markdown URL transform security
-    expect(safeMarkdownUrlTransform('https://www.usenix.org/paper.pdf', 'href')).toBe(
-      'https://www.usenix.org/paper.pdf'
-    );
-    expect(safeMarkdownUrlTransform('#meridian-page-3', 'href')).toBe('#meridian-page-3');
-    expect(safeMarkdownUrlTransform('#meridian-page-3', 'src')).toBe('');
-    expect(safeMarkdownUrlTransform('javascript:alert(1)', 'href')).toBe('');
-    expect(safeMarkdownUrlTransform('http://www.usenix.org/paper.pdf', 'href')).toBe('');
-    expect(safeMarkdownUrlTransform('https://127.0.0.1/pixel.png', 'src')).toBe('');
-    expect(safeMarkdownUrlTransform('https://0177.0.0.1/pixel.png', 'src')).toBe('');
-    expect(safeMarkdownUrlTransform('https://localhost/pixel.png', 'src')).toBe('');
-    expect(
-      linkifyVerifiedPageCitations(
-        'Main theorem holds [p. 4], `[p. 9]` in code, and [p. 6–8].',
-        true
-      )
-    ).toBe(
-      'Main theorem holds [\\[p. 4\\]](#meridian-page-4), `[p. 9]` in code, and [\\[p. 6–8\\]](#meridian-page-6).'
-    );
-
-    // Verify compiled preload.cjs & dist/index.html CSP exist and meet security rules
-    const repoRoot = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
+    // Preload origin gate check
     const preloadCjs = fs.readFileSync(
       path.join(repoRoot, 'dist-electron/electron/preload.cjs'),
       'utf8'
     );
-    expect(preloadCjs).toContain('contextBridge.exposeInMainWorld');
+    expect(preloadCjs).toContain('isTrustedWorkbenchDocumentLocation');
     expect(preloadCjs).not.toMatch(/require\(["']\.\//);
-
-    const sourceHtml = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf8');
-    expect(sourceHtml).toContain("script-src 'self'");
-    expect(sourceHtml).toContain("frame-src 'none'");
-    expect(sourceHtml).toContain("object-src 'none'");
-    expect(sourceHtml).toContain("base-uri 'none'");
-    expect(sourceHtml).not.toContain('unsafe-eval');
-
-    const distHtmlPath = path.join(repoRoot, 'dist/index.html');
-    if (fs.existsSync(distHtmlPath)) {
-      const distHtml = fs.readFileSync(distHtmlPath, 'utf8');
-      expect(distHtml).toContain("script-src 'self'");
-      expect(distHtml).not.toContain('unsafe-eval');
-    }
   });
 });

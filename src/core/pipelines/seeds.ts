@@ -1,10 +1,11 @@
-import type { SourceRecord } from '../../shared/types.js';
+import type { SeedSyncReport, SourceRecord } from '../../shared/types.js';
 import type { MeridianDatabase, UpsertItemInput, UpsertSourceInput } from '../database.js';
 import { safeFetchText, type SafeFetchOptions } from '../ssrf-fetcher.js';
 import {
   fetchUsenixVenuePapers,
   parseArxivAtomXml,
   parseNewsletterFeedXml,
+  parsePaperRssOrAtomFeedXml,
   parsePodcastRssXml,
   parseYouTubeAtomXml,
 } from './connectors.js';
@@ -160,6 +161,21 @@ export async function syncSingleSource(
     } else if (source.platform === 'arxiv' && source.feedUrl) {
       const res = await safeFetchText(source.feedUrl, fetchOpts);
       items = parseArxivAtomXml(res.text, source.id, 'arXiv Systems');
+    } else if (source.kind === 'paper' && source.feedUrl) {
+      const res = await safeFetchText(source.feedUrl, fetchOpts);
+      items = parsePaperRssOrAtomFeedXml(res.text, source);
+    } else if (source.kind === 'video' && source.feedUrl) {
+      const res = await safeFetchText(source.feedUrl, fetchOpts);
+      const parsed = parseNewsletterFeedXml(res.text, source);
+      items = parsed.map((p) => ({
+        ...p,
+        partition: 'video',
+        mediaUrl: p.url,
+      }));
+    } else {
+      throw new Error(
+        `不支持的订阅源类型或缺少订阅地址 (${source.kind}/${source.platform})`
+      );
     }
 
     for (const item of items) {
@@ -177,11 +193,13 @@ export async function syncSingleSource(
 export async function ensureSeedSourcesAndSync(
   db: MeridianDatabase,
   options: { forceSync?: boolean; fetchOpts?: SafeFetchOptions } = {}
-): Promise<{ syncedSources: number; totalItems: number; errors: string[] }> {
+): Promise<SeedSyncReport> {
   const existingSources = db.listSources(true);
+  let seededSources = 0;
   if (existingSources.length === 0) {
     for (const seed of DEFAULT_SEED_SOURCES) {
-      db.upsertSource(seed);
+      const res = db.upsertSource(seed);
+      if (res.created) seededSources++;
     }
   }
 
@@ -190,6 +208,7 @@ export async function ensureSeedSourcesAndSync(
 
   const errors: string[] = [];
   let syncedSources = 0;
+  let upsertedItems = 0;
 
   if (options.forceSync || existingItemCount === 0) {
     const settled = await Promise.allSettled(
@@ -197,15 +216,20 @@ export async function ensureSeedSourcesAndSync(
     );
     for (const res of settled) {
       if (res.status === 'fulfilled') {
-        if (res.value.error) errors.push(`${res.value.sourceId}: ${res.value.error}`);
-        else syncedSources++;
+        if (res.value.error) {
+          errors.push(`${res.value.sourceId}: ${res.value.error}`);
+        } else {
+          syncedSources++;
+          upsertedItems += res.value.count;
+        }
       } else {
         errors.push(String(res.reason));
       }
     }
 
     try {
-      await runDiscoveryRefresh(db, options.fetchOpts);
+      const discItems = await runDiscoveryRefresh(db, options.fetchOpts);
+      upsertedItems += discItems.length;
     } catch (err) {
       errors.push(`discovery: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -214,5 +238,5 @@ export async function ensureSeedSourcesAndSync(
   const totalItems =
     db.listItems({ partition: 'all', limit: 500 }).length +
     db.listItems({ partition: 'discovery', limit: 100 }).length;
-  return { syncedSources, totalItems, errors };
+  return { seededSources, syncedSources, totalItems, upsertedItems, errors };
 }

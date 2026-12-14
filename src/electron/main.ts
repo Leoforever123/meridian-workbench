@@ -25,6 +25,7 @@ import type { DshProgressEvent } from '../core/dsh-runner.js';
 import { LedgerWorkerClient } from '../core/ledger-client.js';
 import { canonicalizeFeedHandleUrl } from '../core/pipelines/connectors.js';
 import { verifyRuntimeAndSqliteCapabilities } from '../core/schema.js';
+import type { TelegramVaultStatusPayload } from '../shared/ipc-contract.js';
 import type {
   BridgeHealth,
   DiscoverySettings,
@@ -32,6 +33,7 @@ import type {
   MessagePlatform,
   MessageRecord,
   PartitionId,
+  SeedSyncReport,
   SourceRecord,
   WorkbenchSettings,
 } from '../shared/types.js';
@@ -42,16 +44,18 @@ import {
 } from './media-views.js';
 import {
   IpcSchemas,
-  buildManualUpsertSourceInput,
-  hasForbiddenUrlChars,
+  canDeliverOutboundEventToMainWindow,
   isTrustedWorkbenchFrameUrl,
   isVerifiedMainFrameSenderSnapshot,
+  prepareManualSourceAddition,
+  resolveTrustedDevServerOrigin,
   serveMeridianPdfRequest,
   stripPdfRequestAuthHeaders,
   stripPdfResponseCookieHeaders,
   validateExternalHttpsUrl,
 } from './security-policy.js';
 import { runAuthenticatedSessionSync } from './session-sync.js';
+import { runVisualGateSuite } from './visual-gate-driver.js';
 
 // Register `meridian-pdf://` before `app.whenReady()` so Chromium's built-in PDFium viewer can stream it cleanly
 protocol.registerSchemesAsPrivileged([
@@ -69,35 +73,89 @@ protocol.registerSchemesAsPrivileged([
 const currentDir = path.dirname(url.fileURLToPath(import.meta.url));
 const projectRootDir = path.resolve(currentDir, '../..');
 const distIndexHtmlPath = path.join(projectRootDir, 'dist/index.html');
-const allowedDistIndexFileUrl = url.pathToFileURL(distIndexHtmlPath).toString();
+export const allowedDistIndexFileUrl = url.pathToFileURL(distIndexHtmlPath).toString();
 const preloadCjsPath = path.join(currentDir, 'preload.cjs');
 const workerJsUrl = url.pathToFileURL(path.join(currentDir, '../core/ledger-worker.js'));
 
-const devServerOrigin =
-  process.env.MERIDIAN_DEV_SERVER_URL && !hasForbiddenUrlChars(process.env.MERIDIAN_DEV_SERVER_URL)
-    ? process.env.MERIDIAN_DEV_SERVER_URL
-    : undefined;
-
+let trustedDevServerOrigin: string | undefined;
 let mainWindow: BrowserWindow | null = null;
 let mediaViews: MediaViewsManager | null = null;
 let ledgerClient: LedgerWorkerClient | null = null;
 let bridgeManager: BridgeManager | null = null;
 let telegramVault: TelegramCredentialVault | null = null;
-let telegramBotOffset = 0;
+type TelegramBotFetchOverride = NonNullable<Parameters<typeof pollTelegramBotUpdates>[2]>;
+let telegramBotFetchOptsOverride: TelegramBotFetchOverride | undefined;
+
+// Scopes Telegram Bot polling offsets by `${botId}:${allowedChatId}` and invalidates stale polls on credential replacement (`P1-31`)
+let telegramVaultGeneration = 0;
+const telegramBotOffsetsByIdentity = new Map<string, number>();
 let isShuttingDown = false;
 
-function sendToMainWindow(channel: string, payload: unknown): void {
-  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
-    return;
+export function configureMainTestOverrides(overrides: {
+  telegramBotFetchOpts?: TelegramBotFetchOverride;
+  ledgerClient?: LedgerWorkerClient | null;
+  bridgeManager?: BridgeManager | null;
+}): void {
+  if (overrides.telegramBotFetchOpts !== undefined) {
+    telegramBotFetchOptsOverride = overrides.telegramBotFetchOpts;
   }
-  mainWindow.webContents.send(channel, payload);
+  if (overrides.ledgerClient !== undefined) {
+    ledgerClient = overrides.ledgerClient;
+  }
+  if (overrides.bridgeManager !== undefined) {
+    bridgeManager = overrides.bridgeManager;
+  }
+}
+
+export function resetMainStateForTesting(): void {
+  trustedDevServerOrigin = undefined;
+  mainWindow = null;
+  mediaViews = null;
+  ledgerClient = null;
+  bridgeManager = null;
+  telegramVault = null;
+  telegramBotFetchOptsOverride = undefined;
+  telegramVaultGeneration = 0;
+  telegramBotOffsetsByIdentity.clear();
+  isShuttingDown = false;
+}
+
+function buildTelegramVaultPayload(vault: TelegramCredentialVault): TelegramVaultStatusPayload {
+  const base = vault.getStatus();
+  const dest = vault.getPublicDestinationInfo();
+  return {
+    ...base,
+    allowedChatId: dest.allowedChatId,
+    botId: dest.botId,
+  };
 }
 
 /**
- * Serves cached local PDFs strictly inside `pdfCacheDir` over `meridian-pdf://local/<sha256>.pdf`
- * from a single `O_NOFOLLOW` file descriptor (verifying `isFile()`, `%PDF-` magic header, and
- * supporting HTTP `Range: bytes=start-end` for Chromium PDFium without TOCTOU).
+ * Authorizes outbound renderer push events against the live main-frame document URL (`P0-01`).
  */
+export function sendToMainWindow(channel: string, payload: unknown): void {
+  const win = mainWindow;
+  if (!win) {
+    return;
+  }
+  const windowDestroyed = win.isDestroyed();
+  const wcDestroyed = windowDestroyed || win.webContents.isDestroyed();
+  const mainFrame = !wcDestroyed ? win.webContents.mainFrame : null;
+  if (
+    !canDeliverOutboundEventToMainWindow({
+      windowDestroyed,
+      webContentsDestroyed: wcDestroyed,
+      hasMainFrame: Boolean(mainFrame),
+      mainFrameUrl: mainFrame?.url ?? '',
+      allowedDistIndexFileUrl,
+      devServerOrigin: trustedDevServerOrigin,
+    })
+  ) {
+    return;
+  }
+  win.webContents.send(channel, payload);
+}
+
 export function registerMeridianPdfProtocol(pdfSession: Session, pdfCacheDir: string): void {
   pdfSession.protocol.handle('meridian-pdf', (request) =>
     serveMeridianPdfRequest(request, pdfCacheDir)
@@ -113,7 +171,7 @@ function assertTrustedMainFrameSender(event: IpcMainInvokeEvent): void {
     isMainFrame: Boolean(win && event.senderFrame === win.webContents.mainFrame),
     senderFrameUrl: event.senderFrame?.url ?? '',
     allowedDistIndexFileUrl,
-    devServerOrigin,
+    devServerOrigin: trustedDevServerOrigin,
   });
   if (!ok) {
     throw new Error('IPC rejected: untrusted sender frame or origin');
@@ -150,12 +208,7 @@ function registerAllIpcHandlers(): void {
   registerVerifiedIpcHandler('meridian:bootstrap', IpcSchemas.bootstrap, async ({ forceSync }) => {
     const ledger = requireLedger();
     const base = await ledger.call<{
-      seedReport: {
-        seededSources: number;
-        syncedSources: number;
-        upsertedItems: number;
-        errors: string[];
-      };
+      seedReport: SeedSyncReport;
       unreadCounts: Record<PartitionId, number>;
       settings: WorkbenchSettings;
       discoverySettings: DiscoverySettings;
@@ -164,7 +217,7 @@ function registerAllIpcHandlers(): void {
     return {
       ...base,
       bridgeHealth: bridgeManager!.getHealthSnapshot(),
-      telegramVault: telegramVault!.getStatus(),
+      telegramVault: buildTelegramVaultPayload(telegramVault!),
       dshStatus,
     };
   });
@@ -183,8 +236,8 @@ function registerAllIpcHandlers(): void {
     'meridian:sources:add',
     IpcSchemas.addSource,
     async ({ kind, urlOrHandle, title }) => {
-      const sourceInput = buildManualUpsertSourceInput(kind, urlOrHandle, title);
-      return requireLedger().call('addSource', { source: sourceInput });
+      const prepared = prepareManualSourceAddition(kind, urlOrHandle, title);
+      return requireLedger().call('addSource', prepared);
     }
   );
 
@@ -228,7 +281,7 @@ function registerAllIpcHandlers(): void {
       const cleanArt = artworkUrl ? validateExternalHttpsUrl(artworkUrl) : null;
       const source: UpsertSourceInput = {
         kind: 'podcast',
-        platform: 'podcast_rss',
+        platform: 'podcast',
         canonicalHandle: `rss:${canonicalizeFeedHandleUrl(cleanFeed)}`,
         title: title.trim(),
         feedUrl: cleanFeed,
@@ -340,20 +393,35 @@ function registerAllIpcHandlers(): void {
     const publicRes = await bridgeManager!.syncTelegramChannelsNow();
     let botIngested = 0;
     const errors = [...publicRes.errors];
-    const vaultStatus = telegramVault!.getStatus();
-    if (vaultStatus.configured && vaultStatus.mode === 'bot') {
+    const vaultPayload = buildTelegramVaultPayload(telegramVault!);
+    if (
+      vaultPayload.configured &&
+      vaultPayload.mode === 'bot' &&
+      vaultPayload.botId &&
+      vaultPayload.allowedChatId
+    ) {
+      const startGen = telegramVaultGeneration;
+      const identityKey = `${vaultPayload.botId}:${vaultPayload.allowedChatId}`;
+      const currentOffset = telegramBotOffsetsByIdentity.get(identityKey) ?? 0;
       try {
-        const botPoll = await pollTelegramBotUpdates(telegramVault!, telegramBotOffset);
-        telegramBotOffset = botPoll.nextOffset;
-        for (const msg of botPoll.messages) {
-          const saved = await ledger.call<{
-            record: MessageRecord;
-            inserted: boolean;
-            unreadCounts?: Record<PartitionId, number>;
-          }>('ingestMessage', { message: msg });
-          if (saved.inserted) {
-            botIngested += 1;
-            sendToMainWindow('meridian:event:incomingMessage', saved);
+        const botPoll = await pollTelegramBotUpdates(
+          telegramVault!,
+          currentOffset,
+          telegramBotFetchOptsOverride
+        );
+        if (telegramVaultGeneration === startGen) {
+          telegramBotOffsetsByIdentity.set(identityKey, botPoll.nextOffset);
+          for (const msg of botPoll.messages) {
+            if (telegramVaultGeneration !== startGen) break;
+            const saved = await ledger.call<{
+              record: MessageRecord;
+              inserted: boolean;
+              unreadCounts?: Record<PartitionId, number>;
+            }>('ingestMessage', { message: msg });
+            if (saved.inserted) {
+              botIngested += 1;
+              sendToMainWindow('meridian:event:incomingMessage', saved);
+            }
           }
         }
       } catch (err) {
@@ -371,7 +439,7 @@ function registerAllIpcHandlers(): void {
     'meridian:bridges:telegramVaultStatus',
     IpcSchemas.empty,
     async () => {
-      return telegramVault!.getStatus();
+      return buildTelegramVaultPayload(telegramVault!);
     }
   );
 
@@ -379,7 +447,10 @@ function registerAllIpcHandlers(): void {
     'meridian:bridges:saveTelegramVault',
     IpcSchemas.saveTelegramVault,
     async ({ credentials }) => {
-      return telegramVault!.saveCredentials(credentials);
+      telegramVaultGeneration += 1;
+      telegramBotOffsetsByIdentity.clear();
+      telegramVault!.saveCredentials(credentials);
+      return buildTelegramVaultPayload(telegramVault!);
     }
   );
 
@@ -387,17 +458,44 @@ function registerAllIpcHandlers(): void {
     'meridian:bridges:clearTelegramVault',
     IpcSchemas.empty,
     async () => {
+      telegramVaultGeneration += 1;
+      telegramBotOffsetsByIdentity.clear();
       telegramVault!.clearCredentials();
-      telegramBotOffset = 0;
-      return telegramVault!.getStatus();
+      return buildTelegramVaultPayload(telegramVault!);
     }
   );
 
   registerVerifiedIpcHandler(
     'meridian:bridges:sendTelegramBotReply',
     IpcSchemas.sendTelegramBotReply,
-    async ({ text }) => {
-      return sendTelegramBotReply(telegramVault!, text);
+    async ({ messageId, expectedChatId, text }) => {
+      // Enforce verified bot-originated message & chat destination binding in Main (`P0-02`)
+      const targetMsg = await requireLedger().call<MessageRecord | null>('getMessage', {
+        messageId,
+      });
+      if (!targetMsg || targetMsg.platform !== 'telegram') {
+        throw new Error('找不到目标 Telegram 消息记录，已拒绝发送');
+      }
+      if (targetMsg.bridgeType !== 'telegram_bot_api') {
+        throw new Error(
+          '公开频道或桌面通知消息无受验证 Bot 会话绑定，请使用「复制草稿并唤起客户端」'
+        );
+      }
+      const recordedChatId =
+        typeof targetMsg.meta?.chatId === 'string' ? targetMsg.meta.chatId : '';
+      if (!recordedChatId || recordedChatId !== expectedChatId) {
+        throw new Error('所选消息的会话 ID 与目标 Bot 会话不匹配，已拦截跨会话发送');
+      }
+      const currentDest = telegramVault!.getPublicDestinationInfo();
+      const recordedBotId =
+        typeof targetMsg.meta?.botId === 'string' ? targetMsg.meta.botId : '';
+      if (recordedBotId && currentDest.botId && recordedBotId !== currentDest.botId) {
+        throw new Error('所选消息所属 Bot 与当前已配置 Bot 不一致，已拦截跨 Bot 发送');
+      }
+      return sendTelegramBotReply(telegramVault!, text, {
+        ...telegramBotFetchOptsOverride,
+        expectedChatId,
+      });
     }
   );
 
@@ -471,16 +569,30 @@ function registerAllIpcHandlers(): void {
     'meridian:stage:syncGeometry',
     IpcSchemas.syncStageGeometry,
     async (payload) => {
-      if (!mediaViews) {
-        throw new Error('Media stage manager unavailable');
+      if (isShuttingDown || !mediaViews) {
+        return {
+          activeTarget: null,
+          currentUrl: null,
+          isLoading: false,
+          lastBlockedUrl: null,
+          visible: false,
+          embeddedFocused: false,
+        };
       }
       return mediaViews.syncGeometry(payload);
     }
   );
 
   registerVerifiedIpcHandler('meridian:stage:closeEmbedded', IpcSchemas.empty, async () => {
-    if (!mediaViews) {
-      throw new Error('Media stage manager unavailable');
+    if (isShuttingDown || !mediaViews) {
+      return {
+        activeTarget: null,
+        currentUrl: null,
+        isLoading: false,
+        lastBlockedUrl: null,
+        visible: false,
+        embeddedFocused: false,
+      };
     }
     return mediaViews.closeEmbeddedStage();
   });
@@ -497,6 +609,7 @@ function registerAllIpcHandlers(): void {
 }
 
 async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow> {
+  const isVisualGate = Boolean(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR);
   const win = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -506,6 +619,7 @@ async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow
     backgroundColor: '#0c0d10',
     autoHideMenuBar: true,
     show: false,
+    paintWhenInitiallyHidden: isVisualGate,
     webPreferences: {
       preload: preloadCjsPath,
       contextIsolation: true,
@@ -515,10 +629,10 @@ async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow
       allowRunningInsecureContent: false,
       navigateOnDragDrop: false,
       spellcheck: false,
+      offscreen: isVisualGate,
     },
   });
 
-  // Default-deny all web & device permissions and strip third-party tracking cookies on the Workbench chrome session
   win.webContents.session.setPermissionCheckHandler(() => false);
   win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => {
     callback(false);
@@ -541,19 +655,28 @@ async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow
     event.preventDefault();
   });
 
-  // Lock top-level & frame navigations on the main Workbench chrome strictly to `dist/index.html` (or explicit dev server)
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!isTrustedWorkbenchFrameUrl(targetUrl, allowedDistIndexFileUrl, devServerOrigin)) {
+    if (
+      !isTrustedWorkbenchFrameUrl(targetUrl, allowedDistIndexFileUrl, trustedDevServerOrigin)
+    ) {
       event.preventDefault();
     }
   });
   win.webContents.on('will-redirect', (event, targetUrl) => {
-    if (!isTrustedWorkbenchFrameUrl(targetUrl, allowedDistIndexFileUrl, devServerOrigin)) {
+    if (
+      !isTrustedWorkbenchFrameUrl(targetUrl, allowedDistIndexFileUrl, trustedDevServerOrigin)
+    ) {
       event.preventDefault();
     }
   });
   win.webContents.on('will-frame-navigate', (details) => {
-    if (!isTrustedWorkbenchFrameUrl(details.url, allowedDistIndexFileUrl, devServerOrigin)) {
+    if (
+      !isTrustedWorkbenchFrameUrl(
+        details.url,
+        allowedDistIndexFileUrl,
+        trustedDevServerOrigin
+      )
+    ) {
       details.preventDefault();
     }
   });
@@ -567,6 +690,15 @@ async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow
     return { action: 'deny' };
   });
 
+  // Assign `mainWindow` BEFORE initiating `loadFile()` / `loadURL()` so early renderer mount IPC
+  // never fails the trusted mainWindow sender guard (`P1-02`)!
+  mainWindow = win;
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+  });
+
   mediaViews = new MediaViewsManager(
     win,
     pdfCacheDir,
@@ -578,23 +710,31 @@ async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow
     }
   );
 
-  // Register `meridian-pdf://` EXCLUSIVELY on the isolated cookie-free `pdfSession`
   registerMeridianPdfProtocol(mediaViews.pdfSession, pdfCacheDir);
 
   win.once('ready-to-show', () => {
-    win.show();
+    if (!isVisualGate) {
+      win.show();
+    }
   });
 
-  if (devServerOrigin) {
-    await win.loadURL(devServerOrigin);
-  } else {
-    await win.loadFile(distIndexHtmlPath);
+  try {
+    if (trustedDevServerOrigin) {
+      await win.loadURL(trustedDevServerOrigin);
+    } else {
+      await win.loadFile(distIndexHtmlPath);
+    }
+  } catch (loadErr) {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+    throw loadErr;
   }
 
   return win;
 }
 
-async function shutdownGracefully(): Promise<void> {
+export async function shutdownGracefully(): Promise<void> {
   if (isShuttingDown) {
     return;
   }
@@ -617,22 +757,27 @@ async function shutdownGracefully(): Promise<void> {
   }
 }
 
-async function bootMeridianApp(): Promise<void> {
+export async function bootMeridianApp(): Promise<void> {
+  isShuttingDown = false;
   const dataDir = process.env.MERIDIAN_DATA_DIR
     ? path.resolve(process.env.MERIDIAN_DATA_DIR)
     : path.join(app.getPath('userData'), 'ledger');
   const pdfCacheDir = path.join(dataDir, 'pdfs');
   fs.mkdirSync(pdfCacheDir, { recursive: true, mode: 0o700 });
 
-  // Mandatory Pinned Runtime & SQLite WAL + FTS5 Startup Gate (`docs/ARCHITECTURE.md` §2.1)
+  // Validate startup origin and SQLite WAL + FTS5 capabilities BEFORE opening any window (`P0-01`, §2.1)
   try {
+    trustedDevServerOrigin = resolveTrustedDevServerOrigin(
+      process.env.MERIDIAN_DEV_SERVER_URL,
+      app.isPackaged
+    );
     verifyRuntimeAndSqliteCapabilities(path.join(dataDir, 'meridian.sqlite'));
   } catch (err) {
     const diagnostic = err instanceof Error ? err.message : String(err);
     if (process.env.MERIDIAN_HEADLESS_TEST !== '1') {
       dialog.showErrorBox(
-        'Meridian Workbench 运行时自检失败',
-        `当前 Electron / SQLite 环境未通过 WAL + FTS5 启动校验：\n\n${diagnostic}`
+        'Meridian Workbench 启动安全/运行时自检失败',
+        `当前启动配置或 Electron / SQLite 环境未通过安全校验：\n\n${diagnostic}`
       );
     }
     console.error('[Meridian Fatal Startup Gate]', diagnostic);
@@ -640,7 +785,9 @@ async function bootMeridianApp(): Promise<void> {
     return;
   }
 
-  ledgerClient = new LedgerWorkerClient(workerJsUrl, dataDir);
+  if (!ledgerClient) {
+    ledgerClient = new LedgerWorkerClient(workerJsUrl, dataDir);
+  }
   telegramVault = new TelegramCredentialVault(dataDir, {
     isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
     getSelectedStorageBackend: () =>
@@ -651,24 +798,26 @@ async function bootMeridianApp(): Promise<void> {
     decryptString: (cipher) => safeStorage.decryptString(cipher),
   });
 
-  bridgeManager = new BridgeManager({
-    dataDir,
-    ledger: {
-      ingestMessage: (message) =>
-        ledgerClient!.call<{
-          record: MessageRecord;
-          inserted: boolean;
-          unreadCounts?: Record<PartitionId, number>;
-        }>('ingestMessage', { message }),
-      getWorkbenchSettings: async () => {
-        const res = await ledgerClient!.call<{ workbench: WorkbenchSettings }>('getSettings', {});
-        return res.workbench;
+  if (!bridgeManager) {
+    bridgeManager = new BridgeManager({
+      dataDir,
+      ledger: {
+        ingestMessage: (message) =>
+          ledgerClient!.call<{
+            record: MessageRecord;
+            inserted: boolean;
+            unreadCounts?: Record<PartitionId, number>;
+          }>('ingestMessage', { message }),
+        getWorkbenchSettings: async () => {
+          const res = await ledgerClient!.call<{ workbench: WorkbenchSettings }>('getSettings', {});
+          return res.workbench;
+        },
       },
-    },
-    writeClipboard: (text) => {
-      clipboard.writeText(text);
-    },
-  });
+      writeClipboard: (text) => {
+        clipboard.writeText(text);
+      },
+    });
+  }
 
   bridgeManager.on('health', (health: Record<MessagePlatform, BridgeHealth>) => {
     sendToMainWindow('meridian:event:bridgeHealth', health);
@@ -681,18 +830,32 @@ async function bootMeridianApp(): Promise<void> {
   );
 
   registerAllIpcHandlers();
-  mainWindow = await createWorkbenchWindow(pdfCacheDir);
-  void bridgeManager.start().catch((err) => {
+  const win = await createWorkbenchWindow(pdfCacheDir);
+  await bridgeManager.start().catch((err) => {
     console.warn('[Meridian BridgeManager startup warning]', err);
   });
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-  });
+  if (process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) {
+    const outDir = path.resolve(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR);
+    void runVisualGateSuite({
+      win,
+      mediaViews: mediaViews!,
+      ledgerClient: ledgerClient!,
+      bridgeManager: bridgeManager!,
+      dataDir,
+      pdfCacheDir,
+      outDir,
+    }).catch((err) => {
+      console.error('[Meridian Visual Gate Failed]', err);
+      app.exit(1);
+    });
+  }
 }
 
-// Guard startup when imported purely for unit testing
 if (process.env.MERIDIAN_IMPORT_ONLY !== '1') {
+  if (process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) {
+    app.disableHardwareAcceleration();
+  }
   app.on('before-quit', (event) => {
     if (!isShuttingDown) {
       event.preventDefault();

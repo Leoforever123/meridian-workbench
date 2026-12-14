@@ -1,6 +1,9 @@
 import {
+  AlertTriangle,
   BookOpen,
   Bot,
+  ChevronDown,
+  ChevronUp,
   Compass,
   Download,
   ExternalLink,
@@ -37,6 +40,7 @@ import type {
   MessagePlatform,
   MessageRecord,
   PartitionId,
+  SourceKind,
   SourceRecord,
   WorkbenchSettings,
 } from '../shared/types.js';
@@ -52,6 +56,7 @@ import {
 } from './components/Overlays.js';
 import { PodcastAudioBar } from './components/PodcastAudioBar.js';
 import { shouldSuppressWorkbenchSingleKeyShortcut } from './design-tokens.js';
+import { parseStrictPublicHttpsUrl } from '../shared/url-policy.js';
 import {
   describeAiProvenance,
   formatClockSeconds,
@@ -121,12 +126,27 @@ const PARTITIONS: Array<{
   { id: 'messages', keyHint: '7', label: '通信桥接', sublabel: 'D-Bus · TG · WA', icon: MessageSquare },
 ];
 
+// Canonical venue filter IDs matching exact SQLite `items.venue` values (`P1-21`, `FRONTEND_DESIGN.md` §5.4)
 const PAPER_VENUE_FILTERS: Array<{ id: string; label: string }> = [
   { id: 'all', label: '全部论文' },
   { id: 'OSDI', label: 'OSDI' },
   { id: 'NSDI', label: 'NSDI' },
-  { id: 'arXiv', label: 'arXiv' },
+  { id: 'arXiv Systems', label: 'arXiv Systems' },
+  { id: 'arXiv AI', label: 'arXiv AI' },
 ];
+
+type OverlayLayerId = 'copilot-drawer' | 'sources' | 'settings' | 'palette';
+
+type StageSession =
+  | { mode: 'reader' }
+  | {
+      mode: 'embed';
+      target: 'media' | 'pdf';
+      url: string;
+      ownerItemId: string | null;
+      ownerPartition: PartitionId;
+      authProvider: 'bilibili' | 'youtube' | 'spotify' | null;
+    };
 
 function resolveEmbeddedPdfTargetUrl(item: FeedItem, pageNumber?: number): string | null {
   const fragment = pageNumber && pageNumber >= 1 ? `#page=${Math.floor(pageNumber)}` : '';
@@ -145,8 +165,14 @@ function resolveEmbeddedPdfTargetUrl(item: FeedItem, pageNumber?: number): strin
 export const App: React.FC = () => {
   const api = getMeridianApi();
 
+  const initialCompact = typeof window !== 'undefined' ? window.innerWidth < 1360 : false;
+
   const [booting, setBooting] = React.useState(true);
+  const [bootError, setBootError] = React.useState<string | null>(null);
   const [activePartition, setActivePartition] = React.useState<PartitionId>('all');
+  const activePartitionRef = React.useRef<PartitionId>('all');
+  activePartitionRef.current = activePartition;
+
   const [unreadCounts, setUnreadCounts] = React.useState<Record<PartitionId, number>>({
     all: 0,
     video: 0,
@@ -169,7 +195,30 @@ export const App: React.FC = () => {
     mode: 'none',
     keyringAvailable: false,
     backend: 'unknown',
+    allowedChatId: null,
+    botId: null,
   });
+
+  // Sync freshness & structured diagnostic ledger (`P1-17`)
+  const [lastSyncedAt, setLastSyncedAt] = React.useState<string | null>(null);
+  const [syncIssues, setSyncIssues] = React.useState<string[]>([]);
+  const [showIssuesDetail, setShowIssuesDetail] = React.useState(false);
+  const [isOnline, setIsOnline] = React.useState(() =>
+    typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+      ? navigator.onLine
+      : true
+  );
+
+  React.useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   // Stream filters & loaded records
   const [searchQuery, setSearchQuery] = React.useState('');
@@ -183,24 +232,25 @@ export const App: React.FC = () => {
 
   const [items, setItems] = React.useState<FeedItem[]>([]);
   const [selectedItemId, setSelectedItemId] = React.useState<string | null>(null);
-  const [messages, setMessages] = React.useState<MessageRecord[]>([]);
+  const [allMessages, setAllMessages] = React.useState<MessageRecord[]>([]);
   const [selectedMessageId, setSelectedMessageId] = React.useState<string | null>(null);
   const [sources, setSources] = React.useState<SourceRecord[]>([]);
   const [ambiguousPodcasts, setAmbiguousPodcasts] = React.useState<AmbiguousPodcastCandidate[]>(
     []
   );
+  const [isDigestCollapsed, setIsDigestCollapsed] = React.useState(false);
 
-  // Stage & Embedded WebContentsView state
-  const [stageMode, setStageMode] = React.useState<'reader' | 'embed'>('reader');
-  const [activeEmbedTarget, setActiveEmbedTarget] = React.useState<'media' | 'pdf' | null>(null);
+  // Authoritative Stage Session & Embedded WebContentsView state (`P1-05`, `P1-06`, `P1-23`)
+  const [stageSession, setStageSession] = React.useState<StageSession>({ mode: 'reader' });
   const [stageSnapshot, setStageSnapshot] = React.useState<StageStateSnapshotPayload>({
     activeTarget: null,
     currentUrl: null,
     isLoading: false,
     lastBlockedUrl: null,
     visible: false,
+    embeddedFocused: false,
   });
-  const embedSlotRef = React.useRef<HTMLDivElement | null>(null);
+  const [embedSlotEl, setEmbedSlotEl] = React.useState<HTMLDivElement | null>(null);
   const streamCardRefs = React.useRef<Map<string, HTMLButtonElement>>(new Map());
 
   // Persistent bottom podcast player
@@ -211,11 +261,9 @@ export const App: React.FC = () => {
   } | null>(null);
   const [podcastPlayToggleNonce, setPodcastPlayToggleNonce] = React.useState(0);
 
-  // Copilot & Overlays
-  const [isCopilotOpen, setIsCopilotOpen] = React.useState(true);
-  const [isCompactViewport, setIsCompactViewport] = React.useState(
-    typeof window !== 'undefined' ? window.innerWidth < 1360 : false
-  );
+  // Copilot & Ordered Overlay Stack (`P1-24`, `P2-01`)
+  const [isCompactViewport, setIsCompactViewport] = React.useState(initialCompact);
+  const [isCopilotOpen, setIsCopilotOpen] = React.useState(!initialCompact);
   const [copilotContextMode, setCopilotContextMode] = React.useState<'item' | 'global'>('item');
   const [copilotThread, setCopilotThread] = React.useState<CopilotMessage[]>([]);
   const [isAskingCopilot, setIsAskingCopilot] = React.useState(false);
@@ -223,6 +271,14 @@ export const App: React.FC = () => {
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = React.useState(false);
   const [isSourcesModalOpen, setIsSourcesModalOpen] = React.useState(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = React.useState(false);
+  const [overlayOrder, setOverlayOrder] = React.useState<OverlayLayerId[]>([]);
+
+  // Monotonic generation counters preventing stale async overwrites (`P1-18`, `P1-19`)
+  const listLoadSeqRef = React.useRef(0);
+  const discoveryReqSeqRef = React.useRef(0);
+  const copilotThreadSeqRef = React.useRef(0);
+  const copilotAskSeqRef = React.useRef(0);
+  const copilotPurgeGenRef = React.useRef(0);
 
   // Busy & Toast states
   const [isSyncing, setIsSyncing] = React.useState(false);
@@ -239,7 +295,47 @@ export const App: React.FC = () => {
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToastText(null);
-    }, 4400);
+    }, 4600);
+  }, []);
+
+  // Reconcile ordered `overlayOrder` whenever any overlay layer opens/closes (`P1-24`)
+  const copilotIsDrawer = isCopilotOpen && isCompactViewport;
+  React.useEffect(() => {
+    const activeFlags: Array<[OverlayLayerId, boolean]> = [
+      ['copilot-drawer', copilotIsDrawer],
+      ['sources', isSourcesModalOpen],
+      ['settings', isSettingsModalOpen],
+      ['palette', isCommandPaletteOpen],
+    ];
+    setOverlayOrder((prev) => {
+      const activeSet = new Set(activeFlags.filter(([, open]) => open).map(([id]) => id));
+      const next = prev.filter((id) => activeSet.has(id));
+      for (const [id, open] of activeFlags) {
+        if (open && !next.includes(id)) {
+          next.push(id);
+        }
+      }
+      if (next.length === prev.length && next.every((v, i) => v === prev[i])) {
+        return prev;
+      }
+      return next;
+    });
+  }, [copilotIsDrawer, isCommandPaletteOpen, isSettingsModalOpen, isSourcesModalOpen]);
+
+  const occlusionCount = overlayOrder.length;
+  const topmostOverlay =
+    overlayOrder.length > 0 ? overlayOrder[overlayOrder.length - 1]! : null;
+
+  const getLayerZIndex = (id: OverlayLayerId): number => {
+    const idx = overlayOrder.indexOf(id);
+    return idx === -1 ? 50 : 50 + idx * 10;
+  };
+
+  const closeOverlayById = React.useCallback((id: OverlayLayerId) => {
+    if (id === 'palette') setIsCommandPaletteOpen(false);
+    else if (id === 'sources') setIsSourcesModalOpen(false);
+    else if (id === 'settings') setIsSettingsModalOpen(false);
+    else if (id === 'copilot-drawer') setIsCopilotOpen(false);
   }, []);
 
   // Apply `data-theme="dark" | "paper"` immediately to `<html>`
@@ -253,8 +349,9 @@ export const App: React.FC = () => {
       const compact = window.innerWidth < 1360;
       setIsCompactViewport((prev) => {
         if (!prev && compact) {
-          // Auto-collapse drawer when shrinking below 1360px so stage isn't unexpectedly covered
           setIsCopilotOpen(false);
+        } else if (prev && !compact) {
+          setIsCopilotOpen(true);
         }
         return compact;
       });
@@ -263,68 +360,98 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Ref-counted `occlusionCount` (`docs/ARCHITECTURE.md` §3.2)
-  const occlusionCount =
-    (isCommandPaletteOpen ? 1 : 0) +
-    (isSourcesModalOpen ? 1 : 0) +
-    (isSettingsModalOpen ? 1 : 0) +
-    (isCopilotOpen && isCompactViewport ? 1 : 0);
-
   const selectedItem = React.useMemo(
     () => items.find((it) => it.id === selectedItemId) ?? items[0] ?? null,
     [items, selectedItemId]
   );
 
-  const selectedMessage = React.useMemo(
-    () => messages.find((m) => m.id === selectedMessageId) ?? messages[0] ?? null,
-    [messages, selectedMessageId]
+  React.useEffect(() => {
+    setIsDigestCollapsed(false);
+  }, [selectedItem?.id]);
+
+  // Platform-filtered visible messages (`P1-27`)
+  const visibleMessages = React.useMemo(
+    () =>
+      messagePlatformFilter === 'all'
+        ? allMessages
+        : allMessages.filter((m) => m.platform === messagePlatformFilter),
+    [allMessages, messagePlatformFilter]
   );
 
-  const reloadItems = React.useCallback(async () => {
-    if (activePartition === 'messages') {
-      const list = await api.listMessages(
-        messagePlatformFilter === 'all' ? undefined : messagePlatformFilter
-      );
-      setMessages(list);
-      setSelectedMessageId((prev) =>
-        prev && list.some((m) => m.id === prev) ? prev : (list[0]?.id ?? null)
-      );
-      return;
-    }
+  const selectedMessage = React.useMemo(
+    () => visibleMessages.find((m) => m.id === selectedMessageId) ?? visibleMessages[0] ?? null,
+    [selectedMessageId, visibleMessages]
+  );
 
-    const list = await api.listItems({
-      partition: activePartition,
-      venue:
-        activePartition === 'paper' && paperVenueFilter !== 'all' ? paperVenueFilter : undefined,
-      unreadOnly,
-      starredOnly,
-      includeFilteredDiscovery:
-        activePartition === 'discovery' ? includeFilteredDiscovery : false,
-      searchQuery: searchQuery.trim() || undefined,
-      limit: 120,
-    });
-    setItems(list);
-    setSelectedItemId((prev) =>
-      prev && list.some((it) => it.id === prev) ? prev : (list[0]?.id ?? null)
-    );
+  // Current pinned Copilot context identity (`P1-18`)
+  const effectiveCopilotItem = activePartition === 'messages' ? null : selectedItem;
+  const activeCopilotContextKind: 'item' | 'global' =
+    copilotContextMode === 'item' && effectiveCopilotItem ? 'item' : 'global';
+  const activeCopilotContextId =
+    activeCopilotContextKind === 'item' && effectiveCopilotItem ? effectiveCopilotItem.id : 'global';
+  const activeCopilotKeyRef = React.useRef(`${activeCopilotContextKind}:${activeCopilotContextId}`);
+  activeCopilotKeyRef.current = `${activeCopilotContextKind}:${activeCopilotContextId}`;
+
+  const reloadItems = React.useCallback(async () => {
+    const seq = ++listLoadSeqRef.current;
+    const requestedPartition = activePartition;
+    try {
+      if (requestedPartition === 'messages') {
+        const list = await api.listMessages();
+        if (seq !== listLoadSeqRef.current || activePartitionRef.current !== 'messages') {
+          return;
+        }
+        setAllMessages(list);
+        setSelectedMessageId((prev) =>
+          prev && list.some((m) => m.id === prev) ? prev : (list[0]?.id ?? null)
+        );
+        return;
+      }
+
+      // Enforce 256-char IPC query limit cleanly (`P1-32`)
+      const boundedSearch = searchQuery.trim().slice(0, 256) || undefined;
+      const list = await api.listItems({
+        partition: requestedPartition,
+        venue:
+          requestedPartition === 'paper' && paperVenueFilter !== 'all'
+            ? paperVenueFilter
+            : undefined,
+        unreadOnly,
+        starredOnly,
+        includeFilteredDiscovery:
+          requestedPartition === 'discovery' ? includeFilteredDiscovery : false,
+        searchQuery: boundedSearch,
+        limit: 120,
+      });
+      if (seq !== listLoadSeqRef.current || activePartitionRef.current !== requestedPartition) {
+        return;
+      }
+      setItems(list);
+      setSelectedItemId((prev) =>
+        prev && list.some((it) => it.id === prev) ? prev : (list[0]?.id ?? null)
+      );
+    } catch (err) {
+      if (seq === listLoadSeqRef.current) {
+        showToast(`加载列表失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }, [
     activePartition,
     api,
     includeFilteredDiscovery,
-    messagePlatformFilter,
     paperVenueFilter,
     searchQuery,
+    showToast,
     starredOnly,
     unreadOnly,
   ]);
 
-  // Initial bootstrap + live IPC event subscriptions
-  React.useEffect(() => {
-    let cancelled = false;
-    void (async () => {
+  const runBootstrap = React.useCallback(
+    async (forceSync = false) => {
+      setBooting(true);
+      setBootError(null);
       try {
-        const boot = await api.bootstrap(false);
-        if (cancelled) return;
+        const boot = await api.bootstrap(forceSync);
         setUnreadCounts(boot.unreadCounts);
         setSettings(boot.settings);
         setDiscoverySettings(boot.discoverySettings);
@@ -332,19 +459,31 @@ export const App: React.FC = () => {
         setTelegramVault(boot.telegramVault);
         setDshStatus(boot.dshStatus);
         const srcList = await api.listSources(false);
-        if (!cancelled) {
-          setSources(srcList);
+        setSources(srcList);
+        const mostRecentSync =
+          srcList
+            .map((s) => s.lastSyncedAt)
+            .filter((x): x is string => Boolean(x))
+            .sort()
+            .pop() ?? new Date().toISOString();
+        setLastSyncedAt(mostRecentSync);
+        if (boot.seedReport.errors.length > 0) {
+          setSyncIssues(boot.seedReport.errors.slice(0, 8));
         }
       } catch (err) {
-        if (!cancelled) {
-          showToast(`初始化账本提示: ${err instanceof Error ? err.message : String(err)}`);
-        }
+        const msg = err instanceof Error ? err.message : String(err);
+        setBootError(msg);
+        showToast(`初始化账本失败: ${msg}`);
       } finally {
-        if (!cancelled) {
-          setBooting(false);
-        }
+        setBooting(false);
       }
-    })();
+    },
+    [api, showToast]
+  );
+
+  // Initial bootstrap + live IPC event subscriptions
+  React.useEffect(() => {
+    void runBootstrap(false);
 
     const unsubProgress = api.onDshProgress((p) => setDshProgress(p));
     const unsubHealth = api.onBridgeHealth((h) => setBridgeHealth(h));
@@ -352,7 +491,7 @@ export const App: React.FC = () => {
       if (payload.unreadCounts) {
         setUnreadCounts(payload.unreadCounts);
       }
-      setMessages((prev) => {
+      setAllMessages((prev) => {
         const filtered = prev.filter((m) => m.id !== payload.record.id);
         return [payload.record, ...filtered];
       });
@@ -361,103 +500,147 @@ export const App: React.FC = () => {
     const unsubStage = api.onStageState((s) => setStageSnapshot(s));
 
     return () => {
-      cancelled = true;
       unsubProgress();
       unsubHealth();
       unsubIncoming();
       unsubStage();
     };
-  }, [api, showToast]);
+  }, [api, runBootstrap]);
 
   React.useEffect(() => {
-    if (!booting) {
+    if (!booting && !bootError) {
       void reloadItems();
     }
-  }, [booting, reloadItems]);
+  }, [bootError, booting, reloadItems]);
 
-  // Auto-load discovery candidates when visiting Discovery tab if empty
+  // Auto-load discovery candidates when visiting Discovery tab if empty (`P1-18` generation-guarded)
   const autoDiscoveryTriggeredRef = React.useRef(false);
   React.useEffect(() => {
     if (
       !booting &&
+      !bootError &&
       activePartition === 'discovery' &&
       items.length === 0 &&
       !autoDiscoveryTriggeredRef.current &&
       !isRefreshingDiscovery
     ) {
       autoDiscoveryTriggeredRef.current = true;
+      const reqSeq = ++discoveryReqSeqRef.current;
       setIsRefreshingDiscovery(true);
       void api
         .refreshDiscovery({ includeFilteredDiscovery })
         .then((res) => {
-          setItems(res.items);
-          setSelectedItemId(res.items[0]?.id ?? null);
           setUnreadCounts(res.unreadCounts);
+          setDiscoverySettings(res.settings);
+          if (
+            reqSeq === discoveryReqSeqRef.current &&
+            activePartitionRef.current === 'discovery'
+          ) {
+            setItems(res.items);
+            setSelectedItemId(res.items[0]?.id ?? null);
+          }
         })
-        .catch(() => undefined)
-        .finally(() => setIsRefreshingDiscovery(false));
+        .catch((err) => {
+          if (reqSeq === discoveryReqSeqRef.current) {
+            showToast(`推荐加载异常: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        })
+        .finally(() => {
+          if (reqSeq === discoveryReqSeqRef.current) {
+            setIsRefreshingDiscovery(false);
+          }
+        });
     }
   }, [
     activePartition,
     api,
+    bootError,
     booting,
     includeFilteredDiscovery,
     isRefreshingDiscovery,
     items.length,
+    showToast,
   ]);
 
-  // Load Copilot conversation thread for pinned item or global workbench
+  // Load Copilot conversation thread for pinned item or global workbench (`P1-18` generation-guarded)
   React.useEffect(() => {
-    const contextKind = copilotContextMode === 'item' && selectedItem ? 'item' : 'global';
-    const contextId = contextKind === 'item' && selectedItem ? selectedItem.id : 'global';
+    const seq = ++copilotThreadSeqRef.current;
+    const expectedKey = `${activeCopilotContextKind}:${activeCopilotContextId}`;
+    const expectedPurgeGen = copilotPurgeGenRef.current;
     void api
-      .getCopilotThread(contextKind, contextId)
-      .then((msgs) => setCopilotThread(msgs))
-      .catch(() => setCopilotThread([]));
-  }, [api, copilotContextMode, selectedItem?.id]);
-
-  // Return stage to Editorial Reader whenever partition switches to `messages` or `discovery`
-  React.useEffect(() => {
-    if (activePartition === 'messages') {
-      setStageMode('reader');
-      void api.closeEmbeddedStage();
-    }
-  }, [activePartition, api]);
-
-  // Sync `#stage-embed-slot` CSS coordinates -> Main DIP bounds + occlusion lock
-  const pushStageGeometry = React.useCallback(() => {
-    const el = embedSlotRef.current;
-    if (!el || stageMode !== 'embed' || activePartition === 'messages') {
-      void api.syncStageGeometry({
-        rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
-        stageMode: 'reader',
-        activeTarget: activeEmbedTarget,
-        occlusionCount,
+      .getCopilotThread(activeCopilotContextKind, activeCopilotContextId)
+      .then((msgs) => {
+        if (
+          seq === copilotThreadSeqRef.current &&
+          expectedPurgeGen === copilotPurgeGenRef.current &&
+          activeCopilotKeyRef.current === expectedKey
+        ) {
+          setCopilotThread(msgs);
+        }
+      })
+      .catch(() => {
+        if (seq === copilotThreadSeqRef.current && activeCopilotKeyRef.current === expectedKey) {
+          setCopilotThread([]);
+        }
       });
+  }, [activeCopilotContextId, activeCopilotContextKind, api]);
+
+  // Atomically close embedded stage whenever partition or owning item changes (`P1-05`)
+  React.useEffect(() => {
+    if (stageSession.mode !== 'embed') {
       return;
     }
-    const r = el.getBoundingClientRect();
-    void api.syncStageGeometry({
-      rect: {
-        x: r.left,
-        y: r.top,
-        width: r.width,
-        height: r.height,
-        visible: r.width >= 16 && r.height >= 16,
-      },
-      stageMode,
-      activeTarget: activeEmbedTarget,
-      occlusionCount,
-    });
-  }, [activeEmbedTarget, activePartition, api, occlusionCount, stageMode]);
-
-  React.useEffect(() => {
-    pushStageGeometry();
-    const el = embedSlotRef.current;
-    const ro = el ? new ResizeObserver(() => pushStageGeometry()) : null;
-    if (el && ro) {
-      ro.observe(el);
+    const partitionMismatch = activePartition !== stageSession.ownerPartition;
+    const itemMismatch =
+      stageSession.ownerItemId !== null && selectedItem?.id !== stageSession.ownerItemId;
+    if (partitionMismatch || itemMismatch || activePartition === 'messages') {
+      setStageSession({ mode: 'reader' });
+      void api.closeEmbeddedStage().then((snap) => setStageSnapshot(snap)).catch(() => undefined);
     }
+  }, [activePartition, api, selectedItem?.id, stageSession]);
+
+  // Sync `#stage-embed-slot` CSS coordinates -> Main DIP bounds + occlusion lock via callback ref (`P1-05`, `P1-23`)
+  const pushStageGeometry = React.useCallback(() => {
+    if (!embedSlotEl || stageSession.mode !== 'embed' || activePartition === 'messages') {
+      void api
+        .syncStageGeometry({
+          rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
+          stageMode: 'reader',
+          activeTarget: null,
+          occlusionCount,
+        })
+        .then((snap) => setStageSnapshot(snap))
+        .catch(() => undefined);
+      return;
+    }
+    const r = embedSlotEl.getBoundingClientRect();
+    void api
+      .syncStageGeometry({
+        rect: {
+          x: r.left,
+          y: r.top,
+          width: r.width,
+          height: r.height,
+          visible: r.width >= 16 && r.height >= 16,
+        },
+        stageMode: 'embed',
+        activeTarget: stageSession.target,
+        occlusionCount,
+      })
+      .then((snap) => setStageSnapshot(snap))
+      .catch(() => undefined);
+  }, [activePartition, api, embedSlotEl, occlusionCount, stageSession]);
+
+  React.useLayoutEffect(() => {
+    pushStageGeometry();
+    if (!embedSlotEl) {
+      return;
+    }
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => pushStageGeometry())
+        : null;
+    ro?.observe(embedSlotEl);
     window.addEventListener('resize', pushStageGeometry);
     window.addEventListener('scroll', pushStageGeometry, true);
     return () => {
@@ -465,7 +648,7 @@ export const App: React.FC = () => {
       window.removeEventListener('resize', pushStageGeometry);
       window.removeEventListener('scroll', pushStageGeometry, true);
     };
-  }, [pushStageGeometry, isCopilotOpen]);
+  }, [embedSlotEl, isCopilotOpen, pushStageGeometry]);
 
   // Global shortcut events forwarded from embedded `WebContentsView`
   React.useEffect(() => {
@@ -475,8 +658,8 @@ export const App: React.FC = () => {
       } else if (action === 'toggle-copilot') {
         setIsCopilotOpen((v) => !v);
       } else if (action === 'escape-embedded-focus') {
-        setStageMode('reader');
-        void api.closeEmbeddedStage();
+        setStageSession({ mode: 'reader' });
+        void api.closeEmbeddedStage().then((snap) => setStageSnapshot(snap));
         if (selectedItem) {
           streamCardRefs.current.get(selectedItem.id)?.focus();
         }
@@ -489,9 +672,9 @@ export const App: React.FC = () => {
   const handleSelectFeedItem = React.useCallback(
     async (item: FeedItem) => {
       setSelectedItemId(item.id);
-      if (stageMode === 'embed') {
-        setStageMode('reader');
-        void api.closeEmbeddedStage();
+      if (stageSession.mode === 'embed') {
+        setStageSession({ mode: 'reader' });
+        void api.closeEmbeddedStage().then((snap) => setStageSnapshot(snap));
       }
       if (!item.isRead) {
         try {
@@ -505,7 +688,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [api, stageMode]
+    [api, stageSession.mode]
   );
 
   const handleSelectMessage = React.useCallback(
@@ -516,7 +699,7 @@ export const App: React.FC = () => {
           const res = await api.markMessageRead(msg.id);
           setUnreadCounts(res.unreadCounts);
           if (res.message) {
-            setMessages((prev) => prev.map((x) => (x.id === msg.id ? res.message! : x)));
+            setAllMessages((prev) => prev.map((x) => (x.id === msg.id ? res.message! : x)));
           }
         } catch {
           // ignore
@@ -540,6 +723,7 @@ export const App: React.FC = () => {
     async (item: FeedItem) => {
       if (isSummarizing) return;
       setIsSummarizing(true);
+      setIsDigestCollapsed(false);
       setDshProgress({ phase: 'starting', snippet: '启动零工具沙箱分析…' });
       try {
         const res = await api.summarizeItem(item.id);
@@ -571,7 +755,9 @@ export const App: React.FC = () => {
         if (res.item) {
           setItems((prev) => prev.map((x) => (x.id === item.id ? res.item! : x)));
         }
-        showToast(`已缓存并提取全文 PDF（共 ${res.pagesCount} 页），现已支持 [p. N] 页码核验与无痕内嵌阅读`);
+        showToast(
+          `已缓存并提取全文 PDF（共 ${res.pagesCount} 页），可生成 [p. N] 页级核验拆解或无痕阅读`
+        );
         return res;
       } catch (err) {
         showToast(`PDF 提取提示: ${err instanceof Error ? err.message : String(err)}`);
@@ -581,6 +767,17 @@ export const App: React.FC = () => {
       }
     },
     [api, isFetchingPdf, showToast]
+  );
+
+  // Combined 1-click "Fetch PDF & Run Full-Paper Digest" (`docs/ARCHITECTURE.md` §5.2, `P2-03`)
+  const handleFetchPdfAndRunDigest = React.useCallback(
+    async (item: FeedItem) => {
+      const fetched = await handleFetchAndExtractPdf(item);
+      if (fetched?.item) {
+        await handleRunItemDigest(fetched.item);
+      }
+    },
+    [handleFetchAndExtractPdf, handleRunItemDigest]
   );
 
   const handleOpenEmbeddedStage = React.useCallback(
@@ -600,42 +797,59 @@ export const App: React.FC = () => {
             await api.openExternalSafe(item.url);
             return;
           }
-          setActiveEmbedTarget('pdf');
-          setStageMode('embed');
-          await api.loadEmbeddedStage('pdf', targetPdfUrl);
+          setStageSession({
+            mode: 'embed',
+            target: 'pdf',
+            url: targetPdfUrl,
+            ownerItemId: item.id,
+            ownerPartition: activePartitionRef.current,
+            authProvider: null,
+          });
+          const snap = await api.loadEmbeddedStage('pdf', targetPdfUrl);
+          setStageSnapshot(snap);
           return;
         }
 
         if (item.partition === 'video') {
-          setActiveEmbedTarget('media');
-          setStageMode('embed');
-          await api.loadEmbeddedStage('media', item.url);
+          setStageSession({
+            mode: 'embed',
+            target: 'media',
+            url: item.url,
+            ownerItemId: item.id,
+            ownerPartition: activePartitionRef.current,
+            authProvider: null,
+          });
+          const snap = await api.loadEmbeddedStage('media', item.url);
+          setStageSnapshot(snap);
           return;
         }
 
-        // Newsletters / Podcasts / Discovery external links open safely in user's browser
         await api.openExternalSafe(item.url);
       } catch (err) {
-        setStageMode('reader');
+        setStageSession({ mode: 'reader' });
         showToast(`内嵌视图安全拦截: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
     [api, handleFetchAndExtractPdf, showToast]
   );
 
+  const handleCloseEmbeddedStage = React.useCallback(() => {
+    setStageSession({ mode: 'reader' });
+    void api.closeEmbeddedStage().then((snap) => setStageSnapshot(snap)).catch(() => undefined);
+  }, [api]);
+
   const handleToggleStageMode = React.useCallback(() => {
-    if (!selectedItem) return;
-    if (stageMode === 'embed') {
-      setStageMode('reader');
-      void api.closeEmbeddedStage();
+    if (stageSession.mode === 'embed') {
+      handleCloseEmbeddedStage();
       return;
     }
+    if (!selectedItem) return;
     if (selectedItem.partition === 'video' || selectedItem.partition === 'paper') {
       void handleOpenEmbeddedStage(selectedItem);
     } else {
       void api.openExternalSafe(selectedItem.url);
     }
-  }, [api, handleOpenEmbeddedStage, selectedItem, stageMode]);
+  }, [api, handleCloseEmbeddedStage, handleOpenEmbeddedStage, selectedItem, stageSession.mode]);
 
   const handleSyncAllSources = React.useCallback(async () => {
     if (isSyncing) return;
@@ -646,9 +860,13 @@ export const App: React.FC = () => {
       setUnreadCounts(res.unreadCounts);
       const srcList = await api.listSources(false);
       setSources(srcList);
+      setLastSyncedAt(new Date().toISOString());
+      setSyncIssues(res.report.errors.slice(0, 8));
       await reloadItems();
+      const errNote =
+        res.report.errors.length > 0 ? `（${res.report.errors.length} 个源返回异常，可点击状态栏查看）` : '';
       showToast(
-        `同步完成：已刷新 ${res.report.syncedSources} 个订阅源，更新 ${res.report.upsertedItems} 条内容`
+        `同步完成：成功刷新 ${res.report.syncedSources} 个订阅源，更新 ${res.report.upsertedItems} 条内容 (账本共 ${res.report.totalItems} 条)${errNote}`
       );
     } catch (err) {
       showToast(`同步失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -664,21 +882,69 @@ export const App: React.FC = () => {
         const report = await api.syncSessionSubscriptions(platform);
         if (!report.authenticated) {
           setIsSourcesModalOpen(false);
-          setActiveEmbedTarget('media');
-          setStageMode('embed');
+          const targetPartition: PartitionId =
+            activePartitionRef.current === 'messages'
+              ? platform === 'spotify'
+                ? 'podcast'
+                : 'video'
+              : activePartitionRef.current;
+          if (activePartitionRef.current === 'messages') {
+            setActivePartition(targetPartition);
+          }
+          const loginUrl =
+            platform === 'bilibili'
+              ? 'https://passport.bilibili.com/login'
+              : platform === 'youtube'
+                ? 'https://www.youtube.com/feed/channels'
+                : 'https://open.spotify.com/collection/podcasts';
+          // Independent auth stage state mounts `#stage-embed-slot` even when stream is empty (`P1-06`)
+          setStageSession({
+            mode: 'embed',
+            target: 'media',
+            url: loginUrl,
+            ownerItemId: null,
+            ownerPartition: targetPartition,
+            authProvider: platform,
+          });
           showToast(report.warnings[0] ?? `请先在内嵌媒体视图登录 ${platform}`);
           return;
         }
-        if (report.ambiguous.length > 0) {
-          setAmbiguousPodcasts((prev) => [...report.ambiguous, ...prev]);
+
+        // Successfully synced authenticated session: return auth stage cleanly to reader if it was an auth prompt
+        if (stageSession.mode === 'embed' && stageSession.authProvider === platform) {
+          handleCloseEmbeddedStage();
         }
+        if (report.unreadCounts) {
+          setUnreadCounts(report.unreadCounts);
+        }
+        if (report.ambiguous.length > 0) {
+          setAmbiguousPodcasts((prev) => {
+            const seen = new Set(prev.map((c) => c.candidateId));
+            const merged = [...prev];
+            for (const cand of report.ambiguous) {
+              if (!seen.has(cand.candidateId)) {
+                seen.add(cand.candidateId);
+                merged.push(cand);
+              }
+            }
+            return merged;
+          });
+        }
+        if (report.warnings.length > 0) {
+          setSyncIssues(report.warnings.slice(0, 8));
+        }
+        setLastSyncedAt(new Date().toISOString());
         const srcList = await api.listSources(false);
         setSources(srcList);
         await reloadItems();
+
+        const warnNote =
+          report.warnings.length > 0 ? ` · 注意: ${report.warnings[0]}` : '';
+        const skipNote = report.skipped > 0 ? `，跳过 ${report.skipped} 项` : '';
+        const ambigNote =
+          report.ambiguous.length > 0 ? `，${report.ambiguous.length} 个播客待确认` : '';
         showToast(
-          `${platform.toUpperCase()} 会话同步完成：新增 ${report.imported} 个源，更新 ${report.updated} 个源${
-            report.ambiguous.length > 0 ? `，${report.ambiguous.length} 个播客待确认` : ''
-          }`
+          `${platform.toUpperCase()} 会话同步完成：新增 ${report.imported} 个源，更新 ${report.updated} 个源${skipNote}${ambigNote}${warnNote}`
         );
       } catch (err) {
         showToast(`会话订阅同步异常: ${err instanceof Error ? err.message : String(err)}`);
@@ -686,26 +952,35 @@ export const App: React.FC = () => {
         setIsSyncing(false);
       }
     },
-    [api, reloadItems, showToast]
+    [api, handleCloseEmbeddedStage, reloadItems, showToast, stageSession]
   );
 
   const handleSaveWorkbenchSettings = React.useCallback(
-    async (patch: Partial<WorkbenchSettings>) => {
+    async (patch: Partial<WorkbenchSettings>, announceSuccess = false): Promise<boolean> => {
       try {
         const saved = await api.saveWorkbenchSettings(patch);
         setSettings(saved);
         const nextDsh = await api.getDshStatus();
         setDshStatus(nextDsh);
+        if (announceSuccess) {
+          showToast('设置已保存并立即生效');
+        }
+        return true;
       } catch (err) {
         showToast(`设置保存失败: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
       }
     },
     [api, showToast]
   );
 
-  // Renderer keyboard routing (global Ctrl+K / Ctrl+J + focus-scoped single-key shortcuts)
+  // Renderer keyboard routing: IME guard FIRST (`P1-25`), single-topmost Escape (`P1-24`), and true `embeddedFocused` (`P1-23`)
   React.useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) {
+        return;
+      }
+
       const ctrlOrMeta = e.ctrlKey || e.metaKey;
       if (ctrlOrMeta && !e.altKey && !e.shiftKey) {
         const lower = e.key.toLowerCase();
@@ -721,27 +996,10 @@ export const App: React.FC = () => {
         }
       }
 
-      if (e.key === 'Escape') {
-        if (isCommandPaletteOpen) {
-          e.preventDefault();
-          setIsCommandPaletteOpen(false);
-          return;
-        }
-        if (isSourcesModalOpen) {
-          e.preventDefault();
-          setIsSourcesModalOpen(false);
-          return;
-        }
-        if (isSettingsModalOpen) {
-          e.preventDefault();
-          setIsSettingsModalOpen(false);
-          return;
-        }
-        if (isCopilotOpen && isCompactViewport) {
-          e.preventDefault();
-          setIsCopilotOpen(false);
-          return;
-        }
+      if (e.key === 'Escape' && topmostOverlay) {
+        e.preventDefault();
+        closeOverlayById(topmostOverlay);
+        return;
       }
 
       const activeEl = document.activeElement as HTMLElement | null;
@@ -754,7 +1012,7 @@ export const App: React.FC = () => {
           metaKey: e.metaKey,
           altKey: e.altKey,
           occlusionCount,
-          embeddedStageFocused: stageMode === 'embed' && stageSnapshot.visible,
+          embeddedStageFocused: stageSnapshot.embeddedFocused,
           activeTagName: activeEl?.tagName ?? null,
           activeRole: activeEl?.getAttribute('role') ?? null,
           isContentEditable: Boolean(activeEl?.isContentEditable),
@@ -776,15 +1034,16 @@ export const App: React.FC = () => {
         e.preventDefault();
         const delta = e.key === 'j' ? 1 : -1;
         if (activePartition === 'messages') {
-          if (messages.length === 0) return;
+          if (visibleMessages.length === 0) return;
           const curIdx = Math.max(
             0,
-            messages.findIndex((m) => m.id === selectedMessage?.id)
+            visibleMessages.findIndex((m) => m.id === selectedMessage?.id)
           );
-          const next = messages[Math.max(0, Math.min(messages.length - 1, curIdx + delta))];
+          const next =
+            visibleMessages[Math.max(0, Math.min(visibleMessages.length - 1, curIdx + delta))];
           if (next) {
             void handleSelectMessage(next);
-            streamCardRefs.current.get(next.id)?.scrollIntoView({ block: 'nearest' });
+            streamCardRefs.current.get(next.id)?.scrollIntoView?.({ block: 'nearest' });
           }
         } else {
           if (items.length === 0) return;
@@ -795,7 +1054,7 @@ export const App: React.FC = () => {
           const next = items[Math.max(0, Math.min(items.length - 1, curIdx + delta))];
           if (next) {
             void handleSelectFeedItem(next);
-            streamCardRefs.current.get(next.id)?.scrollIntoView({ block: 'nearest' });
+            streamCardRefs.current.get(next.id)?.scrollIntoView?.({ block: 'nearest' });
           }
         }
         return;
@@ -804,13 +1063,19 @@ export const App: React.FC = () => {
       if (e.key === 'a') {
         e.preventDefault();
         if (activePartition === 'messages' && selectedMessage) {
-          void api.triageMessage(selectedMessage.id).then((res) => {
-            if (res.message) {
-              setMessages((prev) =>
-                prev.map((m) => (m.id === res.message!.id ? res.message! : m))
-              );
-            }
-          });
+          void api
+            .triageMessage(selectedMessage.id)
+            .then((res) => {
+              if (res.message) {
+                setAllMessages((prev) =>
+                  prev.map((m) => (m.id === res.message!.id ? res.message! : m))
+                );
+              }
+              setUnreadCounts(res.unreadCounts);
+            })
+            .catch((err) =>
+              showToast(`消息分拣失败: ${err instanceof Error ? err.message : String(err)}`)
+            );
         } else if (selectedItem) {
           void handleRunItemDigest(selectedItem);
         }
@@ -835,22 +1100,19 @@ export const App: React.FC = () => {
     activePartition,
     activePodcastEpisode,
     api,
+    closeOverlayById,
     handleRunItemDigest,
     handleSelectFeedItem,
     handleSelectMessage,
     handleToggleStageMode,
-    isCommandPaletteOpen,
-    isCompactViewport,
-    isCopilotOpen,
-    isSettingsModalOpen,
-    isSourcesModalOpen,
     items,
-    messages,
     occlusionCount,
     selectedItem,
     selectedMessage,
-    stageMode,
-    stageSnapshot.visible,
+    showToast,
+    stageSnapshot.embeddedFocused,
+    topmostOverlay,
+    visibleMessages,
   ]);
 
   const paletteCommands = React.useMemo<PaletteCommand[]>(
@@ -933,6 +1195,24 @@ export const App: React.FC = () => {
     ]
   );
 
+  // Determine immutable digest grounding state (`P0-03`, `P1-22`)
+  const isCurrentItemPdfExtracted =
+    selectedItem?.partition === 'paper' &&
+    selectedItem.fulltextStatus === 'pdf_extracted' &&
+    selectedItem.pagesCount > 0 &&
+    Boolean(selectedItem.localPdfPath);
+
+  const isDigestGroundedToCurrentPdf = Boolean(
+    isCurrentItemPdfExtracted &&
+      selectedItem?.aiGrounding?.fulltextStatus === 'pdf_extracted' &&
+      selectedItem.aiGrounding.localPdfPath === selectedItem.localPdfPath &&
+      selectedItem.aiGrounding.pagesCount === selectedItem.pagesCount
+  );
+
+  const isDigestStaleAfterPdfExtraction = Boolean(
+    isCurrentItemPdfExtracted && selectedItem?.aiDigestMd && !isDigestGroundedToCurrentPdf
+  );
+
   const shellClassName =
     isCopilotOpen && !isCompactViewport
       ? 'workbench-shell'
@@ -1010,6 +1290,7 @@ export const App: React.FC = () => {
               <button
                 key={part.id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 className={`rail-nav-btn ${active ? 'active' : ''}`}
                 onClick={() => setActivePartition(part.id)}
                 title={`${part.label} (${part.sublabel}) · 快捷键 ${part.keyHint}`}
@@ -1067,7 +1348,7 @@ export const App: React.FC = () => {
         </div>
       </nav>
 
-      {/* ─── Zone 2: Stream Column (324px) ──────────────────────────────── */}
+      {/* ─── Zone 2: Stream Column (324px / 300px <1040px) ──────────────── */}
       <section className="stream-column" aria-label="分区条目列表">
         <header className="stream-header">
           <div className="stream-title-row">
@@ -1085,6 +1366,83 @@ export const App: React.FC = () => {
             </button>
           </div>
 
+          {/* Connector Freshness & Warning Status Strip (`P1-17`) */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '6px',
+              fontSize: '11px',
+              color: 'var(--ink-tertiary)',
+            }}
+          >
+            <span className="tabular">
+              {!isOnline
+                ? '离线模式 · 本地账本可读'
+                : isSyncing
+                  ? '正在同步源…'
+                  : lastSyncedAt
+                    ? `Synced ${formatShortTimestamp(lastSyncedAt)}`
+                    : '等待首次同步'}
+            </span>
+            {syncIssues.length > 0 && (
+              <button
+                type="button"
+                className="filter-pill"
+                aria-expanded={showIssuesDetail}
+                style={{
+                  borderColor: 'var(--semantic-caution)',
+                  color: 'var(--semantic-caution)',
+                  height: '20px',
+                }}
+                onClick={() => setShowIssuesDetail((v) => !v)}
+              >
+                <AlertTriangle size={10} style={{ marginRight: '3px', verticalAlign: '-1px' }} />
+                {syncIssues.length} 条同步提示
+              </button>
+            )}
+          </div>
+
+          {showIssuesDetail && syncIssues.length > 0 && (
+            <div
+              style={{
+                padding: '8px 10px',
+                borderRadius: 'var(--radius-sm)',
+                border: '1px solid var(--semantic-caution)',
+                background: 'var(--semantic-caution-soft)',
+                fontSize: '11.5px',
+                color: 'var(--ink-primary)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '4px',
+              }}
+            >
+              {syncIssues.slice(0, 4).map((iss, i) => (
+                <div key={i} style={{ wordBreak: 'break-word' }}>
+                  • {iss.slice(0, 140)}
+                </div>
+              ))}
+              <div style={{ display: 'flex', gap: '6px', marginTop: '4px' }}>
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  disabled={isSyncing}
+                  onClick={() => void handleSyncAllSources()}
+                >
+                  重试同步
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-compact btn-ghost"
+                  onClick={() => setShowIssuesDetail(false)}
+                >
+                  收起
+                </button>
+              </div>
+            </div>
+          )}
+
           {activePartition !== 'messages' ? (
             <>
               <div className="search-input-wrap">
@@ -1092,17 +1450,19 @@ export const App: React.FC = () => {
                 <input
                   type="search"
                   className="search-input"
+                  maxLength={256}
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => setSearchQuery(e.target.value.slice(0, 256))}
                   placeholder="FTS5 全文检索标题、作者、正文…"
                   aria-label="FTS5 全文检索"
                 />
                 <span className="keycap search-kbd">J/K</span>
               </div>
 
-              <div className="filter-pill-bar">
+              <div className="filter-pill-bar" role="group" aria-label="信息流筛选条件">
                 <button
                   type="button"
+                  aria-pressed={!unreadOnly && !starredOnly}
                   className={`filter-pill ${!unreadOnly && !starredOnly ? 'active' : ''}`}
                   onClick={() => {
                     setUnreadOnly(false);
@@ -1113,6 +1473,7 @@ export const App: React.FC = () => {
                 </button>
                 <button
                   type="button"
+                  aria-pressed={unreadOnly}
                   className={`filter-pill ${unreadOnly ? 'active' : ''}`}
                   onClick={() => setUnreadOnly((v) => !v)}
                 >
@@ -1120,6 +1481,7 @@ export const App: React.FC = () => {
                 </button>
                 <button
                   type="button"
+                  aria-pressed={starredOnly}
                   className={`filter-pill ${starredOnly ? 'active' : ''}`}
                   onClick={() => setStarredOnly((v) => !v)}
                 >
@@ -1131,6 +1493,7 @@ export const App: React.FC = () => {
                     <button
                       key={vf.id}
                       type="button"
+                      aria-pressed={paperVenueFilter === vf.id}
                       className={`filter-pill ${paperVenueFilter === vf.id ? 'active' : ''}`}
                       onClick={() => setPaperVenueFilter(vf.id)}
                     >
@@ -1140,11 +1503,12 @@ export const App: React.FC = () => {
               </div>
             </>
           ) : (
-            <div className="filter-pill-bar">
+            <div className="filter-pill-bar" role="group" aria-label="通信平台筛选">
               {(['all', 'wechat', 'telegram', 'whatsapp'] as const).map((plat) => (
                 <button
                   key={plat}
                   type="button"
+                  aria-pressed={messagePlatformFilter === plat}
                   className={`filter-pill ${messagePlatformFilter === plat ? 'active' : ''}`}
                   onClick={() => setMessagePlatformFilter(plat)}
                 >
@@ -1173,6 +1537,7 @@ export const App: React.FC = () => {
             }}
             onToggleIncludeFiltered={(next) => setIncludeFilteredDiscovery(next)}
             onRefresh={() => {
+              const reqSeq = ++discoveryReqSeqRef.current;
               setIsRefreshingDiscovery(true);
               void api
                 .refreshDiscovery({
@@ -1180,16 +1545,25 @@ export const App: React.FC = () => {
                   includeFilteredDiscovery,
                 })
                 .then((res) => {
-                  setItems(res.items);
-                  setSelectedItemId(res.items[0]?.id ?? null);
                   setDiscoverySettings(res.settings);
                   setUnreadCounts(res.unreadCounts);
+                  if (
+                    reqSeq === discoveryReqSeqRef.current &&
+                    activePartitionRef.current === 'discovery'
+                  ) {
+                    setItems(res.items);
+                    setSelectedItemId(res.items[0]?.id ?? null);
+                  }
                   showToast(`自主推荐已按单纯形权重重排（共 ${res.items.length} 条候选）`);
                 })
                 .catch((err) =>
                   showToast(`推荐刷新异常: ${err instanceof Error ? err.message : String(err)}`)
                 )
-                .finally(() => setIsRefreshingDiscovery(false));
+                .finally(() => {
+                  if (reqSeq === discoveryReqSeqRef.current) {
+                    setIsRefreshingDiscovery(false);
+                  }
+                });
             }}
           />
         )}
@@ -1199,14 +1573,27 @@ export const App: React.FC = () => {
             <div style={{ padding: '24px 16px', color: 'var(--ink-tertiary)', fontSize: '13px' }}>
               正在校验 SQLite WAL + FTS5 账本并同步初始源…
             </div>
+          ) : bootError ? (
+            <div style={{ padding: '20px 16px', fontSize: '13px' }}>
+              <div style={{ color: 'var(--semantic-danger)', marginBottom: '10px' }}>
+                启动初始化失败：{bootError}
+              </div>
+              <button
+                type="button"
+                className="btn btn-compact btn-primary"
+                onClick={() => void runBootstrap(false)}
+              >
+                重试初始化账本
+              </button>
+            </div>
           ) : activePartition === 'messages' ? (
-            messages.length === 0 ? (
+            visibleMessages.length === 0 ? (
               <div style={{ padding: '24px 16px', color: 'var(--ink-tertiary)', fontSize: '13px' }}>
                 <Inbox size={18} style={{ marginBottom: '6px' }} />
-                <div>当前暂无捕获消息。可在右侧点击「发送 Linux D-Bus 自检通知」立即体验端到端捕获。</div>
+                <div>当前筛选条件下暂无捕获消息。可在右侧点击「发送 Linux D-Bus 自检通知」立即验证端到端捕获。</div>
               </div>
             ) : (
-              messages.map((msg) => {
+              visibleMessages.map((msg) => {
                 const selected = selectedMessage?.id === msg.id;
                 return (
                   <button
@@ -1253,7 +1640,7 @@ export const App: React.FC = () => {
           ) : items.length === 0 ? (
             <div style={{ padding: '24px 16px', color: 'var(--ink-tertiary)', fontSize: '13px' }}>
               <div>当前筛选条件下暂无条目。</div>
-              <div style={{ marginTop: '10px', display: 'flex', gap: '8px' }}>
+              <div style={{ marginTop: '10px', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="btn btn-compact"
@@ -1266,7 +1653,7 @@ export const App: React.FC = () => {
                   className="btn btn-compact"
                   onClick={() => setIsSourcesModalOpen(true)}
                 >
-                  导入订阅
+                  导入或登录订阅
                 </button>
               </div>
             </div>
@@ -1362,9 +1749,14 @@ export const App: React.FC = () => {
               void api
                 .syncTelegramNow()
                 .then(async (res) => {
+                  if (res.errors.length > 0) {
+                    setSyncIssues(res.errors.slice(0, 8));
+                  }
                   await reloadItems();
+                  const errSuffix =
+                    res.errors.length > 0 ? `（提示: ${res.errors[0]}）` : '';
                   showToast(
-                    `Telegram 同步完成：检查 ${res.syncedChannels} 个公开频道，新增 ${res.ingestedMessages} 条消息`
+                    `Telegram 同步完成：检查 ${res.syncedChannels} 个公开频道，新增 ${res.ingestedMessages} 条消息${errSuffix}`
                   );
                 })
                 .catch((err) =>
@@ -1378,7 +1770,7 @@ export const App: React.FC = () => {
                 .triageMessage(messageId)
                 .then((res) => {
                   if (res.message) {
-                    setMessages((prev) =>
+                    setAllMessages((prev) =>
                       prev.map((m) => (m.id === res.message!.id ? res.message! : m))
                     );
                   }
@@ -1394,11 +1786,15 @@ export const App: React.FC = () => {
                 showToast(res.toastMessage);
               });
             }}
-            onSendTelegramBotReply={(text) => {
+            onSendTelegramBotReply={(payload) => {
               setIsSyncing(true);
               void api
-                .sendTelegramBotReply(text)
-                .then((res) => showToast(`Telegram Bot 已发送回复 (message_id=${res.messageId})`))
+                .sendTelegramBotReply(payload)
+                .then((res) =>
+                  showToast(
+                    `Telegram Bot 已向会话 ${payload.expectedChatId} 发送回复 (message_id=${res.messageId})`
+                  )
+                )
                 .catch((err) =>
                   showToast(`Telegram 发送失败: ${err instanceof Error ? err.message : String(err)}`)
                 )
@@ -1426,18 +1822,37 @@ export const App: React.FC = () => {
           <>
             <header className="stage-toolbar">
               <div className="stage-toolbar-group">
-                {selectedItem &&
-                (selectedItem.partition === 'video' || selectedItem.partition === 'paper') ? (
+                {stageSession.mode === 'embed' && stageSession.authProvider ? (
+                  <>
+                    <span className="prov-pill verified">
+                      正在登录 {stageSession.authProvider.toUpperCase()} 持久化会话
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-primary"
+                      disabled={isSyncing}
+                      onClick={() => void handleSessionSync(stageSession.authProvider!)}
+                    >
+                      <RefreshCw size={12} />
+                      已完成登录，立即同步订阅
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={handleCloseEmbeddedStage}
+                    >
+                      返回阅读器
+                    </button>
+                  </>
+                ) : selectedItem &&
+                  (selectedItem.partition === 'video' || selectedItem.partition === 'paper') ? (
                   <div className="segmented-control" role="tablist" aria-label="阅读与内嵌视图切换">
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={stageMode === 'reader'}
-                      className={`segmented-btn ${stageMode === 'reader' ? 'active' : ''}`}
-                      onClick={() => {
-                        setStageMode('reader');
-                        void api.closeEmbeddedStage();
-                      }}
+                      aria-selected={stageSession.mode === 'reader'}
+                      className={`segmented-btn ${stageSession.mode === 'reader' ? 'active' : ''}`}
+                      onClick={handleCloseEmbeddedStage}
                     >
                       <BookOpen size={13} />
                       {selectedItem.partition === 'paper' ? '学术导读与页级拆解' : 'AI 摘要与笔记'}
@@ -1445,8 +1860,8 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={stageMode === 'embed'}
-                      className={`segmented-btn ${stageMode === 'embed' ? 'active' : ''}`}
+                      aria-selected={stageSession.mode === 'embed'}
+                      className={`segmented-btn ${stageSession.mode === 'embed' ? 'active' : ''}`}
                       onClick={() => void handleOpenEmbeddedStage(selectedItem)}
                     >
                       <Globe size={13} />
@@ -1461,26 +1876,27 @@ export const App: React.FC = () => {
                   </span>
                 )}
 
-                {selectedItem?.partition === 'video' && (
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    disabled={isSyncing}
-                    onClick={() =>
-                      void handleSessionSync(
-                        selectedItem.platform === 'bilibili' ? 'bilibili' : 'youtube'
-                      )
-                    }
-                    title="从持久化登录会话一键抓取关注列表"
-                  >
-                    <RefreshCw size={12} />
-                    同步已登录订阅
-                  </button>
-                )}
+                {selectedItem?.partition === 'video' &&
+                  !(stageSession.mode === 'embed' && stageSession.authProvider) && (
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      disabled={isSyncing}
+                      onClick={() =>
+                        void handleSessionSync(
+                          selectedItem.platform === 'bilibili' ? 'bilibili' : 'youtube'
+                        )
+                      }
+                      title="从持久化登录会话一键抓取关注列表"
+                    >
+                      <RefreshCw size={12} />
+                      同步已登录订阅
+                    </button>
+                  )}
 
                 {selectedItem?.partition === 'podcast' && (
                   <>
-                    {selectedItem.mediaUrl && (
+                    {selectedItem.mediaUrl && parseStrictPublicHttpsUrl(selectedItem.mediaUrl) ? (
                       <button
                         type="button"
                         className="btn btn-compact btn-primary"
@@ -1492,6 +1908,13 @@ export const App: React.FC = () => {
                         <Play size={12} />
                         在底部播放栏收听
                       </button>
+                    ) : (
+                      <span
+                        className="prov-pill caution"
+                        title="该节目未提供 HTTPS 音频直链，可点击右侧原网页收听"
+                      >
+                        音频需在原网页播放
+                      </span>
                     )}
                     <button
                       type="button"
@@ -1506,20 +1929,35 @@ export const App: React.FC = () => {
                 )}
 
                 {selectedItem?.partition === 'paper' && (
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    disabled={isFetchingPdf}
-                    onClick={() => void handleFetchAndExtractPdf(selectedItem)}
-                    title="下载原版 PDF 并通过 pdftotext -layout 提取页级文本"
-                  >
-                    <Download size={12} />
-                    {isFetchingPdf
-                      ? '提取 PDF 中…'
-                      : selectedItem.fulltextStatus === 'pdf_extracted'
-                        ? `重提取全文 (${selectedItem.pagesCount} 页)`
-                        : '下载并提取全文 PDF'}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      disabled={isFetchingPdf || isSummarizing}
+                      onClick={() => void handleFetchAndExtractPdf(selectedItem)}
+                      title="下载原版 PDF 并通过 pdftotext -layout 提取页级文本"
+                    >
+                      <Download size={12} />
+                      {isFetchingPdf
+                        ? '提取 PDF 中…'
+                        : selectedItem.fulltextStatus === 'pdf_extracted'
+                          ? `重提取全文 (${selectedItem.pagesCount} 页)`
+                          : '下载并提取全文 PDF'}
+                    </button>
+
+                    {selectedItem.fulltextStatus !== 'pdf_extracted' && (
+                      <button
+                        type="button"
+                        className="btn btn-compact btn-primary"
+                        disabled={isFetchingPdf || isSummarizing}
+                        onClick={() => void handleFetchPdfAndRunDigest(selectedItem)}
+                        title="一键下载提取 PDF 全文并立即运行页码核验 [p. N] 拆解"
+                      >
+                        <Sparkles size={12} />
+                        提取 PDF 并生成全文拆解
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
 
@@ -1534,7 +1972,11 @@ export const App: React.FC = () => {
                       title="调用零工具沙箱 DeepSeek Harness 提炼核心要点 (快捷键 A)"
                     >
                       <Sparkles size={12} />
-                      {isSummarizing ? 'DSH 分析中…' : 'DSH 深度摘要'}
+                      {isSummarizing
+                        ? 'DSH 分析中…'
+                        : isDigestStaleAfterPdfExtraction
+                          ? '重新生成全文页级拆解'
+                          : 'DSH 深度摘要'}
                     </button>
 
                     <button
@@ -1582,16 +2024,19 @@ export const App: React.FC = () => {
             </header>
 
             <div className="stage-body">
-              {stageMode === 'embed' && selectedItem ? (
+              {/* Mounts `#stage-embed-slot` whenever `stageSession.mode === 'embed'`, including empty-stream auth (`P1-06`) */}
+              {stageSession.mode === 'embed' ? (
                 <div className="embed-stage-wrapper">
                   <div className="embed-url-strip">
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
                       <span
                         className={`prov-pill ${
-                          activeEmbedTarget === 'pdf' ? 'info' : 'verified'
+                          (stageSnapshot.activeTarget ?? stageSession.target) === 'pdf'
+                            ? 'info'
+                            : 'verified'
                         }`}
                       >
-                        {activeEmbedTarget === 'pdf'
+                        {(stageSnapshot.activeTarget ?? stageSession.target) === 'pdf'
                           ? 'meridian-pdf-ephemeral · 无 Cookie 隔离沙箱'
                           : 'persist:meridian-media · 持久化会员画质会话'}
                       </span>
@@ -1603,14 +2048,12 @@ export const App: React.FC = () => {
                           whiteSpace: 'nowrap',
                         }}
                       >
-                        {stageSnapshot.currentUrl ?? selectedItem.url}
+                        {stageSnapshot.currentUrl ?? stageSession.url}
                       </span>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
                       {stageSnapshot.lastBlockedUrl && (
-                        <span className="prov-pill danger">
-                          已拦截跨域跳转
-                        </span>
+                        <span className="prov-pill danger">已拦截非白名单响应/跳转</span>
                       )}
                       <span className="keycap" title="返回工作台焦点">
                         Ctrl+Shift+Esc
@@ -1619,7 +2062,7 @@ export const App: React.FC = () => {
                   </div>
                   <div
                     id="stage-embed-slot"
-                    ref={embedSlotRef}
+                    ref={setEmbedSlotEl}
                     className="stage-embed-slot"
                   >
                     {stageSnapshot.isLoading
@@ -1654,12 +2097,18 @@ export const App: React.FC = () => {
                       {selectedItem.partition === 'podcast' && (
                         <span
                           className={`prov-pill ${
-                            selectedItem.transcriptKind === 'timed' ? 'verified' : 'info'
+                            selectedItem.transcriptKind === 'timed'
+                              ? 'verified'
+                              : selectedItem.transcriptKind === 'untimed_guide'
+                                ? 'info'
+                                : 'caution'
                           }`}
                         >
                           {selectedItem.transcriptKind === 'timed'
                             ? 'Timed Transcript · 精确时间戳同步'
-                            : 'Untimed Show-Notes Guide · 节目单导读'}
+                            : selectedItem.transcriptKind === 'untimed_guide'
+                              ? 'Untimed Show-Notes Guide · 节目单导读'
+                              : 'No Transcript · 仅节目简介'}
                         </span>
                       )}
                     </div>
@@ -1697,7 +2146,11 @@ export const App: React.FC = () => {
                       >
                         <div className="digest-callout-header">
                           <strong style={{ fontSize: '13px' }}>
-                            自主推荐透明评分拆解 ({selectedItem.discovery.mode === 'topic_guided' ? '话题定向' : '无预设破圈'})
+                            自主推荐透明评分拆解 (
+                            {selectedItem.discovery.mode === 'topic_guided'
+                              ? '话题定向'
+                              : '无预设破圈'}
+                            )
                           </strong>
                           <span
                             className={`prov-pill ${
@@ -1735,58 +2188,90 @@ export const App: React.FC = () => {
                       </section>
                     )}
 
-                    {/* Grounded DSH / Local Extractive Digest Callout */}
+                    {/* Collapsible Grounded DSH / Local Extractive Digest Callout (`P0-03`, `P1-20`, `P2-03`) */}
                     {(selectedItem.aiDigestMd || isSummarizing) && (
                       <section className="digest-callout" aria-label="AI 结构化核心提炼">
                         <div className="digest-callout-header">
-                          <strong style={{ fontSize: '13.5px' }}>
-                            ⚡ 结构化技术提炼
-                          </strong>
-                          {isSummarizing ? (
-                            <span className="prov-pill caution tabular">
-                              DSH {dshProgress?.phase ?? 'running'}…
-                            </span>
-                          ) : (
-                            <span
-                              className={`prov-pill ${
-                                describeAiProvenance(
-                                  selectedItem.aiProvenance,
-                                  settings.dshModel
-                                ).tone
-                              }`}
-                            >
-                              {
-                                describeAiProvenance(
-                                  selectedItem.aiProvenance,
-                                  settings.dshModel
-                                ).label
-                              }
-                            </span>
-                          )}
-                        </div>
-
-                        {selectedItem.aiDigestMd ? (
-                          <MarkdownArticle
-                            markdown={selectedItem.aiDigestMd}
-                            onJumpToPdfPage={
-                              selectedItem.partition === 'paper'
-                                ? (pageNum) => void handleOpenEmbeddedStage(selectedItem, pageNum)
-                                : undefined
-                            }
-                          />
-                        ) : (
-                          <div style={{ fontSize: '13px', color: 'var(--ink-secondary)' }}>
-                            正在零工具只读沙箱中分析文本… {dshProgress?.snippet ?? ''}
+                          <strong style={{ fontSize: '13.5px' }}>⚡ 结构化技术提炼</strong>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            {isDigestStaleAfterPdfExtraction && !isSummarizing && (
+                              <span className="prov-pill caution">
+                                生成于全文提取前 (Abstract-Only 基准)
+                              </span>
+                            )}
+                            {isSummarizing ? (
+                              <span className="prov-pill caution tabular">
+                                DSH {dshProgress?.phase ?? 'running'}…
+                              </span>
+                            ) : (
+                              <span
+                                className={`prov-pill ${
+                                  describeAiProvenance(
+                                    selectedItem.aiProvenance,
+                                    selectedItem.aiModelId
+                                  ).tone
+                                }`}
+                              >
+                                {
+                                  describeAiProvenance(
+                                    selectedItem.aiProvenance,
+                                    selectedItem.aiModelId
+                                  ).label
+                                }
+                              </span>
+                            )}
+                            {selectedItem.aiDigestMd && (
+                              <button
+                                type="button"
+                                className="btn btn-compact btn-ghost"
+                                aria-expanded={!isDigestCollapsed}
+                                onClick={() => setIsDigestCollapsed((v) => !v)}
+                              >
+                                {isDigestCollapsed ? (
+                                  <>
+                                    <ChevronDown size={13} /> 展开
+                                  </>
+                                ) : (
+                                  <>
+                                    <ChevronUp size={13} /> 收起
+                                  </>
+                                )}
+                              </button>
+                            )}
                           </div>
-                        )}
-
-                        <div className="digest-disclaimer">
-                          内容溯源声明：以上提炼基于{' '}
-                          {selectedItem.fulltextStatus === 'pdf_extracted'
-                            ? `本地提取的 ${selectedItem.pagesCount} 页 PDF 全文（[p. N] 页码已通过边界核验，点击页码可直跳 PDF 对应页）`
-                            : '当前订阅源公开元数据/正文'}{' '}
-                          自动生成，关键研究结论请核对原文献。
                         </div>
+
+                        {!isDigestCollapsed && (
+                          <>
+                            {selectedItem.aiDigestMd ? (
+                              <MarkdownArticle
+                                markdown={selectedItem.aiDigestMd}
+                                verifiedPdfPageCount={
+                                  isDigestGroundedToCurrentPdf ? selectedItem.pagesCount : 0
+                                }
+                                onJumpToPdfPage={
+                                  isDigestGroundedToCurrentPdf
+                                    ? (pageNum) => void handleOpenEmbeddedStage(selectedItem, pageNum)
+                                    : undefined
+                                }
+                              />
+                            ) : (
+                              <div style={{ fontSize: '13px', color: 'var(--ink-secondary)' }}>
+                                正在零工具只读沙箱中分析文本… {dshProgress?.snippet ?? ''}
+                              </div>
+                            )}
+
+                            <div className="digest-disclaimer">
+                              内容溯源声明：以上提炼基于{' '}
+                              {isDigestGroundedToCurrentPdf
+                                ? `本地提取的 ${selectedItem.pagesCount} 页 PDF 全文（[p. N] 页码已通过边界核验，点击页码可直跳 PDF 对应页）`
+                                : isDigestStaleAfterPdfExtraction
+                                  ? 'PDF 提取前的摘要元数据（点击上方「重新生成全文页级拆解」即可纳入新提取的 PDF 全文）'
+                                  : '当前订阅源公开摘要/正文'}{' '}
+                              自动生成，关键研究结论请核对原文献。
+                            </div>
+                          </>
+                        )}
                       </section>
                     )}
 
@@ -1797,8 +2282,11 @@ export const App: React.FC = () => {
                         selectedItem.summaryText ||
                         '*当前条目暂无扩展正文，可切换至顶部「内嵌视图 / 原网页」查看完整多媒体内容。*'
                       }
+                      verifiedPdfPageCount={
+                        isCurrentItemPdfExtracted ? selectedItem.pagesCount : 0
+                      }
                       onJumpToPdfPage={
-                        selectedItem.partition === 'paper'
+                        isCurrentItemPdfExtracted
                           ? (pageNum) => void handleOpenEmbeddedStage(selectedItem, pageNum)
                           : undefined
                       }
@@ -1842,7 +2330,8 @@ export const App: React.FC = () => {
                             {selectedItem.transcript.map((seg, idx) => (
                               <div key={`${idx}-${seg.startSec ?? 'u'}`} className="transcript-row">
                                 {selectedItem.transcriptKind === 'timed' &&
-                                seg.startSec !== null ? (
+                                seg.startSec !== null &&
+                                selectedItem.mediaUrl?.startsWith('https://') ? (
                                   <button
                                     type="button"
                                     className="transcript-seek-btn"
@@ -1904,8 +2393,10 @@ export const App: React.FC = () => {
       <CopilotPane
         isOpen={isCopilotOpen}
         isDrawerMode={isCompactViewport}
-        selectedItem={selectedItem}
-        contextMode={copilotContextMode}
+        isTopmostOverlay={!isCompactViewport || topmostOverlay === 'copilot-drawer'}
+        stackZIndex={getLayerZIndex('copilot-drawer')}
+        selectedItem={effectiveCopilotItem}
+        contextMode={activeCopilotContextKind}
         thread={copilotThread}
         dshStatus={dshStatus}
         dshProgress={dshProgress}
@@ -1914,57 +2405,73 @@ export const App: React.FC = () => {
         onChangeContextMode={setCopilotContextMode}
         onChangeModel={(model) => void handleSaveWorkbenchSettings({ dshModel: model })}
         onAskQuestion={(question) => {
-          const contextKind = copilotContextMode === 'item' && selectedItem ? 'item' : 'global';
-          const contextId = contextKind === 'item' && selectedItem ? selectedItem.id : 'global';
+          const reqSeq = ++copilotAskSeqRef.current;
+          const contextKind = activeCopilotContextKind;
+          const contextId = activeCopilotContextId;
+          const expectedKey = `${contextKind}:${contextId}`;
+          const expectedPurgeGen = copilotPurgeGenRef.current;
+
           setIsAskingCopilot(true);
           setDshProgress({ phase: 'starting', snippet: '零工具研究副驾准备中…' });
           void api
             .askCopilot({ contextKind, contextId, question })
             .then((res) => {
-              setCopilotThread(res.thread);
-              if (res.fallbackReason) {
+              if (
+                expectedPurgeGen === copilotPurgeGenRef.current &&
+                activeCopilotKeyRef.current === expectedKey
+              ) {
+                setCopilotThread(res.thread);
+              }
+              if (res.fallbackReason && expectedPurgeGen === copilotPurgeGenRef.current) {
                 showToast(`副驾已由本地确定性引擎回答 (${res.fallbackReason})`);
               }
             })
-            .catch((err) =>
-              showToast(`副驾提问异常: ${err instanceof Error ? err.message : String(err)}`)
-            )
+            .catch((err) => {
+              if (expectedPurgeGen === copilotPurgeGenRef.current) {
+                showToast(`副驾提问异常: ${err instanceof Error ? err.message : String(err)}`);
+              }
+            })
             .finally(() => {
-              setIsAskingCopilot(false);
-              setDshProgress(null);
+              if (reqSeq === copilotAskSeqRef.current) {
+                setIsAskingCopilot(false);
+                setDshProgress(null);
+              }
             });
         }}
         onClose={() => setIsCopilotOpen(false)}
       />
 
-      {/* ─── Focus-Trapped Overlays (Incrementing `occlusionCount`) ─────── */}
-      <CommandPaletteModal
-        isOpen={isCommandPaletteOpen}
-        commands={paletteCommands}
-        items={items}
-        onSelectItem={(item) => void handleSelectFeedItem(item)}
-        onClose={() => setIsCommandPaletteOpen(false)}
-      />
-
+      {/* ─── Focus-Trapped Ordered Overlays (`P1-24`) ───────────────────── */}
       <SourcesImportModal
         isOpen={isSourcesModalOpen}
+        isTopmost={topmostOverlay === 'sources'}
+        stackZIndex={getLayerZIndex('sources')}
         sources={sources}
         ambiguousPodcasts={ambiguousPodcasts}
         isBusy={isSyncing}
-        onAddManualSource={(payload) => {
+        onAddManualSource={async (payload) => {
           setIsSyncing(true);
-          void api
-            .addSource(payload)
-            .then(async (res) => {
-              setUnreadCounts(res.unreadCounts);
-              setSources(await api.listSources(false));
-              await reloadItems();
-              showToast(`已接入并同步订阅源：${res.source.title}`);
-            })
-            .catch((err) =>
-              showToast(`添加订阅源失败: ${err instanceof Error ? err.message : String(err)}`)
-            )
-            .finally(() => setIsSyncing(false));
+          try {
+            const res = await api.addSource(payload);
+            setUnreadCounts(res.unreadCounts);
+            setSources(await api.listSources(false));
+            await reloadItems();
+            if (res.syncRes?.error) {
+              setSyncIssues((prev) => [`${res.source.title}: ${res.syncRes.error}`, ...prev].slice(0, 8));
+              showToast(
+                `已保存订阅源「${res.source.title}」，但首次拉取失败：${res.syncRes.error}`
+              );
+            } else {
+              setLastSyncedAt(new Date().toISOString());
+              showToast(`已接入并同步订阅源：${res.source.title} (${res.syncRes.count} 条)`);
+            }
+            return true;
+          } catch (err) {
+            showToast(`添加订阅源失败: ${err instanceof Error ? err.message : String(err)}`);
+            return false;
+          } finally {
+            setIsSyncing(false);
+          }
         }}
         onUnsubscribeSource={(sourceId) => {
           void api
@@ -1980,24 +2487,26 @@ export const App: React.FC = () => {
             );
         }}
         onSyncSession={(plat) => void handleSessionSync(plat)}
-        onImportOpmlOrCsv={(format, content) => {
+        onImportOpmlOrCsv={async (format, content) => {
           setIsSyncing(true);
-          void api
-            .importOpmlOrCsv(format, content)
-            .then(async (res) => {
-              setUnreadCounts(res.unreadCounts);
-              setSources(await api.listSources(false));
-              await reloadItems();
-              showToast(
-                `批量导入完成：新增 ${res.imported} 个源，更新 ${res.updated} 个源（跳过 ${res.skipped} 项）`
-              );
-            })
-            .catch((err) =>
-              showToast(`批量导入异常: ${err instanceof Error ? err.message : String(err)}`)
-            )
-            .finally(() => setIsSyncing(false));
+          try {
+            const res = await api.importOpmlOrCsv(format, content);
+            setUnreadCounts(res.unreadCounts);
+            setSources(await api.listSources(false));
+            setLastSyncedAt(new Date().toISOString());
+            await reloadItems();
+            showToast(
+              `批量导入完成：新增 ${res.imported} 个源，更新 ${res.updated} 个源（跳过 ${res.skipped} 项）`
+            );
+            return true;
+          } catch (err) {
+            showToast(`批量导入异常: ${err instanceof Error ? err.message : String(err)}`);
+            return false;
+          } finally {
+            setIsSyncing(false);
+          }
         }}
-        onResolveAmbiguous={(spotifyTitle, option) => {
+        onResolveAmbiguous={(candidateId, option) => {
           setIsSyncing(true);
           void api
             .resolveAmbiguousPodcast({
@@ -2008,7 +2517,7 @@ export const App: React.FC = () => {
             })
             .then(async (res) => {
               setAmbiguousPodcasts((prev) =>
-                prev.filter((c) => c.spotifyTitle !== spotifyTitle)
+                prev.filter((c) => c.candidateId !== candidateId)
               );
               setUnreadCounts(res.unreadCounts);
               setSources(await api.listSources(false));
@@ -2020,27 +2529,31 @@ export const App: React.FC = () => {
             )
             .finally(() => setIsSyncing(false));
         }}
-        onDismissAmbiguous={(spotifyTitle) =>
-          setAmbiguousPodcasts((prev) => prev.filter((c) => c.spotifyTitle !== spotifyTitle))
+        onDismissAmbiguous={(candidateId) =>
+          setAmbiguousPodcasts((prev) => prev.filter((c) => c.candidateId !== candidateId))
         }
+        onValidationError={(msg) => showToast(msg)}
         onClose={() => setIsSourcesModalOpen(false)}
       />
 
       <SettingsModal
         isOpen={isSettingsModalOpen}
+        isTopmost={topmostOverlay === 'settings'}
+        stackZIndex={getLayerZIndex('settings')}
         settings={settings}
         dshStatus={dshStatus}
         telegramVault={telegramVault}
-        onSaveSettings={(patch) => {
-          void handleSaveWorkbenchSettings(patch);
-          showToast('设置已保存并立即生效');
-        }}
+        onSaveSettings={(patch) => handleSaveWorkbenchSettings(patch, true)}
         onSaveTelegramVault={(creds) => {
           void api
             .saveTelegramVault(creds)
             .then((status) => {
               setTelegramVault(status);
-              showToast(`Telegram 凭据已通过系统密钥环 (${status.backend}) 0600 加密保存`);
+              showToast(
+                `Telegram 凭据已通过系统密钥环 (${status.backend}) 0600 加密保存 (chat_id=${
+                  status.allowedChatId ?? ''
+                })`
+              );
             })
             .catch((err) =>
               showToast(`密钥环存储拒绝: ${err instanceof Error ? err.message : String(err)}`)
@@ -2053,12 +2566,27 @@ export const App: React.FC = () => {
           });
         }}
         onPurgeCopilotHistory={() => {
+          copilotPurgeGenRef.current += 1;
+          copilotAskSeqRef.current += 1;
+          setIsAskingCopilot(false);
+          setDshProgress(null);
+          setCopilotThread([]);
           void api.purgeCopilotHistory().then(() => {
             setCopilotThread([]);
-            showToast('已彻底清空本地 SQLite 中的 AI 副驾对话历史');
+            showToast('已彻底清空本地 SQLite 中的 AI 副驾对话历史（进行中请求亦已作废）');
           });
         }}
         onClose={() => setIsSettingsModalOpen(false)}
+      />
+
+      <CommandPaletteModal
+        isOpen={isCommandPaletteOpen}
+        isTopmost={topmostOverlay === 'palette'}
+        stackZIndex={getLayerZIndex('palette')}
+        commands={paletteCommands}
+        items={items}
+        onSelectItem={(item) => void handleSelectFeedItem(item)}
+        onClose={() => setIsCommandPaletteOpen(false)}
       />
 
       {toastText && (

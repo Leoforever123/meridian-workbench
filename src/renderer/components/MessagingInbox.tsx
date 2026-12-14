@@ -33,7 +33,11 @@ export interface MessagingInboxStageProps {
   onSyncTelegram: () => void;
   onTriageMessage: (messageId: string) => void;
   onCopyAndFocus: (platform: MessagePlatform, draftText: string) => void;
-  onSendTelegramBotReply: (text: string) => void;
+  onSendTelegramBotReply: (payload: {
+    messageId: string;
+    expectedChatId: string;
+    text: string;
+  }) => void;
   onSendWhatsAppReply: (chatId: string, text: string) => void;
   onOpenBridgeSettings: () => void;
 }
@@ -68,6 +72,20 @@ export const MessagingInboxStage: React.FC<MessagingInboxStageProps> = ({
       typeof selectedMessage?.meta?.chatId === 'string' ? selectedMessage.meta.chatId : '';
     setWhatsAppChatId(rawMetaChat);
   }, [selectedMessage?.id, selectedMessage?.aiDraftReply, selectedMessage?.meta]);
+
+  // Direct Telegram Bot sending is permitted ONLY for bot-originated messages whose recorded
+  // `meta.chatId` matches the vault's verified `allowedChatId` (`P0-02`)!
+  const verifiedTelegramBotChatId =
+    selectedMessage?.platform === 'telegram' &&
+    selectedMessage.bridgeType === 'telegram_bot_api' &&
+    telegramVault.configured &&
+    telegramVault.mode === 'bot' &&
+    typeof selectedMessage.meta?.chatId === 'string' &&
+    telegramVault.allowedChatId &&
+    selectedMessage.meta.chatId === telegramVault.allowedChatId &&
+    (!selectedMessage.meta?.botId || selectedMessage.meta.botId === telegramVault.botId)
+      ? telegramVault.allowedChatId
+      : null;
 
   return (
     <div className="reader-scroll">
@@ -309,10 +327,18 @@ export const MessagingInboxStage: React.FC<MessagingInboxStageProps> = ({
               {selectedMessage.aiProvenance !== 'none' && (
                 <span
                   className={`prov-pill ${
-                    describeAiProvenance(selectedMessage.aiProvenance, settings.dshModel).tone
+                    describeAiProvenance(
+                      selectedMessage.aiProvenance,
+                      selectedMessage.aiModelId
+                    ).tone
                   }`}
                 >
-                  {describeAiProvenance(selectedMessage.aiProvenance, settings.dshModel).label}
+                  {
+                    describeAiProvenance(
+                      selectedMessage.aiProvenance,
+                      selectedMessage.aiModelId
+                    ).label
+                  }
                 </span>
               )}
             </div>
@@ -345,7 +371,7 @@ export const MessagingInboxStage: React.FC<MessagingInboxStageProps> = ({
               />
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-end', gap: '10px', flexWrap: 'wrap' }}>
               <button
                 type="button"
                 className="btn"
@@ -356,30 +382,40 @@ export const MessagingInboxStage: React.FC<MessagingInboxStageProps> = ({
                 复制草稿并尝试唤起客户端
               </button>
 
-              {selectedMessage.platform === 'telegram' &&
-                telegramVault.configured &&
-                telegramVault.mode === 'bot' && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={!draftReply.trim() || isBusy}
-                    onClick={() => onSendTelegramBotReply(draftReply)}
-                  >
-                    <Send size={13} />
-                    通过已绑定 Telegram Bot 直接发送
-                  </button>
-                )}
+              {verifiedTelegramBotChatId && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!draftReply.trim() || isBusy}
+                  onClick={() =>
+                    onSendTelegramBotReply({
+                      messageId: selectedMessage.id,
+                      expectedChatId: verifiedTelegramBotChatId,
+                      text: draftReply,
+                    })
+                  }
+                >
+                  <Send size={13} />
+                  经已验证 Bot 发送至会话 {verifiedTelegramBotChatId}
+                </button>
+              )}
 
               {selectedMessage.platform === 'whatsapp' && settings.whatsappSidecarEnabled && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <input
-                    type="text"
-                    className="form-input"
-                    style={{ width: '170px', height: '32px' }}
-                    value={whatsAppChatId}
-                    onChange={(e) => setWhatsAppChatId(e.target.value)}
-                    placeholder="WhatsApp JID / 会话 ID"
-                  />
+                <div style={{ display: 'flex', alignItems: 'flex-end', gap: '6px' }}>
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="wa-reply-chat-id">
+                      目标 WhatsApp 会话 ID
+                    </label>
+                    <input
+                      id="wa-reply-chat-id"
+                      type="text"
+                      className="form-input"
+                      style={{ width: '185px', height: '32px' }}
+                      value={whatsAppChatId}
+                      onChange={(e) => setWhatsAppChatId(e.target.value)}
+                      placeholder="例如 86138...@s.whatsapp.net"
+                    />
+                  </div>
                   <button
                     type="button"
                     className="btn btn-primary"

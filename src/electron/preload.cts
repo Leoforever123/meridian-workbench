@@ -24,6 +24,29 @@ import type {
   WorkbenchSettings,
 } from '../shared/types.js';
 
+interface PreloadLocationLike {
+  protocol?: string;
+  hostname?: string;
+  port?: string;
+  pathname?: string;
+}
+
+function isTrustedWorkbenchDocumentLocation(): boolean {
+  const loc = (globalThis as { location?: PreloadLocationLike }).location;
+  if (!loc) {
+    return false;
+  }
+  if (loc.protocol === 'file:') {
+    return true;
+  }
+  return (
+    loc.protocol === 'http:' &&
+    loc.hostname === '127.0.0.1' &&
+    Boolean(loc.port) &&
+    (loc.pathname === '/' || loc.pathname === '/index.html')
+  );
+}
+
 const meridianApi: MeridianBridgeApi = Object.freeze({
   bootstrap(forceSync = false): Promise<BootstrapResponsePayload> {
     return ipcRenderer.invoke('meridian:bootstrap', { forceSync });
@@ -39,6 +62,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     title?: string;
   }): Promise<{
     source: SourceRecord;
+    syncRes: { sourceId: string; count: number; error: string | null };
     unreadCounts: Record<PartitionId, number>;
   }> {
     return ipcRenderer.invoke('meridian:sources:add', payload);
@@ -215,8 +239,12 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     return ipcRenderer.invoke('meridian:bridges:clearTelegramVault', {});
   },
 
-  sendTelegramBotReply(text: string): Promise<{ messageId: string }> {
-    return ipcRenderer.invoke('meridian:bridges:sendTelegramBotReply', { text });
+  sendTelegramBotReply(payload: {
+    messageId: string;
+    expectedChatId: string;
+    text: string;
+  }): Promise<{ messageId: string }> {
+    return ipcRenderer.invoke('meridian:bridges:sendTelegramBotReply', payload);
   },
 
   sendWhatsAppReply(
@@ -296,6 +324,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
 
   onDshProgress(listener: (payload: DshUiProgressPayload) => void): () => void {
     const wrapped = (_event: Electron.IpcRendererEvent, payload: DshUiProgressPayload) => {
+      if (!isTrustedWorkbenchDocumentLocation()) return;
       listener(payload);
     };
     ipcRenderer.on('meridian:event:dshProgress', wrapped);
@@ -311,6 +340,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
       _event: Electron.IpcRendererEvent,
       health: Record<MessagePlatform, BridgeHealth>
     ) => {
+      if (!isTrustedWorkbenchDocumentLocation()) return;
       listener(health);
     };
     ipcRenderer.on('meridian:event:bridgeHealth', wrapped);
@@ -329,6 +359,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
       _event: Electron.IpcRendererEvent,
       payload: { record: MessageRecord; unreadCounts?: Record<PartitionId, number> }
     ) => {
+      if (!isTrustedWorkbenchDocumentLocation()) return;
       listener(payload);
     };
     ipcRenderer.on('meridian:event:incomingMessage', wrapped);
@@ -339,6 +370,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
 
   onStageState(listener: (state: StageStateSnapshotPayload) => void): () => void {
     const wrapped = (_event: Electron.IpcRendererEvent, state: StageStateSnapshotPayload) => {
+      if (!isTrustedWorkbenchDocumentLocation()) return;
       listener(state);
     };
     ipcRenderer.on('meridian:event:stageState', wrapped);
@@ -349,6 +381,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
 
   onGlobalShortcut(listener: (action: GlobalShortcutAction) => void): () => void {
     const wrapped = (_event: Electron.IpcRendererEvent, action: GlobalShortcutAction) => {
+      if (!isTrustedWorkbenchDocumentLocation()) return;
       listener(action);
     };
     ipcRenderer.on('meridian:event:globalShortcut', wrapped);
@@ -360,4 +393,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
 
 export type MeridianPreloadApi = typeof meridianApi;
 
-contextBridge.exposeInMainWorld('meridian', meridianApi);
+// Only expose `window.meridian` when preload runs inside the trusted Workbench document origin (`P0-01`)
+if (isTrustedWorkbenchDocumentLocation()) {
+  contextBridge.exposeInMainWorld('meridian', meridianApi);
+}

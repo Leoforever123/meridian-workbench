@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import url from 'node:url';
 import { z } from 'zod';
@@ -7,6 +6,7 @@ import type { UpsertSourceInput } from '../core/database.js';
 import {
   canonicalizeFeedHandleUrl,
   canonicalizeYouTubeFeedOrChannelUrl,
+  parseYouTubeHandleCandidate,
 } from '../core/pipelines/connectors.js';
 import { resolveSafeLocalPdfPath } from '../core/pipelines/pdf-grounding.js';
 import type { GlobalShortcutAction } from '../shared/ipc-contract.js';
@@ -17,6 +17,13 @@ import {
   SourceKindSchema,
   WorkbenchSettingsSchema,
 } from '../shared/types.js';
+import {
+  hasForbiddenUrlChars,
+  parseStrictHttpsDomainUrl,
+  parseStrictPublicHttpsUrl,
+} from '../shared/url-policy.js';
+
+export { hasForbiddenUrlChars, parseStrictHttpsDomainUrl, parseStrictPublicHttpsUrl };
 
 export interface HostAllowlistPolicy {
   readonly exact: ReadonlySet<string>;
@@ -24,17 +31,14 @@ export interface HostAllowlistPolicy {
 }
 
 /**
- * Strict media host allowlist matching `docs/ARCHITECTURE.md` §3.1.2 literally:
- * `bilibili.com`, `*.bilibili.com`, `*.hdslb.com`, `*.bilivideo.com`,
- * `youtube.com`, `*.youtube.com`, `*.googlevideo.com`, `*.ytimg.com`,
- * `accounts.google.com`, `*.google.com`,
- * `open.spotify.com`, `accounts.spotify.com`, `*.spotify.com`, `*.scdn.co`.
+ * Ordinary media playback host allowlist (`docs/ARCHITECTURE.md` §3.1.2).
+ * Note: `accounts.google.com` and `*.google.com` are EXCLUDED from general media playback
+ * and gated strictly behind an active Google authentication flow (`GOOGLE_AUTH_HOST_POLICY`).
  */
 export const MEDIA_HOST_POLICY: HostAllowlistPolicy = {
   exact: new Set([
     'bilibili.com',
     'youtube.com',
-    'accounts.google.com',
     'open.spotify.com',
     'accounts.spotify.com',
   ]),
@@ -45,11 +49,32 @@ export const MEDIA_HOST_POLICY: HostAllowlistPolicy = {
     '.youtube.com',
     '.googlevideo.com',
     '.ytimg.com',
-    '.google.com',
     '.spotify.com',
     '.scdn.co',
   ],
 };
+
+/**
+ * Scoped Google authentication host policy active ONLY during YouTube sign-in flows (`docs/ARCHITECTURE.md` §3.1.2).
+ */
+export const GOOGLE_AUTH_HOST_POLICY: HostAllowlistPolicy = {
+  exact: new Set([
+    'accounts.google.com',
+    'consent.google.com',
+    'ogs.google.com',
+    'apis.google.com',
+  ]),
+  wildcardSuffixes: ['.accounts.google.com'],
+};
+
+const BLOCKED_GOOGLE_NON_AUTH_HOSTS = new Set([
+  'mail.google.com',
+  'drive.google.com',
+  'docs.google.com',
+  'maps.google.com',
+  'play.google.com',
+  'news.google.com',
+]);
 
 /**
  * Strict remote PDF host allowlist matching `docs/ARCHITECTURE.md` §3.1.3 literally:
@@ -64,78 +89,6 @@ export const PDF_HTTPS_HOST_POLICY: HostAllowlistPolicy = {
   ]),
   wildcardSuffixes: ['.usenix.org'],
 };
-
-const FORBIDDEN_URL_CHARS_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]/u;
-
-/**
- * Rejects empty, oversized, untrimmed, whitespace-containing, or control/format-char URLs
- * BEFORE WHATWG `new URL()` can silently strip `\t`, `\r`, `\n`, or leading/trailing C0 bytes.
- */
-export function hasForbiddenUrlChars(rawUrl: string): boolean {
-  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > 4096) {
-    return true;
-  }
-  if (rawUrl !== rawUrl.trim()) {
-    return true;
-  }
-  return FORBIDDEN_URL_CHARS_RE.test(rawUrl);
-}
-
-/**
- * Extracts and validates the raw authority segment of an `https://` URL before WHATWG normalization,
- * blocking empty userinfo (`https://@host`, `https://:@host`), explicit ports (`:443`, `:8443`),
- * backslashes (`https://good.com\@evil.com`), IPv6 literals, and trailing FQDN dots (`host.`).
- */
-function parseStrictHttpsDomainUrl(rawUrl: string): URL | null {
-  if (hasForbiddenUrlChars(rawUrl)) {
-    return null;
-  }
-  if (!/^https:\/\//i.test(rawUrl)) {
-    return null;
-  }
-  const rest = rawUrl.slice('https://'.length);
-  if (!rest || rest.startsWith('/') || rest.includes('\\')) {
-    return null;
-  }
-  let authorityEnd = rest.length;
-  for (let i = 0; i < rest.length; i++) {
-    const ch = rest[i];
-    if (ch === '/' || ch === '?' || ch === '#') {
-      authorityEnd = i;
-      break;
-    }
-  }
-  const rawAuthority = rest.slice(0, authorityEnd);
-  if (
-    !rawAuthority ||
-    rawAuthority.includes('@') ||
-    rawAuthority.includes(':') ||
-    rawAuthority.includes('[') ||
-    rawAuthority.includes(']') ||
-    rawAuthority.endsWith('.')
-  ) {
-    return null;
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return null;
-  }
-  if (
-    parsed.protocol !== 'https:' ||
-    parsed.username !== '' ||
-    parsed.password !== '' ||
-    parsed.port !== '' ||
-    !parsed.hostname ||
-    parsed.hostname.endsWith('.') ||
-    net.isIP(parsed.hostname) !== 0
-  ) {
-    return null;
-  }
-  return parsed;
-}
 
 export function matchesHostAllowlist(hostname: string, policy: HostAllowlistPolicy): boolean {
   const lower = hostname.toLowerCase();
@@ -153,19 +106,55 @@ export function matchesHostAllowlist(hostname: string, policy: HostAllowlistPoli
   return false;
 }
 
-export function isAllowedMediaUrl(rawUrl: string): boolean {
+export function isGoogleAuthFlowUrl(rawUrl: string): boolean {
   const parsed = parseStrictHttpsDomainUrl(rawUrl);
   if (!parsed) {
     return false;
   }
-  return matchesHostAllowlist(parsed.hostname, MEDIA_HOST_POLICY);
+  const host = parsed.hostname.toLowerCase();
+  if (BLOCKED_GOOGLE_NON_AUTH_HOSTS.has(host)) {
+    return false;
+  }
+  if (matchesHostAllowlist(host, GOOGLE_AUTH_HOST_POLICY)) {
+    return true;
+  }
+  if (host.endsWith('.google.com') && host.length > '.google.com'.length) {
+    const p = parsed.pathname;
+    return (
+      p.startsWith('/accounts') ||
+      p.startsWith('/ServiceLogin') ||
+      p.startsWith('/signin') ||
+      p.startsWith('/o/oauth2')
+    );
+  }
+  return false;
 }
 
+export function isAllowedMediaUrl(
+  rawUrl: string,
+  options: { allowGoogleAuth?: boolean } = {}
+): boolean {
+  const parsed = parseStrictHttpsDomainUrl(rawUrl);
+  if (!parsed) {
+    return false;
+  }
+  if (matchesHostAllowlist(parsed.hostname, MEDIA_HOST_POLICY)) {
+    return true;
+  }
+  if (options.allowGoogleAuth === true) {
+    return isGoogleAuthFlowUrl(rawUrl);
+  }
+  return false;
+}
+
+/**
+ * Media permissions (`fullscreen`, `mediaKeySystem`) are NEVER granted to Google auth origins.
+ */
 export function isAllowedMediaPermission(permission: string, requestingUrl: string): boolean {
   if (permission !== 'fullscreen' && permission !== 'mediaKeySystem') {
     return false;
   }
-  return isAllowedMediaUrl(requestingUrl);
+  return isAllowedMediaUrl(requestingUrl, { allowGoogleAuth: false });
 }
 
 const MERIDIAN_PDF_URL_RE =
@@ -215,37 +204,160 @@ export function isAllowedPdfUrl(rawUrl: string, pdfCacheDir?: string): boolean {
   return matchesHostAllowlist(parsed.hostname, PDF_HTTPS_HOST_POLICY);
 }
 
+const PDF_MAGIC_HEADER = Buffer.from('%PDF-');
+const MAX_SERVED_PDF_BYTES = 40 * 1024 * 1024;
+const PDF_STREAM_CHUNK_BYTES = 64 * 1024;
+
 /**
- * Validates URLs handed to `shell.openExternal` (`docs/ARCHITECTURE.md` §3.1.4):
- * strictly `https:`, clean raw authority (no userinfo, no control chars, no backslashes),
- * and non-empty public domain hostname (rejects `localhost` / `.localhost` / IP literals).
+ * Non-blocking async variant of `isAllowedPdfUrl` using `O_NOFOLLOW` descriptor verification
+ * so `safeLoadPdfURL` never blocks the Electron main thread on filesystem checks.
  */
-export function validateExternalHttpsUrl(rawUrl: string): string {
+export async function isAllowedPdfUrlAsync(
+  rawUrl: string,
+  pdfCacheDir?: string
+): Promise<boolean> {
+  if (hasForbiddenUrlChars(rawUrl)) {
+    return false;
+  }
+  if (rawUrl.startsWith('meridian-pdf://')) {
+    const localParsed = parseMeridianPdfUrl(rawUrl);
+    if (!localParsed) {
+      return false;
+    }
+    if (pdfCacheDir === undefined) {
+      return true;
+    }
+    let handle: fs.promises.FileHandle | null = null;
+    try {
+      const baseReal = await fs.promises.realpath(pdfCacheDir);
+      const candidatePath = path.join(baseReal, localParsed.filename);
+      const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+      handle = await fs.promises.open(candidatePath, openFlags);
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size < 16 || stat.size > MAX_SERVED_PDF_BYTES) {
+        return false;
+      }
+      const magic = Buffer.alloc(5);
+      const { bytesRead } = await handle.read(magic, 0, 5, 0);
+      return bytesRead === 5 && magic.equals(PDF_MAGIC_HEADER);
+    } catch {
+      return false;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
   const parsed = parseStrictHttpsDomainUrl(rawUrl);
   if (!parsed) {
-    throw new Error('Blocked unsafe external URL: only clean https:// domain URLs are permitted');
+    return false;
   }
-  const host = parsed.hostname.toLowerCase();
-  const tld = host.split('.').pop() ?? '';
+  return matchesHostAllowlist(parsed.hostname, PDF_HTTPS_HOST_POLICY);
+}
+
+/**
+ * Rejects non-PDF remote document responses (`text/html`, scripts, landing pages) inside
+ * `meridian-pdf-ephemeral` (`P1-07`).
+ */
+export function isAcceptableRemotePdfDocumentResponse(details: {
+  url: string;
+  resourceType?: string;
+  statusCode?: number;
+  responseHeaders?: Record<string, string[]>;
+}): boolean {
+  if (details.url.startsWith('meridian-pdf://') || details.url.startsWith('chrome-extension://')) {
+    return true;
+  }
+  const rt = details.resourceType ?? 'mainFrame';
+  if (rt !== 'mainFrame' && rt !== 'subFrame') {
+    return true;
+  }
+  const code = details.statusCode ?? 200;
+  if (code >= 300 && code < 400) {
+    return true;
+  }
+
+  const headers = details.responseHeaders ?? {};
+  let contentType = '';
+  for (const [key, values] of Object.entries(headers)) {
+    if (key.toLowerCase() === 'content-type' && Array.isArray(values) && values.length > 0) {
+      contentType = (values[0] ?? '').toLowerCase();
+      break;
+    }
+  }
+  if (!contentType) {
+    return false;
+  }
+  if (contentType.includes('application/pdf')) {
+    return true;
+  }
   if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host === 'invalid' ||
-    host.endsWith('.invalid') ||
-    !host.includes('.') ||
-    /^\d+$/.test(tld)
+    (contentType.includes('application/octet-stream') ||
+      contentType.includes('binary/octet-stream')) &&
+    (() => {
+      try {
+        return new URL(details.url).pathname.toLowerCase().endsWith('.pdf');
+      } catch {
+        return false;
+      }
+    })()
   ) {
-    throw new Error(`Blocked non-public external hostname: ${host}`);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validates URLs handed to `shell.openExternal` (`docs/ARCHITECTURE.md` §3.1.4):
+ * uses the shared `parseStrictPublicHttpsUrl` validator across Main & Renderer.
+ */
+export function validateExternalHttpsUrl(rawUrl: string): string {
+  const parsed = parseStrictPublicHttpsUrl(rawUrl);
+  if (!parsed) {
+    throw new Error('Blocked unsafe external URL: only clean public https:// domain URLs are permitted');
   }
   return parsed.toString();
 }
 
 /**
- * Verifies `event.senderFrame.url` belongs to the packaged `dist/index.html` file
- * (via exact `fileURLToPath` comparison, tolerating `#hash` only) or an explicit loopback Vite dev server.
+ * Strictly validates an optional `MERIDIAN_DEV_SERVER_URL` BEFORE any window loads it (`P0-01`).
+ * Disabled unconditionally in packaged builds; permits ONLY `http://127.0.0.1:<port>` with no path/query/userinfo.
  */
+export function resolveTrustedDevServerOrigin(
+  rawDevServerUrl: string | undefined,
+  isPackaged: boolean
+): string | undefined {
+  if (rawDevServerUrl === undefined || rawDevServerUrl === '') {
+    return undefined;
+  }
+  if (isPackaged) {
+    throw new Error('MERIDIAN_DEV_SERVER_URL is forbidden in packaged builds');
+  }
+  if (hasForbiddenUrlChars(rawDevServerUrl)) {
+    throw new Error('Rejected MERIDIAN_DEV_SERVER_URL: contains forbidden whitespace or control characters');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawDevServerUrl);
+  } catch {
+    throw new Error('Rejected MERIDIAN_DEV_SERVER_URL: malformed URL');
+  }
+  if (
+    parsed.protocol !== 'http:' ||
+    parsed.hostname !== '127.0.0.1' ||
+    parsed.port === '' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    (parsed.pathname !== '/' && parsed.pathname !== '/index.html') ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    throw new Error(
+      `Rejected untrusted MERIDIAN_DEV_SERVER_URL (${parsed.protocol}//${parsed.hostname}): must be http://127.0.0.1:<port>`
+    );
+  }
+  return parsed.origin;
+}
+
 export function isTrustedWorkbenchFrameUrl(
   frameUrl: string,
   allowedDistIndexFileUrl: string,
@@ -283,30 +395,40 @@ export function isTrustedWorkbenchFrameUrl(
   }
 
   if (devServerOrigin !== undefined && devServerOrigin.length > 0) {
-    if (hasForbiddenUrlChars(devServerOrigin)) {
-      return false;
-    }
+    let validOrigin: string | undefined;
     try {
-      const parsedDev = new URL(devServerOrigin);
-      if (
-        parsedDev.protocol !== 'http:' ||
-        parsedDev.hostname !== '127.0.0.1' ||
-        parsedDev.port === '' ||
-        parsedDev.username !== '' ||
-        parsedDev.password !== ''
-      ) {
-        return false;
-      }
-      return (
-        parsedFrame.origin === parsedDev.origin &&
-        (parsedFrame.pathname === '/' || parsedFrame.pathname === '/index.html')
-      );
+      validOrigin = resolveTrustedDevServerOrigin(devServerOrigin, false);
     } catch {
       return false;
     }
+    if (!validOrigin) {
+      return false;
+    }
+    return (
+      parsedFrame.origin === validOrigin &&
+      (parsedFrame.pathname === '/' || parsedFrame.pathname === '/index.html')
+    );
   }
 
   return false;
+}
+
+export function canDeliverOutboundEventToMainWindow(snapshot: {
+  windowDestroyed: boolean;
+  webContentsDestroyed: boolean;
+  hasMainFrame: boolean;
+  mainFrameUrl: string;
+  allowedDistIndexFileUrl: string;
+  devServerOrigin?: string;
+}): boolean {
+  if (snapshot.windowDestroyed || snapshot.webContentsDestroyed || !snapshot.hasMainFrame) {
+    return false;
+  }
+  return isTrustedWorkbenchFrameUrl(
+    snapshot.mainFrameUrl,
+    snapshot.allowedDistIndexFileUrl,
+    snapshot.devServerOrigin
+  );
 }
 
 const STRIPPED_PDF_REQUEST_HEADERS = new Set([
@@ -363,11 +485,6 @@ export interface DipBoundsResult {
   };
 }
 
-/**
- * Converts renderer CSS viewport coordinates into content-relative Electron DIP integer bounds,
- * immediately hiding the native `WebContentsView` whenever `occlusionCount !== 0`, `stageMode !== 'embed'`,
- * or the visible slot dimensions drop below `16x16` DIP (`docs/ARCHITECTURE.md` §3.2).
- */
 export function computeDipViewBounds(
   rect: CssSlotRect,
   zoomFactor: number,
@@ -424,9 +541,6 @@ export function computeDipViewBounds(
   };
 }
 
-/**
- * Canonicalizes convenience video/media URLs (e.g. `https://youtu.be/<id>`) into allowlisted `MEDIA_HOST_POLICY` URLs.
- */
 export function normalizeMediaStageUrl(rawUrl: string): string {
   if (hasForbiddenUrlChars(rawUrl)) {
     return rawUrl;
@@ -552,6 +666,8 @@ export const IpcSchemas = {
     .strict(),
   sendTelegramBotReply: z
     .object({
+      messageId: z.string().min(1).max(256),
+      expectedChatId: z.string().regex(/^-?\d{4,20}$/, 'Invalid verified Telegram chat_id'),
       text: z.string().min(1).max(4096),
     })
     .strict(),
@@ -640,12 +756,17 @@ export function isVerifiedMainFrameSenderSnapshot(snapshot: {
 export function matchGlobalWorkbenchShortcut(input: {
   type?: string;
   key?: string;
+  keyCode?: number;
+  isComposing?: boolean;
   control?: boolean;
   meta?: boolean;
   shift?: boolean;
   alt?: boolean;
 }): GlobalShortcutAction | null {
   if (input.type !== 'keyDown') {
+    return null;
+  }
+  if (input.isComposing === true || input.keyCode === 229) {
     return null;
   }
   const ctrlOrMeta = Boolean(input.control || input.meta);
@@ -665,15 +786,14 @@ export function matchGlobalWorkbenchShortcut(input: {
   return null;
 }
 
-const PDF_MAGIC_HEADER = Buffer.from('%PDF-');
-const MAX_SERVED_PDF_BYTES = 40 * 1024 * 1024;
-
 /**
- * Serves cached local PDFs strictly inside `pdfCacheDir` over `meridian-pdf://local/<sha256>.pdf`
- * from a single `O_NOFOLLOW` file descriptor (verifying `isFile()`, `%PDF-` magic header, and
- * supporting HTTP `Range: bytes=start-end` for Chromium PDFium without TOCTOU).
+ * Asynchronously serves cached local PDFs strictly inside `pdfCacheDir` over `meridian-pdf://local/<sha256>.pdf`
+ * from a single `O_NOFOLLOW` `FileHandle`, streaming in bounded 64 KiB chunks without blocking the Electron main thread.
  */
-export function serveMeridianPdfRequest(request: Request, pdfCacheDir: string): Response {
+export async function serveMeridianPdfRequest(
+  request: Request,
+  pdfCacheDir: string
+): Promise<Response> {
   const parsed = parseMeridianPdfUrl(request.url);
   if (!parsed) {
     return new Response('Forbidden meridian-pdf URL', {
@@ -684,24 +804,27 @@ export function serveMeridianPdfRequest(request: Request, pdfCacheDir: string): 
 
   let baseReal: string;
   try {
-    baseReal = fs.realpathSync(pdfCacheDir);
+    baseReal = await fs.promises.realpath(pdfCacheDir);
   } catch {
     return new Response('PDF Cache Unavailable', { status: 404 });
   }
 
   const candidatePath = path.join(baseReal, parsed.filename);
   const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-  let fd: number | null = null;
+  let handle: fs.promises.FileHandle | null = null;
+
   try {
-    fd = fs.openSync(candidatePath, openFlags);
-    const stat = fs.fstatSync(fd);
+    handle = await fs.promises.open(candidatePath, openFlags);
+    const stat = await handle.stat();
     if (!stat.isFile() || stat.size < 16 || stat.size > MAX_SERVED_PDF_BYTES) {
+      await handle.close().catch(() => undefined);
       return new Response('Invalid PDF resource', { status: 403 });
     }
 
     const magic = Buffer.alloc(5);
-    const magicBytes = fs.readSync(fd, magic, 0, 5, 0);
+    const { bytesRead: magicBytes } = await handle.read(magic, 0, 5, 0);
     if (magicBytes !== 5 || !magic.equals(PDF_MAGIC_HEADER)) {
+      await handle.close().catch(() => undefined);
       return new Response('Invalid PDF magic header', { status: 403 });
     }
 
@@ -713,10 +836,15 @@ export function serveMeridianPdfRequest(request: Request, pdfCacheDir: string): 
       'X-Content-Type-Options': 'nosniff',
     };
 
+    let startOffset = 0;
+    let endOffset = stat.size - 1;
+    let status = 200;
+
     const rangeHeader = request.headers.get('range') ?? request.headers.get('Range');
     if (rangeHeader) {
       const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i);
       if (!m || (m[1] === '' && m[2] === '')) {
+        await handle.close().catch(() => undefined);
         return new Response('Range Not Satisfiable', {
           status: 416,
           headers: {
@@ -730,6 +858,7 @@ export function serveMeridianPdfRequest(request: Request, pdfCacheDir: string): 
       if (m[1] === '' && m[2] !== '') {
         const suffixLen = Number(m[2]);
         if (!Number.isInteger(suffixLen) || suffixLen <= 0) {
+          await handle.close().catch(() => undefined);
           return new Response('Range Not Satisfiable', {
             status: 416,
             headers: {
@@ -748,6 +877,7 @@ export function serveMeridianPdfRequest(request: Request, pdfCacheDir: string): 
         end < start ||
         start >= stat.size
       ) {
+        await handle.close().catch(() => undefined);
         return new Response('Range Not Satisfiable', {
           status: 416,
           headers: {
@@ -756,30 +886,70 @@ export function serveMeridianPdfRequest(request: Request, pdfCacheDir: string): 
           },
         });
       }
-      end = Math.min(end, stat.size - 1);
-      const chunkLen = end - start + 1;
-      const chunk = Buffer.alloc(chunkLen);
-      const bytesRead = fs.readSync(fd, chunk, 0, chunkLen, start);
-      return new Response(chunk.subarray(0, bytesRead), {
-        status: 206,
-        headers: {
-          ...baseHeaders,
-          'Content-Length': String(bytesRead),
-          'Content-Range': `bytes ${start}-${start + bytesRead - 1}/${stat.size}`,
-        },
-      });
+      startOffset = start;
+      endOffset = Math.min(end, stat.size - 1);
+      status = 206;
     }
 
-    const fullBuf = Buffer.alloc(stat.size);
-    const totalRead = fs.readSync(fd, fullBuf, 0, stat.size, 0);
-    return new Response(fullBuf.subarray(0, totalRead), {
-      status: 200,
-      headers: {
-        ...baseHeaders,
-        'Content-Length': String(totalRead),
+    const expectedLength = endOffset - startOffset + 1;
+    const responseHeaders: Record<string, string> = {
+      ...baseHeaders,
+      'Content-Length': String(expectedLength),
+    };
+    if (status === 206) {
+      responseHeaders['Content-Range'] = `bytes ${startOffset}-${endOffset}/${stat.size}`;
+    }
+
+    const activeHandle = handle;
+    handle = null; // Ownership transferred to ReadableStream lifecycle
+    let cursor = startOffset;
+    let closed = false;
+
+    const closeOnce = async () => {
+      if (closed) return;
+      closed = true;
+      await activeHandle.close().catch(() => undefined);
+    };
+
+    const bodyStream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const remaining = endOffset - cursor + 1;
+        if (remaining <= 0) {
+          await closeOnce();
+          controller.close();
+          return;
+        }
+        const chunkLen = Math.min(PDF_STREAM_CHUNK_BYTES, remaining);
+        const buf = Buffer.allocUnsafe(chunkLen);
+        try {
+          const { bytesRead } = await activeHandle.read(buf, 0, chunkLen, cursor);
+          if (bytesRead <= 0) {
+            await closeOnce();
+            controller.close();
+            return;
+          }
+          cursor += bytesRead;
+          controller.enqueue(new Uint8Array(buf.buffer, buf.byteOffset, bytesRead));
+          if (cursor > endOffset) {
+            await closeOnce();
+            controller.close();
+          }
+        } catch (readErr) {
+          await closeOnce();
+          controller.error(readErr);
+        }
+      },
+      async cancel() {
+        await closeOnce();
       },
     });
+
+    return new Response(bodyStream, {
+      status,
+      headers: responseHeaders,
+    });
   } catch (err) {
+    await handle?.close().catch(() => undefined);
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT') {
       return new Response('PDF Not Found', { status: 404 });
@@ -788,37 +958,47 @@ export function serveMeridianPdfRequest(request: Request, pdfCacheDir: string): 
       return new Response('Forbidden PDF Target', { status: 403 });
     }
     return new Response('Failed to read local PDF', { status: 500 });
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore close error
-      }
-    }
   }
 }
 
-export function buildManualUpsertSourceInput(
+export function prepareManualSourceAddition(
   kind: SourceKind,
   rawUrlOrHandle: string,
   customTitle?: string
-): UpsertSourceInput {
+): {
+  source?: UpsertSourceInput;
+  youtubeHandleToResolve?: string;
+  customTitle?: string;
+} {
   const trimmed = rawUrlOrHandle.trim();
   if (!trimmed || hasForbiddenUrlChars(trimmed)) {
     throw new Error('订阅地址或频道标识包含非法空白/控制字符，请检查后重试');
   }
 
+  // 1. Bare YouTube `@handle` (e.g., `@Fireship`)
+  if (trimmed.startsWith('@')) {
+    if (!parseYouTubeHandleCandidate(trimmed)) {
+      throw new Error('无效的 YouTube @Handle 格式（示例：@Fireship）');
+    }
+    return {
+      youtubeHandleToResolve: trimmed,
+      customTitle: customTitle?.trim() || undefined,
+    };
+  }
+
+  // 2. Bilibili UID (`uid:12345`, pure numeric UID for video, or clean `https://space.bilibili.com/<uid>`)
   const biliUidDirect = trimmed.match(/^(?:uid:)?(\d{3,16})$/i);
   if (biliUidDirect && kind === 'video') {
     const uid = biliUidDirect[1]!;
     return {
-      kind: 'video',
-      platform: 'bilibili',
-      canonicalHandle: `uid:${uid}`,
-      title: customTitle?.trim() || `Bilibili UP #${uid}`,
-      feedUrl: `https://rsshub.app/bilibili/user/video/${uid}`,
-      siteUrl: `https://space.bilibili.com/${uid}`,
+      source: {
+        kind: 'video',
+        platform: 'bilibili',
+        canonicalHandle: `uid:${uid}`,
+        title: customTitle?.trim() || `Bilibili UP #${uid}`,
+        feedUrl: `https://rsshub.app/bilibili/user/video/${uid}`,
+        siteUrl: `https://space.bilibili.com/${uid}`,
+      },
     };
   }
   if (/^https:\/\/space\.bilibili\.com\//i.test(trimmed)) {
@@ -826,58 +1006,102 @@ export function buildManualUpsertSourceInput(
     const biliSpaceMatch = cleanBiliUrl.match(
       /^https:\/\/space\.bilibili\.com\/(\d{3,16})(?:[/?#]|$)/i
     );
-    if (biliSpaceMatch?.[1]) {
-      const uid = biliSpaceMatch[1];
-      return {
+    if (!biliSpaceMatch?.[1]) {
+      throw new Error('无法从该 B 站空间链接提取数字 UID，请输入 https://space.bilibili.com/<UID>');
+    }
+    const uid = biliSpaceMatch[1];
+    return {
+      source: {
         kind: 'video',
         platform: 'bilibili',
         canonicalHandle: `uid:${uid}`,
         title: customTitle?.trim() || `Bilibili UP #${uid}`,
         feedUrl: `https://rsshub.app/bilibili/user/video/${uid}`,
         siteUrl: `https://space.bilibili.com/${uid}`,
-      };
-    }
+      },
+    };
   }
 
+  // 3. Direct YouTube channel ID (`UC...`)
   if (/^UC[a-zA-Z0-9_-]{20,28}$/.test(trimmed)) {
     return {
-      kind: 'video',
-      platform: 'youtube',
-      canonicalHandle: `channel:${trimmed}`,
-      title: customTitle?.trim() || `YouTube ${trimmed}`,
-      feedUrl: `https://www.youtube.com/feeds/videos.xml?channel_id=${trimmed}`,
-      siteUrl: `https://www.youtube.com/channel/${trimmed}`,
+      source: {
+        kind: 'video',
+        platform: 'youtube',
+        canonicalHandle: `channel:${trimmed}`,
+        title: customTitle?.trim() || `YouTube ${trimmed}`,
+        feedUrl: `https://www.youtube.com/feeds/videos.xml?channel_id=${trimmed}`,
+        siteUrl: `https://www.youtube.com/channel/${trimmed}`,
+      },
     };
   }
 
+  // 4. Validated HTTPS URL
   const validatedFeedUrl = validateExternalHttpsUrl(trimmed);
-  const ytResolved = canonicalizeYouTubeFeedOrChannelUrl(validatedFeedUrl);
-  if (ytResolved) {
-    return {
-      kind: 'video',
-      platform: 'youtube',
-      canonicalHandle: `channel:${ytResolved.channelId}`,
-      title: customTitle?.trim() || `YouTube ${ytResolved.channelId}`,
-      feedUrl: ytResolved.feedUrl,
-      siteUrl: ytResolved.siteUrl,
-    };
+  const parsedUrl = new URL(validatedFeedUrl);
+  const hostLower = parsedUrl.hostname.toLowerCase();
+
+  // Check YouTube URLs explicitly so `/@handle` resolves to UC... and unsupported watch URLs never become dead `rss` feeds!
+  if (
+    hostLower === 'youtube.com' ||
+    hostLower === 'www.youtube.com' ||
+    hostLower === 'm.youtube.com'
+  ) {
+    const ytResolved = canonicalizeYouTubeFeedOrChannelUrl(validatedFeedUrl);
+    if (ytResolved) {
+      return {
+        source: {
+          kind: 'video',
+          platform: 'youtube',
+          canonicalHandle: `channel:${ytResolved.channelId}`,
+          title: customTitle?.trim() || `YouTube ${ytResolved.channelId}`,
+          feedUrl: ytResolved.feedUrl,
+          siteUrl: ytResolved.siteUrl,
+        },
+      };
+    }
+    if (parseYouTubeHandleCandidate(validatedFeedUrl)) {
+      return {
+        youtubeHandleToResolve: validatedFeedUrl,
+        customTitle: customTitle?.trim() || undefined,
+      };
+    }
+    throw new Error(
+      '不支持的 YouTube 链接格式：请粘贴频道页链接 (/channel/UC... 或 /@Handle)、@Handle 或频道 Atom RSS'
+    );
   }
 
-  const parsedUrl = new URL(validatedFeedUrl);
+  // Canonical platform names (`podcast` matches OPML & Spotify auto-import so sources never duplicate!)
   const platform =
     kind === 'podcast'
-      ? 'podcast_rss'
+      ? 'podcast'
       : kind === 'newsletter'
         ? 'rss'
         : kind === 'paper'
           ? 'paper_rss'
           : 'rss';
   return {
-    kind,
-    platform,
-    canonicalHandle: `rss:${canonicalizeFeedHandleUrl(validatedFeedUrl)}`,
-    title: customTitle?.trim() || parsedUrl.hostname,
-    feedUrl: validatedFeedUrl,
-    siteUrl: parsedUrl.origin,
+    source: {
+      kind,
+      platform,
+      canonicalHandle: `rss:${canonicalizeFeedHandleUrl(validatedFeedUrl)}`,
+      title: customTitle?.trim() || parsedUrl.hostname,
+      feedUrl: validatedFeedUrl,
+      siteUrl: parsedUrl.origin,
+    },
   };
+}
+
+export function buildManualUpsertSourceInput(
+  kind: SourceKind,
+  rawUrlOrHandle: string,
+  customTitle?: string
+): UpsertSourceInput {
+  const prepared = prepareManualSourceAddition(kind, rawUrlOrHandle, customTitle);
+  if (!prepared.source) {
+    throw new Error(
+      `YouTube Handle "${prepared.youtubeHandleToResolve}" 需经异步频道解析器转换为规范 UC 频道 ID`
+    );
+  }
+  return prepared.source;
 }

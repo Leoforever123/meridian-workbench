@@ -53,11 +53,17 @@ export function formatClockSeconds(rawSeconds: number | null | undefined): strin
 
 export function describeAiProvenance(
   provenance: AiProvenance,
-  modelLabel?: string
+  persistedModelId?: string | null
 ): { label: string; tone: 'verified' | 'info' | 'caution' } {
   if (provenance === 'dsh_live') {
+    const modelSuffix =
+      persistedModelId === 'deepseek-v4-pro'
+        ? ' · V4-Pro'
+        : persistedModelId === 'deepseek-flash'
+          ? ' · V4.1-Flash'
+          : '';
     return {
-      label: `DSH Live · ${modelLabel === 'deepseek-v4-pro' ? 'V4-Pro' : 'V4.1-Flash'}`,
+      label: `DSH Live${modelSuffix}`,
       tone: 'verified',
     };
   }

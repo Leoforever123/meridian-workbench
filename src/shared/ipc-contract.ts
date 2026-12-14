@@ -7,6 +7,7 @@ import type {
   MessagePlatform,
   MessageRecord,
   PartitionId,
+  SeedSyncReport,
   SessionSyncReport,
   SourceKind,
   SourceRecord,
@@ -32,6 +33,7 @@ export interface StageStateSnapshotPayload {
   isLoading: boolean;
   lastBlockedUrl: string | null;
   visible: boolean;
+  embeddedFocused: boolean;
 }
 
 export interface DshUiProgressPayload {
@@ -44,6 +46,8 @@ export interface TelegramVaultStatusPayload {
   mode: 'none' | 'bot' | 'mtproto';
   keyringAvailable: boolean;
   backend: string;
+  allowedChatId?: string | null;
+  botId?: string | null;
 }
 
 export type TelegramCredentialsInput =
@@ -59,12 +63,7 @@ export type TelegramCredentialsInput =
       sessionString: string;
     };
 
-export interface SeedSyncReportPayload {
-  seededSources: number;
-  syncedSources: number;
-  upsertedItems: number;
-  errors: string[];
-}
+export type SeedSyncReportPayload = SeedSyncReport;
 
 export interface BootstrapResponsePayload {
   seedReport: SeedSyncReportPayload;
@@ -85,6 +84,7 @@ export interface MeridianBridgeApi {
     title?: string;
   }): Promise<{
     source: SourceRecord;
+    syncRes: { sourceId: string; count: number; error: string | null };
     unreadCounts: Record<PartitionId, number>;
   }>;
   unsubscribeSource(sourceId: string): Promise<{
@@ -189,7 +189,11 @@ export interface MeridianBridgeApi {
     credentials: TelegramCredentialsInput
   ): Promise<TelegramVaultStatusPayload>;
   clearTelegramVault(): Promise<TelegramVaultStatusPayload>;
-  sendTelegramBotReply(text: string): Promise<{ messageId: string }>;
+  sendTelegramBotReply(payload: {
+    messageId: string;
+    expectedChatId: string;
+    text: string;
+  }): Promise<{ messageId: string }>;
   sendWhatsAppReply(
     chatId: string,
     text: string

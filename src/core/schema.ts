@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS items (
   ai_digest_md TEXT,
   ai_provenance TEXT NOT NULL DEFAULT 'none'
     CHECK (ai_provenance IN ('none', 'dsh_live', 'local_extractive')),
+  ai_model_id TEXT,
+  ai_grounding_json TEXT,
   is_read INTEGER NOT NULL DEFAULT 0,
   is_starred INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -102,6 +104,7 @@ CREATE TABLE IF NOT EXISTS messages (
   ai_summary TEXT,
   ai_draft_reply TEXT,
   ai_provenance TEXT NOT NULL DEFAULT 'none',
+  ai_model_id TEXT,
   dedupe_key TEXT NOT NULL UNIQUE,
   meta_json TEXT NOT NULL DEFAULT '{}'
 );
@@ -455,6 +458,46 @@ function reconcileLegacySourcesAndItems(db: DatabaseSync): void {
   ).run();
 }
 
+function ensureColumnExists(db: DatabaseSync, tableName: string, columnName: string, sqlDef: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: string }>;
+  if (!cols.some((c) => c.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${sqlDef};`);
+  }
+}
+
+function applyMigrationV5(db: DatabaseSync): void {
+  ensureColumnExists(db, 'items', 'ai_model_id', 'TEXT');
+  ensureColumnExists(db, 'items', 'ai_grounding_json', 'TEXT');
+  ensureColumnExists(db, 'messages', 'ai_model_id', 'TEXT');
+
+  // Reconcile any `podcast_rss` sources onto canonical `platform = 'podcast'` without losing subscription or item state
+  const legacyPodcastSources = db
+    .prepare("SELECT id, canonical_handle, subscribed, enabled, last_synced_at, last_error FROM sources WHERE platform = 'podcast_rss'")
+    .all() as Array<{
+    id: string;
+    canonical_handle: string;
+    subscribed: number;
+    enabled: number;
+    last_synced_at: string | null;
+    last_error: string | null;
+  }>;
+
+  for (const leg of legacyPodcastSources) {
+    const canonicalTarget = db
+      .prepare("SELECT id, subscribed FROM sources WHERE platform = 'podcast' AND canonical_handle = ?")
+      .get(leg.canonical_handle) as { id: string; subscribed: number } | undefined;
+    if (canonicalTarget && canonicalTarget.id !== leg.id) {
+      const mergedSub = Math.max(leg.subscribed, canonicalTarget.subscribed);
+      db.prepare('UPDATE sources SET subscribed = ? WHERE id = ?').run(mergedSub, canonicalTarget.id);
+      db.prepare('UPDATE items SET source_id = ? WHERE source_id = ?').run(canonicalTarget.id, leg.id);
+      db.prepare('DELETE FROM sources WHERE id = ?').run(leg.id);
+    } else if (!canonicalTarget) {
+      db.prepare("UPDATE sources SET platform = 'podcast' WHERE id = ?").run(leg.id);
+    }
+  }
+  db.prepare("UPDATE items SET platform = 'podcast' WHERE platform = 'podcast_rss'").run();
+}
+
 export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): void {
   db.exec('PRAGMA foreign_keys = ON;');
   const journalRow = db.prepare('PRAGMA journal_mode = WAL').get() as {
@@ -489,6 +532,22 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
         db.exec('ROLLBACK;');
         throw err;
       }
+    }
+  }
+
+  const v5Applied = db
+    .prepare('SELECT version FROM schema_migrations WHERE version = 5')
+    .get() as { version: number } | undefined;
+  if (!v5Applied) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      applyMigrationV5(db);
+      reconcileLegacySourcesAndItems(db);
+      db.prepare('INSERT INTO schema_migrations(version) VALUES (5)').run();
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
     }
   }
 }

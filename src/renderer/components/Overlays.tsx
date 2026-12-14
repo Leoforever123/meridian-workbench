@@ -24,26 +24,60 @@ import type {
 } from '../../shared/types.js';
 
 const FOCUSABLE_SELECTOR =
-  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])';
+  'button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])';
 
+const MAX_IMPORT_FILE_BYTES = 4_800_000;
+
+/**
+ * Stack-aware modal focus trap (`P1-24`):
+ * Captures trigger element when `isOpen` becomes true, traps `Tab` / `Shift+Tab` ONLY while
+ * `isTopmost` is true, and restores focus cleanly to the trigger when `isOpen` closes.
+ */
 export function useDialogFocusTrap(
   isOpen: boolean,
+  isTopmost: boolean,
   containerRef: React.RefObject<HTMLElement | null>,
   autoFocusFirst = true
 ): void {
+  const triggerRef = React.useRef<HTMLElement | null>(null);
+
   React.useEffect(() => {
     if (!isOpen) {
       return;
     }
-    const previousTrigger = document.activeElement as HTMLElement | null;
+    triggerRef.current = document.activeElement as HTMLElement | null;
+    return () => {
+      const saved = triggerRef.current;
+      triggerRef.current = null;
+      queueMicrotask(() => {
+        if (saved && typeof saved.focus === 'function' && document.contains(saved)) {
+          saved.focus();
+        }
+      });
+    };
+  }, [isOpen]);
+
+  React.useEffect(() => {
+    if (!isOpen || !isTopmost) {
+      return;
+    }
     if (autoFocusFirst) {
       queueMicrotask(() => {
-        const first = containerRef.current?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+        const container = containerRef.current;
+        if (!container) return;
+        if (document.activeElement && container.contains(document.activeElement)) {
+          return;
+        }
+        const preferredInput = container.querySelector<HTMLElement>(
+          'input:not([type="hidden"]):not([type="file"]):not(:disabled), select:not(:disabled), textarea:not(:disabled)'
+        );
+        const first = preferredInput ?? container.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
         first?.focus();
       });
     }
 
     const handleTabKey = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key !== 'Tab' || !containerRef.current) {
         return;
       }
@@ -70,13 +104,8 @@ export function useDialogFocusTrap(
     document.addEventListener('keydown', handleTabKey);
     return () => {
       document.removeEventListener('keydown', handleTabKey);
-      queueMicrotask(() => {
-        if (previousTrigger && typeof previousTrigger.focus === 'function') {
-          previousTrigger.focus();
-        }
-      });
     };
-  }, [autoFocusFirst, containerRef, isOpen]);
+  }, [autoFocusFirst, containerRef, isOpen, isTopmost]);
 }
 
 export interface PaletteCommand {
@@ -88,6 +117,8 @@ export interface PaletteCommand {
 
 export interface CommandPaletteModalProps {
   isOpen: boolean;
+  isTopmost: boolean;
+  stackZIndex: number;
   commands: PaletteCommand[];
   items: FeedItem[];
   onSelectItem: (item: FeedItem) => void;
@@ -96,6 +127,8 @@ export interface CommandPaletteModalProps {
 
 export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   isOpen,
+  isTopmost,
+  stackZIndex,
   commands,
   items,
   onSelectItem,
@@ -105,16 +138,22 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const [activeIdx, setActiveIdx] = React.useState(0);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
   const cardRef = React.useRef<HTMLDivElement | null>(null);
+  const itemBtnRefs = React.useRef<Map<number, HTMLButtonElement>>(new Map());
 
-  useDialogFocusTrap(isOpen, cardRef, false);
+  useDialogFocusTrap(isOpen, isTopmost, cardRef, false);
 
   React.useEffect(() => {
     if (isOpen) {
       setQuery('');
       setActiveIdx(0);
-      queueMicrotask(() => inputRef.current?.focus());
     }
   }, [isOpen]);
+
+  React.useEffect(() => {
+    if (isOpen && isTopmost) {
+      queueMicrotask(() => inputRef.current?.focus());
+    }
+  }, [isOpen, isTopmost]);
 
   if (!isOpen) {
     return null;
@@ -138,6 +177,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const totalEntries = matchedCommands.length + matchedItems.length;
   const clampedIdx = totalEntries > 0 ? Math.min(activeIdx, totalEntries - 1) : 0;
 
+  const moveSelection = (nextIdx: number) => {
+    setActiveIdx(nextIdx);
+    queueMicrotask(() => {
+      itemBtnRefs.current.get(nextIdx)?.scrollIntoView?.({ block: 'nearest' });
+    });
+  };
+
   const executeIndex = (idx: number) => {
     if (idx < matchedCommands.length) {
       const cmd = matchedCommands[idx];
@@ -157,8 +203,12 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   return (
     <div
       className="modal-backdrop"
+      style={{
+        zIndex: stackZIndex,
+        pointerEvents: isTopmost ? 'auto' : 'none',
+      }}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isTopmost && e.target === e.currentTarget) onClose();
       }}
     >
       <div
@@ -166,19 +216,23 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         className="modal-card"
         role="dialog"
         aria-modal="true"
+        aria-hidden={!isTopmost ? true : undefined}
         aria-label="全局命令面板"
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (!isTopmost) return;
           if (e.key === 'Escape') {
             e.preventDefault();
+            e.stopPropagation();
             onClose();
           } else if (e.key === 'ArrowDown') {
             e.preventDefault();
-            if (totalEntries > 0) setActiveIdx((clampedIdx + 1) % totalEntries);
+            if (totalEntries > 0) moveSelection((clampedIdx + 1) % totalEntries);
           } else if (e.key === 'ArrowUp') {
             e.preventDefault();
-            if (totalEntries > 0) setActiveIdx((clampedIdx - 1 + totalEntries) % totalEntries);
-          } else if (e.key === 'Enter') {
+            if (totalEntries > 0) moveSelection((clampedIdx - 1 + totalEntries) % totalEntries);
+          } else if (e.key === 'Enter' && e.target === inputRef.current) {
+            // Only intercept Enter from the search input; focused result buttons activate themselves (`P1-26`)
             e.preventDefault();
             executeIndex(clampedIdx);
           }
@@ -193,36 +247,38 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             borderBottom: '1px solid var(--border-subtle)',
           }}
         >
-          <Search size={16} style={{ color: 'var(--ink-tertiary)' }} />
+          <label htmlFor="palette-search-field" style={{ display: 'inline-flex', alignItems: 'center' }}>
+            <Search size={16} style={{ color: 'var(--ink-tertiary)' }} />
+          </label>
           <input
+            id="palette-search-field"
             ref={inputRef}
             type="text"
+            aria-label="命令面板检索输入"
+            className="palette-search-input"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
               setActiveIdx(0);
             }}
             placeholder="输入命令或检索当前流中的论文、视频、播客…"
-            style={{
-              flex: 1,
-              border: 'none',
-              outline: 'none',
-              background: 'transparent',
-              color: 'var(--ink-primary)',
-              fontSize: '14px',
-              fontFamily: 'var(--font-sans)',
-            }}
+            maxLength={256}
           />
           <span className="keycap">ESC</span>
         </div>
 
-        <div style={{ maxHeight: '56vh', overflowY: 'auto' }}>
+        <div style={{ maxHeight: '342px', paddingBottom: '4px', overflowY: 'auto' }}>
           {matchedCommands.map((cmd, idx) => (
             <button
               key={cmd.id}
+              ref={(el) => {
+                if (el) itemBtnRefs.current.set(idx, el);
+                else itemBtnRefs.current.delete(idx);
+              }}
               type="button"
               className={`palette-item ${idx === clampedIdx ? 'active' : ''}`}
               onMouseEnter={() => setActiveIdx(idx)}
+              onFocus={() => setActiveIdx(idx)}
               onClick={() => executeIndex(idx)}
             >
               <span>{cmd.label}</span>
@@ -235,9 +291,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             return (
               <button
                 key={it.id}
+                ref={(el) => {
+                  if (el) itemBtnRefs.current.set(idx, el);
+                  else itemBtnRefs.current.delete(idx);
+                }}
                 type="button"
                 className={`palette-item ${idx === clampedIdx ? 'active' : ''}`}
                 onMouseEnter={() => setActiveIdx(idx)}
+                onFocus={() => setActiveIdx(idx)}
                 onClick={() => executeIndex(idx)}
               >
                 <span
@@ -268,23 +329,32 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
 
 export interface SourcesImportModalProps {
   isOpen: boolean;
+  isTopmost: boolean;
+  stackZIndex: number;
   sources: SourceRecord[];
   ambiguousPodcasts: AmbiguousPodcastCandidate[];
   isBusy: boolean;
-  onAddManualSource: (payload: { kind: SourceKind; urlOrHandle: string; title?: string }) => void;
+  onAddManualSource: (payload: {
+    kind: SourceKind;
+    urlOrHandle: string;
+    title?: string;
+  }) => Promise<boolean>;
   onUnsubscribeSource: (sourceId: string) => void;
   onSyncSession: (platform: 'bilibili' | 'youtube' | 'spotify') => void;
-  onImportOpmlOrCsv: (format: 'opml' | 'youtube_csv', content: string) => void;
+  onImportOpmlOrCsv: (format: 'opml' | 'youtube_csv', content: string) => Promise<boolean>;
   onResolveAmbiguous: (
-    spotifyTitle: string,
+    candidateId: string,
     option: AmbiguousPodcastCandidate['options'][number]
   ) => void;
-  onDismissAmbiguous: (spotifyTitle: string) => void;
+  onDismissAmbiguous: (candidateId: string) => void;
+  onValidationError: (msg: string) => void;
   onClose: () => void;
 }
 
 export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
   isOpen,
+  isTopmost,
+  stackZIndex,
   sources,
   ambiguousPodcasts,
   isBusy,
@@ -294,6 +364,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
   onImportOpmlOrCsv,
   onResolveAmbiguous,
   onDismissAmbiguous,
+  onValidationError,
   onClose,
 }) => {
   const [kind, setKind] = React.useState<SourceKind>('video');
@@ -302,8 +373,9 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
   const [importFormat, setImportFormat] = React.useState<'opml' | 'youtube_csv'>('opml');
   const [importContent, setImportContent] = React.useState('');
   const cardRef = React.useRef<HTMLDivElement | null>(null);
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
 
-  useDialogFocusTrap(isOpen, cardRef);
+  useDialogFocusTrap(isOpen, isTopmost, cardRef);
 
   if (!isOpen) {
     return null;
@@ -312,6 +384,14 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
   const handleFilePick = async (ev: React.ChangeEvent<HTMLInputElement>) => {
     const file = ev.target.files?.[0];
     if (!file) return;
+    // Validate byte limit BEFORE reading file contents into memory (`P2-05`)
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      onValidationError(
+        `所选文件体积 (${(file.size / 1024 / 1024).toFixed(2)} MB) 超过 4.8 MB 安全导入上限，请拆分后导入`
+      );
+      ev.target.value = '';
+      return;
+    }
     const text = await file.text();
     setImportContent(text);
     if (file.name.toLowerCase().endsWith('.csv')) {
@@ -324,8 +404,12 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
   return (
     <div
       className="modal-backdrop"
+      style={{
+        zIndex: stackZIndex,
+        pointerEvents: isTopmost ? 'auto' : 'none',
+      }}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isTopmost && e.target === e.currentTarget) onClose();
       }}
     >
       <div
@@ -334,9 +418,15 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
         style={{ width: 'min(720px, 94vw)' }}
         role="dialog"
         aria-modal="true"
+        aria-hidden={!isTopmost ? true : undefined}
         aria-label="订阅源同步与导入管理"
         onKeyDown={(e) => {
-          if (e.key === 'Escape') onClose();
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (isTopmost && e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+          }
         }}
       >
         <header className="modal-header">
@@ -362,7 +452,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
             }}
           >
             <div style={{ fontSize: '12.5px', fontWeight: 700, marginBottom: '6px' }}>
-              持久化浏览器会话登录后一键自动抓取订阅 (`persist:meridian-media`)
+              持久化浏览器会话登录后一键自动抓取订阅 (<code>persist:meridian-media</code>)
             </div>
             <div style={{ fontSize: '12px', color: 'var(--ink-secondary)', marginBottom: '10px' }}>
               在内嵌媒体视图登录账号后点击对应按钮，系统将自动提取你关注的 B 站 UP 主、YouTube 频道与 Spotify 收藏播客（自动转换公开 RSS）。
@@ -398,7 +488,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
             </div>
           </div>
 
-          {/* Ambiguous Spotify -> RSS confirmation queue */}
+          {/* Ambiguous Spotify -> RSS confirmation queue keyed by stable `candidateId` (`P1-11`) */}
           {ambiguousPodcasts.length > 0 && (
             <div
               style={{
@@ -416,7 +506,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
               </div>
               {ambiguousPodcasts.map((cand) => (
                 <div
-                  key={cand.spotifyTitle}
+                  key={cand.candidateId}
                   style={{
                     padding: '10px',
                     borderRadius: 'var(--radius-sm)',
@@ -438,7 +528,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                     <button
                       type="button"
                       className="btn btn-compact btn-ghost"
-                      onClick={() => onDismissAmbiguous(cand.spotifyTitle)}
+                      onClick={() => onDismissAmbiguous(cand.candidateId)}
                     >
                       标记为独占/跳过
                     </button>
@@ -464,7 +554,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                         <button
                           type="button"
                           className="btn btn-compact"
-                          onClick={() => onResolveAmbiguous(cand.spotifyTitle, opt)}
+                          onClick={() => onResolveAmbiguous(cand.candidateId, opt)}
                         >
                           <Check size={12} />
                           选用此 RSS
@@ -477,18 +567,20 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
             </div>
           )}
 
-          {/* Manual URL / UID addition */}
+          {/* Manual URL / UID / @Handle addition — retains fields on failure (`P2-05`) */}
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               if (!urlOrHandle.trim()) return;
-              onAddManualSource({
+              const ok = await onAddManualSource({
                 kind,
                 urlOrHandle: urlOrHandle.trim(),
                 title: customTitle.trim() || undefined,
               });
-              setUrlOrHandle('');
-              setCustomTitle('');
+              if (ok) {
+                setUrlOrHandle('');
+                setCustomTitle('');
+              }
             }}
             style={{
               display: 'grid',
@@ -515,7 +607,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
             </div>
             <div className="form-field">
               <label className="form-label" htmlFor="add-src-url">
-                HTTPS RSS 链接 / B 站 UID / YouTube 频道 ID
+                HTTPS RSS 链接 / B 站 UID / YouTube @Handle 或 UC ID
               </label>
               <input
                 id="add-src-url"
@@ -523,7 +615,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                 className="form-input"
                 value={urlOrHandle}
                 onChange={(e) => setUrlOrHandle(e.target.value)}
-                placeholder="https://... 或 uid:946974 或 UC..."
+                placeholder="https://... 或 uid:946974 或 @Fireship 或 UC..."
               />
             </div>
             <div className="form-field">
@@ -545,7 +637,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
             </button>
           </form>
 
-          {/* OPML & YouTube Takeout CSV batch import */}
+          {/* OPML & YouTube Takeout CSV batch import with keyboard-accessible button (`P1-29`) */}
           <div
             style={{
               padding: '12px 14px',
@@ -557,10 +649,16 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
               gap: '8px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span className="form-label">批量导入 OPML 或 YouTube Takeout `subscriptions.csv`</span>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+              <label className="form-label" htmlFor="opml-csv-textarea">
+                批量导入 OPML 或 YouTube Takeout <code>subscriptions.csv</code>
+              </label>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <label className="form-label" htmlFor="import-format-select" style={{ whiteSpace: 'nowrap' }}>
+                  格式
+                </label>
                 <select
+                  id="import-format-select"
                   aria-label="导入文件格式"
                   className="form-select"
                   style={{ width: 'auto', padding: '4px 8px', fontSize: '12px' }}
@@ -570,19 +668,25 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                   <option value="opml">OPML XML</option>
                   <option value="youtube_csv">YouTube Takeout CSV</option>
                 </select>
-                <label className="btn btn-compact" style={{ cursor: 'pointer' }}>
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  onClick={() => fileInputRef.current?.click()}
+                >
                   <Upload size={12} />
                   选择本地文件
-                  <input
-                    type="file"
-                    accept=".opml,.xml,.csv,text/xml,text/csv"
-                    style={{ display: 'none' }}
-                    onChange={handleFilePick}
-                  />
-                </label>
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  hidden
+                  accept=".opml,.xml,.csv,text/xml,text/csv"
+                  onChange={handleFilePick}
+                />
               </div>
             </div>
             <textarea
+              id="opml-csv-textarea"
               className="form-textarea"
               rows={3}
               value={importContent}
@@ -594,9 +698,15 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                 type="button"
                 className="btn btn-compact btn-primary"
                 disabled={!importContent.trim() || isBusy}
-                onClick={() => {
-                  onImportOpmlOrCsv(importFormat, importContent);
-                  setImportContent('');
+                onClick={async () => {
+                  if (Buffer.byteLength(importContent, 'utf8') > MAX_IMPORT_FILE_BYTES) {
+                    onValidationError('粘贴内容超出 4.8 MB 安全导入上限，请分批提交');
+                    return;
+                  }
+                  const ok = await onImportOpmlOrCsv(importFormat, importContent);
+                  if (ok) {
+                    setImportContent('');
+                  }
                 }}
               >
                 执行批量导入
@@ -607,7 +717,7 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
           {/* Current Subscribed Sources (soft non-destructive unsubscribe) */}
           <div>
             <div className="form-label" style={{ marginBottom: '6px' }}>
-              当前已订阅源 ({sources.length}) · 取消订阅仅置 `subscribed=0`，绝不级联删除星标与历史摘要
+              当前已订阅源 ({sources.length}) · 取消订阅仅置 <code>subscribed=0</code>，绝不级联删除星标与历史摘要
             </div>
             <div
               style={{
@@ -640,10 +750,10 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                         style={{
                           marginLeft: '8px',
                           fontSize: '11px',
-                          color: 'var(--semantic-caution)',
+                          color: 'var(--semantic-danger)',
                         }}
                       >
-                        ({src.lastError.slice(0, 60)})
+                        ⚠ 同步异常: {src.lastError.slice(0, 80)}
                       </span>
                     )}
                   </div>
@@ -668,10 +778,12 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
 
 export interface SettingsModalProps {
   isOpen: boolean;
+  isTopmost: boolean;
+  stackZIndex: number;
   settings: WorkbenchSettings;
   dshStatus: DshStatusInfo | null;
   telegramVault: TelegramVaultStatusPayload;
-  onSaveSettings: (patch: Partial<WorkbenchSettings>) => void;
+  onSaveSettings: (patch: Partial<WorkbenchSettings>) => Promise<boolean>;
   onSaveTelegramVault: (creds: TelegramCredentialsInput) => void;
   onClearTelegramVault: () => void;
   onPurgeCopilotHistory: () => void;
@@ -680,6 +792,8 @@ export interface SettingsModalProps {
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
+  isTopmost,
+  stackZIndex,
   settings,
   dshStatus,
   telegramVault,
@@ -696,7 +810,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [allowedChatId, setAllowedChatId] = React.useState('');
   const cardRef = React.useRef<HTMLDivElement | null>(null);
 
-  useDialogFocusTrap(isOpen, cardRef);
+  useDialogFocusTrap(isOpen, isTopmost, cardRef);
 
   React.useEffect(() => {
     if (isOpen) {
@@ -715,8 +829,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <div
       className="modal-backdrop"
+      style={{
+        zIndex: stackZIndex,
+        pointerEvents: isTopmost ? 'auto' : 'none',
+      }}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isTopmost && e.target === e.currentTarget) onClose();
       }}
     >
       <div
@@ -725,9 +843,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         style={{ width: 'min(680px, 94vw)' }}
         role="dialog"
         aria-modal="true"
+        aria-hidden={!isTopmost ? true : undefined}
         aria-label="工作台与隐私安全设置"
         onKeyDown={(e) => {
-          if (e.key === 'Escape') onClose();
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (isTopmost && e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+          }
         }}
       >
         <header className="modal-header">
@@ -754,7 +878,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="form-select"
                 value={settings.theme}
                 onChange={(e) =>
-                  onSaveSettings({ theme: e.target.value as WorkbenchSettings['theme'] })
+                  void onSaveSettings({ theme: e.target.value as WorkbenchSettings['theme'] })
                 }
               >
                 <option value="dark">Obsidian Studio (深曜碳黑 #0c0d10)</option>
@@ -771,7 +895,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="form-select"
                 value={settings.dshModel}
                 onChange={(e) =>
-                  onSaveSettings({ dshModel: e.target.value as WorkbenchSettings['dshModel'] })
+                  void onSaveSettings({ dshModel: e.target.value as WorkbenchSettings['dshModel'] })
                 }
               >
                 <option value="deepseek-flash">deepseek-flash (V4.1-Flash 极速摘要)</option>
@@ -812,7 +936,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Telegram Public Channels & OS Keyring Vault */}
           <div className="form-field">
             <label className="form-label" htmlFor="setting-tg-channels">
-              Telegram 公开频道列表 (无需登录即可拉取 `t.me/s/频道名`，逗号分隔)
+              Telegram 公开频道列表 (无需登录即可拉取 <code>t.me/s/频道名</code>，逗号分隔)
             </label>
             <div style={{ display: 'flex', gap: '8px' }}>
               <input
@@ -831,7 +955,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     .split(',')
                     .map((s) => s.trim())
                     .filter(Boolean);
-                  onSaveSettings({ telegramPublicChannels: list });
+                  void onSaveSettings({ telegramPublicChannels: list });
                 }}
               >
                 保存频道
@@ -853,32 +977,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span style={{ fontSize: '12.5px', fontWeight: 700 }}>
                 <KeyRound size={13} style={{ verticalAlign: '-2px', marginRight: '5px' }} />
-                Telegram Bot API 密钥环保险箱 (Electron `safeStorage` · 0600 落盘)
+                Telegram Bot API 密钥环保险箱 (Electron <code>safeStorage</code> · 0600 落盘)
               </span>
               <span
                 className={`prov-pill ${telegramVault.keyringAvailable ? 'verified' : 'caution'}`}
               >
-                Keyring: {telegramVault.backend} ({telegramVault.configured ? '已配置' : '未配置'})
+                Keyring: {telegramVault.backend} (
+                {telegramVault.configured
+                  ? `已绑定会话 ${telegramVault.allowedChatId ?? ''}`
+                  : '未配置'}
+                )
               </span>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 170px auto', gap: '8px' }}>
-              <input
-                type="password"
-                className="form-input"
-                value={botToken}
-                onChange={(e) => setBotToken(e.target.value)}
-                placeholder="Bot Token (12345678:ABC-...)"
-              />
-              <input
-                type="text"
-                className="form-input"
-                value={allowedChatId}
-                onChange={(e) => setAllowedChatId(e.target.value)}
-                placeholder="绑定数字 chat_id"
-              />
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '1fr 180px auto',
+                gap: '8px',
+                alignItems: 'end',
+              }}
+            >
+              <div className="form-field">
+                <label className="form-label" htmlFor="tg-bot-token-input">
+                  Telegram Bot Token
+                </label>
+                <input
+                  id="tg-bot-token-input"
+                  type="password"
+                  className="form-input"
+                  value={botToken}
+                  onChange={(e) => setBotToken(e.target.value)}
+                  placeholder="12345678:ABC-..."
+                />
+              </div>
+              <div className="form-field">
+                <label className="form-label" htmlFor="tg-chat-id-input">
+                  受验证目标 chat_id
+                </label>
+                <input
+                  id="tg-chat-id-input"
+                  type="text"
+                  className="form-input"
+                  value={allowedChatId}
+                  onChange={(e) => setAllowedChatId(e.target.value)}
+                  placeholder="例如 987654321"
+                />
+              </div>
               <button
                 type="button"
-                className="btn btn-compact btn-primary"
+                className="btn btn-primary"
                 disabled={!botToken.trim() || !allowedChatId.trim()}
                 onClick={() => {
                   onSaveTelegramVault({
@@ -934,7 +1081,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   checked={sidecarEnabled}
                   onChange={(e) => setSidecarEnabled(e.target.checked)}
                 />
-                启用可选 WhatsApp 本地 `whatsmeow` Sidecar (严格限制 `127.0.0.1` + Bearer 鉴权)
+                启用可选 WhatsApp 本地 <code>whatsmeow</code> Sidecar (严格限制 <code>127.0.0.1</code> + Bearer 鉴权)
               </label>
             </div>
             <div
@@ -949,19 +1096,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <AlertTriangle size={13} />
               风险提示：非官方多设备协议存在中度账号限制风险；默认建议仅使用免风险的 Linux D-Bus 桌面通知被动监听。
             </div>
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <input
-                type="text"
-                className="form-input"
-                value={sidecarUrl}
-                onChange={(e) => setSidecarUrl(e.target.value)}
-                placeholder="http://127.0.0.1:18440 或 ws://127.0.0.1:18440"
-              />
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '8px', alignItems: 'end' }}>
+              <div className="form-field">
+                <label className="form-label" htmlFor="wa-sidecar-url-input">
+                  本地回环 Sidecar 端点 (仅允许 127.0.0.1)
+                </label>
+                <input
+                  id="wa-sidecar-url-input"
+                  type="text"
+                  className="form-input"
+                  value={sidecarUrl}
+                  onChange={(e) => setSidecarUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:18440 或 ws://127.0.0.1:18440"
+                />
+              </div>
               <button
                 type="button"
-                className="btn btn-compact btn-primary"
+                className="btn btn-primary"
                 onClick={() =>
-                  onSaveSettings({
+                  void onSaveSettings({
                     whatsappSidecarEnabled: sidecarEnabled,
                     whatsappSidecarUrl: sidecarUrl.trim(),
                   })

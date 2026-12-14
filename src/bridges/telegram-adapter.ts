@@ -25,6 +25,8 @@ export interface ParsedTelegramChannelMessage {
     postId: string;
     postUrl: string;
     views: string | null;
+    chatId?: string;
+    botId?: string | null;
   };
 }
 
@@ -428,6 +430,26 @@ export class TelegramCredentialVault {
       // ignore missing file
     }
   }
+
+  /**
+   * Returns non-secret destination metadata (`allowedChatId` and numeric `botId`) so UI/Main
+   * can verify direct-reply chat bindings without ever exposing `botToken` or `sessionString`.
+   */
+  getPublicDestinationInfo(): { allowedChatId: string | null; botId: string | null } {
+    try {
+      const creds = this.loadCredentials();
+      if (!creds || creds.mode !== 'bot') {
+        return { allowedChatId: null, botId: null };
+      }
+      const botId = creds.botToken.split(':')[0] ?? null;
+      return {
+        allowedChatId: creds.allowedChatId,
+        botId,
+      };
+    } catch {
+      return { allowedChatId: null, botId: null };
+    }
+  }
 }
 
 const RECOGNIZED_TELEGRAM_NET_CODES: Readonly<Record<string, string>> = {
@@ -580,6 +602,7 @@ export async function pollTelegramBotUpdates(
         ? new Date(m.date * 1000).toISOString()
         : new Date().toISOString();
 
+      const botId = creds.botToken.split(':')[0] ?? null;
     messages.push({
       platform: 'telegram',
       bridgeType: 'telegram_bot_api',
@@ -588,12 +611,14 @@ export async function pollTelegramBotUpdates(
       body: text,
       isRedacted: false,
       receivedAt,
-      dedupeKey: `tg:bot:${creds.allowedChatId}/${msgId}`,
+      dedupeKey: `tg:bot:${botId ?? 'bot'}:${creds.allowedChatId}/${msgId}`,
       meta: {
         channelHandle: m.chat?.username ?? 'bot_chat',
         postId: msgId,
         postUrl: m.chat?.username ? `https://t.me/${m.chat.username}/${msgId}` : 'https://t.me',
         views: null,
+        chatId: creds.allowedChatId,
+        botId,
       },
     });
   }
@@ -604,11 +629,17 @@ export async function pollTelegramBotUpdates(
 export async function sendTelegramBotReply(
   vault: TelegramCredentialVault,
   text: string,
-  fetchOpts: SafeFetchOptions = {}
+  fetchOpts: SafeFetchOptions & { expectedChatId?: string } = {}
 ): Promise<{ messageId: string }> {
   const creds = vault.loadCredentials();
   if (!creds || creds.mode !== 'bot') {
     throw new Error('Telegram Bot API 凭据未配置');
+  }
+  if (
+    fetchOpts.expectedChatId !== undefined &&
+    creds.allowedChatId !== fetchOpts.expectedChatId
+  ) {
+    throw new Error('目标会话与当前绑定的受验证 Telegram Bot 会话不一致，已拒绝发送');
   }
   const cleanText = text.replace(/\u0000/g, '').trim();
   if (!cleanText) {
@@ -624,7 +655,7 @@ export async function sendTelegramBotReply(
 
   let statusCode = 0;
   let bodyText = '';
-  const { headers: callerHeaders, ...safeCallerOpts } = fetchOpts;
+  const { headers: callerHeaders, expectedChatId: _ignoredExpectedChatId, ...safeCallerOpts } = fetchOpts;
   const sanitizedCallerHeaders = stripCaseInsensitiveHeaders(
     callerHeaders,
     PROTECTED_TELEGRAM_HTTP_HEADERS

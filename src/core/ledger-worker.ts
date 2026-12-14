@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import type {
@@ -18,8 +19,10 @@ import {
 } from './dsh-runner.js';
 import {
   parseOpmlSubscriptionsWithStats,
+  parseYouTubeHandleCandidate,
   parseYouTubeTakeoutCsvWithStats,
   resolveSpotifyShowToPodcastRss,
+  resolveYouTubeHandleToSource,
 } from './pipelines/connectors.js';
 import { runDiscoveryRefresh } from './pipelines/discovery.js';
 import { downloadAndExtractPaperPdf } from './pipelines/pdf-grounding.js';
@@ -47,6 +50,9 @@ maintenanceInterval.unref();
 
 // Tracks all in-flight cloud IM operations so revoking `imCloudAiConsent` immediately aborts them!
 const activeImCloudAborters = new Set<AbortController>();
+// Tracks in-flight Copilot operations + purge generation so `purgeCopilotHistory` cancels & prevents recreation!
+const activeCopilotAborters = new Set<AbortController>();
+let copilotPurgeGeneration = 0;
 
 type WorkerRequest = {
   id: number;
@@ -89,7 +95,19 @@ async function dispatch(
       return db.listSources(Boolean(params.includeUnsubscribed));
 
     case 'addSource': {
-      const input = params.source as UpsertSourceInput;
+      let input = params.source as UpsertSourceInput;
+      if (typeof params.youtubeHandleToResolve === 'string' && params.youtubeHandleToResolve) {
+        input = await resolveYouTubeHandleToSource(
+          params.youtubeHandleToResolve,
+          typeof params.customTitle === 'string' ? params.customTitle : undefined
+        );
+      } else if (
+        input.siteUrl &&
+        parseYouTubeHandleCandidate(input.siteUrl) &&
+        !input.canonicalHandle.startsWith('channel:UC')
+      ) {
+        input = await resolveYouTubeHandleToSource(input.siteUrl, input.title);
+      }
       const { record } = db.upsertSource(input);
       const syncRes = await syncSingleSource(db, record);
       return { source: record, syncRes, unreadCounts: db.getUnreadCounts() };
@@ -187,12 +205,15 @@ async function dispatch(
         for (const e of entries) {
           const title = String(e.title ?? '').trim();
           const publisher = String(e.publisher ?? '').trim();
+          const showId = String(e.showId ?? '').trim() || undefined;
           if (!title) {
             skipped++;
             continue;
           }
           try {
-            const match = await resolveSpotifyShowToPodcastRss(title, publisher);
+            const match = await resolveSpotifyShowToPodcastRss(title, publisher, {
+              spotifyShowId: showId,
+            });
             if (match.status === 'matched') {
               const res = db.upsertSource(match.source);
               if (res.created) imported++;
@@ -222,6 +243,7 @@ async function dispatch(
         skipped,
         ambiguous,
         warnings,
+        unreadCounts: db.getUnreadCounts(),
       };
     }
 
@@ -255,10 +277,24 @@ async function dispatch(
       if (!item) throw new Error(`Item not found: ${itemId}`);
       const pages = db.getItemPages(itemId);
       const settings = db.getWorkbenchSettings();
+      const nonBlankPages = pages.filter((p) => p.text.trim().length > 0);
+      const effectiveStatus =
+        item.fulltextStatus === 'pdf_extracted' && nonBlankPages.length > 0
+          ? 'pdf_extracted'
+          : item.fulltextStatus === 'markdown_full'
+            ? 'markdown_full'
+            : 'abstract_only';
       const result = await summarizeFeedItemWithDsh(item, pages, settings, (ev) =>
         emitProgress(requestId, ev)
       );
-      const updated = db.saveItemDigest(itemId, result.digestMd, result.provenance);
+      const modelId =
+        result.provenance === 'dsh_live' ? settings.dshModel : 'local-extractive';
+      const updated = db.saveItemDigest(itemId, result.digestMd, result.provenance, modelId, {
+        fulltextStatus: effectiveStatus,
+        pagesCount: effectiveStatus === 'pdf_extracted' ? pages.length : 0,
+        localPdfPath: effectiveStatus === 'pdf_extracted' ? item.localPdfPath : null,
+        generatedAt: new Date().toISOString(),
+      });
       return { item: updated, fallbackReason: result.fallbackReason };
     }
 
@@ -373,6 +409,9 @@ async function dispatch(
     case 'listMessages':
       return db.listMessages(params.platform as MessagePlatform | undefined);
 
+    case 'getMessage':
+      return db.getMessageById(String(params.messageId));
+
     case 'markMessageRead': {
       const message = db.markMessageRead(String(params.messageId));
       return { message, unreadCounts: db.getUnreadCounts() };
@@ -392,11 +431,14 @@ async function dispatch(
           signal: aborter.signal,
           isConsentStillGranted: () => db.getWorkbenchSettings().imCloudAiConsent === true,
         });
+        const modelId =
+          triaged.provenance === 'dsh_live' ? snapshotSettings.dshModel : 'local-extractive';
         const updated = db.saveMessageTriage(
           msgId,
           triaged.summary,
           triaged.draftReply,
-          triaged.provenance
+          triaged.provenance,
+          modelId
         );
         return { message: updated, unreadCounts: db.getUnreadCounts() };
       } finally {
@@ -413,44 +455,69 @@ async function dispatch(
       const question = String(params.question ?? '').trim();
       if (!question) throw new Error('Question cannot be empty');
 
-      const settings = db.getWorkbenchSettings();
-      const item = contextKind === 'item' ? db.getItemById(contextId) : null;
-      const pages = item ? db.getItemPages(item.id) : [];
-      const history = db.getCopilotMessages(contextKind, contextId);
+      const startPurgeGen = copilotPurgeGeneration;
+      const aborter = new AbortController();
+      activeCopilotAborters.add(aborter);
 
-      const userMsg: CopilotMessage = {
-        id: `u_${Date.now()}`,
-        role: 'user',
-        content: question,
-        createdAt: new Date().toISOString(),
-      };
+      try {
+        const settings = db.getWorkbenchSettings();
+        const item = contextKind === 'item' ? db.getItemById(contextId) : null;
+        const pages = item ? db.getItemPages(item.id) : [];
+        const recentItems = contextKind === 'global' ? db.listItems({ partition: 'all', limit: 12 }) : [];
+        const history = db.getCopilotMessages(contextKind, contextId);
 
-      const res = await askCopilotWithDsh({
-        question,
-        item,
-        pages,
-        history,
-        settings,
-        onProgress: (ev) => emitProgress(requestId, ev),
-      });
+        const userMsg: CopilotMessage = {
+          id: `u_${Date.now()}`,
+          role: 'user',
+          content: question,
+          createdAt: new Date().toISOString(),
+        };
 
-      const assistantMsg: CopilotMessage = {
-        id: `a_${Date.now()}`,
-        role: 'assistant',
-        content: res.answer,
-        provenance: res.provenance,
-        modelId: res.provenance === 'dsh_live' ? settings.dshModel : 'local-extractive',
-        createdAt: new Date().toISOString(),
-      };
+        const res = await askCopilotWithDsh({
+          question,
+          item,
+          pages,
+          recentItems,
+          history,
+          settings,
+          signal: aborter.signal,
+          onProgress: (ev) => emitProgress(requestId, ev),
+        });
 
-      const thread = db.appendCopilotMessages(contextKind, contextId, settings.dshModel, [
-        userMsg,
-        assistantMsg,
-      ]);
-      return { thread, provenance: res.provenance, fallbackReason: res.fallbackReason };
+        // Never recreate purged Copilot threads if `purgeCopilotHistory` ran while analysis was in flight!
+        if (aborter.signal.aborted || copilotPurgeGeneration !== startPurgeGen) {
+          return {
+            thread: [],
+            provenance: 'none',
+            fallbackReason: '对话历史已在请求执行期间被清空',
+          };
+        }
+
+        const assistantMsg: CopilotMessage = {
+          id: `a_${Date.now()}`,
+          role: 'assistant',
+          content: res.answer,
+          provenance: res.provenance,
+          modelId: res.provenance === 'dsh_live' ? settings.dshModel : 'local-extractive',
+          createdAt: new Date().toISOString(),
+        };
+
+        const thread = db.appendCopilotMessages(contextKind, contextId, settings.dshModel, [
+          userMsg,
+          assistantMsg,
+        ]);
+        return { thread, provenance: res.provenance, fallbackReason: res.fallbackReason };
+      } finally {
+        activeCopilotAborters.delete(aborter);
+      }
     }
 
     case 'purgeCopilotHistory':
+      copilotPurgeGeneration += 1;
+      for (const aborter of activeCopilotAborters) {
+        aborter.abort();
+      }
+      activeCopilotAborters.clear();
       db.purgeCopilotHistory();
       return { ok: true };
 
@@ -482,12 +549,211 @@ async function dispatch(
     case 'getDshStatus':
       return getDshRuntimeStatus(db.getWorkbenchSettings());
 
+    case 'seedVisualGateFixtures': {
+      if (!process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) {
+        throw new Error('seedVisualGateFixtures is disabled outside MERIDIAN_VISUAL_GATE_OUT_DIR');
+      }
+      const localPdfPath = String(params.localPdfPath ?? '');
+      const nowIso = new Date().toISOString();
+
+      db.upsertItem({
+        sourceId: null,
+        platform: 'bilibili',
+        canonicalExternalId: 'bili:BV1MeridianVisual01',
+        partition: 'video',
+        title: '【内核架构】Linux 6.14 eBPF 零拷贝调度器与 Wayland Hyprland 渲染管线深度剖析',
+        url: 'https://www.bilibili.com/video/BV1xx411c7mD',
+        mediaUrl: 'https://www.bilibili.com/video/BV1xx411c7mD',
+        author: 'Arch Systems Lab',
+        publishedAt: nowIso,
+        durationSec: 1480,
+        summaryText: '深入解析 CachyOS BORE 调度器、eBPF sched_ext 与 Electron 40 原生持久化登录视图联动。',
+        contentMd:
+          '## 视频技术要点\n\n- **零拷贝环形缓冲**：通过 `BPF_MAP_TYPE_RINGBUF` 降低内核态到用户态切换开销。\n- **持久化画质会话**：内嵌独立 `persist:meridian-media` 分区保留大会员高码率状态。',
+      });
+
+      const wsjPod = db.upsertItem({
+        sourceId: null,
+        platform: 'podcast',
+        canonicalExternalId: 'wsj:visual-gate-ep1',
+        partition: 'podcast',
+        title: 'The Journal. · Sovereign Local-First AI & Next-Gen Silicon Supply Chains',
+        url: 'https://www.wsj.com/podcasts/the-journal',
+        mediaUrl: 'https://video-api.wsj.com/podcast/audio/the-journal/ep-sovereign-ai.mp3',
+        author: 'The Wall Street Journal',
+        publishedAt: nowIso,
+        durationSec: 1625,
+        summaryText: 'Exploring why researchers and systems engineers are moving back to local SQLite ledgers and open-weights harnesses.',
+        contentMd:
+          '### Episode Overview\n\nLocal-first software pairs sovereign data storage (`SQLite WAL + FTS5`) with zero-tool sandboxed inference.',
+        transcriptKind: 'timed',
+        transcript: [
+          { startSec: 0, endSec: 28, text: 'Welcome to The Journal. Today: why sovereign local-first desktop workbenches are replacing browser tab sprawl.' },
+          { startSec: 28, endSec: 74, text: 'By separating subscription RSS ingestion from cookie-persistent media playback, users keep both high-bitrate playback and local Markdown ownership.' },
+          { startSec: 74, endSec: 132, text: 'Every AI summary carries immutable provenance badges distinguishing live DeepSeek Harness turns from deterministic local extractive fallbacks.' },
+        ],
+      });
+      db.saveItemDigest(
+        wsjPod.id,
+        '- **核心论点**：本地优先架构将订阅元数据主权归还给用户本地 SQLite 账本。\n- **安全边界**：零工具 Cordis 微内核彻底阻断被动信息流的 Prompt Injection 工具越权。',
+        'dsh_live',
+        'deepseek-flash'
+      );
+
+      const nlItem = db.upsertItem({
+        sourceId: null,
+        platform: 'rss',
+        canonicalExternalId: 'nl:visual-gate-monograph',
+        partition: 'newsletter',
+        title: 'Editorial Monograph: Designing Deterministic Simplex Ranking & Offline Typography',
+        url: 'https://systems-monograph.org/posts/simplex-ranking',
+        author: 'Dr. Lin & Meridian Collective',
+        publishedAt: nowIso,
+        summaryText: 'How unit-simplex discovery weights, Readability + Turndown GFM purification, and KaTeX math elevation create calm research reading.',
+        contentMd: [
+          '## 1. Unit-Simplex User-Owned Discovery',
+          '',
+          'Unlike opaque engagement feeds, every candidate item $x$ is scored transparently over the unit simplex $\\Delta^2 = \\{(w_d, w_r, w_n) \\in \\mathbb{R}_{\\ge 0}^3 : w_d + w_r + w_n = 1\\}$:',
+          '',
+          '$$S(x) = w_d \\cdot D(x) + w_r \\cdot R(x) + w_n \\cdot N(x)$$',
+          '',
+          '![Architecture Figure](https://images.systems-monograph.org/figures/sovereign-ledger.png)',
+          '',
+          '| Dimension | Weight Symbol | Signal Definition | Verification |',
+          '| :--- | :---: | :--- | :--- |',
+          '| Technical Depth | $w_d$ | Code, math & long-form structural density | Deterministic |',
+          '| Recency | $w_r$ | Exponential half-life decay from publication | Timestamped |',
+          '| Novelty | $w_n$ | Inverse overlap against existing subscriptions | FTS5 Lexical |',
+          '',
+          '```ts',
+          'export function projectSimplex(d: number, r: number, n: number): [number, number, number] {',
+          '  const sum = d + r + n;',
+          '  return sum <= 0 ? [1 / 3, 1 / 3, 1 / 3] : [d / sum, r / sum, n / sum];',
+          '}',
+          '```',
+        ].join('\n'),
+      });
+      db.saveItemDigest(
+        nlItem.id,
+        '- **数学透明性**：将深度、时效与新颖度投影至三维单位单纯形 $\\Delta^2$，权重恒和为 `1.00`。\n- **隐私护盾**：第三方外部图片默认拦截追踪请求，需用户显式点击加载。',
+        'dsh_live',
+        'deepseek-flash'
+      );
+
+      const osdiItem = db.upsertItem({
+        sourceId: null,
+        platform: 'usenix',
+        canonicalExternalId: 'osdi26:meridian-ebpf',
+        partition: 'paper',
+        venue: 'OSDI',
+        title: 'MeridianFS: Page-Grounded Local Research Ledgers with Ephemeral Cookie-Free PDF Sandboxes',
+        url: 'https://www.usenix.org/conference/osdi26/presentation/meridianfs',
+        pdfUrl: 'https://www.usenix.org/system/files/osdi26-meridianfs.pdf',
+        author: 'Q. Chen, L. Zhang, H. Sato (USENIX OSDI)',
+        publishedAt: nowIso,
+        summaryText: 'We present MeridianFS, an Arch Linux desktop research workbench combining SQLite WAL+FTS5 ledgers with ephemeral PDFium isolation and page-verified digests.',
+        contentMd:
+          '### Abstract\n\nModern research workflows suffer from fragmented web tabs and ungrounded LLM hallucinations. MeridianFS enforces `O_NOFOLLOW` descriptor-verified local PDF streaming and 1-based `pdftotext` page grounding.',
+      });
+      if (localPdfPath && fs.existsSync(localPdfPath)) {
+        db.savePaperExtraction(osdiItem.id, localPdfPath, [
+          {
+            page: 1,
+            text: 'USENIX OSDI Systems Monograph - Page 1\nZero-Copy eBPF Scheduler & Local-First Sovereign Ledger\nVerified by Meridian Ephemeral Cookie-Free PDFium Sandbox.',
+          },
+          {
+            page: 2,
+            text: 'USENIX OSDI Systems Monograph - Page 2\nSection 4: Evaluation - 99th Percentile Tail Latency < 1.2 ms',
+          },
+        ]);
+      }
+      db.saveItemDigest(
+        osdiItem.id,
+        '### 核心贡献拆解\n\n1. **无痕 PDFium 隔离沙箱**：通过独立 `meridian-pdf-ephemeral` 会话与 `O_NOFOLLOW` 流式协议消除追踪 Cookie [p. 1]。\n2. **尾延迟实证评估**：在 Arch Linux / Wayland 环境下第 99 百分位检索与渲染延迟低于 `1.2 ms` [p. 2]。',
+        'dsh_live',
+        'deepseek-v4-pro'
+      );
+
+      db.upsertItem({
+        sourceId: null,
+        platform: 'arxiv',
+        canonicalExternalId: 'arxiv:2612.04096',
+        partition: 'paper',
+        venue: 'arXiv Systems',
+        title: 'sched_ext in Production: Deterministic Latency Isolation on Arch & CachyOS Workstations',
+        url: 'https://arxiv.org/abs/2612.04096',
+        pdfUrl: 'https://arxiv.org/pdf/2612.04096.pdf',
+        author: 'M. Lindqvist et al.',
+        publishedAt: nowIso,
+        summaryText: 'Empirical analysis of pluggable eBPF kernel schedulers under mixed interactive Wayland compositor and compilation workloads.',
+      });
+
+      db.upsertItem({
+        sourceId: null,
+        platform: 'arxiv',
+        canonicalExternalId: 'arxiv:2612.08192',
+        partition: 'discovery',
+        venue: 'arXiv AI',
+        title: 'Zero-Tool Harnesses: Provable Prompt-Injection Containment for Passive Feed Summarizers',
+        url: 'https://arxiv.org/abs/2612.08192',
+        pdfUrl: 'https://arxiv.org/pdf/2612.08192.pdf',
+        author: 'S. Narayan, E. Kowalski',
+        publishedAt: nowIso,
+        summaryText: 'Formal verification of Cordis microkernel plugin isolation when summarizing untrusted RSS, OPML, and D-Bus IM notifications.',
+        discovery: {
+          mode: 'topic_guided',
+          matchedTopics: ['Operating Systems', 'eBPF'],
+          scores: { depth: 0.92, recency: 0.96, novelty: 0.88, composite: 0.92 },
+          weights: { depth: 0.45, recency: 0.3, novelty: 0.25 },
+          dshVerdict: 'kept',
+          dshRationale: '高技术密度系统安全论文，命中已选话题 Operating Systems / eBPF，且不在现有已订阅频道中。',
+        },
+      });
+
+      const wxIngested = db.upsertMessage({
+        platform: 'wechat',
+        bridgeType: 'dbus_passive',
+        threadName: 'OSDI 系统实验室群',
+        senderName: '林教授',
+        body: '早上好！刚把 OSDI 2026 eBPF 调度器的实验对比图发到邮件列表了，麻烦上午核对一下第 2 页的尾延迟曲线。',
+        isRedacted: false,
+        receivedAt: nowIso,
+        dedupeKey: 'wx:visual-gate:osdi-lab-1',
+        meta: { appName: 'wechat', desktopEntry: 'wechat' },
+      });
+      db.saveMessageTriage(
+        wxIngested.record.id,
+        '林教授提醒上午核对 OSDI 2026 eBPF 调度器论文第 2 页尾延迟对比曲线。',
+        '收到林老师，我已在 Meridian 工作台调出第 2 页实测数据，核对无误后马上同步给您！',
+        'local_extractive',
+        'local-extractive'
+      );
+
+      db.upsertMessage({
+        platform: 'telegram',
+        bridgeType: 'telegram_public_web',
+        threadName: '@archlinux_news',
+        senderName: 'Arch Linux Announcements',
+        body: 'Electron 40.10.6 & Linux 6.14 Wayland explicit-sync packages have landed in extra.',
+        isRedacted: false,
+        receivedAt: nowIso,
+        dedupeKey: 'tg:visual-gate:arch-1',
+        meta: { channelHandle: 'archlinux_news', postId: '4096' },
+      });
+
+      return { ok: true, unreadCounts: db.getUnreadCounts() };
+    }
+
     case 'shutdown':
       clearInterval(maintenanceInterval);
       for (const aborter of activeImCloudAborters) {
         aborter.abort();
       }
       activeImCloudAborters.clear();
+      for (const aborter of activeCopilotAborters) {
+        aborter.abort();
+      }
+      activeCopilotAborters.clear();
       db.close();
       return { closed: true };
 

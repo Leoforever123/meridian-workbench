@@ -1215,8 +1215,10 @@ export async function askCopilotWithDsh(options: {
   question: string;
   item: FeedItem | null;
   pages: PaperPage[];
+  recentItems?: FeedItem[];
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
   settings: WorkbenchSettings;
+  signal?: AbortSignal;
   onProgress?: (ev: DshProgressEvent) => void;
   spawnImpl?: SpawnProcessFn;
 }): Promise<{ answer: string; provenance: AiProvenance; fallbackReason?: string }> {
@@ -1228,6 +1230,19 @@ export async function askCopilotWithDsh(options: {
   const nonBlankPages = options.pages.filter((p) => p.text.trim().length > 0);
   const isPdfGrounded =
     options.item?.fulltextStatus === 'pdf_extracted' && nonBlankPages.length > 0;
+  const globalLedgerSummary =
+    !options.item && options.recentItems && options.recentItems.length > 0
+      ? [
+          'Recent Subscribed Workbench Items:',
+          ...options.recentItems.slice(0, 12).map(
+            (it, idx) =>
+              `[${idx + 1}] (${it.partition} / ${it.venue ?? it.platform}) ${it.title} — ${it.summaryText.slice(
+                0,
+                180
+              )}`
+          ),
+        ].join('\n')
+      : 'No specific item is currently pinned and the local ledger has no synced items yet.';
   const itemContext = options.item
     ? [
         `Selected Item Title: ${options.item.title}`,
@@ -1245,16 +1260,17 @@ export async function askCopilotWithDsh(options: {
             ? formatTimedSegmentsForPrompt(options.item.transcript)
             : options.item.contentMd,
       ].join('\n\n')
-    : 'No specific item is currently pinned.';
+    : globalLedgerSummary;
 
   const res = await executeZeroToolDshPrompt({
-    instruction: `你是 Meridian 个人研究工作台的 AI 副驾驶。结合下方当前选中内容的上下文，直接、严谨地回答用户问题：「${options.question.slice(
+    instruction: `你是 Meridian 个人研究工作台的 AI 副驾驶。结合下方当前选中内容或全局订阅账本摘要，直接、严谨地回答用户问题：「${options.question.slice(
       0,
       1000
     )}」。如果引用了已提取的 PDF 页面，请用 [p. N] 标注真实页码。`,
     untrustedContent: `${historyBlock ? `Recent Conversation:\n${historyBlock}\n\n---\n\n` : ''}${itemContext}`,
     settings: options.settings,
     reasoningEffort: options.settings.dshModel === 'deepseek-v4-pro' ? 'high' : 'low',
+    signal: options.signal,
     onProgress: options.onProgress,
     spawnImpl: options.spawnImpl,
   });
@@ -1268,7 +1284,12 @@ export async function askCopilotWithDsh(options: {
   }
 
   return {
-    answer: generateLocalCopilotAnswer(options.question, options.item, options.pages),
+    answer: generateLocalCopilotAnswer(
+      options.question,
+      options.item,
+      options.pages,
+      options.recentItems ?? []
+    ),
     provenance: 'local_extractive',
     fallbackReason: res.reason,
   };

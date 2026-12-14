@@ -1,7 +1,7 @@
 import { Compass, Plus, RefreshCw, Sliders, Sparkles } from 'lucide-react';
 import React from 'react';
 import type { DiscoverySettings } from '../../shared/types.js';
-import { computeSimplexWeights } from '../design-tokens.js';
+import { computeSimplexWeights, formatSimplexWeightStrings } from '../design-tokens.js';
 
 export interface DiscoveryTunerProps {
   settings: DiscoverySettings;
@@ -31,6 +31,8 @@ export const DiscoveryTuner: React.FC<DiscoveryTunerProps> = ({
       ),
     [settings.depthSlider, settings.recencySlider, settings.noveltySlider]
   );
+
+  const formatted = React.useMemo(() => formatSimplexWeightStrings(weights), [weights]);
 
   const handleAddTopic = (ev: React.FormEvent) => {
     ev.preventDefault();
@@ -100,8 +102,8 @@ export const DiscoveryTuner: React.FC<DiscoveryTunerProps> = ({
           color: 'var(--ink-secondary)',
         }}
       >
-        DEPTH {weights.depth.toFixed(2)} · RECENCY {weights.recency.toFixed(2)} · NOVELTY{' '}
-        {weights.novelty.toFixed(2)} (Σ=1.00)
+        DEPTH {formatted.depth} · RECENCY {formatted.recency} · NOVELTY {formatted.novelty}{' '}
+        (Σ=1.00)
       </div>
 
       {settings.mode === 'topic_guided' && (
@@ -121,19 +123,25 @@ export const DiscoveryTuner: React.FC<DiscoveryTunerProps> = ({
               </span>
             ))}
           </div>
-          <form onSubmit={handleAddTopic} style={{ display: 'flex', gap: '6px' }}>
-            <input
-              type="text"
-              className="search-input"
-              style={{ padding: '0 8px', height: '26px' }}
-              value={topicDraft}
-              onChange={(e) => setTopicDraft(e.target.value)}
-              placeholder="添加近期关注方向 (如 eBPF, RDMA, Verifiable AI)…"
-              maxLength={64}
-            />
-            <button type="submit" className="btn btn-compact" aria-label="添加关注话题">
-              <Plus size={12} />
-            </button>
+          <form onSubmit={handleAddTopic} style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <label className="tuner-label" htmlFor="discovery-topic-input">
+              添加近期关注话题
+            </label>
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <input
+                id="discovery-topic-input"
+                type="text"
+                className="search-input"
+                style={{ padding: '0 8px', height: '28px' }}
+                value={topicDraft}
+                onChange={(e) => setTopicDraft(e.target.value)}
+                placeholder="例如 eBPF, RDMA, Verifiable AI…"
+                maxLength={64}
+              />
+              <button type="submit" className="btn btn-compact" aria-label="确认添加关注话题">
+                <Plus size={12} />
+              </button>
+            </div>
           </form>
         </div>
       )}
@@ -144,7 +152,7 @@ export const DiscoveryTuner: React.FC<DiscoveryTunerProps> = ({
             学术深度 Depth
           </label>
           <span className="tuner-readout">
-            {settings.depthSlider}% → w={weights.depth.toFixed(2)}
+            {settings.depthSlider}% → w={formatted.depth}
           </span>
         </div>
         <input
@@ -164,7 +172,7 @@ export const DiscoveryTuner: React.FC<DiscoveryTunerProps> = ({
             前沿时效 Recency
           </label>
           <span className="tuner-readout">
-            {settings.recencySlider}% → w={weights.recency.toFixed(2)}
+            {settings.recencySlider}% → w={formatted.recency}
           </span>
         </div>
         <input
@@ -184,7 +192,7 @@ export const DiscoveryTuner: React.FC<DiscoveryTunerProps> = ({
             跨界破圈 Novelty
           </label>
           <span className="tuner-readout">
-            {settings.noveltySlider}% → w={weights.novelty.toFixed(2)}
+            {settings.noveltySlider}% → w={formatted.novelty}
           </span>
         </div>
         <input

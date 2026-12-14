@@ -1,6 +1,7 @@
 import { Pause, Play, RotateCcw, RotateCw, Volume2, X } from 'lucide-react';
 import React from 'react';
 import type { FeedItem } from '../../shared/types.js';
+import { parseStrictPublicHttpsUrl } from '../../shared/url-policy.js';
 import { formatClockSeconds } from '../meridian-api.js';
 
 export interface PodcastAudioBarProps {
@@ -25,8 +26,11 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
   const [speedIdx, setSpeedIdx] = React.useState(1);
   const [audioError, setAudioError] = React.useState<string | null>(null);
 
-  const audioSrc =
-    episode?.mediaUrl && episode.mediaUrl.startsWith('https://') ? episode.mediaUrl : null;
+  const audioSrc = React.useMemo(
+    () =>
+      episode?.mediaUrl ? (parseStrictPublicHttpsUrl(episode.mediaUrl)?.toString() ?? null) : null,
+    [episode?.mediaUrl]
+  );
 
   React.useEffect(() => {
     setIsPlaying(false);
@@ -117,7 +121,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
         onError={() => setAudioError('音频加载失败（可能受源站防盗链或网络限制）')}
       />
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+      <div className="audio-transport-group">
         <button
           type="button"
           className="btn btn-compact btn-primary"
@@ -128,7 +132,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
         </button>
         <button
           type="button"
-          className="btn btn-compact"
+          className="btn btn-compact audio-skip-btn"
           onClick={() => skipBy(-15)}
           title="后退 15 秒"
           aria-label="后退 15 秒"
@@ -138,7 +142,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
         </button>
         <button
           type="button"
-          className="btn btn-compact"
+          className="btn btn-compact audio-skip-btn"
           onClick={() => skipBy(30)}
           title="快进 30 秒"
           aria-label="快进 30 秒"
@@ -163,7 +167,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
       </div>
 
       <div className="audio-scrubber-group">
-        <span className="tabular" style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}>
+        <span className="tabular audio-time" style={{ color: 'var(--ink-secondary)' }}>
           {formatClockSeconds(currentTime)}
         </span>
         <input
@@ -181,12 +185,12 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
             setCurrentTime(targetSec);
           }}
         />
-        <span className="tabular" style={{ fontSize: '11.5px', color: 'var(--ink-tertiary)' }}>
+        <span className="tabular audio-time" style={{ color: 'var(--ink-tertiary)' }}>
           {formatClockSeconds(effectiveDuration)}
         </span>
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+      <div className="audio-actions-group">
         <button
           type="button"
           className="btn btn-compact tabular"

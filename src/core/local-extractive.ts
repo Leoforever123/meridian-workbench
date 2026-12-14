@@ -124,10 +124,25 @@ export function generateLocalExtractiveMessageTriage(msg: MessageRecord): {
 export function generateLocalCopilotAnswer(
   question: string,
   item: FeedItem | null,
-  pages: PaperPage[] = []
+  pages: PaperPage[] = [],
+  recentLedgerItems: FeedItem[] = []
 ): string {
   if (!item) {
-    return '当前处于本地离线/免云端抽取模式。请先在左侧流中选择一篇论文、播客、Newsletter 或视频，或在设置中确认 DeepSeek Harness 账号连接以启用多轮推理。';
+    if (recentLedgerItems.length > 0) {
+      const topLines = recentLedgerItems.slice(0, 5).map(
+        (it, idx) =>
+          `${idx + 1}. **[${it.venue ?? it.partition}] ${it.title}** — ${
+            it.summaryText.slice(0, 110) || '点击条目查看全文'
+          }`
+      );
+      return [
+        `*(本地确定性抽取回答 — 针对全局问题：「${question.slice(0, 80)}」)*`,
+        '',
+        '#### 当前订阅账本最新高信号条目概览',
+        ...topLines,
+      ].join('\n');
+    }
+    return '当前处于本地离线/免云端抽取模式。请先在左侧流中同步或选择一篇论文、播客、Newsletter 或视频，或在设置中确认 DeepSeek Harness 账号连接以启用多轮推理。';
   }
   const digest = generateLocalExtractiveItemDigest(item, pages);
   return `*(本地抽取回退回答 — 针对你的问题：「${question.slice(0, 80)}」)*\n\n${digest}`;

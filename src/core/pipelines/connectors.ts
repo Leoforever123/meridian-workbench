@@ -87,6 +87,106 @@ function resolveCasePreservingFeedScope(
   return raw;
 }
 
+export function parseYouTubeHandleCandidate(rawInput: string): {
+  handlePath: string;
+  fetchUrl: string;
+} | null {
+  const trimmed = rawInput.trim();
+  if (/^@[A-Za-z0-9._-]{2,40}$/.test(trimmed)) {
+    return {
+      handlePath: `/${trimmed}`,
+      fetchUrl: `https://www.youtube.com/${trimmed}`,
+    };
+  }
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase();
+    if (host !== 'youtube.com' && host !== 'www.youtube.com' && host !== 'm.youtube.com') {
+      return null;
+    }
+    if (u.username || u.password || u.port) {
+      return null;
+    }
+    const cleanPath = u.pathname.replace(/\/+$/, '');
+    if (
+      /^\/@[A-Za-z0-9._-]{2,40}(?:\/(?:videos|featured|streams|shorts))?$/i.test(cleanPath) ||
+      /^\/(?:c|user)\/[A-Za-z0-9._%-]{2,60}$/i.test(cleanPath)
+    ) {
+      const baseSegs = cleanPath.split('/').filter(Boolean);
+      const canonicalPath =
+        baseSegs[0]?.startsWith('@') ? `/${baseSegs[0]}` : `/${baseSegs.slice(0, 2).join('/')}`;
+      return {
+        handlePath: canonicalPath,
+        fetchUrl: `https://www.youtube.com${canonicalPath}`,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function extractYouTubeChannelIdFromChannelHtml(
+  html: string
+): { channelId: string; title: string | null } | null {
+  const patterns = [
+    /<link[^>]+rel=["']canonical["'][^>]+href=["']https:\/\/www\.youtube\.com\/channel\/(UC[a-zA-Z0-9_-]{20,28})["']/i,
+    /<meta[^>]+itemprop=["'](?:identifier|channelId)["'][^>]+content=["'](UC[a-zA-Z0-9_-]{20,28})["']/i,
+    /"externalId"\s*:\s*"(UC[a-zA-Z0-9_-]{20,28})"/,
+    /https:\/\/www\.youtube\.com\/feeds\/videos\.xml\?channel_id=(UC[a-zA-Z0-9_-]{20,28})/,
+  ];
+  let channelId: string | null = null;
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (m?.[1]) {
+      channelId = m[1];
+      break;
+    }
+  }
+  if (!channelId) {
+    return null;
+  }
+  const titleMatch =
+    html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{1,160})["']/i) ??
+    html.match(/<title>([^<]{1,160})<\/title>/i);
+  const rawTitle = titleMatch?.[1]
+    ? stripHtmlToPlainText(titleMatch[1]).replace(/\s*-\s*YouTube\s*$/i, '').trim()
+    : null;
+  return { channelId, title: rawTitle || null };
+}
+
+export async function resolveYouTubeHandleToSource(
+  rawInput: string,
+  customTitle?: string,
+  fetchOpts: SafeFetchOptions = {}
+): Promise<UpsertSourceInput> {
+  const cand = parseYouTubeHandleCandidate(rawInput);
+  if (!cand) {
+    throw new Error(`无效的 YouTube Handle 或频道链接：${rawInput}`);
+  }
+  const res = await safeFetchText(cand.fetchUrl, {
+    timeoutMs: 10_000,
+    ...fetchOpts,
+  });
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`解析 YouTube 频道 ${cand.handlePath} 失败 (HTTP ${res.status})`);
+  }
+  const extracted = extractYouTubeChannelIdFromChannelHtml(res.text);
+  if (!extracted) {
+    throw new Error(
+      `未能从 ${cand.handlePath} 页面解析出规范 UC 频道 ID，请直接输入 UC... 频道 ID 或 RSS 链接`
+    );
+  }
+  return {
+    kind: 'video',
+    platform: 'youtube',
+    canonicalHandle: `channel:${extracted.channelId}`,
+    title: customTitle?.trim() || extracted.title || `YouTube ${cand.handlePath}`,
+    feedUrl: `https://www.youtube.com/feeds/videos.xml?channel_id=${extracted.channelId}`,
+    siteUrl: `https://www.youtube.com/channel/${extracted.channelId}`,
+  };
+}
+
 export function canonicalizeYouTubeFeedOrChannelUrl(
   rawUrl: string
 ): { channelId: string; feedUrl: string; siteUrl: string } | null {
@@ -1548,6 +1648,43 @@ export function parseArxivAtomXml(
   return out;
 }
 
+export function parsePaperRssOrAtomFeedXml(
+  xml: string,
+  source: SourceRecord
+): UpsertItemInput[] {
+  // 1. If the feed is an arXiv Atom feed (`export.arxiv.org`), use the dedicated arXiv parser
+  if (/arxiv\.org/i.test(xml) && isStructurallyValidAtomFeedXml(xml)) {
+    const arxivParsed = parseArxivAtomXml(xml, source.id, 'arXiv Systems');
+    if (arxivParsed.length > 0) {
+      return arxivParsed;
+    }
+  }
+
+  // 2. Generic academic RSS 2.0 / Atom paper feed (e.g., `rss.arxiv.org/rss/cs.OS`, conference/journal RSS)
+  const genericEntries = parseNewsletterFeedXml(xml, source);
+  return genericEntries.map((entry) => {
+    const arxivAbs = entry.url.match(/^https?:\/\/(?:export\.)?arxiv\.org\/abs\/([^\s/?#]+)/i);
+    const derivedPdfUrl = arxivAbs?.[1]
+      ? `https://arxiv.org/pdf/${arxivAbs[1].replace(/v\d+$/i, '')}.pdf`
+      : /^https:\/\/[^\s?#]+\.pdf(?:[?#]|$)/i.test(entry.url)
+        ? entry.url
+        : null;
+    const derivedVenue = arxivAbs
+      ? /cs\.AI|cs\.LG/i.test(`${source.feedUrl ?? ''} ${entry.contentMd ?? ''}`)
+        ? 'arXiv AI'
+        : 'arXiv Systems'
+      : source.title;
+    return {
+      ...entry,
+      partition: 'paper',
+      venue: derivedVenue,
+      pdfUrl: derivedPdfUrl,
+      fulltextStatus: 'abstract_only',
+      tags: ['Paper', derivedVenue],
+    };
+  });
+}
+
 // ── 5. Spotify → Open Podcast RSS Resolver & OPML / Takeout Importers ───────
 
 function normalizeCompareText(s: string): string {
@@ -1597,7 +1734,7 @@ export function scorePodcastSimilarity(
 export async function resolveSpotifyShowToPodcastRss(
   spotifyTitle: string,
   spotifyPublisher: string,
-  fetchOpts: SafeFetchOptions = {}
+  fetchOpts: SafeFetchOptions & { spotifyShowId?: string } = {}
 ): Promise<
   | { status: 'matched'; source: UpsertSourceInput }
   | { status: 'ambiguous'; candidate: AmbiguousPodcastCandidate }
@@ -1661,9 +1798,16 @@ export async function resolveSpotifyShowToPodcastRss(
     };
   }
 
+  const showIdClean = fetchOpts.spotifyShowId?.trim() || undefined;
+  const candidateId = showIdClean
+    ? `spotify:${showIdClean}`
+    : `spotify:${normalizeCompareText(spotifyTitle)}::${normalizeCompareText(spotifyPublisher)}`;
+
   return {
     status: 'ambiguous',
     candidate: {
+      candidateId,
+      spotifyShowId: showIdClean,
       spotifyTitle,
       spotifyPublisher,
       options: qualified.slice(0, 4),

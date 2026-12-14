@@ -47,10 +47,10 @@
   --border-subtle: rgba(23, 24, 28, 0.085);
   --border-strong: rgba(23, 24, 28, 0.17);
 
-  /* WCAG 2.1 AA >= 4.5:1 across all readable tiers */
+  /* WCAG 2.1 AA >= 4.5:1 across all readable tiers including --bg-inset */
   --ink-primary: #15161a;
   --ink-secondary: #3b3f4a;
-  --ink-tertiary: #585e6c;
+  --ink-tertiary: #505664;
   /* Restricted strictly to disabled controls & decorative dividers */
   --ink-muted: #8a909e;
 

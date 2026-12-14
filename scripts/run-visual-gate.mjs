@@ -1,0 +1,50 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import url from 'node:url';
+
+const rootDir = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
+const outDir = path.resolve(
+  process.env.MERIDIAN_VISUAL_GATE_OUT_DIR ?? path.join(rootDir, 'docs/visual-gate')
+);
+const baseTmp = fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir();
+const tempDataDir = fs.mkdtempSync(path.join(baseTmp, 'meridian-visual-gate-ledger-'));
+
+const env = {
+  ...process.env,
+  MERIDIAN_DATA_DIR: tempDataDir,
+  MERIDIAN_VISUAL_GATE_OUT_DIR: outDir,
+  MERIDIAN_OZONE_HEADLESS: '1',
+};
+delete env.ELECTRON_RUN_AS_NODE;
+delete env.NODE_OPTIONS;
+
+const electronBin = fs.existsSync('/usr/lib/electron40/electron')
+  ? '/usr/lib/electron40/electron'
+  : path.join(rootDir, 'node_modules/.bin/electron');
+
+const args = [
+  '--ozone-platform=headless',
+  '--ozone-override-screen-size=1920,1200',
+  rootDir,
+];
+
+try {
+  const res = spawnSync(electronBin, args, {
+    cwd: rootDir,
+    env,
+    encoding: 'utf8',
+    timeout: 90_000,
+  });
+  if (res.stdout) process.stdout.write(res.stdout);
+  if (res.stderr) process.stderr.write(res.stderr);
+  if (res.status !== 0) {
+    console.error(`[Visual Gate Exit ${res.status} signal=${res.signal}]`);
+    process.exit(res.status ?? 1);
+  }
+  console.log(`[Visual Gate OK] Evidence written to ${outDir}`);
+} finally {
+  fs.rmSync(tempDataDir, { recursive: true, force: true });
+}

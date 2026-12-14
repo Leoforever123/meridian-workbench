@@ -1,0 +1,1015 @@
+{
+  "generatedAt": "2026-12-14T02:51:29.775Z",
+  "electronVersion": "40.10.6",
+  "chromeVersion": "144.0.7559.236",
+  "nodeVersion": "24.15.0",
+  "dbusSelfTest": {
+    "dispatched": true,
+    "method": "gdbus",
+    "detail": "已通过 gdbus 向会话总线发送真实 Notify 调用并获通知守护进程确认"
+  },
+  "pdfRuntime": {
+    "url": "meridian-pdf://local/f36f862ce22837ad7b01c93bfdc1a6b607f208179dc35b7641e1ef66f99265e4.pdf#page=1",
+    "ephemeralCookieCount": 0,
+    "rangeStatus": 206,
+    "rangeHeaderEcho": "bytes 0-14/1145",
+    "rangePrefix": "%PDF-1.4",
+    "visibleBeforeModal": true,
+    "visibleDuringCommandPalette": false,
+    "visibleAfterCommandPaletteEscape": true
+  },
+  "audioBarMetrics": {
+    "mounted": true,
+    "height": 56,
+    "width": 572
+  },
+  "paletteFocusAudit": {
+    "activeTag": "INPUT",
+    "activeId": "palette-search-field",
+    "outlineStyle": "solid",
+    "outlineWidth": "2px",
+    "outlineColor": "rgb(224, 122, 71)"
+  },
+  "sourcesModalAuditDark": {
+    "filePickerIsButton": true,
+    "urlInputFocused": true,
+    "urlInputHasLabel": true,
+    "opmlAreaHasLabel": true,
+    "urlPlaceholderColor": "rgb(142, 150, 166)",
+    "opmlPlaceholderColor": "rgb(142, 150, 166)"
+  },
+  "paperVaultPlaceholderOpened": true,
+  "dark1440Audit": {
+    "theme": "dark",
+    "viewport": {
+      "innerWidth": 1440,
+      "innerHeight": 920
+    },
+    "overflow": {
+      "docScrollWidth": 1440,
+      "docClientWidth": 1440,
+      "hasHorizontalOverflow": false
+    },
+    "checks": [
+      {
+        "label": "streamCardTitle",
+        "selector": ".stream-card .stream-card-title",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(240, 242, 247)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 17.35,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardExcerpt",
+        "selector": ".stream-card .stream-card-excerpt",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(184, 190, 203)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 10.42,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardMeta",
+        "selector": ".stream-card .stream-card-meta",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 6.54,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillInactive",
+        "selector": ".filter-pill:not(.active)",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(234, 179, 8)",
+        "effectiveBg": [
+          18,
+          20,
+          25
+        ],
+        "contrast": 9.61,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillActive",
+        "selector": ".filter-pill.active",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(229, 134, 86)",
+        "effectiveBg": [
+          42,
+          28,
+          24
+        ],
+        "contrast": 6.16,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "searchInputPlaceholder",
+        "selector": ".search-input",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          8,
+          9,
+          12
+        ],
+        "contrast": 6.7,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "copilotPromptPlaceholder",
+        "selector": ".copilot-textarea",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          8,
+          9,
+          12
+        ],
+        "contrast": 6.7,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "sourcesUrlPlaceholder",
+        "selector": "#add-src-url",
+        "found": false
+      },
+      {
+        "label": "sourcesOpmlPlaceholder",
+        "selector": "#opml-csv-textarea",
+        "found": false
+      },
+      {
+        "label": "tgBotTokenPlaceholder",
+        "selector": "#tg-bot-token-input",
+        "found": false
+      },
+      {
+        "label": "tgChatIdPlaceholder",
+        "selector": "#tg-chat-id-input",
+        "found": false
+      },
+      {
+        "label": "paletteSearchPlaceholder",
+        "selector": ".palette-search-input",
+        "found": false
+      },
+      {
+        "label": "standardButton",
+        "selector": ".btn",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(184, 190, 203)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 10.42,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "primaryButton",
+        "selector": ".btn-primary",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(12, 13, 16)",
+        "effectiveBg": [
+          229,
+          134,
+          86
+        ],
+        "contrast": 7.29,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      }
+    ]
+  },
+  "darkPaletteAudit": {
+    "theme": "dark",
+    "viewport": {
+      "innerWidth": 1440,
+      "innerHeight": 920
+    },
+    "overflow": {
+      "docScrollWidth": 1440,
+      "docClientWidth": 1440,
+      "hasHorizontalOverflow": false
+    },
+    "checks": [
+      {
+        "label": "streamCardTitle",
+        "selector": ".stream-card .stream-card-title",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(240, 242, 247)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 17.35,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardExcerpt",
+        "selector": ".stream-card .stream-card-excerpt",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(184, 190, 203)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 10.42,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardMeta",
+        "selector": ".stream-card .stream-card-meta",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 6.54,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillInactive",
+        "selector": ".filter-pill:not(.active)",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(234, 179, 8)",
+        "effectiveBg": [
+          18,
+          20,
+          25
+        ],
+        "contrast": 9.61,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillActive",
+        "selector": ".filter-pill.active",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(229, 134, 86)",
+        "effectiveBg": [
+          42,
+          28,
+          24
+        ],
+        "contrast": 6.16,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "searchInputPlaceholder",
+        "selector": ".search-input",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          8,
+          9,
+          12
+        ],
+        "contrast": 6.7,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "copilotPromptPlaceholder",
+        "selector": ".copilot-textarea",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          8,
+          9,
+          12
+        ],
+        "contrast": 6.7,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "sourcesUrlPlaceholder",
+        "selector": "#add-src-url",
+        "found": false
+      },
+      {
+        "label": "sourcesOpmlPlaceholder",
+        "selector": "#opml-csv-textarea",
+        "found": false
+      },
+      {
+        "label": "tgBotTokenPlaceholder",
+        "selector": "#tg-bot-token-input",
+        "found": false
+      },
+      {
+        "label": "tgChatIdPlaceholder",
+        "selector": "#tg-chat-id-input",
+        "found": false
+      },
+      {
+        "label": "paletteSearchPlaceholder",
+        "selector": ".palette-search-input",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          24,
+          27,
+          34
+        ],
+        "contrast": 5.8,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "standardButton",
+        "selector": ".btn",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(184, 190, 203)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 10.42,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "primaryButton",
+        "selector": ".btn-primary",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(12, 13, 16)",
+        "effectiveBg": [
+          229,
+          134,
+          86
+        ],
+        "contrast": 7.29,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      }
+    ]
+  },
+  "darkSourcesInputAudit": {
+    "theme": "dark",
+    "viewport": {
+      "innerWidth": 1440,
+      "innerHeight": 920
+    },
+    "overflow": {
+      "docScrollWidth": 1440,
+      "docClientWidth": 1440,
+      "hasHorizontalOverflow": false
+    },
+    "checks": [
+      {
+        "label": "streamCardTitle",
+        "selector": ".stream-card .stream-card-title",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(240, 242, 247)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 17.35,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardExcerpt",
+        "selector": ".stream-card .stream-card-excerpt",
+        "found": false
+      },
+      {
+        "label": "streamCardMeta",
+        "selector": ".stream-card .stream-card-meta",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 6.54,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillInactive",
+        "selector": ".filter-pill:not(.active)",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(234, 179, 8)",
+        "effectiveBg": [
+          18,
+          20,
+          25
+        ],
+        "contrast": 9.61,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillActive",
+        "selector": ".filter-pill.active",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(229, 134, 86)",
+        "effectiveBg": [
+          42,
+          28,
+          24
+        ],
+        "contrast": 6.16,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "searchInputPlaceholder",
+        "selector": ".search-input",
+        "found": false
+      },
+      {
+        "label": "copilotPromptPlaceholder",
+        "selector": ".copilot-textarea",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          8,
+          9,
+          12
+        ],
+        "contrast": 6.7,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "sourcesUrlPlaceholder",
+        "selector": "#add-src-url",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          8,
+          9,
+          12
+        ],
+        "contrast": 6.7,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "sourcesOpmlPlaceholder",
+        "selector": "#opml-csv-textarea",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(142, 150, 166)",
+        "effectiveBg": [
+          8,
+          9,
+          12
+        ],
+        "contrast": 6.7,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "tgBotTokenPlaceholder",
+        "selector": "#tg-bot-token-input",
+        "found": false
+      },
+      {
+        "label": "tgChatIdPlaceholder",
+        "selector": "#tg-chat-id-input",
+        "found": false
+      },
+      {
+        "label": "paletteSearchPlaceholder",
+        "selector": ".palette-search-input",
+        "found": false
+      },
+      {
+        "label": "standardButton",
+        "selector": ".btn",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(184, 190, 203)",
+        "effectiveBg": [
+          12,
+          13,
+          16
+        ],
+        "contrast": 10.42,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "primaryButton",
+        "selector": ".btn-primary",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(12, 13, 16)",
+        "effectiveBg": [
+          229,
+          134,
+          86
+        ],
+        "contrast": 7.29,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      }
+    ]
+  },
+  "paper1440Audit": {
+    "theme": "paper",
+    "viewport": {
+      "innerWidth": 1440,
+      "innerHeight": 920
+    },
+    "overflow": {
+      "docScrollWidth": 1440,
+      "docClientWidth": 1440,
+      "hasHorizontalOverflow": false
+    },
+    "checks": [
+      {
+        "label": "streamCardTitle",
+        "selector": ".stream-card .stream-card-title",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(21, 22, 26)",
+        "effectiveBg": [
+          245,
+          243,
+          237
+        ],
+        "contrast": 16.29,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardExcerpt",
+        "selector": ".stream-card .stream-card-excerpt",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(59, 63, 74)",
+        "effectiveBg": [
+          245,
+          243,
+          237
+        ],
+        "contrast": 9.48,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardMeta",
+        "selector": ".stream-card .stream-card-meta",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(80, 86, 100)",
+        "effectiveBg": [
+          245,
+          243,
+          237
+        ],
+        "contrast": 6.63,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillInactive",
+        "selector": ".filter-pill:not(.active)",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(133, 77, 14)",
+        "effectiveBg": [
+          252,
+          251,
+          248
+        ],
+        "contrast": 6.62,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillActive",
+        "selector": ".filter-pill.active",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(169, 71, 27)",
+        "effectiveBg": [
+          240,
+          226,
+          215
+        ],
+        "contrast": 4.6,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "searchInputPlaceholder",
+        "selector": ".search-input",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(80, 86, 100)",
+        "effectiveBg": [
+          235,
+          232,
+          223
+        ],
+        "contrast": 6,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "copilotPromptPlaceholder",
+        "selector": ".copilot-textarea",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(80, 86, 100)",
+        "effectiveBg": [
+          235,
+          232,
+          223
+        ],
+        "contrast": 6,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "sourcesUrlPlaceholder",
+        "selector": "#add-src-url",
+        "found": false
+      },
+      {
+        "label": "sourcesOpmlPlaceholder",
+        "selector": "#opml-csv-textarea",
+        "found": false
+      },
+      {
+        "label": "tgBotTokenPlaceholder",
+        "selector": "#tg-bot-token-input",
+        "found": false
+      },
+      {
+        "label": "tgChatIdPlaceholder",
+        "selector": "#tg-chat-id-input",
+        "found": false
+      },
+      {
+        "label": "paletteSearchPlaceholder",
+        "selector": ".palette-search-input",
+        "found": false
+      },
+      {
+        "label": "standardButton",
+        "selector": ".btn",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(59, 63, 74)",
+        "effectiveBg": [
+          245,
+          243,
+          237
+        ],
+        "contrast": 9.48,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "primaryButton",
+        "selector": ".btn-primary",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(255, 255, 255)",
+        "effectiveBg": [
+          169,
+          71,
+          27
+        ],
+        "contrast": 5.83,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      }
+    ]
+  },
+  "paperSettingsInputAudit": {
+    "theme": "paper",
+    "viewport": {
+      "innerWidth": 1440,
+      "innerHeight": 920
+    },
+    "overflow": {
+      "docScrollWidth": 1440,
+      "docClientWidth": 1440,
+      "hasHorizontalOverflow": false
+    },
+    "checks": [
+      {
+        "label": "streamCardTitle",
+        "selector": ".stream-card .stream-card-title",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(21, 22, 26)",
+        "effectiveBg": [
+          245,
+          243,
+          237
+        ],
+        "contrast": 16.29,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardExcerpt",
+        "selector": ".stream-card .stream-card-excerpt",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(59, 63, 74)",
+        "effectiveBg": [
+          245,
+          243,
+          237
+        ],
+        "contrast": 9.48,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardMeta",
+        "selector": ".stream-card .stream-card-meta",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(80, 86, 100)",
+        "effectiveBg": [
+          245,
+          243,
+          237
+        ],
+        "contrast": 6.63,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillInactive",
+        "selector": ".filter-pill:not(.active)",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(133, 77, 14)",
+        "effectiveBg": [
+          252,
+          251,
+          248
+        ],
+        "contrast": 6.62,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillActive",
+        "selector": ".filter-pill.active",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(169, 71, 27)",
+        "effectiveBg": [
+          240,
+          226,
+          215
+        ],
+        "contrast": 4.6,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "searchInputPlaceholder",
+        "selector": ".search-input",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(80, 86, 100)",
+        "effectiveBg": [
+          235,
+          232,
+          223
+        ],
+        "contrast": 6,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "copilotPromptPlaceholder",
+        "selector": ".copilot-textarea",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(80, 86, 100)",
+        "effectiveBg": [
+          235,
+          232,
+          223
+        ],
+        "contrast": 6,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "sourcesUrlPlaceholder",
+        "selector": "#add-src-url",
+        "found": false
+      },
+      {
+        "label": "sourcesOpmlPlaceholder",
+        "selector": "#opml-csv-textarea",
+        "found": false
+      },
+      {
+        "label": "tgBotTokenPlaceholder",
+        "selector": "#tg-bot-token-input",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(80, 86, 100)",
+        "effectiveBg": [
+          235,
+          232,
+          223
+        ],
+        "contrast": 6,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "tgChatIdPlaceholder",
+        "selector": "#tg-chat-id-input",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(80, 86, 100)",
+        "effectiveBg": [
+          235,
+          232,
+          223
+        ],
+        "contrast": 6,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "paletteSearchPlaceholder",
+        "selector": ".palette-search-input",
+        "found": false
+      },
+      {
+        "label": "standardButton",
+        "selector": ".btn",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(59, 63, 74)",
+        "effectiveBg": [
+          245,
+          243,
+          237
+        ],
+        "contrast": 9.48,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "primaryButton",
+        "selector": ".btn-primary",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(255, 255, 255)",
+        "effectiveBg": [
+          169,
+          71,
+          27
+        ],
+        "contrast": 5.83,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      }
+    ]
+  },
+  "compact1280ClosedState": {
+    "innerWidth": 1280,
+    "copilotDrawerMounted": false,
+    "hasHorizontalOverflow": false
+  },
+  "constrained860State": {
+    "innerWidth": 860,
+    "railWidth": 56,
+    "streamWidth": 300,
+    "hasHorizontalOverflow": false
+  },
+  "zoom200State": {
+    "innerWidthCssPx": 720,
+    "docScrollWidth": 720,
+    "readerOverflow": false,
+    "overflowCulprit": null
+  },
+  "screenshots": [
+    {
+      "filename": "01-dark-1440-all-stream.png",
+      "bytes": 283595,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "02-dark-1440-videos-partition.png",
+      "bytes": 276482,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "03-dark-1440-podcast-audiobar.png",
+      "bytes": 334614,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "04-dark-1440-newsletter-gfm-katex.png",
+      "bytes": 316324,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "05-dark-1440-paper-grounded-digest.png",
+      "bytes": 338931,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "06-dark-1440-paper-pdfium-stage.png",
+      "bytes": 239074,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "06b-pdfium-ephemeral-child-view.png",
+      "bytes": 40380,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "07-dark-1440-command-palette-occlusion.png",
+      "bytes": 242424,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "08-dark-1440-discovery-simplex.png",
+      "bytes": 256355,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "09-dark-1440-messages-bridge.png",
+      "bytes": 332288,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "10-dark-1440-sources-modal-a11y.png",
+      "bytes": 288379,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "11-paper-1440-editorial-papers.png",
+      "bytes": 341059,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "12-paper-1440-settings-vault.png",
+      "bytes": 331045,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "13-paper-1280-compact-reader.png",
+      "bytes": 269697,
+      "width": 1280,
+      "height": 860
+    },
+    {
+      "filename": "14-dark-1280-copilot-drawer.png",
+      "bytes": 253874,
+      "width": 1280,
+      "height": 860
+    },
+    {
+      "filename": "15-paper-860-icon-rail-reflow.png",
+      "bytes": 181620,
+      "width": 860,
+      "height": 720
+    },
+    {
+      "filename": "16-dark-1440-zoom-200pct.png",
+      "bytes": 220263,
+      "width": 1440,
+      "height": 920
+    }
+  ]
+}

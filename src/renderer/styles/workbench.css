@@ -22,14 +22,49 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+input[type='checkbox'],
+input[type='radio'] {
+  accent-color: var(--accent-signal);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--ink-tertiary);
+  opacity: 1;
+}
+
 .tabular {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
-:focus-visible {
+:focus-visible,
+.form-input:focus,
+.form-select:focus,
+.form-textarea:focus,
+.copilot-textarea:focus,
+.search-input:focus,
+.palette-search-input:focus {
   outline: 2px solid var(--accent-signal);
   outline-offset: 2px;
+}
+
+.modal-body code,
+.form-label code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
 }
 
 /* Custom thin scrollbars */
@@ -66,11 +101,11 @@ body,
   }
 }
 
-/* Half-Screen Tile (< 1040px): Left Rail collapses to 56px icon rail */
+/* Half-Screen Tile (< 1040px): Left Rail collapses to 56px icon rail + 300px stream */
 @media (max-width: 1039px) {
   .workbench-shell,
   .workbench-shell.copilot-collapsed {
-    grid-template-columns: 56px 296px minmax(360px, 1fr);
+    grid-template-columns: 56px 300px minmax(360px, 1fr);
   }
 }
 
@@ -89,8 +124,8 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 4px 8px 12px;
+  gap: 6px;
+  padding: 4px 4px 12px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -134,7 +169,7 @@ body,
 }
 
 .brand-sub {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--ink-tertiary);
   white-space: nowrap;
   overflow: hidden;
@@ -288,7 +323,9 @@ body,
     align-items: center;
   }
   .brand-block {
+    flex-direction: column;
     justify-content: center;
+    gap: 6px;
     padding: 4px 0 10px;
     width: 100%;
   }
@@ -519,6 +556,11 @@ body,
   color: var(--ink-tertiary);
 }
 
+.stream-card-meta > .tabular {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .stream-card-kicker {
   display: flex;
   align-items: center;
@@ -602,6 +644,8 @@ body,
   border-radius: var(--radius-xs);
   font-size: 11px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface-2);
   color: var(--ink-secondary);
@@ -637,6 +681,8 @@ body,
   flex-direction: column;
   height: 100vh;
   min-width: 0;
+  overflow: hidden;
+  container-type: inline-size;
   background: var(--bg-surface-1);
 }
 
@@ -701,12 +747,22 @@ body,
 
 .reader-scroll {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
-  padding: 28px 36px 48px;
+  overflow-x: hidden;
+  padding: 28px 36px 56px;
+}
+
+@media (max-width: 1039px) {
+  .reader-scroll {
+    padding: 20px 18px 56px;
+  }
 }
 
 .monograph-container {
-  max-width: 68ch;
+  max-width: min(68ch, 100%);
+  width: 100%;
+  min-width: 0;
   margin: 0 auto;
 }
 
@@ -746,10 +802,17 @@ body,
 .digest-callout {
   margin: 0 0 24px;
   padding: 16px 18px;
+  max-width: 100%;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-strong);
   border-left: 3px solid var(--accent-signal);
   background: var(--bg-canvas);
+}
+
+.digest-callout .prov-pill {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .digest-callout-header {
@@ -774,6 +837,22 @@ body,
   font-size: var(--text-prose);
   line-height: 1.68;
   color: var(--ink-primary);
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.markdown-prose .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
+}
+
+.markdown-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 1em 0;
 }
 
 .markdown-prose h1,
@@ -810,6 +889,7 @@ body,
 }
 .markdown-prose pre {
   padding: 12px 14px;
+  max-width: 100%;
   border-radius: var(--radius-sm);
   background: var(--bg-inset);
   border: 1px solid var(--border-subtle);
@@ -829,7 +909,7 @@ body,
 .markdown-prose table {
   width: 100%;
   border-collapse: collapse;
-  margin: 1em 0;
+  margin: 0;
   font-size: 13.5px;
 }
 .markdown-prose th,
@@ -972,19 +1052,29 @@ body,
 
 .podcast-audio-bar {
   height: 56px;
-  padding: 0 16px;
+  padding: 0 12px;
   border-top: 1px solid var(--border-strong);
   background: var(--bg-canvas);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 10px;
+  flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.audio-transport-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   flex-shrink: 0;
 }
 
 .audio-track-info {
-  min-width: 0;
-  max-width: 240px;
+  flex: 0 1 165px;
+  min-width: 105px;
+  max-width: 210px;
 }
 
 .audio-track-title {
@@ -1007,15 +1097,43 @@ body,
 .audio-scrubber-group {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex: 1;
-  min-width: 160px;
+  gap: 8px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.audio-time {
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .audio-range {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 44px;
+  width: 100%;
+  margin: 0;
   accent-color: var(--accent-signal);
   cursor: pointer;
+}
+
+.audio-actions-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@container (max-width: 580px) {
+  .audio-track-info {
+    display: none;
+  }
+}
+
+@container (max-width: 430px) {
+  .audio-skip-btn {
+    display: none;
+  }
 }
 
 /* ─── Zone 4: DSH Agent Copilot (340px Docked / Slide-Over Drawer <1360px) ── */
@@ -1215,6 +1333,18 @@ body,
   color: var(--ink-primary);
   font-family: var(--font-sans);
   font-size: 13px;
+}
+
+.palette-search-input {
+  flex: 1;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 14px;
+  font-family: var(--font-sans);
 }
 
 .palette-item {
