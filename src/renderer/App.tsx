@@ -237,12 +237,50 @@ export const App: React.FC = () => {
   syncDiagnosticGroupsRef.current = syncDiagnosticGroups;
   const [showIssuesDetail, setShowIssuesDetail] = React.useState(false);
   const diagnosticGroupGenRef = React.useRef<Record<string, number>>({});
+  const inFlightDiagnosticOpsRef = React.useRef<Record<string, number>>({});
 
   const advanceDiagnosticGroupGen = React.useCallback((key: string): number => {
     const next = (diagnosticGroupGenRef.current[key] ?? 0) + 1;
     diagnosticGroupGenRef.current[key] = next;
     return next;
   }, []);
+
+  const beginDiagnosticGroupOp = React.useCallback(
+    (key: string): number => {
+      inFlightDiagnosticOpsRef.current[key] =
+        (inFlightDiagnosticOpsRef.current[key] ?? 0) + 1;
+      return advanceDiagnosticGroupGen(key);
+    },
+    [advanceDiagnosticGroupGen]
+  );
+
+  const endDiagnosticGroupOp = React.useCallback((key: string): void => {
+    const next = Math.max(0, (inFlightDiagnosticOpsRef.current[key] ?? 0) - 1);
+    if (next === 0) {
+      delete inFlightDiagnosticOpsRef.current[key];
+    } else {
+      inFlightDiagnosticOpsRef.current[key] = next;
+    }
+  }, []);
+
+  const computeImportDiagnosticGroupKey = React.useCallback(
+    (format: 'opml' | 'youtube_csv', content: string): string => {
+      const normalized = `${format}:${content.trim()}`;
+      let h1 = 0x811c9dc5;
+      let h2 = 0x01000193;
+      for (let i = 0; i < normalized.length; i += 1) {
+        const c = normalized.charCodeAt(i);
+        h1 ^= c;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= c + i;
+        h2 = Math.imul(h2, 0x85ebca6b);
+      }
+      return `import:${format}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0)
+        .toString(16)
+        .padStart(8, '0')}`;
+    },
+    []
+  );
 
   const isDiagnosticGroupCurrent = React.useCallback(
     (key: string, expectedGen: number): boolean =>
@@ -1169,7 +1207,21 @@ export const App: React.FC = () => {
   const handleSyncAllSources = React.useCallback(
     async (options?: { allowConcurrentBatch?: boolean }) => {
       if (!options?.allowConcurrentBatch && activeSyncOpsCountRef.current > 0) return;
-      const opGen = advanceDiagnosticGroupGen('syncAll');
+      // Snapshot ONLY settled (`inFlight === 0`) admitted `syncSources` groups that ALREADY existed before
+      // `syncAllSources()` started, so concurrent or newer imports/retries are NEVER erased (`P1-17`).
+      const preSyncSettledGroups = new Map<string, number>();
+      for (const g of syncDiagnosticGroupsRef.current) {
+        const isSourceGroup =
+          g.key === 'import' || g.key.startsWith('import:') || g.key.startsWith('addSource:');
+        if (
+          isSourceGroup &&
+          g.retryTarget.kind === 'syncSources' &&
+          (inFlightDiagnosticOpsRef.current[g.key] ?? 0) === 0
+        ) {
+          preSyncSettledGroups.set(g.key, diagnosticGroupGenRef.current[g.key] ?? 0);
+        }
+      }
+      const opGen = beginDiagnosticGroupOp('syncAll');
       beginSyncActivity();
       showToast('正在同步订阅源与学术会议流…');
       try {
@@ -1178,25 +1230,19 @@ export const App: React.FC = () => {
           return;
         }
         setUnreadCounts(res.unreadCounts);
-        // Only clear admitted source-sync diagnostics (`retryTarget.kind === 'syncSources'`);
-        // preserve failed `importPayload` diagnostics whose sources were never admitted (`P1-17`).
-        for (const g of syncDiagnosticGroupsRef.current) {
+        const clearableKeys = new Set<string>();
+        for (const [key, genAtStart] of preSyncSettledGroups.entries()) {
           if (
-            (g.key === 'import' || g.key.startsWith('addSource:')) &&
-            g.retryTarget.kind === 'syncSources'
+            (diagnosticGroupGenRef.current[key] ?? 0) === genAtStart &&
+            (inFlightDiagnosticOpsRef.current[key] ?? 0) === 0
           ) {
-            advanceDiagnosticGroupGen(g.key);
+            clearableKeys.add(key);
+            advanceDiagnosticGroupGen(key);
           }
         }
-        setSyncDiagnosticGroups((prev) =>
-          prev.filter(
-            (g) =>
-              !(
-                (g.key === 'import' || g.key.startsWith('addSource:')) &&
-                g.retryTarget.kind === 'syncSources'
-              )
-          )
-        );
+        if (clearableKeys.size > 0) {
+          setSyncDiagnosticGroups((prev) => prev.filter((g) => !clearableKeys.has(g.key)));
+        }
         updateSyncDiagnosticGroup('syncAll', res.report.errors, { kind: 'syncAll' }, opGen);
         try {
           const srcList = await api.listSources(false);
@@ -1227,13 +1273,16 @@ export const App: React.FC = () => {
         updateSyncDiagnosticGroup('syncAll', [msg], { kind: 'syncAll' }, opGen);
         showToast(`同步失败: ${msg}`);
       } finally {
+        endDiagnosticGroupOp('syncAll');
         endSyncActivity();
       }
     },
     [
       advanceDiagnosticGroupGen,
       api,
+      beginDiagnosticGroupOp,
       beginSyncActivity,
+      endDiagnosticGroupOp,
       endSyncActivity,
       isDiagnosticGroupCurrent,
       reloadItems,
@@ -1243,7 +1292,7 @@ export const App: React.FC = () => {
   );
 
   const handleSyncTelegram = React.useCallback(async () => {
-    const opGen = advanceDiagnosticGroupGen('telegram');
+    const opGen = beginDiagnosticGroupOp('telegram');
     beginSyncActivity();
     try {
       const res = await api.syncTelegramNow();
@@ -1271,12 +1320,14 @@ export const App: React.FC = () => {
       updateSyncDiagnosticGroup('telegram', [msg], { kind: 'telegram' }, opGen);
       showToast(`Telegram 同步异常: ${msg}`);
     } finally {
+      endDiagnosticGroupOp('telegram');
       endSyncActivity();
     }
   }, [
-    advanceDiagnosticGroupGen,
     api,
+    beginDiagnosticGroupOp,
     beginSyncActivity,
+    endDiagnosticGroupOp,
     endSyncActivity,
     isDiagnosticGroupCurrent,
     reloadItems,
@@ -1294,7 +1345,7 @@ export const App: React.FC = () => {
         return;
       }
       const SYNC_BATCH_CHUNK_SIZE = 200; // Strictly within IPC `max(250)` schema limit (`P1-17`)
-      const opGen = advanceDiagnosticGroupGen(groupKey);
+      const opGen = beginDiagnosticGroupOp(groupKey);
       beginSyncActivity();
       try {
         let totalSyncedOk = 0;
@@ -1396,13 +1447,15 @@ export const App: React.FC = () => {
         );
         showToast(`定向重试失败: ${msg}`);
       } finally {
+        endDiagnosticGroupOp(groupKey);
         endSyncActivity();
       }
     },
     [
-      advanceDiagnosticGroupGen,
       api,
+      beginDiagnosticGroupOp,
       beginSyncActivity,
+      endDiagnosticGroupOp,
       endSyncActivity,
       handleSyncAllSources,
       isDiagnosticGroupCurrent,
@@ -1414,7 +1467,7 @@ export const App: React.FC = () => {
 
   const handleRetryImportPayload = React.useCallback(
     async (groupKey: string, format: 'opml' | 'youtube_csv', content: string) => {
-      const opGen = advanceDiagnosticGroupGen(groupKey);
+      const opGen = beginDiagnosticGroupOp(groupKey);
       beginSyncActivity();
       try {
         const res = await api.importOpmlOrCsv(format, content);
@@ -1464,13 +1517,15 @@ export const App: React.FC = () => {
         );
         showToast(`批量导入重试失败: ${msg}`);
       } finally {
+        endDiagnosticGroupOp(groupKey);
         endSyncActivity();
       }
     },
     [
-      advanceDiagnosticGroupGen,
       api,
+      beginDiagnosticGroupOp,
       beginSyncActivity,
+      endDiagnosticGroupOp,
       endSyncActivity,
       isDiagnosticGroupCurrent,
       reloadItems,
@@ -1488,7 +1543,7 @@ export const App: React.FC = () => {
           ? stageSessionRef.current.authSessionId
           : null;
       const diagKey = `session:${platform}`;
-      const opGen = advanceDiagnosticGroupGen(diagKey);
+      const opGen = beginDiagnosticGroupOp(diagKey);
       beginSyncActivity();
       try {
         const report = await api.syncSessionSubscriptions(platform);
@@ -1644,13 +1699,15 @@ export const App: React.FC = () => {
         );
         showToast(`会话订阅同步异常: ${msg}`);
       } finally {
+        endDiagnosticGroupOp(diagKey);
         endSyncActivity();
       }
     },
     [
-      advanceDiagnosticGroupGen,
       api,
+      beginDiagnosticGroupOp,
       beginSyncActivity,
+      endDiagnosticGroupOp,
       endSyncActivity,
       handleCloseEmbeddedStage,
       isDiagnosticGroupCurrent,
@@ -3365,42 +3422,52 @@ export const App: React.FC = () => {
         }}
         onSyncSession={(plat) => void handleSessionSync(plat)}
         onImportOpmlOrCsv={async (format, content) => {
-          const opGen = advanceDiagnosticGroupGen('import');
+          const importGroupKey = computeImportDiagnosticGroupKey(format, content);
+          const opGen = beginDiagnosticGroupOp(importGroupKey);
           beginSyncActivity();
           try {
             const res = await api.importOpmlOrCsv(format, content);
+            if (!isDiagnosticGroupCurrent(importGroupKey, opGen)) {
+              return true;
+            }
             setUnreadCounts(res.unreadCounts);
             // Commit import diagnostics IMMEDIATELY before `listSources` / `reloadItems` refresh (`P1-17-A`)
             const immediateFailedIds = res.failedSourceIds ?? [];
             updateSyncDiagnosticGroup(
-              'import',
+              importGroupKey,
               res.syncErrors ?? [],
               immediateFailedIds.length > 0
-                ? { kind: 'syncSources', groupKey: 'import', sourceIds: immediateFailedIds }
-                : { kind: 'importPayload', groupKey: 'import', format, content },
+                ? { kind: 'syncSources', groupKey: importGroupKey, sourceIds: immediateFailedIds }
+                : { kind: 'importPayload', groupKey: importGroupKey, format, content },
               opGen
             );
             try {
               const nextSources = await api.listSources(false);
-              setSources(nextSources);
-              setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
-              if (
-                res.failedSourceIds === undefined &&
-                (res.syncErrors?.length ?? 0) > 0
-              ) {
-                const fallbackFailedIds = nextSources
-                  .filter((s) => Boolean(s.lastError))
-                  .map((s) => s.id);
-                if (fallbackFailedIds.length > 0) {
-                  updateSyncDiagnosticGroup(
-                    'import',
-                    res.syncErrors ?? [],
-                    { kind: 'syncSources', groupKey: 'import', sourceIds: fallbackFailedIds },
-                    opGen
-                  );
+              if (isDiagnosticGroupCurrent(importGroupKey, opGen)) {
+                setSources(nextSources);
+                setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
+                if (
+                  res.failedSourceIds === undefined &&
+                  (res.syncErrors?.length ?? 0) > 0
+                ) {
+                  const fallbackFailedIds = nextSources
+                    .filter((s) => Boolean(s.lastError))
+                    .map((s) => s.id);
+                  if (fallbackFailedIds.length > 0) {
+                    updateSyncDiagnosticGroup(
+                      importGroupKey,
+                      res.syncErrors ?? [],
+                      {
+                        kind: 'syncSources',
+                        groupKey: importGroupKey,
+                        sourceIds: fallbackFailedIds,
+                      },
+                      opGen
+                    );
+                  }
                 }
+                await reloadItems();
               }
-              await reloadItems();
             } catch {
               // Keep immediately committed `immediateFailedIds` diagnostic target intact (`P1-17`)
             }
@@ -3420,11 +3487,11 @@ export const App: React.FC = () => {
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             updateSyncDiagnosticGroup(
-              'import',
+              importGroupKey,
               [msg],
               {
                 kind: 'importPayload',
-                groupKey: 'import',
+                groupKey: importGroupKey,
                 format,
                 content,
               },
@@ -3433,6 +3500,7 @@ export const App: React.FC = () => {
             showToast(`批量导入异常: ${msg}`);
             return false;
           } finally {
+            endDiagnosticGroupOp(importGroupKey);
             endSyncActivity();
           }
         }}

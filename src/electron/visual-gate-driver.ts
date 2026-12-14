@@ -1278,6 +1278,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
 
       let allTunerControlsReachable = false;
       let firstResultReachable = false;
+      let allResultsReachable = false;
+      let failingResultIndex = null;
       let sliderCount = 0;
       let resultCount = 0;
       let offendingDiscoveryControl = null;
@@ -1326,7 +1328,14 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
           );
         }
         if (cards.length >= 1) {
-          firstResultReachable = verifyScrollableIntoStreamList(cards[0], 'first-discovery-result');
+          firstResultReachable = verifyScrollableIntoStreamList(cards[0], 'discovery-result-0');
+          allResultsReachable = cards.every((card, idx) => {
+            const ok = verifyScrollableIntoStreamList(card, 'discovery-result-' + idx);
+            if (!ok && failingResultIndex === null) {
+              failingResultIndex = idx;
+            }
+            return ok;
+          });
         }
         streamList.scrollTop = 0;
       }
@@ -1346,6 +1355,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
         resultCount,
         allTunerControlsReachable,
         firstResultReachable,
+        allResultsReachable,
+        failingResultIndex,
         offendingDiscoveryControl,
       };
     })()
@@ -1612,6 +1623,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     !zoom200DiscoveryState.tunerInsideScrollableList ||
     !zoom200DiscoveryState.allTunerControlsReachable ||
     !zoom200DiscoveryState.firstResultReachable ||
+    !zoom200DiscoveryState.allResultsReachable ||
+    zoom200DiscoveryState.failingResultIndex !== null ||
     zoom200DiscoveryState.offendingDiscoveryControl !== null ||
     !zoom200SourcesModalAudit.found ||
     !zoom200SourcesModalAudit.cardFitsViewport ||

@@ -215,13 +215,18 @@ export function pickNewestNumericIsoTimestamp(
 function assignConflictFreeMessageIds(
   entries: Array<Record<string, unknown>>
 ): Array<Record<string, unknown>> {
-  // Step 1: Deduplicate across all entries using their ORIGINAL un-suffixed ID + full content/metadata tuple (`P1-15-B`)
+  // Step 1: Recover each entry's true pre-migration `origId` (`m.originalId ?? m.id`) so sequential
+  // or multi-pass merges across 3+ duplicate item aliases remain associative and lossless (`P1-15-B`).
   const deduped: Array<{ msg: Record<string, unknown>; origId: string }> = [];
   const seenFullSignatures = new Set<string>();
 
   for (const m of entries) {
     const origId =
-      typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : `mig_${deduped.length}`;
+      typeof m.originalId === 'string' && m.originalId.trim().length > 0
+        ? m.originalId.trim()
+        : typeof m.id === 'string' && m.id.trim().length > 0
+          ? m.id.trim()
+          : `mig_${deduped.length}`;
     const fullSig = JSON.stringify([
       origId,
       m.role ?? '',
@@ -237,8 +242,8 @@ function assignConflictFreeMessageIds(
     deduped.push({ msg: m, origId });
   }
 
-  // Step 2: Reserve every original ID present in the deduplicated set so generated `__migN` suffixes
-  // NEVER collide with an existing original ID (e.g. `x__mig2`) from either thread (`P1-15-B`).
+  // Step 2: Reserve every true original ID present in the deduplicated set so generated `__migN` suffixes
+  // NEVER collide with an existing original ID (e.g. `x__mig2`) from any merged thread (`P1-15-B`).
   const reservedOriginalIds = new Set(deduped.map((d) => d.origId));
   const usedIds = new Set<string>();
   const out: Array<Record<string, unknown>> = [];
@@ -256,7 +261,13 @@ function assignConflictFreeMessageIds(
       assignedId = `${origId}__mig${suffix}`;
     }
     usedIds.add(assignedId);
-    out.push({ ...msg, id: assignedId });
+    const nextMsg: Record<string, unknown> = { ...msg, id: assignedId };
+    if (assignedId !== origId) {
+      nextMsg.originalId = origId;
+    } else {
+      delete nextMsg.originalId;
+    }
+    out.push(nextMsg);
   }
   return out;
 }
@@ -296,19 +307,74 @@ function extractRawEntriesFromParsedThreadPayload(parsed: unknown): {
         return { entries: obj[collectionKey] as unknown[], isCollection: true };
       }
     }
-    const vals = Object.values(obj);
-    if (vals.length > 0 && vals.every((v) => isRecoverableCopilotMessageObject(v))) {
-      return { entries: vals, isCollection: true };
+    const kvPairs = Object.entries(obj);
+    if (kvPairs.length > 0 && kvPairs.every(([, v]) => isRecoverableCopilotMessageObject(v))) {
+      // Preserve dictionary keys as message IDs when the inner record lacks an explicit `id` (`P1-15-B`)
+      return {
+        entries: kvPairs.map(([dictKey, v]) => {
+          const rec = v as Record<string, unknown>;
+          const hasExplicitId = typeof rec.id === 'string' && rec.id.trim().length > 0;
+          return hasExplicitId || !dictKey.trim() ? rec : { ...rec, id: dictKey.trim() };
+        }),
+        isCollection: true,
+      };
     }
     return { entries: [obj], isCollection: false };
   }
   return { entries: [parsed], isCollection: false };
 }
 
+const HISTORICAL_RECOVERY_ENVELOPE_RE = /^\[历史会话恢复记录 [^\]]+\]: ([\s\S]+)$/;
+
+function tryUnwrapHistoricalRecoveryEnvelope(
+  entry: Record<string, unknown>,
+  threadId: string,
+  fallbackIso: string,
+  unwrapDepth: number
+): Array<Record<string, unknown>> | null {
+  if (unwrapDepth >= 3) return null;
+  if (entry.role !== 'assistant' || entry.provenance !== 'local_extractive') return null;
+  if (typeof entry.id !== 'string' || !entry.id.startsWith('recovered_')) return null;
+  if (typeof entry.content !== 'string') return null;
+  const match = entry.content.match(HISTORICAL_RECOVERY_ENVELOPE_RE);
+  if (!match || !match[1]) return null;
+  const embeddedRaw = match[1].trim();
+  if (!embeddedRaw) return null;
+
+  try {
+    const embeddedParsed = JSON.parse(embeddedRaw) as unknown;
+    const isStructuredEmbedded =
+      Array.isArray(embeddedParsed) ||
+      isRecoverableCopilotMessageObject(embeddedParsed) ||
+      (Boolean(embeddedParsed) &&
+        typeof embeddedParsed === 'object' &&
+        !Array.isArray(embeddedParsed) &&
+        (['messages', 'turns', 'history', 'items', 'entries'].some((k) =>
+          Array.isArray((embeddedParsed as Record<string, unknown>)[k])
+        ) ||
+          (Object.values(embeddedParsed as Record<string, unknown>).length > 0 &&
+            Object.values(embeddedParsed as Record<string, unknown>).every((v) =>
+              isRecoverableCopilotMessageObject(v)
+            )) ||
+          extractValidRecordTimestamp(embeddedParsed as Record<string, unknown>, '') !== ''));
+    if (!isStructuredEmbedded) {
+      return null;
+    }
+    const outerIso =
+      typeof entry.createdAt === 'string' && Number.isFinite(Date.parse(entry.createdAt))
+        ? entry.createdAt
+        : fallbackIso;
+    return normalizeOrRecoverThreadMessagesRaw(embeddedRaw, threadId, outerIso, unwrapDepth + 1);
+  } catch {
+    return null;
+  }
+}
+
 function normalizeOrRecoverThreadMessagesRaw(
   rawJson: string,
   threadId: string,
-  updatedAt?: string | null
+  updatedAt?: string | null,
+  unwrapDepth = 0
 ): Array<Record<string, unknown>> {
   const effectiveIso =
     updatedAt && Number.isFinite(Date.parse(updatedAt)) ? updatedAt : new Date().toISOString();
@@ -323,6 +389,16 @@ function normalizeOrRecoverThreadMessagesRaw(
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx];
       if (isRecoverableCopilotMessageObject(entry)) {
+        const unwrapped = tryUnwrapHistoricalRecoveryEnvelope(
+          entry,
+          threadId,
+          effectiveIso,
+          unwrapDepth
+        );
+        if (unwrapped !== null) {
+          normalized.push(...unwrapped);
+          continue;
+        }
         const validCreated = extractValidRecordTimestamp(entry, effectiveIso);
         const validContent =
           typeof entry.content === 'string' ? entry.content : String(entry.text ?? '');
@@ -1166,7 +1242,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  for (const migVersion of [6, 7, 8, 9, 10, 11, 12]) {
+  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;

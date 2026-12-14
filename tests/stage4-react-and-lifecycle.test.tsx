@@ -3699,5 +3699,184 @@ process.exit(0);
     expect(spotifyInvocations).toBe(3);
     expect(syncAllInvocations).toBe(3);
     expect(document.body.textContent).toContain('Malformed remote OPML payload');
+
+    // 9. Round-10 `P1-17`:
+    //    (a) Unrelated Payload B succeeding MUST NOT remove Payload A's unresolved `Malformed remote OPML payload` failure!
+    harness.api.importOpmlOrCsv = async (_fmt, body) => {
+      if (body.includes('good-b.example')) {
+        return {
+          imported: 1,
+          updated: 0,
+          skipped: 0,
+          totalParsed: 1,
+          syncedOk: 1,
+          syncFailed: 0,
+          syncErrors: [],
+          failedSourceIds: [],
+          unreadCounts: {
+            all: 2,
+            video: 1,
+            podcast: 0,
+            newsletter: 0,
+            paper: 1,
+            discovery: 0,
+            messages: 2,
+          },
+        };
+      }
+      throw new Error('Malformed remote OPML payload');
+    };
+    await act(async () => {
+      openSourcesBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const opmlTa5 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
+    const opmlTa5Key = Object.keys(opmlTa5).find((k) => k.startsWith('__reactProps$'))!;
+    await act(async () => {
+      opmlTa5.value = '<opml version="2.0"><body><outline xmlUrl="https://good-b.example/rss"/></body></opml>';
+      (opmlTa5 as unknown as Record<string, { onChange?: (e: unknown) => void }>)[
+        opmlTa5Key
+      ]?.onChange?.({ target: opmlTa5, currentTarget: opmlTa5 });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      (document.getElementById('sources-batch-import-btn') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 20));
+      dispatchDomKeyDown(win, { key: 'Escape' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.body.textContent).toContain('Malformed remote OPML payload');
+
+    //    (b) Concurrent completion race:
+    //        - Payload A (`unadmitted.example`) is still failing (`importPayload`) AND `syncAll` fails;
+    //        - Click `重试同步`: BOTH start; `syncAll` is held pending while Payload A now admits `'src_newly_admitted_A'`
+    //          which fails initial sync (`New source A initial fetch failed`);
+    //        - Earlier `syncAll` finishes with `errors: []` -> MUST NOT erase `'New source A initial fetch failed'`!
+    harness.api.syncSessionSubscriptions = async (plat) => ({
+      platform: plat,
+      authenticated: true,
+      imported: 0,
+      updated: 0,
+      skipped: 0,
+      ambiguous: [],
+      warnings: [],
+    });
+    harness.api.syncAllSources = async () => ({
+      report: {
+        seededSources: 0,
+        syncedSources: 5,
+        totalItems: 20,
+        upsertedItems: 0,
+        errors: ['Pre-race syncAll error'],
+      },
+      unreadCounts: {
+        all: 2,
+        video: 1,
+        podcast: 0,
+        newsletter: 0,
+        paper: 1,
+        discovery: 0,
+        messages: 2,
+      },
+    });
+    await act(async () => {
+      railSyncBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    let finishOlderSyncAll!: () => void;
+    harness.api.syncAllSources = () =>
+      new Promise((resolve) => {
+        finishOlderSyncAll = () =>
+          resolve({
+            report: {
+              seededSources: 0,
+              syncedSources: 5,
+              totalItems: 20,
+              upsertedItems: 0,
+              errors: [],
+            },
+            unreadCounts: {
+              all: 2,
+              video: 1,
+              podcast: 0,
+              newsletter: 0,
+              paper: 1,
+              discovery: 0,
+              messages: 2,
+            },
+          });
+      });
+    harness.api.importOpmlOrCsv = async () => ({
+      imported: 1,
+      updated: 0,
+      skipped: 0,
+      totalParsed: 1,
+      syncedOk: 0,
+      syncFailed: 1,
+      syncErrors: ['New source A initial fetch failed'],
+      failedSourceIds: ['src_newly_admitted_A'],
+      unreadCounts: {
+        all: 2,
+        video: 1,
+        podcast: 0,
+        newsletter: 0,
+        paper: 1,
+        discovery: 0,
+        messages: 2,
+      },
+    });
+
+    if (!findImportRetryBtn()) {
+      const pill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
+        (b) => (b.textContent ?? '').includes('条同步提示')
+      )!;
+      await act(async () => {
+        pill.click();
+        await new Promise((r) => setTimeout(r, 10));
+      });
+    }
+
+    // Click `重试同步`: Payload A admits `'src_newly_admitted_A'` (with sync error), while `syncAllSources` is still pending!
+    await act(async () => {
+      findImportRetryBtn()!.click();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(document.body.textContent).toContain('New source A initial fetch failed');
+
+    // Now older `syncAllSources` completes cleanly (`errors: []`) -> `'New source A initial fetch failed'` MUST SURVIVE!
+    await act(async () => {
+      finishOlderSyncAll();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(document.body.textContent).toContain('New source A initial fetch failed');
+    expect(findImportRetryBtn()).toBeDefined();
+
+    // Clicking `重试同步` now MUST target `['src_newly_admitted_A']`!
+    let retriedSourceIdsAfterRace: string[] = [];
+    harness.api.syncSources = async (ids) => {
+      retriedSourceIdsAfterRace = [...ids];
+      return {
+        requested: ids.length,
+        syncedOk: ids.length,
+        syncFailed: 0,
+        syncErrors: [],
+        failedSourceIds: [],
+        unreadCounts: {
+          all: 2,
+          video: 1,
+          podcast: 0,
+          newsletter: 0,
+          paper: 1,
+          discovery: 0,
+          messages: 2,
+        },
+      };
+    };
+    await act(async () => {
+      findImportRetryBtn()!.click();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(retriedSourceIdsAfterRace).toEqual(['src_newly_admitted_A']);
   });
 });

@@ -227,6 +227,7 @@ export interface SeedSyncReport {
 
 export interface CopilotMessage {
   id: string;
+  originalId?: string;
   role: 'user' | 'assistant';
   content: string;
   provenance?: AiProvenance;

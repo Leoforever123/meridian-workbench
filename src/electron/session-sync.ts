@@ -246,6 +246,7 @@ export interface ParsedYouTubeSubscriptionsPayload {
   signedOut: boolean;
   entries: Array<{ channelId: string; title: string }>;
   excludedChannelIds?: string[];
+  exclusionBudgetExhausted?: boolean;
   continuationTokens: string[];
   continuationTargetByToken?: Record<string, string | null>;
   innertubeApiKey: string | null;
@@ -422,13 +423,14 @@ function hasConflictingYouTubeContainerHeadings(record: Record<string, unknown>)
 function collectExcludedChannelIdsFromSubtree(
   root: unknown,
   seen: Map<string, string>,
-  excluded: Set<string>
+  excluded: Set<string>,
+  budgetState: { exhausted: boolean }
 ): void {
   if (!root || typeof root !== 'object') return;
   const stack: unknown[] = [root];
   const visited = new Set<object>();
   let steps = 0;
-  while (stack.length > 0 && steps < 10_000) {
+  while (stack.length > 0 && steps < 50_000) {
     const cur = stack.pop();
     if (!cur || typeof cur !== 'object') continue;
     if (visited.has(cur)) continue;
@@ -440,25 +442,30 @@ function collectExcludedChannelIdsFromSubtree(
     }
     const obj = cur as Record<string, unknown>;
     const cid = typeof obj.channelId === 'string' ? obj.channelId.trim() : '';
-    if (/^UC[a-zA-Z0-9_-]{20,28}$/.test(cid) && !seen.has(cid)) {
+    if (/^UC[a-zA-Z0-9_-]{20,28}$/.test(cid)) {
+      seen.delete(cid);
       excluded.add(cid);
     }
     for (const v of Object.values(obj)) {
       if (v && typeof v === 'object') stack.push(v);
     }
   }
+  if (stack.length > 0) {
+    budgetState.exhausted = true;
+  }
 }
 
 function collectExplicitlyUnsubscribedChannelIdsFromRoot(
   root: unknown,
   seen: Map<string, string>,
-  excluded: Set<string>
+  excluded: Set<string>,
+  budgetState: { exhausted: boolean }
 ): void {
   if (!root || typeof root !== 'object') return;
   const stack: unknown[] = [root];
   const visited = new Set<object>();
   let steps = 0;
-  while (stack.length > 0 && steps < 25_000) {
+  while (stack.length > 0 && steps < 50_000) {
     const cur = stack.pop();
     if (!cur || typeof cur !== 'object') continue;
     if (visited.has(cur)) continue;
@@ -490,6 +497,9 @@ function collectExplicitlyUnsubscribedChannelIdsFromRoot(
       }
     }
   }
+  if (stack.length > 0) {
+    budgetState.exhausted = true;
+  }
 }
 
 function collectChannelsAndContinuationsFromRendererTree(
@@ -497,12 +507,17 @@ function collectChannelsAndContinuationsFromRendererTree(
   seen: Map<string, string>,
   continuations: Map<string, string | null>,
   excluded: Set<string>,
+  budgetState: { exhausted: boolean },
   enclosingTargetId: string | null = null,
   requiredContinuationTargetId: string | null = null,
   isTabRoot = false,
   depth = 0
 ): void {
-  if (depth > 32 || !node || typeof node !== 'object') {
+  if (!node || typeof node !== 'object') {
+    return;
+  }
+  if (depth > 48) {
+    budgetState.exhausted = true;
     return;
   }
   if (Array.isArray(node)) {
@@ -512,11 +527,13 @@ function collectChannelsAndContinuationsFromRendererTree(
         seen,
         continuations,
         excluded,
+        budgetState,
         enclosingTargetId,
         requiredContinuationTargetId,
         false,
         depth + 1
       );
+      if (budgetState.exhausted) return;
       if (seen.size >= 500) break;
     }
     return;
@@ -527,7 +544,7 @@ function collectChannelsAndContinuationsFromRendererTree(
     !isAllowedInnerYouTubeTargetId(record.targetId, requiredContinuationTargetId) ||
     !isAllowedInnerYouTubeTargetId(record.sectionIdentifier, requiredContinuationTargetId)
   ) {
-    collectExcludedChannelIdsFromSubtree(record, seen, excluded);
+    collectExcludedChannelIdsFromSubtree(record, seen, excluded, budgetState);
     return;
   }
 
@@ -541,7 +558,7 @@ function collectChannelsAndContinuationsFromRendererTree(
       : null;
   // Reject conflicting `targetId` vs `sectionIdentifier` on the same container (`P1-10-B`)
   if (rawObjTarget && rawObjSection && rawObjTarget !== rawObjSection) {
-    collectExcludedChannelIdsFromSubtree(record, seen, excluded);
+    collectExcludedChannelIdsFromSubtree(record, seen, excluded, budgetState);
     return;
   }
 
@@ -551,7 +568,7 @@ function collectChannelsAndContinuationsFromRendererTree(
   // `FEchannels` `tabRenderer` root): validate `title` AND `header` INDEPENDENTLY so a contradictory pair
   // (`title: "Subscriptions"`, `header: "You might enjoy"`) is rejected (`P1-10-B`).
   if (!isTabRoot && hasConflictingYouTubeContainerHeadings(record)) {
-    collectExcludedChannelIdsFromSubtree(record, seen, excluded);
+    collectExcludedChannelIdsFromSubtree(record, seen, excluded, budgetState);
     return;
   }
 
@@ -644,8 +661,12 @@ function collectChannelsAndContinuationsFromRendererTree(
       continue;
     }
 
-    // Traverse ONLY recognized subscription-result structural keys (`P1-10`)
+    // Traverse ONLY recognized subscription-result structural keys; record all channels inside
+    // unrecognized promotional/nudge renderers (`recognitionShelfRenderer`, etc.) into `excluded` (`P1-10`)
     if (!ALLOWED_YT_SUBSCRIPTION_TREE_KEYS.has(key)) {
+      if (value && typeof value === 'object') {
+        collectExcludedChannelIdsFromSubtree(value, seen, excluded, budgetState);
+      }
       continue;
     }
 
@@ -654,11 +675,11 @@ function collectChannelsAndContinuationsFromRendererTree(
         selected?: unknown;
         endpoint?: { browseEndpoint?: { browseId?: unknown } };
       };
-      if (tabObj.selected !== true) {
-        continue;
-      }
-      const browseId = tabObj.endpoint?.browseEndpoint?.browseId;
-      if (browseId !== 'FEchannels') {
+      if (
+        tabObj.selected !== true ||
+        tabObj.endpoint?.browseEndpoint?.browseId !== 'FEchannels'
+      ) {
+        collectExcludedChannelIdsFromSubtree(value, seen, excluded, budgetState);
         continue;
       }
       collectChannelsAndContinuationsFromRendererTree(
@@ -666,6 +687,7 @@ function collectChannelsAndContinuationsFromRendererTree(
         seen,
         continuations,
         excluded,
+        budgetState,
         declaredTargetId,
         requiredContinuationTargetId,
         true,
@@ -679,6 +701,7 @@ function collectChannelsAndContinuationsFromRendererTree(
       seen,
       continuations,
       excluded,
+      budgetState,
       declaredTargetId,
       requiredContinuationTargetId,
       false,
@@ -696,6 +719,7 @@ export function extractYouTubeChannelsFromBrowseJson(
 ): {
   entries: Array<{ channelId: string; title: string }>;
   excludedChannelIds: string[];
+  exclusionBudgetExhausted: boolean;
   continuationTokens: string[];
   continuationTargetByToken: Record<string, string | null>;
 } {
@@ -704,6 +728,7 @@ export function extractYouTubeChannelsFromBrowseJson(
   const seen = new Map<string, string>();
   const continuations = new Map<string, string | null>();
   const excluded = new Set<string>();
+  const budgetState = { exhausted: false };
 
   if (payload && typeof payload === 'object') {
     const root = payload as Record<string, unknown>;
@@ -728,6 +753,7 @@ export function extractYouTubeChannelsFromBrowseJson(
       return {
         entries: [],
         excludedChannelIds: [],
+        exclusionBudgetExhausted: false,
         continuationTokens: [],
         continuationTargetByToken: {},
       };
@@ -745,30 +771,30 @@ export function extractYouTubeChannelsFromBrowseJson(
       // Initial browse / ytInitialData MUST own an affirmative `selected: true` + `browseId === 'FEchannels'` tab;
       // NEVER fall back to unowned `onResponseReceivedActions` on initial payloads (`P1-10`).
       if (browseRenderer && Array.isArray(browseRenderer.tabs)) {
-        const eligibleTabs = browseRenderer.tabs.filter((entry) => {
-          if (!entry || typeof entry !== 'object') return false;
+        for (const entry of browseRenderer.tabs) {
+          if (!entry || typeof entry !== 'object') continue;
           const tr = entry.tabRenderer as Record<string, unknown> | undefined;
-          if (!tr || typeof tr !== 'object') return false;
-          if (tr.selected !== true) return false;
           const browseId = (
-            tr.endpoint as { browseEndpoint?: { browseId?: unknown } } | undefined
+            tr?.endpoint as { browseEndpoint?: { browseId?: unknown } } | undefined
           )?.browseEndpoint?.browseId;
-          return browseId === 'FEchannels';
-        });
-        for (const tab of eligibleTabs) {
-          collectChannelsAndContinuationsFromRendererTree(
-            tab,
-            seen,
-            continuations,
-            excluded,
-            null,
-            null,
-            false,
-            0
-          );
+          if (tr && typeof tr === 'object' && tr.selected === true && browseId === 'FEchannels') {
+            collectChannelsAndContinuationsFromRendererTree(
+              entry,
+              seen,
+              continuations,
+              excluded,
+              budgetState,
+              null,
+              null,
+              false,
+              0
+            );
+          } else {
+            collectExcludedChannelIdsFromSubtree(entry, seen, excluded, budgetState);
+          }
         }
       }
-      collectExplicitlyUnsubscribedChannelIdsFromRoot(root, seen, excluded);
+      collectExplicitlyUnsubscribedChannelIdsFromRoot(root, seen, excluded, budgetState);
     } else {
       // Owned continuation response (`mode === 'owned_continuation'`): verify targetId, sectionIdentifier, AND headings on every action & subtree (`P1-10`)
       const isAllowedActionTarget = (rawTargetId: unknown): boolean => {
@@ -798,7 +824,7 @@ export function extractYouTubeChannelsFromBrowseJson(
             entryObj.appendContinuationItemsAction ?? entryObj.reloadContinuationItemsCommand;
           if (!cmd || !Array.isArray(cmd.continuationItems)) continue;
           if (!isAllowedActionTarget(cmd.targetId)) {
-            collectExcludedChannelIdsFromSubtree(cmd, seen, excluded);
+            collectExcludedChannelIdsFromSubtree(cmd, seen, excluded, budgetState);
             continue;
           }
           const actionTarget =
@@ -810,7 +836,7 @@ export function extractYouTubeChannelsFromBrowseJson(
             !isAllowedInnerYouTubeTargetId(cmd.sectionIdentifier, actionTarget) ||
             hasConflictingYouTubeContainerHeadings(cmd)
           ) {
-            collectExcludedChannelIdsFromSubtree(cmd, seen, excluded);
+            collectExcludedChannelIdsFromSubtree(cmd, seen, excluded, budgetState);
             continue;
           }
           collectChannelsAndContinuationsFromRendererTree(
@@ -818,6 +844,7 @@ export function extractYouTubeChannelsFromBrowseJson(
             seen,
             continuations,
             excluded,
+            budgetState,
             actionTarget,
             actionTarget,
             false,
@@ -828,20 +855,23 @@ export function extractYouTubeChannelsFromBrowseJson(
 
       if (root.continuationContents && typeof root.continuationContents === 'object') {
         const cc = root.continuationContents as Record<string, unknown>;
-        for (const allowedContKey of [
-          'sectionListContinuation',
-          'itemSectionContinuation',
-          'gridContinuation',
-          'richGridContinuation',
-        ]) {
-          const contNode = cc[allowedContKey];
+        for (const [contKey, contNode] of Object.entries(cc)) {
+          if (
+            contKey !== 'sectionListContinuation' &&
+            contKey !== 'itemSectionContinuation' &&
+            contKey !== 'gridContinuation' &&
+            contKey !== 'richGridContinuation'
+          ) {
+            if (contNode && typeof contNode === 'object') {
+              collectExcludedChannelIdsFromSubtree(contNode, seen, excluded, budgetState);
+            }
+            continue;
+          }
           if (contNode && typeof contNode === 'object') {
             const nodeObj = contNode as Record<string, unknown>;
             const nodeTarget = nodeObj.targetId;
-            // Unconditionally enforce `isAllowedActionTarget(nodeTarget)`: when `expectedTargetId !== null`,
-            // a targetless continuation (`nodeTarget === undefined`) MUST fail closed (`P1-10`).
             if (!isAllowedActionTarget(nodeTarget)) {
-              collectExcludedChannelIdsFromSubtree(contNode, seen, excluded);
+              collectExcludedChannelIdsFromSubtree(contNode, seen, excluded, budgetState);
               continue;
             }
             const effectiveTarget =
@@ -852,7 +882,7 @@ export function extractYouTubeChannelsFromBrowseJson(
               !isAllowedInnerYouTubeTargetId(nodeObj.sectionIdentifier, effectiveTarget) ||
               hasConflictingYouTubeContainerHeadings(nodeObj)
             ) {
-              collectExcludedChannelIdsFromSubtree(contNode, seen, excluded);
+              collectExcludedChannelIdsFromSubtree(contNode, seen, excluded, budgetState);
               continue;
             }
             collectChannelsAndContinuationsFromRendererTree(
@@ -860,6 +890,7 @@ export function extractYouTubeChannelsFromBrowseJson(
               seen,
               continuations,
               excluded,
+              budgetState,
               effectiveTarget,
               effectiveTarget,
               false,
@@ -868,13 +899,25 @@ export function extractYouTubeChannelsFromBrowseJson(
           }
         }
       }
-      collectExplicitlyUnsubscribedChannelIdsFromRoot(root, seen, excluded);
+      collectExplicitlyUnsubscribedChannelIdsFromRoot(root, seen, excluded, budgetState);
     }
+  }
+
+  // Fail closed whenever any exclusion scan hits its traversal budget (`P1-10`)
+  if (budgetState.exhausted) {
+    return {
+      entries: [],
+      excludedChannelIds: [...excluded],
+      exclusionBudgetExhausted: true,
+      continuationTokens: [],
+      continuationTargetByToken: {},
+    };
   }
 
   return {
     entries: [...seen.entries()].map(([channelId, title]) => ({ channelId, title })),
     excludedChannelIds: [...excluded],
+    exclusionBudgetExhausted: false,
     continuationTokens: [...continuations.keys()],
     continuationTargetByToken: Object.fromEntries(continuations.entries()),
   };
@@ -921,15 +964,34 @@ export function extractYouTubeChannelsFromHtml(html: string): ParsedYouTubeSubsc
           signedOut: false,
           entries: res.entries,
           excludedChannelIds: res.excludedChannelIds,
+          exclusionBudgetExhausted: res.exclusionBudgetExhausted,
           continuationTokens: res.continuationTokens,
           continuationTargetByToken: res.continuationTargetByToken,
           innertubeApiKey: apiKeyMatch?.[1] ?? null,
           innertubeClientVersion: clientVerMatch?.[1] ?? null,
         };
       } catch {
-        // Malformed ytInitialData: return empty entries rather than unscoped scraping
+        // Malformed ytInitialData: fail closed so DOM fallback cannot bypass unreadable exclusions (`P1-10`)
+        return {
+          signedOut: false,
+          entries: [],
+          excludedChannelIds: [],
+          exclusionBudgetExhausted: true,
+          continuationTokens: [],
+          innertubeApiKey: apiKeyMatch?.[1] ?? null,
+          innertubeClientVersion: clientVerMatch?.[1] ?? null,
+        };
       }
     }
+    return {
+      signedOut: false,
+      entries: [],
+      excludedChannelIds: [],
+      exclusionBudgetExhausted: true,
+      continuationTokens: [],
+      innertubeApiKey: apiKeyMatch?.[1] ?? null,
+      innertubeClientVersion: clientVerMatch?.[1] ?? null,
+    };
   }
 
   return {
@@ -990,12 +1052,75 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return ids;
   };
 
+  const isPositiveLibraryLabel = (lbl) =>
+    Boolean(lbl && POSITIVE_SAVED_LIBRARY_RE.test(lbl) && !NEGATIVE_RECOMMEND_RE.test(lbl));
+  const isNonLibraryLabel = (lbl) =>
+    Boolean(lbl && (!POSITIVE_SAVED_LIBRARY_RE.test(lbl) || NEGATIVE_RECOMMEND_RE.test(lbl)));
+
+  const resolveAriaLabelledByTexts = (el) => {
+    const out = [];
+    if (!el || !el.getAttribute) return out;
+    const rawIds = (el.getAttribute('aria-labelledby') || '').trim();
+    if (!rawIds) return out;
+    for (const id of rawIds.split(/\\s+/)) {
+      if (!id) continue;
+      const refEl = document.getElementById(id);
+      if (refEl) {
+        const refAria = ((refEl.getAttribute && refEl.getAttribute('aria-label')) || '').trim();
+        const refTxt = (refEl.textContent || '').trim();
+        if (refAria && !out.includes(refAria)) out.push(refAria);
+        if (refTxt && !out.includes(refTxt)) out.push(refTxt);
+      }
+    }
+    return out;
+  };
+
+  const extractElementAccessibleLabels = (el) => {
+    const out = [];
+    if (!el || !el.getAttribute) return out;
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (aria) out.push(aria);
+    for (const lbl of resolveAriaLabelledByTexts(el)) {
+      if (!out.includes(lbl)) out.push(lbl);
+    }
+    return out;
+  };
+
+  const extractHeadingTexts = (h) => {
+    const out = extractElementAccessibleLabels(h);
+    if (h) {
+      const txt = (h.textContent || '').trim();
+      if (txt && !out.includes(txt)) out.push(txt);
+    }
+    return out;
+  };
+
   // Separates an individual podcast item card (positively containing EXACTLY 1 distinct show link
   // and zero independent region headings) from multi-item or heading-only elements (P1-11).
   const isCardTitleHeading = (h) => {
     if (!h) return false;
-    if (h.querySelector && h.querySelector('a[href*="/show/"]')) return true;
-    if (h.closest && h.closest('a[href*="/show/"]')) return true;
+    const hLabels = extractHeadingTexts(h);
+    const hasExplicitContradictoryLabel = hLabels.some(isNonLibraryLabel);
+    if (h.querySelector && h.querySelector('a[href*="/show/"]')) {
+      const innerAnchor = h.querySelector('a[href*="/show/"]');
+      const innerTitle = innerAnchor ? ((innerAnchor.textContent || innerAnchor.getAttribute('aria-label') || '') + '').trim() : '';
+      return Boolean(innerTitle && hLabels.length > 0 && hLabels.every((l) => l === innerTitle));
+    }
+    if (h.closest && h.closest('a[href*="/show/"]')) {
+      const outerAnchor = h.closest('a[href*="/show/"]');
+      const outerTitle = outerAnchor ? ((outerAnchor.textContent || outerAnchor.getAttribute('aria-label') || '') + '').trim() : '';
+      return Boolean(outerTitle && hLabels.length > 0 && hLabels.every((l) => l === outerTitle));
+    }
+    if (hasExplicitContradictoryLabel) {
+      // Check if card title itself legitimately matches the single show anchor title
+      const cardCandCheck = h.closest && h.closest(CARD_ITEM_SEL);
+      if (!cardCandCheck || isGridLikeNode(cardCandCheck) || extractDistinctShowIds(cardCandCheck).size !== 1) {
+        return false;
+      }
+      const ancCheck = cardCandCheck.querySelector && cardCandCheck.querySelector('a[href*="/show/"]');
+      const ancLbl = ancCheck ? ((ancCheck.textContent || ancCheck.getAttribute('aria-label') || '') + '').trim() : '';
+      return Boolean(ancLbl && hLabels.length > 0 && hLabels.every((l) => l === ancLbl));
+    }
     const cardCand = h.closest && h.closest(CARD_ITEM_SEL);
     if (!cardCand || isGridLikeNode(cardCand) || extractDistinctShowIds(cardCand).size !== 1) {
       return false;
@@ -1004,8 +1129,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     const anchorLabel = anchor
       ? ((anchor.textContent || anchor.getAttribute('aria-label') || '') + '').trim()
       : '';
-    const hText = (h.textContent || '').trim();
-    return Boolean(hText && anchorLabel && hText === anchorLabel);
+    return Boolean(anchorLabel && hLabels.length > 0 && hLabels.every((l) => l === anchorLabel));
   };
 
   const isRegionHeadingElement = (h) => {
@@ -1015,24 +1139,24 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return true;
   };
 
-  const findRegionHeadingInsideHeaderWrapper = (wrapperEl) => {
-    if (!wrapperEl || !wrapperEl.querySelectorAll) return '';
+  const findRegionHeadingsInsideHeaderWrapper = (wrapperEl) => {
+    const out = [];
+    if (!wrapperEl || !wrapperEl.querySelectorAll) return out;
     for (const h of Array.from(wrapperEl.querySelectorAll(HEADING_SEL))) {
       if (isRegionHeadingElement(h)) {
-        const t = (h.textContent || '').trim();
-        if (t) return t;
+        for (const t of extractHeadingTexts(h)) {
+          if (t && !out.includes(t)) out.push(t);
+        }
       }
     }
-    return '';
+    return out;
   };
 
   const isSingleShowCardNode = (el) => {
     if (!el || !el.matches || isGridLikeNode(el)) return false;
     if (!el.matches(CARD_ITEM_SEL)) return false;
     if (extractDistinctShowIds(el).size !== 1) return false;
-    // Reject <article><h2>New releases</h2><a href="/show/...">Unrelated</a></article>:
-    // a single-show wrapper containing an independent region heading is a section, NOT a show card (P1-11).
-    if (findRegionHeadingInsideHeaderWrapper(el)) return false;
+    if (findRegionHeadingsInsideHeaderWrapper(el).length > 0) return false;
     return true;
   };
 
@@ -1045,67 +1169,123 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             (node.querySelector(GRID_ITEM_SEL) || node.querySelector('a[href*="/show/"]'))))
     );
 
-  // Used at the grid/section container level: finds ONLY the region heading immediately preceding
-  // node in its sibling sequence, stopping at any earlier grid/section/show-container sibling (P1-11).
-  const findOwnPrecedingHeadingText = (node) => {
+  // Strict immediate preceding headings (stops at any earlier grid/section/show-link) — used ONLY for positive admission (P1-11).
+  const findImmediatePrecedingHeadingTexts = (node) => {
+    const out = [];
     let prev = node ? node.previousElementSibling : null;
     while (prev) {
       if (isRegionHeadingElement(prev)) {
-        return (prev.textContent || '').trim();
+        for (const t of extractHeadingTexts(prev)) {
+          if (t && !out.includes(t)) out.push(t);
+        }
+        prev = prev.previousElementSibling;
+        continue;
       }
       const tag = prev.tagName;
       if (tag === 'SECTION' || tag === 'ARTICLE' || containsGridOrShowLink(prev)) {
-        return '';
+        break;
       }
-      const t = findRegionHeadingInsideHeaderWrapper(prev);
-      if (t) return t;
+      const wrapperHeadings = findRegionHeadingsInsideHeaderWrapper(prev);
+      if (wrapperHeadings.length > 0) {
+        for (const t of wrapperHeadings) {
+          if (t && !out.includes(t)) out.push(t);
+        }
+      }
       prev = prev.previousElementSibling;
     }
-    return '';
+    return out;
   };
 
-  // Used inside an accepted collection grid to detect inline sub-section headings (e.g. <h2>New releases</h2>
-  // or <ul><li><h2>Recommended</h2></li><li><a>...</a></li></ul>) placed among show links or cards (P1-11).
-  const findPrecedingInlineRegionHeading = (node) => {
+  // Governing active section headings before node (skips sibling grids under the same shared section header, stopping once
+  // the nearest preceding section heading group or closed <section> boundary is reached) — used to reject all sibling grids
+  // sharing a contradictory heading like <section><h2>New releases</h2><div shows-grid/><div shows-grid/></section> (P1-11).
+  const findGoverningPrecedingHeadingTexts = (node) => {
+    const out = [];
     let prev = node ? node.previousElementSibling : null;
     while (prev) {
       if (isRegionHeadingElement(prev)) {
-        return (prev.textContent || '').trim();
-      }
-      const tag = prev.tagName;
-      if (tag === 'A' || isSingleShowCardNode(prev)) {
+        for (const t of extractHeadingTexts(prev)) {
+          if (t && !out.includes(t)) out.push(t);
+        }
         prev = prev.previousElementSibling;
         continue;
       }
       if (!containsGridOrShowLink(prev)) {
-        const t = findRegionHeadingInsideHeaderWrapper(prev);
-        if (t) return t;
+        const wrapperHeadings = findRegionHeadingsInsideHeaderWrapper(prev);
+        if (wrapperHeadings.length > 0) {
+          for (const t of wrapperHeadings) {
+            if (t && !out.includes(t)) out.push(t);
+          }
+          prev = prev.previousElementSibling;
+          continue;
+        }
       }
-      if (tag === 'SECTION' || isGridLikeNode(prev) || (prev.querySelector && prev.querySelector(GRID_ITEM_SEL))) {
-        return '';
+      if (out.length > 0 || prev.tagName === 'SECTION') {
+        break;
       }
       prev = prev.previousElementSibling;
     }
-    return '';
+    return out;
   };
 
-  // Reads a container's own leading region header child strictly BEFORE any grid/show-link child (P1-11).
-  const findLeadingDirectHeadingText = (containerEl) => {
-    if (!containerEl || !containerEl.children || isSingleShowCardNode(containerEl)) return '';
+  // Used inside an accepted collection grid to detect inline sub-section headings placed among show links or cards (P1-11).
+  const findPrecedingInlineRegionHeadingTexts = (node) => {
+    const out = [];
+    let prev = node ? node.previousElementSibling : null;
+    while (prev) {
+      if (isRegionHeadingElement(prev)) {
+        for (const t of extractHeadingTexts(prev)) {
+          if (t && !out.includes(t)) out.push(t);
+        }
+        prev = prev.previousElementSibling;
+        continue;
+      }
+      const tag = prev.tagName;
+      if (tag === 'A' || isSingleShowCardNode(prev)) {
+        if (out.length > 0) break;
+        prev = prev.previousElementSibling;
+        continue;
+      }
+      if (!containsGridOrShowLink(prev)) {
+        const wrapperHeadings = findRegionHeadingsInsideHeaderWrapper(prev);
+        if (wrapperHeadings.length > 0) {
+          for (const t of wrapperHeadings) {
+            if (t && !out.includes(t)) out.push(t);
+          }
+          prev = prev.previousElementSibling;
+          continue;
+        }
+      }
+      if (out.length > 0 || tag === 'SECTION' || isGridLikeNode(prev) || (prev.querySelector && prev.querySelector(GRID_ITEM_SEL))) {
+        break;
+      }
+      prev = prev.previousElementSibling;
+    }
+    return out;
+  };
+
+  // Reads all leading region header children of containerEl strictly BEFORE any grid/show-link child (P1-11).
+  const findLeadingDirectHeadingTexts = (containerEl) => {
+    const out = [];
+    if (!containerEl || !containerEl.children || isSingleShowCardNode(containerEl)) return out;
     for (const child of Array.from(containerEl.children)) {
       if (isRegionHeadingElement(child)) {
-        return (child.textContent || '').trim();
+        for (const t of extractHeadingTexts(child)) {
+          if (t && !out.includes(t)) out.push(t);
+        }
+        continue;
       }
       const tag = child.tagName;
       if (!containsGridOrShowLink(child)) {
-        const t = findRegionHeadingInsideHeaderWrapper(child);
-        if (t) return t;
+        for (const t of findRegionHeadingsInsideHeaderWrapper(child)) {
+          if (t && !out.includes(t)) out.push(t);
+        }
       }
       if (tag === 'SECTION' || tag === 'ARTICLE' || containsGridOrShowLink(child)) {
         break;
       }
     }
-    return '';
+    return out;
   };
 
   const hasDisjointSiblingGrids = (wrapperEl, targetEl) => {
@@ -1121,70 +1301,59 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
   const isUnrelatedRecommendationNode = (node) => {
     let cur = node;
+    let prevChildInAnc = null;
     while (cur && cur !== document.body && cur.tagName !== 'MAIN') {
       if (cur.tagName === 'ASIDE' || cur.tagName === 'NAV' || cur.tagName === 'FOOTER') {
         return true;
       }
       if (!isSingleShowCardNode(cur) && cur.tagName !== 'A') {
         const tid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim();
-        const aria = ((cur.getAttribute && (cur.getAttribute('aria-label') || '')) || '').trim();
         if (NEGATIVE_RECOMMEND_RE.test(tid)) {
           return true;
         }
-        if (aria && (!POSITIVE_SAVED_LIBRARY_RE.test(aria) || NEGATIVE_RECOMMEND_RE.test(aria))) {
+        const regionLabels = extractElementAccessibleLabels(cur);
+        if (regionLabels.some(isNonLibraryLabel)) {
           return true;
         }
-        const sibHeading = findOwnPrecedingHeadingText(cur);
-        if (
-          sibHeading &&
-          (!POSITIVE_SAVED_LIBRARY_RE.test(sibHeading) || NEGATIVE_RECOMMEND_RE.test(sibHeading))
-        ) {
+        const govSibHeadings = findGoverningPrecedingHeadingTexts(cur);
+        if (govSibHeadings.some(isNonLibraryLabel)) {
           return true;
         }
-        if (!hasDisjointSiblingGrids(cur, node)) {
-          const ownHeading = findLeadingDirectHeadingText(cur);
-          if (
-            ownHeading &&
-            (!POSITIVE_SAVED_LIBRARY_RE.test(ownHeading) || NEGATIVE_RECOMMEND_RE.test(ownHeading))
-          ) {
+        const childGovHeadings = prevChildInAnc ? findGoverningPrecedingHeadingTexts(prevChildInAnc) : [];
+        if (!hasDisjointSiblingGrids(cur, node) || childGovHeadings.length === 0) {
+          const ownHeadings = findLeadingDirectHeadingTexts(cur);
+          if (ownHeadings.some(isNonLibraryLabel)) {
             return true;
           }
         }
       }
+      prevChildInAnc = cur;
       cur = cur.parentElement;
     }
     return false;
   };
 
   const isExcludedSubRegionInsideRoot = (anchor, nearestRoot) => {
-    // Start at anchor itself so inline sibling headings like <h2>New releases</h2><a>Unrelated</a> are evaluated!
     let cur = anchor;
     while (cur && cur !== nearestRoot && cur !== document.body) {
       if (cur.tagName === 'ASIDE' || cur.tagName === 'NAV' || cur.tagName === 'FOOTER') {
         return true;
       }
-      const inlineSibHeading = findPrecedingInlineRegionHeading(cur);
-      if (
-        inlineSibHeading &&
-        (!POSITIVE_SAVED_LIBRARY_RE.test(inlineSibHeading) ||
-          NEGATIVE_RECOMMEND_RE.test(inlineSibHeading))
-      ) {
+      const inlineSibHeadings = findPrecedingInlineRegionHeadingTexts(cur);
+      if (inlineSibHeadings.some(isNonLibraryLabel)) {
         return true;
       }
       if (cur !== anchor && !isSingleShowCardNode(cur)) {
         const tid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim();
-        const aria = ((cur.getAttribute && (cur.getAttribute('aria-label') || '')) || '').trim();
-        if (NEGATIVE_RECOMMEND_RE.test(tid + ' ' + aria)) {
+        if (NEGATIVE_RECOMMEND_RE.test(tid)) {
           return true;
         }
-        if (aria && !POSITIVE_SAVED_LIBRARY_RE.test(aria)) {
+        const regionLabels = extractElementAccessibleLabels(cur);
+        if (regionLabels.some(isNonLibraryLabel)) {
           return true;
         }
-        const ownHeading = findLeadingDirectHeadingText(cur);
-        if (
-          ownHeading &&
-          (!POSITIVE_SAVED_LIBRARY_RE.test(ownHeading) || NEGATIVE_RECOMMEND_RE.test(ownHeading))
-        ) {
+        const ownHeadings = findLeadingDirectHeadingTexts(cur);
+        if (ownHeadings.some(isNonLibraryLabel)) {
           return true;
         }
       }
@@ -1195,52 +1364,46 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
   const isPositivelyIdentifiedSavedLibraryContainer = (el) => {
     let cur = el;
+    let prevChildInAnc = null;
     let foundPositiveEvidence = false;
     let enteredMultiGridWrapper = false;
-    // Walk ALL THE WAY up to <main> without returning early on a positive testid so contradictory
-    // enclosing regions (e.g. <section aria-label="New releases"> or wrapper-separated <h2>New releases</h2>)
-    // ALWAYS reject the grid (P1-11).
     while (cur && cur !== document.body && cur.tagName !== 'MAIN') {
       if (cur !== el && hasDisjointSiblingGrids(cur, el)) {
         enteredMultiGridWrapper = true;
       }
       const tid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim().toLowerCase();
-      const aria = ((cur.getAttribute && (cur.getAttribute('aria-label') || '')) || '').trim();
-      const sibHeading = findOwnPrecedingHeadingText(cur);
-      const ownHeading =
-        !enteredMultiGridWrapper &&
-        (cur.tagName === 'SECTION' || cur.tagName === 'DIV' || cur.tagName === 'ARTICLE')
-          ? findLeadingDirectHeadingText(cur)
-          : '';
+      const regionLabels = extractElementAccessibleLabels(cur);
+      const immSibHeadings = findImmediatePrecedingHeadingTexts(cur);
+      const govSibHeadings = findGoverningPrecedingHeadingTexts(cur);
+      const childGovHeadings = prevChildInAnc ? findGoverningPrecedingHeadingTexts(prevChildInAnc) : [];
+      const canInspectOwnLeading =
+        (!enteredMultiGridWrapper || childGovHeadings.length === 0) &&
+        (cur.tagName === 'SECTION' || cur.tagName === 'DIV' || cur.tagName === 'ARTICLE');
+      const ownHeadings = canInspectOwnLeading ? findLeadingDirectHeadingTexts(cur) : [];
 
       if (NEGATIVE_RECOMMEND_RE.test(tid)) {
         return false;
       }
-      if (aria && (!POSITIVE_SAVED_LIBRARY_RE.test(aria) || NEGATIVE_RECOMMEND_RE.test(aria))) {
+      if (regionLabels.some(isNonLibraryLabel)) {
         return false;
       }
-      if (
-        sibHeading &&
-        (!POSITIVE_SAVED_LIBRARY_RE.test(sibHeading) || NEGATIVE_RECOMMEND_RE.test(sibHeading))
-      ) {
+      if (govSibHeadings.some(isNonLibraryLabel)) {
         return false;
       }
-      if (
-        ownHeading &&
-        (!POSITIVE_SAVED_LIBRARY_RE.test(ownHeading) || NEGATIVE_RECOMMEND_RE.test(ownHeading))
-      ) {
+      if (ownHeadings.some(isNonLibraryLabel)) {
         return false;
       }
 
       if (
         !enteredMultiGridWrapper &&
         (POSITIVE_LIBRARY_TESTIDS.has(tid) ||
-          (aria && POSITIVE_SAVED_LIBRARY_RE.test(aria)) ||
-          (sibHeading && POSITIVE_SAVED_LIBRARY_RE.test(sibHeading)) ||
-          (ownHeading && POSITIVE_SAVED_LIBRARY_RE.test(ownHeading)))
+          (regionLabels.length > 0 && regionLabels.every(isPositiveLibraryLabel)) ||
+          (immSibHeadings.length > 0 && immSibHeadings.every(isPositiveLibraryLabel)) ||
+          (ownHeadings.length > 0 && ownHeadings.every(isPositiveLibraryLabel)))
       ) {
         foundPositiveEvidence = true;
       }
+      prevChildInAnc = cur;
       cur = cur.parentElement;
     }
     return foundPositiveEvidence;
@@ -1331,9 +1494,9 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
   const NEGATIVE_YT_TARGET_RE = /recommend|suggest|featured|promo|related|watch|guide|sidebar|explore|trending|merch|ad|shorts/i;
   const POSITIVE_YT_TARGET_RE = /^(?:channels?|subscriptions?|sub|fechannels|section-list|item-section|grid|rich-grid)(?:[-_:][a-z0-9_-]+)?$/i;
   const hasDisallowedShelfAncestor = (channelNode) => {
-    // Start at channelNode itself and validate BOTH target-id AND section-identifier independently (P1-10)
+    // Start at channelNode itself AND inspect all ancestors up to and including mainContainer (P1-10)
     let anc = channelNode;
-    while (anc && anc !== mainContainer && anc !== document.body) {
+    while (anc && anc !== document.body) {
       const tag = (anc.tagName || '').toLowerCase();
       if (tag === 'ytd-reel-shelf-renderer' || tag === 'ytd-horizontal-card-list-renderer' || tag === 'ytd-compact-promoted-item-renderer') {
         return true;
@@ -1360,6 +1523,9 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
             return true;
           }
         }
+      }
+      if (anc === mainContainer) {
+        break;
       }
       anc = anc.parentElement;
     }
@@ -1703,7 +1869,7 @@ export async function syncYouTubeSubscriptions(
   const excludedIds = new Set<string>(parsed.excludedChannelIds ?? []);
   const warnings: string[] = [];
 
-  if (!parsed.signedOut && parsed.entries.length === 0) {
+  if (!parsed.signedOut && !parsed.exclusionBudgetExhausted && parsed.entries.length === 0) {
     const inspectDom = async (wc: {
       getURL(): string;
       executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
@@ -1808,7 +1974,7 @@ export async function syncYouTubeSubscriptions(
   const tokenTargetMap = new Map<string, string | null>(
     Object.entries(parsed.continuationTargetByToken ?? {})
   );
-  const tokenQueue = [...parsed.continuationTokens];
+  const tokenQueue = parsed.exclusionBudgetExhausted ? [] : [...parsed.continuationTokens];
   let sapisidHeader: string | undefined;
 
   if (tokenQueue.length > 0 && mediaViews.mediaSession.cookies) {
@@ -1890,6 +2056,12 @@ export async function syncYouTubeSubscriptions(
       for (const ex of contExtracted.excludedChannelIds) {
         excludedIds.add(ex);
         mergedMap.delete(ex);
+      }
+      if (contExtracted.exclusionBudgetExhausted) {
+        warnings.push(
+          `YouTube 续页校验预算耗尽，已安全终止续页并保留前 ${mergedMap.size} 个已验证频道。`
+        );
+        break;
       }
       for (const ch of contExtracted.entries) {
         if (!excludedIds.has(ch.channelId) && !mergedMap.has(ch.channelId) && mergedMap.size < 500) {
