@@ -15284,6 +15284,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               let foreignRescuePath = '';
               let slotPath = '';
               let failCount = 0;
+              let injectedFaults = 0;
               const seenPairs: string[] = [];
 
               const origMkR36 = fs.mkdirSync.bind(fs);
@@ -15314,6 +15315,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   r36Sc.startsWith('rescue/EEXIST') &&
                   foreignRescueFd < 0
                 ) {
+                  injectedFaults += 1;
                   origMkR36(file, { mode: 0o750 });
                   foreignRescuePath = fs.realpathSync(file);
                   foreignRescueFd = holdFd(foreignRescuePath);
@@ -15324,10 +15326,12 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   }
                 }
                 if (fStr.includes('.vg-vgate-') && r36Sc === 'gateFail') {
+                  injectedFaults += 1;
                   throw Object.assign(new Error('gate EIO'), { code: 'EIO' });
                 }
                 const res = (origMkR36 as (...a: unknown[]) => unknown)(file, ...rest);
                 if (fStr.includes('.vg-vgate-') && r36Sc === 'gateRemoved') {
+                  injectedFaults += 1;
                   fs.rmdirSync(file);
                 }
                 if (/\/(stage|q)$/.test(fStr)) {
@@ -15346,13 +15350,16 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     innerFd = holdFd(`/proc/self/fd/${fd}`, 0o10000000 | fs.constants.O_DIRECTORY);
                   }
                   if (r36Sc === 'atSeal' && foreignFd < 0) {
+                    injectedFaults += 1;
                     injectConcurrent(`/proc/self/fd/${fd}/newEntry`);
                   }
                   if (r36Sc === 'innerFail' && ++failCount === 1) {
+                    injectedFaults += 1;
                     throw Object.assign(new Error('once'), { code: 'EPERM' });
                   }
                 }
                 if (m === 0 && fp.includes('/.vg-vsub-') && r36Sc === 'vaultFail' && ++failCount === 1) {
+                  injectedFaults += 1;
                   throw Object.assign(new Error('once'), { code: 'EPERM' });
                 }
                 origFcR36(fd, m);
@@ -15423,6 +15430,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
 
               try {
                 const tag = `${r36Op}:${r36Sc}`;
+                expect(injectedFaults, `${tag} fault fired`).toBeGreaterThan(0);
                 expect(seenPairs.includes('700/700'), tag).toBe(false);
                 expect(innerFd, tag).toBeGreaterThanOrEqual(0);
                 expect(fs.fstatSync(innerFd).nlink, tag).toBe(0);
@@ -15442,10 +15450,12 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   expect(fs.existsSync(target), tag).toBe(false);
                 }
 
-                if (foreignFd >= 0) {
+                if (r36Sc.startsWith('rescue/EEXIST') || r36Sc === 'atSeal') {
+                  expect(foreignFd, tag).toBeGreaterThanOrEqual(0);
                   expect(fs.fstatSync(foreignFd).nlink, tag).toBe(1);
                 }
-                if (foreignRescueFd >= 0) {
+                if (r36Sc.startsWith('rescue/EEXIST')) {
+                  expect(foreignRescueFd, tag).toBeGreaterThanOrEqual(0);
                   expect(fs.fstatSync(foreignRescueFd).nlink, tag).toBe(2);
                   expect(fs.existsSync(foreignRescuePath), tag).toBe(true);
                 }
@@ -15463,6 +15473,394 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     // ignore
                   }
                 }
+              }
+            }
+          }
+
+          // Round 37 regressions:
+          // (g) Ambiguous movement completion (`stdoutFail` `/dev/full`, `stdoutFailReplacement`, `lostStatus`,
+          //     `lostStatusReplacement`, `lostResult`, `lostResultReplacement`), multi-wave evacuation & transient recovery
+          //     permission failures (`duringEvac`, `atSealThenDuringEvac`, `atSealResealError`, `atSealUnsealError`,
+          //     `outerRestoreError`, `sevenEEXIST`, `innerFailAlways`, `vaultFailAlways`), exceptional vault movements
+          //     (`vaultMoveBlocked`, `vaultThrowAfter`), and cross-process Python `O_PATH` multi-entry evacuation!
+          {
+            const runR37MatrixCase = (
+              r37Op: 'new' | 'existing' | 'remove',
+              r37Sc:
+                | 'stdoutFail'
+                | 'stdoutFailReplacement'
+                | 'lostStatus'
+                | 'lostStatusReplacement'
+                | 'lostResult'
+                | 'lostResultReplacement'
+                | 'duringEvac'
+                | 'atSealThenDuringEvac'
+                | 'atSealResealError'
+                | 'atSealUnsealError'
+                | 'outerRestoreError'
+                | 'sevenEEXIST'
+                | 'innerFailAlways'
+                | 'vaultFailAlways'
+                | 'vaultMoveBlocked'
+                | 'vaultThrowAfter'
+            ) => {
+              const r37Root = fs.mkdtempSync(path.join(tmpRoot, `r37-${r37Op}-`));
+              const r37Dir = fs.mkdtempSync(
+                path.join(r37Root, 'meridian-visual-gate-ledger-')
+              );
+              fs.writeFileSync(
+                path.join(r37Dir, '.meridian-disposable-visual-gate'),
+                'disposable-visual-gate\n',
+                { mode: 0o600 }
+              );
+              const r37Target = path.join(r37Dir, 'sample.pdf');
+              const r37Durable = [path.join(r37Root, 'unused')];
+              const fdsToClose: number[] = [];
+              const keep = (p: string, flags: fs.OpenMode = 'r'): number => {
+                const x = fs.openSync(p, flags);
+                fdsToClose.push(x);
+                return x;
+              };
+
+              let outFd = -1;
+              let inFd = -1;
+              let oldFd = -1;
+              let injectedCount = 0;
+              let once = false;
+              let attempt = 0;
+              let qMoveStep = 0;
+              const events: string[] = [];
+              const otherFds: number[] = [];
+              let errHead = 'ok';
+
+              const origMk37 = fs.mkdirSync.bind(fs);
+              const origFc37 = fs.fchmodSync.bind(fs);
+              const origCh37 = fs.chmodSync.bind(fs);
+              const oPathDir = 0o10000000 | fs.constants.O_DIRECTORY;
+              const readLinkFd = (n: number) => fs.readlinkSync(`/proc/self/fd/${n}`);
+              const modeStr = (n: number) =>
+                n < 0 ? '-' : (fs.fstatSync(n).mode & 0o777).toString(8);
+              const putOther = (dirFd: number, leaf: string) => {
+                const fp = `/proc/self/fd/${dirFd}/${leaf}`;
+                fs.writeFileSync(fp, `other-${otherFds.length}`, { flag: 'wx', mode: 0o600 });
+                otherFds.push(keep(fp));
+              };
+              const sample37 = () => {
+                if (outFd >= 0 && inFd >= 0) {
+                  events.push(`${modeStr(outFd)}/${modeStr(inFd)}`);
+                }
+              };
+
+              if (r37Op !== 'new') {
+                fs.writeFileSync(r37Target, 'previous', { mode: 0o600 });
+                oldFd = keep(r37Target);
+              }
+
+              const mk37 = vi.spyOn(fs, 'mkdirSync').mockImplementation(((
+                p: fs.PathLike,
+                ...rest: unknown[]
+              ) => {
+                const pStr = String(p);
+                if (
+                  pStr.includes('.vg-preserved-') &&
+                  r37Sc === 'sevenEEXIST' &&
+                  attempt++ < 7
+                ) {
+                  injectedCount += 1;
+                  origMk37(p, { mode: 0o750 });
+                  otherFds.push(keep(pStr));
+                }
+                const z = (origMk37 as (...a: unknown[]) => unknown)(p, ...rest);
+                if (/\/(q|stage)$/.test(pStr)) {
+                  outFd = keep(path.dirname(pStr), oPathDir);
+                  inFd = keep(pStr, oPathDir);
+                  sample37();
+                }
+                return z as string | undefined;
+              }) as typeof fs.mkdirSync);
+
+              const ch37 = vi.spyOn(fs, 'chmodSync').mockImplementation(((
+                p: fs.PathLike,
+                m: fs.Mode
+              ) => {
+                origCh37(p, m);
+                sample37();
+              }) as typeof fs.chmodSync);
+
+              const fc37 = vi.spyOn(fs, 'fchmodSync').mockImplementation(((
+                fd: number,
+                m: fs.Mode
+              ) => {
+                const nm = readLinkFd(fd);
+                if (/\/(q|stage)$/.test(nm) && m === 0) {
+                  if (r37Sc === 'innerFailAlways') {
+                    injectedCount += 1;
+                    throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+                  }
+                  if (
+                    (r37Sc === 'atSealResealError' ||
+                      r37Sc === 'atSealUnsealError' ||
+                      r37Sc === 'atSealThenDuringEvac') &&
+                    !once
+                  ) {
+                    once = true;
+                    putOther(fd, 'entry1');
+                    injectedCount += 1;
+                  }
+                }
+                if (
+                  r37Sc === 'atSealResealError' &&
+                  once &&
+                  m === 0 &&
+                  /\.vg-(qair|newclean|airlock)-[^/]+$/.test(nm) &&
+                  injectedCount === 1
+                ) {
+                  injectedCount += 1;
+                  throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+                }
+                if (
+                  r37Sc === 'atSealUnsealError' &&
+                  once &&
+                  m === 0o700 &&
+                  /\/(q|stage)$/.test(nm) &&
+                  injectedCount === 1
+                ) {
+                  injectedCount += 1;
+                  throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+                }
+                if (
+                  r37Sc === 'outerRestoreError' &&
+                  m === 0o700 &&
+                  /\.vg-(qair|newclean|airlock)-[^/]+$/.test(nm) &&
+                  injectedCount === 0
+                ) {
+                  injectedCount += 1;
+                  throw Object.assign(new Error('EIO'), { code: 'EIO' });
+                }
+                if (r37Sc === 'vaultFailAlways' && m === 0 && nm.includes('/.vg-vsub-')) {
+                  injectedCount += 1;
+                  throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+                }
+                origFc37(fd, m);
+                sample37();
+              }) as typeof fs.fchmodSync);
+
+              const sp37 = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+                bin: string,
+                a?: readonly string[],
+                o?: unknown
+              ) => {
+                const argArr = Array.from(a ?? []).map(String);
+                const stdio = (o as { stdio?: unknown[] } | undefined)?.stdio ?? [];
+                const dstFd = stdio[4] as number | undefined;
+                const mv = bin.endsWith('/mv') && argArr.includes('-n');
+                const dest = mv ? path.basename(argArr[argArr.length - 1] ?? '') : '';
+                const qmove = mv && (argArr[argArr.length - 2] ?? '').endsWith('/sample.pdf');
+                const tomv =
+                  mv &&
+                  typeof dstFd === 'number' &&
+                  readLinkFd(dstFd).includes('/.vg-vsub-');
+
+                if (tomv && r37Sc === 'vaultMoveBlocked') {
+                  injectedCount += 1;
+                  throw Object.assign(new Error('EIO'), { code: 'EIO' });
+                }
+                if (
+                  bin.endsWith('/python3') &&
+                  r37Sc === 'vaultMoveBlocked' &&
+                  typeof dstFd === 'number' &&
+                  readLinkFd(dstFd).includes('/.vg-vsub-')
+                ) {
+                  injectedCount += 1;
+                  throw Object.assign(new Error('EIO'), { code: 'EIO' });
+                }
+                if (
+                  bin.endsWith('/unlink') &&
+                  (r37Sc === 'duringEvac' || r37Sc === 'sevenEEXIST') &&
+                  injectedCount === 0
+                ) {
+                  putOther(inFd, 'entry1');
+                  injectedCount += 1;
+                }
+                if (qmove) {
+                  qMoveStep += 1;
+                  if (r37Sc.includes('Replacement') && qMoveStep === 1) {
+                    const repPath = path.join(r37Root, 'replacement');
+                    fs.writeFileSync(repPath, 'concurrent', { mode: 0o600 });
+                    fs.renameSync(repPath, r37Target);
+                    otherFds.push(keep(r37Target));
+                  }
+                  if (r37Sc.startsWith('stdoutFail')) {
+                    const altStdio = [...stdio];
+                    altStdio[1] = keep('/dev/full', 'w');
+                    const r = origSpawnSync(bin, a as never, {
+                      ...(o as Record<string, unknown>),
+                      stdio: altStdio,
+                    } as never);
+                    injectedCount += 1;
+                    return r;
+                  }
+                }
+                const z = origSpawnSync(bin, a as never, o as never);
+                if (r37Op === 'new' && bin.endsWith('/ln')) {
+                  oldFd = keep(r37Target);
+                  throw new Error('reject');
+                }
+                if (qmove && r37Sc.startsWith('lostStatus') && z.status === 0) {
+                  injectedCount += 1;
+                  throw Object.assign(new Error('EIO'), { code: 'EIO' });
+                }
+                if (qmove && r37Sc.startsWith('lostResult') && z.status === 0) {
+                  injectedCount += 1;
+                  return {
+                    ...z,
+                    status: null,
+                    signal: 'SIGKILL',
+                    stdout: '',
+                  } as unknown as ReturnType<typeof cp.spawnSync>;
+                }
+                if (tomv && r37Sc === 'vaultThrowAfter' && z.status === 0) {
+                  injectedCount += 1;
+                  throw Object.assign(new Error('EIO'), { code: 'EIO' });
+                }
+                if (
+                  mv &&
+                  dest === 'entry1' &&
+                  z.status === 0 &&
+                  (r37Sc === 'duringEvac' || r37Sc === 'atSealThenDuringEvac') &&
+                  injectedCount === 1
+                ) {
+                  putOther(inFd, 'entry2');
+                  injectedCount += 1;
+                }
+                return z;
+              }) as typeof cp.spawnSync);
+
+              try {
+                if (r37Op === 'remove') {
+                  removeDisposableVisualGateFixtureFileSync({
+                    targetPath: r37Target,
+                    disposableRootDir: r37Dir,
+                    durableRoots: r37Durable,
+                  });
+                } else {
+                  writeDisposableVisualGateFixtureFileSync({
+                    targetPath: r37Target,
+                    content: 'ours',
+                    disposableRootDir: r37Dir,
+                    durableRoots: r37Durable,
+                  });
+                }
+              } catch (e) {
+                errHead = (e instanceof Error ? e.message : String(e)).split(' at ')[0]!;
+              } finally {
+                sp37.mockRestore();
+                fc37.mockRestore();
+                ch37.mockRestore();
+                mk37.mockRestore();
+              }
+
+              try {
+                const tag = `${r37Op}:${r37Sc}`;
+                expect(injectedCount, `${tag} fault fired`).toBeGreaterThan(0);
+                expect(events.includes('700/700'), `${tag} zero 700/700`).toBe(false);
+                expect(inFd, tag).toBeGreaterThanOrEqual(0);
+                expect(fs.fstatSync(inFd).nlink, `${tag} inner retired`).toBe(0);
+
+                const ck = verifyCanonicalDisposableVisualGateDir({
+                  candidateDir: r37Dir,
+                  durableRoots: r37Durable,
+                });
+                expect(ck.ok, `${tag} ${ck.reason ?? ''}`).toBe(true);
+
+                const origLinks = fs.fstatSync(oldFd).nlink;
+                const otherLinks = otherFds.map((f) => fs.fstatSync(f).nlink);
+                const targetBody = fs.existsSync(r37Target)
+                  ? fs.readFileSync(r37Target, 'utf8')
+                  : null;
+
+                if (r37Sc.includes('Replacement')) {
+                  expect(targetBody, tag).toBe('concurrent');
+                  expect(origLinks, tag).toBe(0);
+                  expect(otherLinks, tag).toEqual([1]);
+                  if (r37Op === 'remove') {
+                    expect(errHead, tag).toBe('Fixture target changed identity before unlink');
+                  } else {
+                    expect(errHead, tag).toBe('reject');
+                  }
+                } else if (r37Sc === 'vaultMoveBlocked' || r37Sc === 'vaultThrowAfter') {
+                  expect(origLinks, tag).toBe(1);
+                  if (r37Op === 'remove') {
+                    expect(errHead, tag).toBe('Quarantine unlink failed');
+                    expect(targetBody, tag).toBe('previous');
+                  } else if (r37Op === 'new') {
+                    expect(errHead, tag).toBe('reject');
+                    expect(targetBody, tag).toBeNull();
+                  } else {
+                    expect(errHead, tag).toBe('ok');
+                    expect(targetBody, tag).toBe('ours');
+                  }
+                } else {
+                  expect(origLinks, tag).toBe(0);
+                  if (r37Op === 'new') {
+                    expect(errHead, tag).toBe('reject');
+                    expect(targetBody, tag).toBeNull();
+                  } else if (r37Op === 'existing') {
+                    expect(errHead, tag).toBe('ok');
+                    expect(targetBody, tag).toBe('ours');
+                  } else {
+                    expect(errHead, tag).toBe('ok');
+                    expect(targetBody, tag).toBeNull();
+                  }
+                }
+
+                if (r37Sc === 'duringEvac' || r37Sc === 'atSealThenDuringEvac') {
+                  expect(injectedCount, tag).toBe(2);
+                  expect(otherLinks, tag).toEqual([1, 1]);
+                } else if (r37Sc === 'atSealResealError' || r37Sc === 'atSealUnsealError') {
+                  expect(injectedCount, tag).toBe(2);
+                  expect(otherLinks, tag).toEqual([1]);
+                } else if (r37Sc === 'sevenEEXIST') {
+                  expect(injectedCount, tag).toBe(8);
+                  expect(otherLinks, tag).toEqual([1, 2, 2, 2, 2, 2, 2, 2]);
+                }
+              } finally {
+                for (const h of fdsToClose) {
+                  try {
+                    fs.closeSync(h);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            };
+
+            for (const sc of [
+              'stdoutFail',
+              'stdoutFailReplacement',
+              'lostStatus',
+              'lostStatusReplacement',
+              'lostResult',
+              'lostResultReplacement',
+            ] as const) {
+              for (const op of ['new', 'remove'] as const) {
+                runR37MatrixCase(op, sc);
+              }
+            }
+            for (const sc of [
+              'duringEvac',
+              'atSealThenDuringEvac',
+              'atSealResealError',
+              'atSealUnsealError',
+              'outerRestoreError',
+              'sevenEEXIST',
+              'innerFailAlways',
+              'vaultFailAlways',
+              'vaultMoveBlocked',
+              'vaultThrowAfter',
+            ] as const) {
+              for (const op of ['new', 'existing', 'remove'] as const) {
+                runR37MatrixCase(op, sc);
               }
             }
           }
