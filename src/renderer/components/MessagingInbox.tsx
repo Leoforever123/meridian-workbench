@@ -74,16 +74,20 @@ export const MessagingInboxStage: React.FC<MessagingInboxStageProps> = ({
   }, [selectedMessage?.id, selectedMessage?.aiDraftReply, selectedMessage?.meta]);
 
   // Direct Telegram Bot sending is permitted ONLY for bot-originated messages whose recorded
-  // `meta.chatId` matches the vault's verified `allowedChatId` (`P0-02`)!
+  // non-empty `meta.chatId` AND non-empty `meta.botId` match the vault (`P0-02`)!
   const verifiedTelegramBotChatId =
     selectedMessage?.platform === 'telegram' &&
     selectedMessage.bridgeType === 'telegram_bot_api' &&
     telegramVault.configured &&
     telegramVault.mode === 'bot' &&
     typeof selectedMessage.meta?.chatId === 'string' &&
-    telegramVault.allowedChatId &&
+    selectedMessage.meta.chatId.length > 0 &&
+    Boolean(telegramVault.allowedChatId) &&
     selectedMessage.meta.chatId === telegramVault.allowedChatId &&
-    (!selectedMessage.meta?.botId || selectedMessage.meta.botId === telegramVault.botId)
+    typeof selectedMessage.meta?.botId === 'string' &&
+    selectedMessage.meta.botId.length > 0 &&
+    Boolean(telegramVault.botId) &&
+    selectedMessage.meta.botId === telegramVault.botId
       ? telegramVault.allowedChatId
       : null;
 

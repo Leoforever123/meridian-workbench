@@ -53,8 +53,13 @@ function setupLinkedomGlobals(viewportWidth = 1440) {
   (globalThis as Record<string, unknown>).HTMLElement = dom.HTMLElement;
   (globalThis as Record<string, unknown>).HTMLInputElement =
     (dom as unknown as Record<string, unknown>).HTMLInputElement ?? dom.HTMLElement;
+  const textareaProto = Object.getPrototypeOf(dom.document.createElement('textarea'));
+  Object.defineProperty(textareaProto, 'type', {
+    get: () => 'textarea',
+    configurable: true,
+  });
   (globalThis as Record<string, unknown>).HTMLTextAreaElement =
-    (dom as unknown as Record<string, unknown>).HTMLTextAreaElement ?? dom.HTMLElement;
+    textareaProto.constructor ?? dom.HTMLElement;
   (globalThis as Record<string, unknown>).HTMLButtonElement =
     (dom as unknown as Record<string, unknown>).HTMLButtonElement ?? dom.HTMLElement;
   (globalThis as Record<string, unknown>).Element = dom.Element;
@@ -65,6 +70,28 @@ function setupLinkedomGlobals(viewportWidth = 1440) {
     (dom as unknown as Record<string, unknown>).MouseEvent ?? dom.Event;
   (globalThis as Record<string, unknown>).KeyboardEvent =
     (dom as unknown as Record<string, unknown>).KeyboardEvent ?? dom.Event;
+
+  // Wire browser-accurate `document.activeElement` tracking for `.focus()` / `.blur()` in LinkeDOM
+  let trackedActiveEl: Element | null = dom.document.body;
+  Object.defineProperty(dom.document, 'activeElement', {
+    get: () =>
+      trackedActiveEl && dom.document.contains(trackedActiveEl)
+        ? trackedActiveEl
+        : dom.document.body,
+    configurable: true,
+  });
+  const proto = dom.HTMLElement.prototype as unknown as {
+    focus?: () => void;
+    blur?: () => void;
+  };
+  proto.focus = function (this: Element) {
+    trackedActiveEl = this;
+  };
+  proto.blur = function (this: Element) {
+    if (trackedActiveEl === this) {
+      trackedActiveEl = dom.document.body;
+    }
+  };
 
   return { dom, win, document: dom.document };
 }
@@ -528,10 +555,15 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       'Kernel Scheduling Deep Dive'
     );
 
+    const geomIdxBeforeEmbed = harness.geometryCalls.length;
     await act(async () => {
       dispatchDomKeyDown(win, { key: 'b' });
     });
     expect(document.getElementById('stage-embed-slot')).not.toBeNull();
+    // Entering embed mode MUST NOT emit a spurious `stageMode: 'reader'` geometry push that would cancel `loadEmbeddedStage` (`P1-04` Race B)
+    const embedTransitionCalls = harness.geometryCalls.slice(geomIdxBeforeEmbed);
+    expect(embedTransitionCalls.length).toBeGreaterThan(0);
+    expect(embedTransitionCalls.every((c) => c.stageMode === 'embed')).toBe(true);
 
     // Since `embeddedFocused` is false (focus is still in Workbench), pressing `b` again toggles back to Reader!
     await act(async () => {
@@ -955,6 +987,385 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       if (prevDshBin === undefined) delete process.env.MERIDIAN_DSH_BIN;
       else process.env.MERIDIAN_DSH_BIN = prevDshBin;
       await workerClient.shutdown();
+    }
+  });
+
+  it('verifies Round-3 React regressions: isolated renderer bulk import without Buffer, PDF replacement provenance, AST citation anti-forgery, pending Copilot switch, stale filter closure, nested drawer focus, roving palette arrows, and missing botId guard (P0-R2-01, P0-02, P0-03, P1-18, P1-22, P1-24, P1-26, P1-30, P2-03, P2-05)', async () => {
+    const { win, document } = setupLinkedomGlobals(1280);
+    const harness = createBaseMockBridge();
+
+    const paperA = makeSampleFeedItem({
+      id: 'paper_osdi_a',
+      partition: 'paper',
+      title: 'OSDI Paper A — PDF Revision Provenance',
+      venue: 'OSDI',
+      fulltextStatus: 'pdf_extracted',
+      pagesCount: 18,
+      localPdfPath: '/tmp/pdf-rev-a.pdf',
+      aiDigestMd: 'Grounded finding on [p. 1] and out-of-bounds [p. 99].',
+      aiProvenance: 'dsh_live',
+      aiModelId: 'deepseek-v4-pro',
+      aiGrounding: {
+        fulltextStatus: 'pdf_extracted',
+        pagesCount: 18,
+        suppliedPagesCount: 14,
+        localPdfPath: '/tmp/pdf-rev-a.pdf',
+        generatedAt: '2026-12-13T10:00:00.000Z',
+      },
+    });
+
+    const paperB = makeSampleFeedItem({
+      id: 'paper_nsdi_b',
+      partition: 'paper',
+      title: 'NSDI Paper B — Pending Copilot Context',
+      venue: 'NSDI',
+      fulltextStatus: 'abstract_only',
+      pagesCount: 0,
+      localPdfPath: null,
+    });
+
+    const invalidAudioPodcast = makeSampleFeedItem({
+      id: 'pod_invalid_audio',
+      partition: 'podcast',
+      title: 'Reserved Domain Podcast Episode',
+      mediaUrl: 'https://audio.invalid/episode.mp3',
+      transcriptKind: 'timed',
+      transcript: [{ startSec: 12, endSec: 20, text: 'Timed segment with non-public audio' }],
+    });
+
+    harness.itemsByPartition.all = [paperA, paperB, invalidAudioPodcast];
+    harness.itemsByPartition.paper = [paperA, paperB];
+    harness.itemsByPartition.podcast = [invalidAudioPodcast];
+
+    const missingBotIdMsg: MessageRecord = {
+      id: 'msg_bot_missing_botid',
+      platform: 'telegram',
+      bridgeType: 'telegram_bot_api',
+      threadName: 'Private Chat',
+      senderName: 'Alice',
+      body: 'Message lacking botId metadata',
+      isRedacted: false,
+      receivedAt: '2026-12-13T14:00:00.000Z',
+      isUnread: true,
+      priority: 'normal',
+      aiSummary: null,
+      aiDraftReply: 'Draft',
+      aiProvenance: 'none',
+      dedupeKey: 'tg:bot:987654321/no-botid',
+      meta: { chatId: '987654321' },
+    };
+    harness.setMessages([missingBotIdMsg]);
+
+    // Track Copilot thread requests so we can suspend Paper B's thread fetch (`P1-18`)
+    let releasePaperBThread: ((msgs: CopilotMessage[]) => void) | null = null;
+    harness.api.getCopilotThread = async (kind, id) => {
+      if (kind === 'item' && id === 'paper_osdi_a') {
+        return [
+          {
+            id: 'cm_a1',
+            role: 'assistant',
+            content: 'PAPER_A_HISTORICAL_ANSWER',
+            provenance: 'dsh_live',
+            createdAt: '2026-12-13T10:05:00.000Z',
+          },
+        ];
+      }
+      if (kind === 'item' && id === 'paper_nsdi_b') {
+        return new Promise<CopilotMessage[]>((resolve) => {
+          releasePaperBThread = resolve;
+        });
+      }
+      return [];
+    };
+
+    // Track bulk OPML / Takeout CSV submissions (`P0-R2-01`, `P2-05`)
+    const importCalls: Array<{ format: string; content: string }> = [];
+    harness.api.importOpmlOrCsv = async (format, content) => {
+      importCalls.push({ format, content });
+      if (content.includes('UNUSABLE_EMPTY_CSV')) {
+        return {
+          imported: 0,
+          updated: 0,
+          skipped: 2,
+          totalParsed: 0,
+          syncedOk: 0,
+          syncFailed: 0,
+          syncErrors: [],
+          unreadCounts: { all: 3, video: 0, podcast: 1, newsletter: 0, paper: 2, discovery: 0, messages: 1 },
+        };
+      }
+      return {
+        imported: 1,
+        updated: 0,
+        skipped: 0,
+        totalParsed: 1,
+        syncedOk: 1,
+        syncFailed: 0,
+        syncErrors: [],
+        unreadCounts: { all: 4, video: 1, podcast: 1, newsletter: 0, paper: 2, discovery: 0, messages: 1 },
+      };
+    };
+
+    win.meridian = harness.api;
+
+    const { MarkdownArticle } = await import('../src/renderer/components/MarkdownArticle.js');
+    const { App } = await import('../src/renderer/App.js');
+
+    // 1. `P1-22`: Direct `<MarkdownArticle>` test against `&#35;meridian-page-1` entity forgery & custom tag injection
+    const articleContainer = document.createElement('div');
+    document.body.appendChild(articleContainer);
+    const articleRoot = createRoot(articleContainer);
+    await act(async () => {
+      articleRoot.render(
+        <MarkdownArticle
+          markdown={
+            'Valid [p. 1], out-of-range [p. 999], raw [p. 999](#meridian-page-1), encoded [p. 999](&#35;meridian-page-1), and <meridian-page-ref page="1">[p. 999]</meridian-page-ref>.'
+          }
+          verifiedPdfPageCount={1}
+          onJumpToPdfPage={() => {}}
+        />
+      );
+    });
+    const jumpBtns = Array.from(
+      articleContainer.querySelectorAll<HTMLButtonElement>('.transcript-seek-btn')
+    );
+    expect(jumpBtns).toHaveLength(1);
+    expect(jumpBtns[0]!.textContent).toBe('[p. 1]');
+    articleRoot.unmount();
+    articleContainer.remove();
+
+    // Mount full `<App />` at 1280px compact viewport
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => {
+      mountedRoot!.render(<App />);
+    });
+
+    // 2. `P1-24` & `P1-26`: Nested overlay focus ownership at 1280px + roving ArrowDown focus on Command Palette buttons
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'j', ctrlKey: true });
+    });
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(document.activeElement?.id).toBe('palette-search-field');
+
+    // Close underlying Copilot drawer via Ctrl+J while Command Palette stays open -> focus MUST remain in palette!
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'j', ctrlKey: true });
+      await Promise.resolve();
+    });
+    expect(document.activeElement?.id).toBe('palette-search-field');
+
+    // Focus option 0 (`#palette-opt-0`), press ArrowDown -> DOM focus MUST move to `#palette-opt-1` (`P1-26`)
+    const opt0 = document.getElementById('palette-opt-0') as HTMLButtonElement;
+    expect(opt0).toBeTruthy();
+    await act(async () => {
+      opt0.focus();
+      dispatchDomKeyDown(opt0, { key: 'ArrowDown' });
+      await Promise.resolve();
+    });
+    expect(document.activeElement?.id).toBe('palette-opt-1');
+
+    // Close Command Palette
+    await act(async () => {
+      const opt1 = document.getElementById('palette-opt-1')!;
+      dispatchDomKeyDown(opt1, { key: 'Escape' });
+      await Promise.resolve();
+    });
+
+    // 3. `P0-03` & `P1-30`: Switch to Papers (`5`), verify `suppliedPagesCount` disclaimer, `aria-pressed`, and PDF replacement provenance
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: '5' });
+    });
+    const selectedStreamCard = document.querySelector<HTMLButtonElement>('.stream-card.selected');
+    expect(selectedStreamCard?.getAttribute('aria-pressed')).toBe('true');
+    expect(document.body.textContent).toContain('送检 14/18 个非空页，单页采样上限 1,700 字符');
+    expect(document.querySelectorAll('.digest-callout .transcript-seek-btn')).toHaveLength(1);
+
+    // Replace Paper A's extracted PDF with a newer revision (`/tmp/pdf-rev-b.pdf`) while keeping historical `aiGrounding`
+    harness.api.fetchAndExtractPaperPdf = async () => {
+      const replaced: FeedItem = {
+        ...paperA,
+        localPdfPath: '/tmp/pdf-rev-b.pdf',
+        pagesCount: 20,
+      };
+      harness.itemsByPartition.all[0] = replaced;
+      harness.itemsByPartition.paper[0] = replaced;
+      return {
+        item: replaced,
+        sha256: 'b'.repeat(64),
+        pagesCount: 20,
+        meridianPdfUrl: `meridian-pdf://local/${'b'.repeat(64)}.pdf`,
+      };
+    };
+    const extractBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      (b.textContent ?? '').includes('提取 PDF 全文')
+    );
+    if (extractBtn) {
+      await act(async () => {
+        extractBtn.click();
+      });
+    } else {
+      // Trigger update directly via re-fetching PDF if already extracted
+      const res = await harness.api.fetchAndExtractPaperPdf(paperA.id);
+      expect(res.item?.localPdfPath).toBe('/tmp/pdf-rev-b.pdf');
+      // Force reload via venue toggle All -> OSDI -> All
+      const filterPills = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill'));
+      const osdiPill = filterPills.find((b) => b.textContent === 'OSDI')!;
+      const allPill = filterPills.find((b) => b.textContent === '全部论文')!;
+      await act(async () => {
+        osdiPill.click();
+      });
+      await act(async () => {
+        allPill.click();
+      });
+    }
+    expect(document.body.textContent).toContain('生成于旧版 PDF 快照');
+    expect(document.body.textContent).not.toContain('生成于全文提取前');
+    expect(document.querySelectorAll('.digest-callout .transcript-seek-btn')).toHaveLength(0);
+
+    // 4. `P1-18`: Open Copilot (`Ctrl+J`), verify Paper A's answer is visible, then switch to Paper B while Paper B's thread is suspended
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'j', ctrlKey: true });
+    });
+    expect(document.body.textContent).toContain('PAPER_A_HISTORICAL_ANSWER');
+    const activeTab = document.querySelector('[role="tab"][aria-selected="true"]');
+    expect(activeTab).toBeTruthy();
+
+    const paperBCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
+      (b) => (b.textContent ?? '').includes('NSDI Paper B')
+    )!;
+    await act(async () => {
+      paperBCard.click();
+    });
+    // Paper A's historical answer MUST disappear immediately even before `releasePaperBThread` resolves!
+    expect(document.body.textContent).not.toContain('PAPER_A_HISTORICAL_ANSWER');
+    await act(async () => {
+      releasePaperBThread?.([]);
+    });
+    // Close Copilot drawer
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'j', ctrlKey: true });
+    });
+
+    // 5. `P1-18` stale-filter race: start delayed `syncAllSources` with All venues, select `OSDI`, then resolve sync
+    let releaseSyncAll!: () => void;
+    harness.api.syncAllSources = () =>
+      new Promise((resolve) => {
+        releaseSyncAll = () =>
+          resolve({
+            report: { seededSources: 0, syncedSources: 2, totalItems: 3, upsertedItems: 1, errors: [] },
+            unreadCounts: { all: 3, video: 0, podcast: 1, newsletter: 0, paper: 2, discovery: 0, messages: 1 },
+          });
+      });
+    const refreshBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => (b.textContent ?? '').includes('刷新全部订阅')
+    )!;
+    await act(async () => {
+      refreshBtn.click();
+    });
+    const osdiFilterBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.filter-pill')
+    ).find((b) => b.textContent === 'OSDI')!;
+    await act(async () => {
+      osdiFilterBtn.click();
+    });
+    expect(document.querySelectorAll('.stream-card')).toHaveLength(1);
+    await act(async () => {
+      releaseSyncAll();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    // Must still respect live `OSDI` venue filter (1 paper, NOT 2)!
+    expect(document.querySelectorAll('.stream-card')).toHaveLength(1);
+
+    // 6. `P2-03`: Switch to Podcasts (`3`) -> non-public-HTTPS audio suppresses clickable `.transcript-seek-btn` controls
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: '3' });
+    });
+    expect(document.body.textContent).toContain('Timed segment with non-public audio');
+    expect(document.querySelectorAll('.transcript-list .transcript-seek-btn')).toHaveLength(0);
+
+    // 7. `P0-02`: Switch to Messages (`7`) -> `telegram_bot_api` record missing `meta.botId` MUST NOT enable direct Bot send!
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: '7' });
+    });
+    expect(document.body.textContent).toContain('Message lacking botId metadata');
+    expect(document.body.textContent).not.toContain('经已验证 Bot 发送至会话');
+
+    // 8. `P0-R2-01` & `P2-05`: Execute bulk OPML & CSV submissions with `globalThis.Buffer = undefined`!
+    const savedBuffer = (globalThis as Record<string, unknown>).Buffer;
+    (globalThis as Record<string, unknown>).Buffer = undefined;
+    try {
+      const openSourcesBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => (b.textContent ?? '').includes('订阅接入与同步')
+      )!;
+      await act(async () => {
+        openSourcesBtn.click();
+      });
+
+      const setTextareaValue = async (val: string) => {
+        const ta = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
+        expect(ta).toBeTruthy();
+        ta.value = val;
+        const propsKey = Object.keys(ta).find((k) => k.startsWith('__reactProps$'));
+        const onChange = propsKey
+          ? (ta as unknown as Record<string, { onChange?: (e: unknown) => void }>)[propsKey]
+              ?.onChange
+          : undefined;
+        if (onChange) {
+          onChange({ target: ta, currentTarget: ta });
+        } else {
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      };
+
+      // (a) Empty-admission CSV retains textarea content (`P2-05`)
+      await act(async () => {
+        await setTextareaValue('UNUSABLE_EMPTY_CSV');
+      });
+      const submitImportBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => (b.textContent ?? '').includes('执行批量导入')
+      )!;
+      await act(async () => {
+        submitImportBtn.click();
+        await new Promise((r) => setTimeout(r, 15));
+      });
+      expect(importCalls.some((c) => c.content === 'UNUSABLE_EMPTY_CSV')).toBe(true);
+      expect((document.getElementById('opml-csv-textarea') as HTMLTextAreaElement).value).toBe(
+        'UNUSABLE_EMPTY_CSV'
+      );
+
+      // (b) Valid OPML submission succeeds without Node `Buffer` and clears textarea (`P0-R2-01`)
+      const validOpml = '<opml version="2.0"><body><outline text="Feed" xmlUrl="https://jvns.ca/atom.xml" /></body></opml>';
+      await act(async () => {
+        await setTextareaValue(validOpml);
+      });
+      await act(async () => {
+        submitImportBtn.click();
+        await new Promise((r) => setTimeout(r, 15));
+      });
+      expect(importCalls.some((c) => c.content === validOpml)).toBe(true);
+      expect((document.getElementById('opml-csv-textarea') as HTMLTextAreaElement).value).toBe('');
+
+      // (c) Oversized > 4.8 MB payload is rejected preflight via browser `TextEncoder` without calling IPC
+      const countBeforeOversized = importCalls.length;
+      const hugePayload = 'A'.repeat(4_850_000);
+      await act(async () => {
+        await setTextareaValue(hugePayload);
+      });
+      await act(async () => {
+        submitImportBtn.click();
+        await new Promise((r) => setTimeout(r, 10));
+      });
+      expect(importCalls.length).toBe(countBeforeOversized);
+      expect((document.getElementById('opml-csv-textarea') as HTMLTextAreaElement).value.length).toBe(
+        4_850_000
+      );
+    } finally {
+      (globalThis as Record<string, unknown>).Buffer = savedBuffer;
     }
   });
 });

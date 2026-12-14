@@ -3,8 +3,11 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import url from 'node:url';
+import vm from 'node:vm';
+import { parseHTML } from 'linkedom';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MeridianDatabase } from '../src/core/database.js';
 import {
@@ -25,6 +28,7 @@ import {
   isAllowedMediaUrl,
   isAllowedPdfUrl,
   isAllowedPdfUrlAsync,
+  isGoogleAuthFlowUrl,
   isTrustedWorkbenchFrameUrl,
   isVerifiedMainFrameSenderSnapshot,
   matchGlobalWorkbenchShortcut,
@@ -38,6 +42,7 @@ import {
   validateExternalHttpsUrl,
 } from '../src/electron/security-policy.js';
 import {
+  STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS,
   extractYouTubeChannelsFromHtml,
   fetchSessionBoundedText,
   syncBilibiliFollowings,
@@ -820,6 +825,17 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       expect(
         computeWcagContrastRatio(vars['--accent-on-solid']!, vars['--accent-signal-text']!)
       ).toBeGreaterThanOrEqual(4.5);
+
+      // WCAG 2.2 SC 1.4.11 non-text contrast >= 3.0:1 for `--border-control` across all surfaces
+      const borderControlHex = vars['--border-control']!;
+      expect(borderControlHex).toMatch(/^#[0-9a-f]{6}$/i);
+      for (const [bgName, bgHex] of surfaces) {
+        const borderRatio = computeWcagContrastRatio(borderControlHex, bgHex);
+        expect(
+          borderRatio,
+          `${themeLabel} --border-control (${borderControlHex}) on ${bgName} (${bgHex}) = ${borderRatio.toFixed(2)}`
+        ).toBeGreaterThanOrEqual(3.0);
+      }
     }
 
     // Verify universal accessible placeholder rule & control font inheritance in `workbench.css`
@@ -872,5 +888,445 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
     );
     expect(preloadCjs).toContain('isTrustedWorkbenchDocumentLocation');
     expect(preloadCjs).not.toMatch(/require\(["']\.\//);
+  });
+
+  it('verifies Round-3 security, sync, SQLite v4->v6 migration, and browser bundle isolation invariants (P0-R2-01, P0-01, P1-01, P1-07, P1-10..P1-17)', async () => {
+    const repoRoot = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
+
+    // 1. `P0-R2-01`: Renderer source files and built assets MUST NOT reference Node `Buffer.`
+    const rendererFiles = [
+      'src/renderer/App.tsx',
+      'src/renderer/design-tokens.ts',
+      'src/renderer/meridian-api.ts',
+      'src/renderer/components/CopilotPane.tsx',
+      'src/renderer/components/DiscoveryTuner.tsx',
+      'src/renderer/components/MarkdownArticle.tsx',
+      'src/renderer/components/MessagingInbox.tsx',
+      'src/renderer/components/Overlays.tsx',
+      'src/renderer/components/PodcastAudioBar.tsx',
+    ];
+    for (const relPath of rendererFiles) {
+      const src = fs.readFileSync(path.join(repoRoot, relPath), 'utf8');
+      expect(src, `${relPath} must not reference Node Buffer`).not.toMatch(/\bBuffer\./);
+    }
+    const distAssetsDir = path.join(repoRoot, 'dist/assets');
+    if (fs.existsSync(distAssetsDir)) {
+      for (const entry of fs.readdirSync(distAssetsDir)) {
+        if (!entry.endsWith('.js')) continue;
+        const bundleText = fs.readFileSync(path.join(distAssetsDir, entry), 'utf8');
+        expect(bundleText, `dist/assets/${entry} must not contain Buffer.byteLength`).not.toContain(
+          'Buffer.byteLength'
+        );
+      }
+    }
+
+    // 2. `P0-01`: Execute compiled `preload.cjs` in an isolated VM context against exact document targets
+    const preloadCjsSource = fs.readFileSync(
+      path.join(repoRoot, 'dist-electron/electron/preload.cjs'),
+      'utf8'
+    );
+    const runPreloadWith = (href: string, argv: string[]): boolean => {
+      let exposed = false;
+      const parsed = new URL(href);
+      const sandbox: Record<string, unknown> = {
+        module: { exports: {} },
+        exports: {},
+        process: { argv },
+        URL,
+        require: (id: string) => {
+          if (id === 'electron') {
+            return {
+              contextBridge: {
+                exposeInMainWorld: (name: string) => {
+                  if (name === 'meridian') exposed = true;
+                },
+              },
+              ipcRenderer: {
+                invoke: async () => ({}),
+                on: () => {},
+                removeListener: () => {},
+              },
+            };
+          }
+          throw new Error(`Unexpected require(${id})`);
+        },
+        location: {
+          href: parsed.href,
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          origin: parsed.origin,
+          pathname: parsed.pathname,
+          search: parsed.search,
+        },
+      };
+      sandbox.globalThis = sandbox;
+      vm.runInNewContext(preloadCjsSource, sandbox);
+      return exposed;
+    };
+
+    const trustedFileArg = ['electron', '--meridian-trusted-doc=file:///opt/meridian/dist/index.html'];
+    expect(runPreloadWith('file:///opt/meridian/dist/index.html', trustedFileArg)).toBe(true);
+    expect(runPreloadWith('file:///opt/meridian/dist/index.html#papers', trustedFileArg)).toBe(true);
+    expect(runPreloadWith('file:///tmp/unrelated.html', trustedFileArg)).toBe(false);
+    expect(runPreloadWith('http://127.0.0.1:5179/', trustedFileArg)).toBe(false);
+
+    const trustedDevArg = ['electron', '--meridian-trusted-doc=http://127.0.0.1:5179'];
+    expect(runPreloadWith('http://127.0.0.1:5179/', trustedDevArg)).toBe(true);
+    expect(runPreloadWith('http://127.0.0.1:5179/other.html', trustedDevArg)).toBe(false);
+    expect(runPreloadWith('http://127.0.0.1:5555/', trustedDevArg)).toBe(false);
+    expect(runPreloadWith('file:///opt/meridian/dist/index.html', trustedDevArg)).toBe(false);
+    expect(runPreloadWith('file:///tmp/unrelated.html', ['electron'])).toBe(false);
+
+    // 3. `P1-01`: Google auth eligibility rejects unrelated `.google.com` hosts/paths
+    expect(isGoogleAuthFlowUrl('https://accounts.google.com/')).toBe(true);
+    expect(isGoogleAuthFlowUrl('https://accounts.google.com/v3/signin/identifier')).toBe(true);
+    expect(isGoogleAuthFlowUrl('https://www.google.com/accounts-news')).toBe(false);
+    expect(isGoogleAuthFlowUrl('https://calendar.google.com/signing')).toBe(false);
+    expect(isGoogleAuthFlowUrl('https://myaccount.google.com/security')).toBe(false);
+
+    // 4. `P1-07`: Exact PDF MIME essence & validated redirect destination checks
+    expect(
+      isAcceptableRemotePdfDocumentResponse({
+        url: 'https://arxiv.org/pdf/2601.00001.pdf',
+        statusCode: 200,
+        responseHeaders: { 'Content-Type': ['application/pdf'] },
+      })
+    ).toBe(true);
+    expect(
+      isAcceptableRemotePdfDocumentResponse({
+        url: 'https://arxiv.org/pdf/2601.00001.pdf',
+        statusCode: 200,
+        responseHeaders: { 'Content-Type': ['text/html; note="application/pdf"'] },
+      })
+    ).toBe(false);
+    expect(
+      isAcceptableRemotePdfDocumentResponse({
+        url: 'https://arxiv.org/pdf/2601.00001.pdf',
+        statusCode: 200,
+        responseHeaders: { 'Content-Type': ['application/octet-stream'] },
+      })
+    ).toBe(false);
+    expect(
+      isAcceptableRemotePdfDocumentResponse({
+        url: 'https://arxiv.org/pdf/2601.00001.pdf',
+        statusCode: 300,
+        responseHeaders: { 'Content-Type': ['text/html'] },
+      })
+    ).toBe(false);
+    expect(
+      isAcceptableRemotePdfDocumentResponse({
+        url: 'https://arxiv.org/pdf/2601.00001.pdf',
+        statusCode: 302,
+        responseHeaders: { 'Content-Type': ['text/html'] },
+      })
+    ).toBe(false);
+    expect(
+      isAcceptableRemotePdfDocumentResponse({
+        url: 'https://arxiv.org/pdf/2601.00001.pdf',
+        statusCode: 302,
+        responseHeaders: {
+          'Content-Type': ['text/html'],
+          Location: ['https://evil.example/payload.pdf'],
+        },
+      })
+    ).toBe(false);
+    expect(
+      isAcceptableRemotePdfDocumentResponse({
+        url: 'https://arxiv.org/pdf/2601.00001',
+        statusCode: 302,
+        responseHeaders: {
+          'Content-Type': ['text/html'],
+          Location: ['https://arxiv.org/pdf/2601.00001.pdf'],
+        },
+      })
+    ).toBe(true);
+
+    // 5. `P1-10`: YouTube requires positive `"LOGGED_IN": true` and browse-results scoping
+    const unverifiedYtHtml = `<script>var ytInitialData = {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"channelRenderer":{"channelId":"UCsBjURrPoezykLs9EqgamOA","title":{"simpleText":"Suggested Channel"}}}]}}};</script>`;
+    const unverifiedParsed = extractYouTubeChannelsFromHtml(unverifiedYtHtml);
+    expect(unverifiedParsed.signedOut).toBe(true);
+    expect(unverifiedParsed.entries).toEqual([]);
+
+    const watchPageLoggedInHtml = `<script>ytcfg.set({"LOGGED_IN":true}); var ytInitialData = {"contents":{"twoColumnWatchNextResults":{"secondaryResults":{"channelRenderer":{"channelId":"UCsBjURrPoezykLs9EqgamOA","title":{"simpleText":"Watch Sidebar Channel"}}}}}};</script>`;
+    const watchParsed = extractYouTubeChannelsFromHtml(watchPageLoggedInHtml);
+    expect(watchParsed.entries).toEqual([]);
+
+    // 6. `P1-11`: Execute `STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS` against real DOM with recommendations & wrong path
+    const runSpotifyReaderOnDom = async (pathname: string, bodyHtml: string) => {
+      const dom = parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`);
+      const fn = new Function(
+        'location',
+        'document',
+        `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+      );
+      return (await fn(
+        { origin: 'https://open.spotify.com', pathname },
+        dom.document
+      )) as {
+        signedOut: boolean;
+        invalidDocument: boolean;
+        entries: Array<{ showId: string; title: string; publisher: string }>;
+      };
+    };
+
+    const mixedSpotifyHtml = `
+      <main>
+        <section aria-label="Your Shows">
+          <h2>Podcasts</h2>
+          <div data-testid="grid-container">
+            <div data-encore-id="card">
+              <a href="/show/1SavedShowId12345678">The Journal.</a>
+              <p>The Journal.</p>
+              <p>The Wall Street Journal</p>
+            </div>
+          </div>
+        </section>
+        <section>
+          <h2>Recommended for you</h2>
+          <div data-testid="grid-container">
+            <div data-encore-id="card">
+              <a href="/show/9RecomShowId87654321">Unrelated Recommended Show</a>
+              <p>Unrelated Recommended Show</p>
+              <p>Promo Network</p>
+            </div>
+          </div>
+        </section>
+      </main>
+    `;
+    const podcastsDomRes = await runSpotifyReaderOnDom('/collection/podcasts', mixedSpotifyHtml);
+    expect(podcastsDomRes.invalidDocument).toBe(false);
+    expect(podcastsDomRes.entries).toEqual([
+      {
+        showId: '1SavedShowId12345678',
+        title: 'The Journal.',
+        publisher: 'The Wall Street Journal',
+      },
+    ]);
+
+    const tracksDomRes = await runSpotifyReaderOnDom('/collection/tracks', mixedSpotifyHtml);
+    expect(tracksDomRes.invalidDocument).toBe(true);
+    expect(tracksDomRes.entries).toEqual([]);
+
+    // 7. `P1-12`: Bilibili `/nav` `code: -352, data: null` throws risk-control error instead of masquerading as signed-out
+    let biliLoginOpened = false;
+    await expect(
+      syncBilibiliFollowings(
+        {
+          mediaSession: {
+            fetch: async () =>
+              new Response(JSON.stringify({ code: -352, message: '风控拦截', data: null }), {
+                status: 200,
+              }),
+          } as never,
+          safeLoadMediaURL: async () => {
+            biliLoginOpened = true;
+            return {} as never;
+          },
+        },
+        { call: async () => ({}) as never }
+      )
+    ).rejects.toThrow(/code=-352/);
+    expect(biliLoginOpened).toBe(false);
+
+    // 8. `P1-13`: Stalled streaming body that ignores AbortSignal still enforces bounded deadline
+    const t0 = Date.now();
+    await expect(
+      fetchSessionBoundedText(
+        {
+          fetch: async () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start() {
+                  // Intentionally stalls forever without listening to AbortSignal
+                },
+              }),
+              { status: 200 }
+            ),
+        },
+        'https://www.youtube.com/feed/channels',
+        { timeoutMs: 25 }
+      )
+    ).rejects.toThrow(/超时/);
+    expect(Date.now() - t0).toBeLessThan(500);
+
+    // 9. `P1-14`: Generic conference Atom feed citing `arxiv.org` in `<summary>` keeps its own identity + CJK `@handle`
+    const confAtomCitingArxiv = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>ACM SOSP Proceedings</title>
+        <id>https://example.org/sosp/feed.atom</id>
+        <entry>
+          <id>https://example.org/article/1</id>
+          <title>Sovereign Kernel Scheduling</title>
+          <link rel="alternate" href="https://example.org/article/1" />
+          <link title="pdf" type="application/pdf" href="https://example.org/article/1.pdf" />
+          <updated>2026-11-10T00:00:00Z</updated>
+          <summary>Extends prior work at https://arxiv.org/abs/2401.12345 with zero-copy IPC.</summary>
+        </entry>
+      </feed>`;
+    const confItems = parsePaperRssOrAtomFeedXml(confAtomCitingArxiv, {
+      id: 'src_sosp',
+      kind: 'paper',
+      platform: 'paper_rss',
+      canonicalHandle: 'rss:https://example.org/sosp/feed.atom',
+      title: 'ACM SOSP',
+      feedUrl: 'https://example.org/sosp/feed.atom',
+      siteUrl: 'https://example.org/sosp',
+      avatarUrl: null,
+      subscribed: true,
+      enabled: true,
+      lastSyncedAt: null,
+      lastError: null,
+      meta: {},
+      createdAt: '2026-12-01T00:00:00.000Z',
+    });
+    expect(confItems).toHaveLength(1);
+    expect(confItems[0]!.url).toBe('https://example.org/article/1');
+    expect(confItems[0]!.venue).toBe('ACM SOSP');
+    expect(confItems[0]!.url).not.toContain('arxiv.org');
+
+    const cjkHandlePrep = prepareManualSourceAddition('video', '@极客系统研究');
+    expect(cjkHandlePrep.youtubeHandleToResolve).toBe('@极客系统研究');
+
+    // 10. `P1-15`, `P1-16`, `P1-17`: Real SQLite v4 -> v6 collision migration, exact SQL item count > 500, and failed sync freshness
+    const tmpDir = makeTempDir('meridian-stage4-v4mig-');
+    cleanupDirs.push(tmpDir);
+    const migDbPath = path.join(tmpDir, 'meridian.sqlite');
+    const rawV4 = new DatabaseSync(migDbPath);
+    rawV4.exec(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+      INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4);
+      CREATE TABLE sources (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        canonical_handle TEXT NOT NULL,
+        title TEXT NOT NULL,
+        feed_url TEXT,
+        site_url TEXT NOT NULL,
+        avatar_url TEXT,
+        subscribed INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_synced_at TEXT,
+        last_error TEXT,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE(platform, canonical_handle)
+      );
+      CREATE TABLE items (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+        platform TEXT NOT NULL,
+        canonical_external_id TEXT NOT NULL,
+        partition TEXT NOT NULL,
+        venue TEXT,
+        title TEXT NOT NULL,
+        author TEXT,
+        url TEXT NOT NULL,
+        media_url TEXT,
+        pdf_url TEXT,
+        local_pdf_path TEXT,
+        thumbnail_url TEXT,
+        published_at TEXT NOT NULL,
+        duration_sec INTEGER,
+        summary_text TEXT NOT NULL DEFAULT '',
+        content_md TEXT NOT NULL DEFAULT '',
+        fulltext_status TEXT NOT NULL DEFAULT 'abstract_only',
+        pages_json TEXT NOT NULL DEFAULT '[]',
+        transcript_kind TEXT NOT NULL DEFAULT 'none',
+        transcript_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        discovery_json TEXT,
+        ai_digest_md TEXT,
+        ai_provenance TEXT NOT NULL DEFAULT 'none',
+        is_read INTEGER NOT NULL DEFAULT 0,
+        is_starred INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE(platform, canonical_external_id)
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY,
+        platform TEXT NOT NULL,
+        bridge_type TEXT NOT NULL,
+        thread_name TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        body TEXT NOT NULL,
+        is_redacted INTEGER NOT NULL DEFAULT 0,
+        received_at TEXT NOT NULL,
+        is_unread INTEGER NOT NULL DEFAULT 1,
+        priority TEXT NOT NULL DEFAULT 'normal',
+        ai_summary TEXT,
+        ai_draft_reply TEXT,
+        ai_provenance TEXT NOT NULL DEFAULT 'none',
+        dedupe_key TEXT NOT NULL UNIQUE,
+        meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+    `);
+    // Insert disabled legacy `podcast` record with historical `last_synced_at`, plus active `podcast_rss` record
+    rawV4
+      .prepare(
+        `INSERT INTO sources (id, kind, platform, canonical_handle, title, feed_url, site_url, enabled, subscribed, created_at, last_synced_at)
+         VALUES ('src_old_pod', 'podcast', 'podcast', 'rss:https://video-api.wsj.com/podcast/rss/wsj/the-journal', 'The Journal Legacy',
+                 'https://video-api.wsj.com/podcast/rss/wsj/the-journal', 'https://www.wsj.com', 0, 0, '2026-12-01T00:00:00.000Z', '2026-12-10T08:00:00.000Z')`
+      )
+      .run();
+    rawV4
+      .prepare(
+        `INSERT INTO sources (id, kind, platform, canonical_handle, title, feed_url, site_url, enabled, subscribed, created_at, last_synced_at)
+         VALUES ('src_active_rss', 'podcast', 'podcast_rss', 'rss:https://video-api.wsj.com/podcast/rss/wsj/the-journal', 'The Journal Active',
+                 'https://video-api.wsj.com/podcast/rss/wsj/the-journal', 'https://www.wsj.com', 1, 1, '2026-12-05T00:00:00.000Z', NULL)`
+      )
+      .run();
+    rawV4.close();
+
+    const upgradedDb = new MeridianDatabase(tmpDir);
+    try {
+      const migratedPod = upgradedDb
+        .listSources(true)
+        .filter((s) => s.feedUrl === 'https://video-api.wsj.com/podcast/rss/wsj/the-journal');
+      expect(migratedPod).toHaveLength(1);
+      expect(migratedPod[0]!.platform).toBe('podcast');
+      expect(migratedPod[0]!.subscribed).toBe(true);
+      expect(migratedPod[0]!.enabled).toBe(true);
+      expect(migratedPod[0]!.lastSyncedAt).toBe('2026-12-10T08:00:00.000Z');
+
+      // Failed sync on a brand-new source MUST leave `lastSyncedAt === null` (`P1-17`)
+      const freshNewsletter = upgradedDb.upsertSource({
+        kind: 'newsletter',
+        platform: 'rss',
+        canonicalHandle: 'rss:https://blog.example.com/feed.xml',
+        title: 'Systems Blog',
+        feedUrl: 'https://blog.example.com/feed.xml',
+        siteUrl: 'https://blog.example.com',
+      }).record;
+      upgradedDb.markSourceSynced(freshNewsletter.id, 'ENOTFOUND blog.example.com');
+      const afterErr = upgradedDb
+        .listSources(true)
+        .find((s) => s.id === freshNewsletter.id)!;
+      expect(afterErr.lastSyncedAt).toBeNull();
+      expect(afterErr.lastError).toBe('ENOTFOUND blog.example.com');
+
+      // Insert 505 subscribed newsletter items -> `countVisibleLedgerItems()` MUST return >= 505 (`P1-16`)
+      for (let idx = 0; idx < 505; idx++) {
+        upgradedDb.upsertItem({
+          sourceId: freshNewsletter.id,
+          platform: 'rss',
+          canonicalExternalId: `nl_${idx}`,
+          partition: 'newsletter',
+          url: `https://blog.example.com/posts/${idx}`,
+          title: `Post #${idx}`,
+          publishedAt: '2026-12-13T00:00:00.000Z',
+          summaryText: 'Summary',
+          contentMd: 'Body',
+        });
+      }
+      expect(upgradedDb.countVisibleLedgerItems()).toBe(505);
+    } finally {
+      upgradedDb.close();
+    }
   });
 });

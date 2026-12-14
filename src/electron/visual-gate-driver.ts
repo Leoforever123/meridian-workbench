@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type BrowserWindow, app } from 'electron';
+import { type BrowserWindow, app, nativeImage } from 'electron';
 import type { BridgeManager } from '../bridges/bridge-manager.js';
 import type { LedgerWorkerClient } from '../core/ledger-client.js';
+import type { SourceRecord } from '../shared/types.js';
 import type { MediaViewsManager } from './media-views.js';
 
 export interface VisualGateContext {
@@ -62,18 +63,25 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function captureNativeImg(
+  win: BrowserWindow,
+  label: string
+): Promise<Electron.NativeImage> {
+  await sleep(180);
+  return Promise.race([
+    win.webContents.capturePage(),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error(`capturePage timed out for ${label}`)), 10_000)
+    ),
+  ]);
+}
+
 async function capturePng(
   win: BrowserWindow,
   outDir: string,
   filename: string
 ): Promise<{ filename: string; bytes: number; width: number; height: number }> {
-  await sleep(180);
-  const img = await Promise.race([
-    win.webContents.capturePage(),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error(`capturePage timed out for ${filename}`)), 10_000)
-    ),
-  ]);
+  const img = await captureNativeImg(win, filename);
   const size = img.getSize();
   const pngBuf = img.toPNG();
   const fullPath = path.join(outDir, filename);
@@ -81,95 +89,183 @@ async function capturePng(
   return { filename, bytes: pngBuf.length, width: size.width, height: size.height };
 }
 
-const COMPUTED_STYLE_AUDIT_SCRIPT = `
-(() => {
-  function parseRgba(str) {
-    if (!str || str === 'transparent') return [0, 0, 0, 0];
-    const m = str.match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,/\\s]+([\\d.]+))?\\s*\\)/i);
-    if (!m) return [0, 0, 0, 0];
-    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
-  }
-  function composite(fg, bg) {
-    const a = fg[3] + bg[3] * (1 - fg[3]);
-    if (a <= 0) return [0, 0, 0, 0];
-    return [
-      (fg[0] * fg[3] + bg[0] * bg[3] * (1 - fg[3])) / a,
-      (fg[1] * fg[3] + bg[1] * bg[3] * (1 - fg[3])) / a,
-      (fg[2] * fg[3] + bg[2] * bg[3] * (1 - fg[3])) / a,
-      a,
-    ];
-  }
-  function effectiveBg(el) {
-    const chain = [];
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      chain.unshift(parseRgba(getComputedStyle(cur).backgroundColor));
-      cur = cur.parentElement;
+function composeChildOntoHostPng(
+  hostImg: Electron.NativeImage,
+  childImg: Electron.NativeImage,
+  bounds: { x: number; y: number; width: number; height: number }
+): { png: Buffer; width: number; height: number } {
+  const hostSize = hostImg.getSize();
+  const childResized =
+    childImg.getSize().width === bounds.width && childImg.getSize().height === bounds.height
+      ? childImg
+      : childImg.resize({ width: Math.max(1, bounds.width), height: Math.max(1, bounds.height) });
+  const childSize = childResized.getSize();
+  const hostBmp = Buffer.from(hostImg.toBitmap());
+  const childBmp = childResized.toBitmap();
+
+  for (let cy = 0; cy < childSize.height; cy += 1) {
+    const dy = bounds.y + cy;
+    if (dy < 0 || dy >= hostSize.height) continue;
+    for (let cx = 0; cx < childSize.width; cx += 1) {
+      const dx = bounds.x + cx;
+      if (dx < 0 || dx >= hostSize.width) continue;
+      const srcOff = (cy * childSize.width + cx) * 4;
+      const dstOff = (dy * hostSize.width + dx) * 4;
+      hostBmp[dstOff] = childBmp[srcOff]!;
+      hostBmp[dstOff + 1] = childBmp[srcOff + 1]!;
+      hostBmp[dstOff + 2] = childBmp[srcOff + 2]!;
+      hostBmp[dstOff + 3] = 255;
     }
-    const rootBg = parseRgba(getComputedStyle(document.body).backgroundColor);
-    let acc = rootBg[3] > 0 ? rootBg : [12, 13, 16, 1];
-    for (const c of chain) {
-      if (c[3] > 0) acc = composite(c, acc);
-    }
-    return acc;
   }
-  function relLum(rgb) {
-    const chan = rgb.slice(0, 3).map((v) => {
-      const s = v / 255;
-      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-    });
-    return 0.2126 * chan[0] + 0.7152 * chan[1] + 0.0722 * chan[2];
-  }
-  function contrastRatio(fgRgba, bgRgb) {
-    const blended = fgRgba[3] < 1 ? composite(fgRgba, bgRgb) : fgRgba;
-    const l1 = relLum(blended);
-    const l2 = relLum(bgRgb);
-    return Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2));
-  }
-  function auditSelector(label, sel, pseudo) {
-    const el = document.querySelector(sel);
-    if (!el) return { label, selector: sel, found: false };
-    const st = pseudo ? getComputedStyle(el, pseudo) : getComputedStyle(el);
-    const bg = effectiveBg(el);
-    const fg = parseRgba(st.color);
-    return {
-      label,
-      selector: sel,
-      pseudo: pseudo || null,
-      found: true,
-      color: st.color,
-      effectiveBg: bg.slice(0, 3).map((n) => Math.round(n)),
-      contrast: contrastRatio(fg, bg),
-      fontFamily: st.fontFamily,
-    };
-  }
-  return {
-    theme: document.documentElement.getAttribute('data-theme') || 'dark',
-    viewport: { innerWidth: window.innerWidth, innerHeight: window.innerHeight },
-    overflow: {
-      docScrollWidth: document.documentElement.scrollWidth,
-      docClientWidth: document.documentElement.clientWidth,
-      hasHorizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
-    },
-    checks: [
-      auditSelector('streamCardTitle', '.stream-card .stream-card-title'),
-      auditSelector('streamCardExcerpt', '.stream-card .stream-card-excerpt'),
-      auditSelector('streamCardMeta', '.stream-card .stream-card-meta'),
-      auditSelector('filterPillInactive', '.filter-pill:not(.active)'),
-      auditSelector('filterPillActive', '.filter-pill.active'),
-      auditSelector('searchInputPlaceholder', '.search-input', '::placeholder'),
-      auditSelector('copilotPromptPlaceholder', '.copilot-textarea', '::placeholder'),
-      auditSelector('sourcesUrlPlaceholder', '#add-src-url', '::placeholder'),
-      auditSelector('sourcesOpmlPlaceholder', '#opml-csv-textarea', '::placeholder'),
-      auditSelector('tgBotTokenPlaceholder', '#tg-bot-token-input', '::placeholder'),
-      auditSelector('tgChatIdPlaceholder', '#tg-chat-id-input', '::placeholder'),
-      auditSelector('paletteSearchPlaceholder', '.palette-search-input', '::placeholder'),
-      auditSelector('standardButton', '.btn'),
-      auditSelector('primaryButton', '.btn-primary'),
-    ],
+
+  const composed = nativeImage.createFromBitmap(hostBmp, {
+    width: hostSize.width,
+    height: hostSize.height,
+  });
+  return { png: composed.toPNG(), width: hostSize.width, height: hostSize.height };
+}
+
+interface TextAuditSpec {
+  label: string;
+  selector: string;
+  pseudo?: string;
+}
+
+interface BorderAuditSpec {
+  label: string;
+  selector: string;
+}
+
+interface ContextStyleAuditResult {
+  contextName: string;
+  theme: string;
+  viewport: { innerWidth: number; innerHeight: number };
+  overflow: {
+    docScrollWidth: number;
+    docClientWidth: number;
+    hasHorizontalOverflow: boolean;
   };
-})()
-`;
+  checks: Array<{
+    label: string;
+    selector: string;
+    pseudo: string | null;
+    found: boolean;
+    color?: string;
+    effectiveBg?: number[];
+    contrast?: number;
+    fontFamily?: string;
+  }>;
+  borderChecks: Array<{
+    label: string;
+    selector: string;
+    found: boolean;
+    borderColor?: string;
+    surroundingBg?: number[];
+    contrast?: number;
+  }>;
+}
+
+async function runContextStyleAudit(
+  win: BrowserWindow,
+  contextName: string,
+  textSpecs: TextAuditSpec[],
+  borderSpecs: BorderAuditSpec[] = []
+): Promise<ContextStyleAuditResult> {
+  const script = `
+  (() => {
+    const textSpecs = ${JSON.stringify(textSpecs)};
+    const borderSpecs = ${JSON.stringify(borderSpecs)};
+    function parseRgba(str) {
+      if (!str || str === 'transparent') return [0, 0, 0, 0];
+      const m = str.match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,/\\s]+([\\d.]+))?\\s*\\)/i);
+      if (!m) return [0, 0, 0, 0];
+      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+    }
+    function composite(fg, bg) {
+      const a = fg[3] + bg[3] * (1 - fg[3]);
+      if (a <= 0) return [0, 0, 0, 0];
+      return [
+        (fg[0] * fg[3] + bg[0] * bg[3] * (1 - fg[3])) / a,
+        (fg[1] * fg[3] + bg[1] * bg[3] * (1 - fg[3])) / a,
+        (fg[2] * fg[3] + bg[2] * bg[3] * (1 - fg[3])) / a,
+        a,
+      ];
+    }
+    function effectiveBg(el) {
+      const chain = [];
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        chain.unshift(parseRgba(getComputedStyle(cur).backgroundColor));
+        cur = cur.parentElement;
+      }
+      const rootBg = parseRgba(getComputedStyle(document.body).backgroundColor);
+      let acc = rootBg[3] > 0 ? rootBg : [12, 13, 16, 1];
+      for (const c of chain) {
+        if (c[3] > 0) acc = composite(c, acc);
+      }
+      return acc;
+    }
+    function relLum(rgb) {
+      const chan = rgb.slice(0, 3).map((v) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * chan[0] + 0.7152 * chan[1] + 0.0722 * chan[2];
+    }
+    function contrastRatio(fgRgba, bgRgb) {
+      const blended = fgRgba[3] < 1 ? composite(fgRgba, bgRgb) : fgRgba;
+      const l1 = relLum(blended);
+      const l2 = relLum(bgRgb);
+      return Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2));
+    }
+    const checks = textSpecs.map((sp) => {
+      const el = document.querySelector(sp.selector);
+      if (!el) return { label: sp.label, selector: sp.selector, pseudo: sp.pseudo || null, found: false };
+      const st = sp.pseudo ? getComputedStyle(el, sp.pseudo) : getComputedStyle(el);
+      const bg = effectiveBg(el);
+      const fg = parseRgba(st.color);
+      return {
+        label: sp.label,
+        selector: sp.selector,
+        pseudo: sp.pseudo || null,
+        found: true,
+        color: st.color,
+        effectiveBg: bg.slice(0, 3).map((n) => Math.round(n)),
+        contrast: contrastRatio(fg, bg),
+        fontFamily: st.fontFamily,
+      };
+    });
+    const borderChecks = borderSpecs.map((sp) => {
+      const el = document.querySelector(sp.selector);
+      if (!el) return { label: sp.label, selector: sp.selector, found: false };
+      const st = getComputedStyle(el);
+      const surrounding = el.parentElement ? effectiveBg(el.parentElement) : effectiveBg(el);
+      const bColor = parseRgba(st.borderTopColor);
+      return {
+        label: sp.label,
+        selector: sp.selector,
+        found: true,
+        borderColor: st.borderTopColor,
+        surroundingBg: surrounding.slice(0, 3).map((n) => Math.round(n)),
+        contrast: contrastRatio(bColor, surrounding),
+      };
+    });
+    return {
+      contextName: ${JSON.stringify(contextName)},
+      theme: document.documentElement.getAttribute('data-theme') || 'dark',
+      viewport: { innerWidth: window.innerWidth, innerHeight: window.innerHeight },
+      overflow: {
+        docScrollWidth: document.documentElement.scrollWidth,
+        docClientWidth: document.documentElement.clientWidth,
+        hasHorizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+      },
+      checks,
+      borderChecks,
+    };
+  })()
+  `;
+  return (await win.webContents.executeJavaScript(script)) as ContextStyleAuditResult;
+}
 
 export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> {
   const { win, mediaViews, ledgerClient, bridgeManager, pdfCacheDir, outDir } = ctx;
@@ -249,7 +345,26 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   await clickNavKey('视频平台');
   await clickNavKey('全部订阅流');
   screenshots.push(await capturePng(win, outDir, '01-dark-1440-all-stream.png'));
-  const dark1440Audit = await win.webContents.executeJavaScript(COMPUTED_STYLE_AUDIT_SCRIPT);
+  const mainStreamTextSpecs: TextAuditSpec[] = [
+    { label: 'streamCardTitle', selector: '.stream-card .stream-card-title' },
+    { label: 'streamCardExcerpt', selector: '.stream-card .stream-card-excerpt' },
+    { label: 'streamCardMeta', selector: '.stream-card .stream-card-meta' },
+    { label: 'filterPillInactive', selector: '.filter-pill:not(.active)' },
+    { label: 'filterPillActive', selector: '.filter-pill.active' },
+    { label: 'searchInputPlaceholder', selector: '.search-input', pseudo: '::placeholder' },
+    { label: 'copilotPromptPlaceholder', selector: '.copilot-textarea', pseudo: '::placeholder' },
+    { label: 'standardButton', selector: '.btn' },
+  ];
+  const mainStreamBorderSpecs: BorderAuditSpec[] = [
+    { label: 'searchInputBorder', selector: '.search-input' },
+    { label: 'copilotTextareaBorder', selector: '.copilot-textarea' },
+  ];
+  const dark1440Audit = await runContextStyleAudit(
+    win,
+    'dark-1440-main-stream',
+    mainStreamTextSpecs,
+    mainStreamBorderSpecs
+  );
 
   // Videos partition
   await clickNavKey('视频平台');
@@ -334,9 +449,48 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   });
   const pdfRangeText = await pdfRangeRes.text();
   const pdfStageSnapBeforeModal = mediaViews.getSnapshot();
-  screenshots.push(await capturePng(win, outDir, '06-dark-1440-paper-pdfium-stage.png'));
 
-  // Also capture the child PDFium WebContentsView directly to prove Chromium PDFium rendered the local PDF!
+  // Verify exact DIP slot placement between `#stage-embed-slot` in DOM and `mediaViews.pdfView.getBounds()`
+  const domEmbedSlotRect = (await win.webContents.executeJavaScript(`
+    (() => {
+      const slot = document.getElementById('stage-embed-slot');
+      if (!slot) return null;
+      const r = slot.getBoundingClientRect();
+      return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
+    })()
+  `)) as { x: number; y: number; width: number; height: number } | null;
+  const pdfViewDipBounds = mediaViews.pdfView.getBounds();
+
+  const hostPdfStageImg = await captureNativeImg(win, '06-dark-1440-paper-pdfium-stage.png');
+  const hostPdfStageBuf = hostPdfStageImg.toPNG();
+  fs.writeFileSync(path.join(outDir, '06-dark-1440-paper-pdfium-stage.png'), hostPdfStageBuf);
+  screenshots.push({
+    filename: '06-dark-1440-paper-pdfium-stage.png',
+    bytes: hostPdfStageBuf.length,
+    width: hostPdfStageImg.getSize().width,
+    height: hostPdfStageImg.getSize().height,
+  });
+
+  // Synchronize OSR child PDFium viewport dimensions to exact `pdfViewDipBounds` (1:1 aspect ratio, zero horizontal squash!)
+  try {
+    if (!mediaViews.pdfView.webContents.debugger.isAttached()) {
+      mediaViews.pdfView.webContents.debugger.attach('1.3');
+    }
+    await mediaViews.pdfView.webContents.debugger.sendCommand(
+      'Emulation.setDeviceMetricsOverride',
+      {
+        width: pdfViewDipBounds.width,
+        height: pdfViewDipBounds.height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }
+    );
+    await sleep(450);
+  } catch {
+    // ignore if debugger attach unsupported
+  }
+
+  // Capture child PDFium WebContentsView AND compose it at its exact `getBounds()` DIP coordinates (`06c`)
   const pdfChildImg = await Promise.race([
     mediaViews.pdfView.webContents.capturePage(),
     new Promise<never>((_, reject) =>
@@ -350,6 +504,18 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     bytes: pdfChildBuf.length,
     width: pdfChildImg.getSize().width,
     height: pdfChildImg.getSize().height,
+  });
+
+  const composedStage = composeChildOntoHostPng(hostPdfStageImg, pdfChildImg, pdfViewDipBounds);
+  fs.writeFileSync(
+    path.join(outDir, '06c-dark-1440-composed-pdfium-stage.png'),
+    composedStage.png
+  );
+  screenshots.push({
+    filename: '06c-dark-1440-composed-pdfium-stage.png',
+    bytes: composedStage.png.length,
+    width: composedStage.width,
+    height: composedStage.height,
   });
 
   // Open Command Palette (`Ctrl+K`) via real Electron input event ON TOP of active embedded PDF stage!
@@ -368,16 +534,27 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       if (!inp) return null;
       inp.focus();
       const st = getComputedStyle(inp);
+      const r = inp.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
       return {
         activeTag: document.activeElement?.tagName ?? null,
         activeId: document.activeElement?.id ?? null,
         outlineStyle: st.outlineStyle,
         outlineWidth: st.outlineWidth,
         outlineColor: st.outlineColor,
+        notObscured: hit === inp || Boolean(inp.contains(hit)),
       };
     })()
   `);
-  const darkPaletteAudit = await win.webContents.executeJavaScript(COMPUTED_STYLE_AUDIT_SCRIPT);
+  const darkPaletteAudit = await runContextStyleAudit(
+    win,
+    'dark-1440-command-palette',
+    [
+      { label: 'paletteSearchPlaceholder', selector: '.palette-search-input', pseudo: '::placeholder' },
+      { label: 'paletteOptionItem', selector: '.palette-item' },
+    ],
+    [{ label: 'paletteSearchBorder', selector: '.palette-search-input' }]
+  );
   screenshots.push(await capturePng(win, outDir, '07-dark-1440-command-palette-occlusion.png'));
 
   // Close Command Palette via real Escape input -> native view visibility restores!
@@ -390,6 +567,116 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   await sleep(160);
   const pdfStageSnapAfterPalette = mediaViews.getSnapshot();
 
+  // Verify native view occlusion across Sources Modal, Settings Modal, AND nested Settings + Command Palette!
+  await win.webContents.executeJavaScript(`
+    (() => {
+      const btn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
+        (b.textContent || '').includes('订阅接入与同步')
+      );
+      if (btn) btn.click();
+    })()
+  `);
+  for (let i = 0; i < 25; i += 1) {
+    if (!mediaViews.getSnapshot().visible) break;
+    await sleep(60);
+  }
+  const pdfVisibleDuringSources = mediaViews.getSnapshot().visible;
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  for (let i = 0; i < 25; i += 1) {
+    if (mediaViews.getSnapshot().visible) break;
+    await sleep(60);
+  }
+  const pdfVisibleAfterSources = mediaViews.getSnapshot().visible;
+
+  // Open Settings Modal -> open nested Command Palette on top -> close Palette -> Settings still occludes -> close Settings -> restores!
+  await win.webContents.executeJavaScript(`
+    (() => {
+      const btn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
+        (b.textContent || '').includes('设置与密钥保险箱')
+      );
+      if (btn) btn.click();
+    })()
+  `);
+  for (let i = 0; i < 25; i += 1) {
+    if (!mediaViews.getSnapshot().visible) break;
+    await sleep(60);
+  }
+  const pdfVisibleDuringSettings = mediaViews.getSnapshot().visible;
+  const darkSettingsInputAudit = await runContextStyleAudit(
+    win,
+    'dark-1440-settings-vault',
+    [
+      { label: 'tgBotTokenPlaceholder', selector: '#tg-bot-token-input', pseudo: '::placeholder' },
+      { label: 'tgChatIdPlaceholder', selector: '#tg-chat-id-input', pseudo: '::placeholder' },
+    ],
+    [
+      { label: 'tgBotTokenBorder', selector: '#tg-bot-token-input' },
+      { label: 'tgChatIdBorder', selector: '#tg-chat-id-input' },
+    ]
+  );
+
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'k', modifiers: ['control'] });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'k', modifiers: ['control'] });
+  await sleep(160);
+  const pdfVisibleDuringNestedSettingsAndPalette = mediaViews.getSnapshot().visible;
+
+  // First Escape closes ONLY Command Palette; Settings remains open so PDF MUST remain hidden!
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  await sleep(180);
+  const pdfVisibleAfterClosingTopPaletteOnly = mediaViews.getSnapshot().visible;
+
+  // Second Escape closes Settings Modal -> PDF stage MUST restore visibility!
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  for (let i = 0; i < 25; i += 1) {
+    if (mediaViews.getSnapshot().visible) break;
+    await sleep(60);
+  }
+  const pdfVisibleAfterClosingNestedSettings = mediaViews.getSnapshot().visible;
+
+  // Also test 1280px compact Copilot Drawer occlusion + nested overlay focus ownership (`P1-24`) over active PDF stage!
+  win.setContentSize(1280, 860);
+  await sleep(300);
+  const pdfVisibleAt1280DrawerClosed = mediaViews.getSnapshot().visible;
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'j', modifiers: ['control'] });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'j', modifiers: ['control'] });
+  for (let i = 0; i < 25; i += 1) {
+    if (!mediaViews.getSnapshot().visible) break;
+    await sleep(60);
+  }
+  const pdfVisibleDuring1280CopilotDrawer = mediaViews.getSnapshot().visible;
+
+  // Open Command Palette on top of 1280px Copilot Drawer, then close underlying Copilot Drawer via Ctrl+J!
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'k', modifiers: ['control'] });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'k', modifiers: ['control'] });
+  await sleep(180);
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'j', modifiers: ['control'] });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'j', modifiers: ['control'] });
+  await sleep(180);
+  const nested1280FocusAfterLowerClose = await win.webContents.executeJavaScript(`
+    (() => ({
+      activeId: document.activeElement?.id ?? null,
+      copilotDrawerStillMounted: Boolean(document.querySelector('.copilot-pane.is-drawer')),
+      paletteStillOpen: Boolean(document.getElementById('palette-search-field')),
+    }))()
+  `);
+  const pdfVisibleAfterClosingLowerDrawerWhilePaletteOpen = mediaViews.getSnapshot().visible;
+
+  // Escape closes remaining Command Palette -> PDF stage restores at 1280px!
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  for (let i = 0; i < 25; i += 1) {
+    if (mediaViews.getSnapshot().visible) break;
+    await sleep(60);
+  }
+  const pdfVisibleAfter1280AllOverlaysClosed = mediaViews.getSnapshot().visible;
+
+  // Restore 1440x920 desktop geometry for remaining desktop partition captures
+  win.setContentSize(1440, 920);
+  await sleep(260);
+
   // Autonomous Discovery partition
   await clickNavKey('自主推荐');
   screenshots.push(await capturePng(win, outDir, '08-dark-1440-discovery-simplex.png'));
@@ -398,7 +685,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   await clickNavKey('通信桥接');
   screenshots.push(await capturePng(win, outDir, '09-dark-1440-messages-bridge.png'));
 
-  // Sources & Import Modal: audit placeholder contrast, keyboard file picker button, and error state retention
+  // Sources & Import Modal: audit placeholder + SC 1.4.11 border contrast, keyboard file picker activation,
+  // and execute REAL end-to-end bulk import inside the sandboxed Electron 40 renderer (`P0-R2-01`, `P2-05`)!
   await win.webContents.executeJavaScript(`
     (() => {
       const addBtn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
@@ -408,18 +696,100 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     })()
   `);
   await sleep(260);
-  const sourcesModalAuditDark = await win.webContents.executeJavaScript(`
+  const darkSourcesInputAudit = await runContextStyleAudit(
+    win,
+    'dark-1440-sources-modal',
+    [
+      { label: 'sourcesUrlPlaceholder', selector: '#add-src-url', pseudo: '::placeholder' },
+      { label: 'sourcesOpmlPlaceholder', selector: '#opml-csv-textarea', pseudo: '::placeholder' },
+      { label: 'standardButton', selector: '[aria-label="订阅源同步与导入管理"] .btn' },
+    ],
+    [
+      { label: 'sourcesKindSelectBorder', selector: '#add-src-kind' },
+      { label: 'sourcesUrlInputBorder', selector: '#add-src-url' },
+      { label: 'sourcesFormatSelectBorder', selector: '#import-format-select' },
+      { label: 'sourcesOpmlTextareaBorder', selector: '#opml-csv-textarea' },
+    ]
+  );
+
+  // Capture clean empty-placeholder screenshot first (`10-dark-1440-sources-modal-a11y.png`)
+  await win.webContents.executeJavaScript(`
     (() => {
-      const fileBtn = Array.from(document.querySelectorAll('[aria-label="订阅源同步与导入管理"] button')).find((b) =>
+      const urlInput = document.querySelector('#add-src-url');
+      if (urlInput) urlInput.focus();
+    })()
+  `);
+  screenshots.push(await capturePng(win, outDir, '10-dark-1440-sources-modal-a11y.png'));
+
+  // Now run the live sandboxed bulk-import & keyboard file-picker workflow (`typeof window.Buffer === 'undefined'`)!
+  const sourcesModalAuditDark = await win.webContents.executeJavaScript(`
+    (async () => {
+      const sleepJs = (ms) => new Promise((r) => setTimeout(r, ms));
+      const modal = document.querySelector('[aria-label="订阅源同步与导入管理"]');
+      const fileBtn = Array.from(modal?.querySelectorAll('button') || []).find((b) =>
         (b.textContent || '').includes('选择本地文件')
       );
-      if (fileBtn) fileBtn.focus();
+      const hiddenFileInput = modal?.querySelector('input[type="file"]');
+      let fileInputTriggeredByButton = false;
+      if (hiddenFileInput && fileBtn) {
+        const intercept = (ev) => {
+          fileInputTriggeredByButton = true;
+          ev.preventDefault();
+        };
+        hiddenFileInput.addEventListener('click', intercept, { once: true });
+        fileBtn.focus();
+        fileBtn.click();
+      }
+
       const urlInput = document.querySelector('#add-src-url');
       if (urlInput) urlInput.focus();
       const opmlArea = document.querySelector('#opml-csv-textarea');
+      const fmtSelect = document.querySelector('#import-format-select');
+
+      const setReactControlValue = (el, val) => {
+        const proto = Object.getPrototypeOf(el);
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, val);
+        else el.value = val;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+
+      // 1. Submit unusable CSV -> input MUST be retained (P2-05)
+      setReactControlValue(fmtSelect, 'youtube_csv');
+      await sleepJs(40);
+      const badCsv = 'Channel Id,Channel Url,Channel Title\\ninvalid_id,http://bad,Invalid';
+      setReactControlValue(opmlArea, badCsv);
+      await sleepJs(60);
+      const submitBtn = Array.from(modal?.querySelectorAll('button') || []).find((b) =>
+        (b.textContent || '').includes('执行批量导入')
+      );
+      submitBtn.click();
+      for (let i = 0; i < 40; i++) {
+        await sleepJs(80);
+        if (!submitBtn.disabled) break;
+      }
+      const emptyImportRetainedInput = opmlArea.value === badCsv;
+
+      // 2. Submit valid OPML XML -> MUST succeed in sandboxed renderer (typeof Buffer === 'undefined') and clear textarea (P0-R2-01)
+      setReactControlValue(fmtSelect, 'opml');
+      await sleepJs(40);
+      const validOpml = '<opml version="2.0"><body><outline text="Julia Evans Systems Blog" title="Julia Evans Systems Blog" type="rss" xmlUrl="https://jvns.ca/atom.xml" htmlUrl="https://jvns.ca" /></body></opml>';
+      setReactControlValue(opmlArea, validOpml);
+      await sleepJs(60);
+      submitBtn.click();
+      for (let i = 0; i < 100; i++) {
+        await sleepJs(100);
+        if (opmlArea.value === '') break;
+      }
+      const opmlImportClearedOnSuccess = opmlArea.value === '';
+
       return {
+        rendererBufferIsUndefined: typeof window.Buffer === 'undefined',
         filePickerIsButton: fileBtn?.tagName === 'BUTTON',
-        urlInputFocused: document.activeElement === urlInput,
+        fileInputTriggeredByButton,
+        emptyImportRetainedInput,
+        opmlImportClearedOnSuccess,
         urlInputHasLabel: Boolean(document.querySelector('label[for="add-src-url"]')),
         opmlAreaHasLabel: Boolean(document.querySelector('label[for="opml-csv-textarea"]')),
         urlPlaceholderColor: urlInput ? getComputedStyle(urlInput, '::placeholder').color : null,
@@ -427,13 +797,20 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       };
     })()
   `);
-  const darkSourcesInputAudit = await win.webContents.executeJavaScript(COMPUTED_STYLE_AUDIT_SCRIPT);
-  screenshots.push(await capturePng(win, outDir, '10-dark-1440-sources-modal-a11y.png'));
+  const sourcesAfterLiveImport = await ledgerClient.call<SourceRecord[]>('listSources', {
+    includeUnsubscribed: false,
+  });
+  const liveImportedOpmlPersisted = sourcesAfterLiveImport.some(
+    (s) => s.feedUrl === 'https://jvns.ca/atom.xml'
+  );
 
   // Close Sources modal via Escape
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(220);
+
+  // Let transient bulk-import toast auto-dismiss cleanly before Archival Paper captures
+  await sleep(3100);
 
   // Switch to Archival Paper (`paper`) theme at 1440x920
   await setTheme('paper');
@@ -448,9 +825,14 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   `);
   await sleep(240);
   screenshots.push(await capturePng(win, outDir, '11-paper-1440-editorial-papers.png'));
-  const paper1440Audit = await win.webContents.executeJavaScript(COMPUTED_STYLE_AUDIT_SCRIPT);
+  const paper1440Audit = await runContextStyleAudit(
+    win,
+    'paper-1440-main-stream',
+    mainStreamTextSpecs,
+    mainStreamBorderSpecs
+  );
 
-  // Audit Settings Telegram Vault placeholders in Archival Paper theme too (`P1-28`)
+  // Audit Settings Telegram Vault placeholders & SC 1.4.11 control borders in Archival Paper theme (`P1-28`)
   await win.webContents.executeJavaScript(`
     (() => {
       const settingsBtn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
@@ -463,7 +845,19 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const paperVaultPlaceholderAudit = await win.webContents.executeJavaScript(`
     (() => Boolean(document.querySelector('#tg-bot-token-input') && document.querySelector('#tg-chat-id-input')))()
   `);
-  const paperSettingsInputAudit = await win.webContents.executeJavaScript(COMPUTED_STYLE_AUDIT_SCRIPT);
+  const paperSettingsInputAudit = await runContextStyleAudit(
+    win,
+    'paper-1440-settings-vault',
+    [
+      { label: 'tgBotTokenPlaceholder', selector: '#tg-bot-token-input', pseudo: '::placeholder' },
+      { label: 'tgChatIdPlaceholder', selector: '#tg-chat-id-input', pseudo: '::placeholder' },
+      { label: 'primaryButton', selector: '[aria-label="工作台与隐私安全设置"] .btn-primary' },
+    ],
+    [
+      { label: 'tgBotTokenBorder', selector: '#tg-bot-token-input' },
+      { label: 'tgChatIdBorder', selector: '#tg-chat-id-input' },
+    ]
+  );
   screenshots.push(await capturePng(win, outDir, '12-paper-1440-settings-vault.png'));
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
@@ -519,6 +913,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const zoom200State = await win.webContents.executeJavaScript(`
     (() => {
       const r = document.querySelector('.reader-scroll');
+      const topbar = document.querySelector('.stage-topbar');
       let culprit = null;
       if (r && r.scrollWidth > r.clientWidth + 2) {
         for (const el of r.querySelectorAll('*')) {
@@ -533,13 +928,90 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       return {
         innerWidthCssPx: window.innerWidth,
         docScrollWidth: document.documentElement.scrollWidth,
+        docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
         readerOverflow: r ? r.scrollWidth > r.clientWidth + 2 : false,
+        topbarOverflow: topbar ? topbar.scrollWidth > topbar.clientWidth + 2 : false,
         overflowCulprit: culprit,
       };
     })()
   `);
   screenshots.push(await capturePng(win, outDir, '16-dark-1440-zoom-200pct.png'));
+
+  // Broaden 200% zoom check across Discovery tuner (`17`), Sources modal, and Settings modal!
+  await setTheme('paper');
+  await clickNavKey('自主推荐');
+  await win.webContents.executeJavaScript(`
+    (() => {
+      const closeAudio = document.querySelector('.podcast-audio-bar [aria-label="关闭音频播放栏"]');
+      if (closeAudio) closeAudio.click();
+    })()
+  `);
+  await sleep(160);
+  const zoom200DiscoveryState = await win.webContents.executeJavaScript(`
+    (() => {
+      const r = document.querySelector('.reader-scroll');
+      const stream = document.querySelector('.stream-column');
+      return {
+        innerWidthCssPx: window.innerWidth,
+        docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        readerOverflow: r ? r.scrollWidth > r.clientWidth + 2 : false,
+        streamOverflow: stream ? stream.scrollWidth > stream.clientWidth + 2 : false,
+      };
+    })()
+  `);
+  screenshots.push(await capturePng(win, outDir, '17-paper-1440-discovery-zoom-200pct.png'));
+
+  // Check modal forms fit inside 200% zoom viewport without horizontal clipping
+  await win.webContents.executeJavaScript(`
+    (() => {
+      const btn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
+        (b.textContent || '').includes('订阅接入与同步')
+      );
+      if (btn) btn.click();
+    })()
+  `);
+  await sleep(200);
+  const zoom200SourcesModalFits = await win.webContents.executeJavaScript(`
+    (() => {
+      const card = document.querySelector('.modal-card');
+      if (!card) return false;
+      const r = card.getBoundingClientRect();
+      return r.left >= 0 && r.right <= window.innerWidth + 1;
+    })()
+  `);
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  await sleep(160);
+
+  // 320px CSS Viewport Single-Column Reflow (`WCAG 2.2 SC 1.4.10 Reflow`: 640x920 physical @ 2.0 zoom = 320x460 CSS px!)
+  await setTheme('dark');
+  await clickNavKey('专栏与博客');
+  win.setContentSize(640, 920);
+  await sleep(380);
+  const reflow320State = await win.webContents.executeJavaScript(`
+    (() => {
+      const r = document.querySelector('.reader-scroll');
+      return {
+        innerWidthCssPx: window.innerWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        hasHorizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        readerOverflow: r ? r.scrollWidth > r.clientWidth + 2 : false,
+      };
+    })()
+  `);
+  screenshots.push(await capturePng(win, outDir, '18-dark-320px-wcag-reflow.png'));
+
   win.webContents.setZoomFactor(1.0);
+  win.setContentSize(1440, 920);
+
+  const pdfPlacementMatchesSlot =
+    Boolean(domEmbedSlotRect) &&
+    Math.abs(pdfViewDipBounds.x - domEmbedSlotRect!.x) <= 1 &&
+    Math.abs(pdfViewDipBounds.y - domEmbedSlotRect!.y) <= 1 &&
+    Math.abs(pdfViewDipBounds.width - domEmbedSlotRect!.width) <= 1 &&
+    Math.abs(pdfViewDipBounds.height - domEmbedSlotRect!.height) <= 1 &&
+    pdfViewDipBounds.width >= 500 &&
+    pdfViewDipBounds.height >= 500;
 
   const report = {
     generatedAt: new Date().toISOString(),
@@ -553,52 +1025,126 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       rangeStatus: pdfRangeRes.status,
       rangeHeaderEcho: pdfRangeRes.headers.get('content-range'),
       rangePrefix: pdfRangeText.slice(0, 8),
-      visibleBeforeModal: pdfStageSnapBeforeModal.visible,
-      visibleDuringCommandPalette: pdfStageSnapDuringPalette.visible,
-      visibleAfterCommandPaletteEscape: pdfStageSnapAfterPalette.visible,
+      domEmbedSlotRect,
+      pdfViewDipBounds,
+      pdfPlacementMatchesSlot,
+      composedStageArtifact: '06c-dark-1440-composed-pdfium-stage.png',
+      hostPlusChildBoundsComposite: true,
+      occlusionMatrix: {
+        visibleBeforeModal: pdfStageSnapBeforeModal.visible,
+        visibleDuringCommandPalette: pdfStageSnapDuringPalette.visible,
+        visibleAfterCommandPaletteEscape: pdfStageSnapAfterPalette.visible,
+        visibleDuringSourcesModal: pdfVisibleDuringSources,
+        visibleAfterSourcesModalEscape: pdfVisibleAfterSources,
+        visibleDuringSettingsModal: pdfVisibleDuringSettings,
+        visibleDuringNestedSettingsAndPalette: pdfVisibleDuringNestedSettingsAndPalette,
+        visibleAfterClosingTopPaletteOnly: pdfVisibleAfterClosingTopPaletteOnly,
+        visibleAfterClosingNestedSettings: pdfVisibleAfterClosingNestedSettings,
+        visibleAt1280DrawerClosed: pdfVisibleAt1280DrawerClosed,
+        visibleDuring1280CopilotDrawer: pdfVisibleDuring1280CopilotDrawer,
+        visibleAfterClosingLowerDrawerWhilePaletteOpen:
+          pdfVisibleAfterClosingLowerDrawerWhilePaletteOpen,
+        visibleAfter1280AllOverlaysClosed: pdfVisibleAfter1280AllOverlaysClosed,
+      },
     },
+    nested1280FocusAfterLowerClose,
     audioBarMetrics,
     paletteFocusAudit,
-    sourcesModalAuditDark,
+    sourcesModalAuditDark: {
+      ...sourcesModalAuditDark,
+      liveImportedOpmlPersisted,
+    },
     paperVaultPlaceholderOpened: Boolean(paperVaultPlaceholderAudit),
     dark1440Audit,
     darkPaletteAudit,
     darkSourcesInputAudit,
+    darkSettingsInputAudit,
     paper1440Audit,
     paperSettingsInputAudit,
     compact1280ClosedState,
     constrained860State,
     zoom200State,
+    zoom200DiscoveryState,
+    zoom200SourcesModalFits,
+    reflow320State,
     screenshots,
   };
 
   fs.writeFileSync(path.join(outDir, 'runtime-audit.json'), JSON.stringify(report, null, 2));
 
-  // Fail-fast gate assertions
-  const allContrastChecks = [
-    ...(dark1440Audit.checks ?? []),
-    ...(darkPaletteAudit.checks ?? []),
-    ...(darkSourcesInputAudit.checks ?? []),
-    ...(paper1440Audit.checks ?? []),
-    ...(paperSettingsInputAudit.checks ?? []),
-  ].filter((c: { found?: boolean }) => c.found);
+  // Fail-closed gate assertions: EVERY required selector MUST exist and pass WCAG 2.2 AA contrast!
+  const contextAudits: ContextStyleAuditResult[] = [
+    dark1440Audit,
+    darkPaletteAudit,
+    darkSourcesInputAudit,
+    darkSettingsInputAudit,
+    paper1440Audit,
+    paperSettingsInputAudit,
+  ];
 
-  for (const chk of allContrastChecks) {
-    if (typeof chk.contrast === 'number' && chk.contrast < 4.5) {
-      throw new Error(
-        `WCAG AA contrast failure on ${chk.label} (${chk.selector} ${chk.pseudo ?? ''}): ${chk.contrast}:1 < 4.5:1`
-      );
+  for (const audit of contextAudits) {
+    for (const chk of audit.checks) {
+      if (!chk.found) {
+        throw new Error(
+          `Visual gate missing required selector in ${audit.contextName}: ${chk.label} (${chk.selector})`
+        );
+      }
+      if (typeof chk.contrast !== 'number' || chk.contrast < 4.5) {
+        throw new Error(
+          `WCAG SC 1.4.3 AA text contrast failure in ${audit.contextName} on ${chk.label} (${chk.selector} ${chk.pseudo ?? ''}): ${chk.contrast}:1 < 4.5:1`
+        );
+      }
+    }
+    for (const bChk of audit.borderChecks) {
+      if (!bChk.found) {
+        throw new Error(
+          `Visual gate missing required control border selector in ${audit.contextName}: ${bChk.label} (${bChk.selector})`
+        );
+      }
+      if (typeof bChk.contrast !== 'number' || bChk.contrast < 3.0) {
+        throw new Error(
+          `WCAG SC 1.4.11 non-text border contrast failure in ${audit.contextName} on ${bChk.label} (${bChk.selector}): ${bChk.contrast}:1 < 3.0:1`
+        );
+      }
     }
   }
+
   if (pdfSessionCookies.length !== 0) {
     throw new Error(`Expected 0 cookies in meridian-pdf-ephemeral, got ${pdfSessionCookies.length}`);
   }
   if (pdfRangeRes.status !== 206 || !pdfRangeText.startsWith('%PDF-1.4')) {
     throw new Error(`Expected 206 Partial Content PDF range response, got ${pdfRangeRes.status}`);
   }
-  if (!pdfStageSnapBeforeModal.visible || pdfStageSnapDuringPalette.visible || !pdfStageSnapAfterPalette.visible) {
+  if (!pdfPlacementMatchesSlot) {
     throw new Error(
-      `Native view occlusion transition failed: before=${pdfStageSnapBeforeModal.visible}, during=${pdfStageSnapDuringPalette.visible}, after=${pdfStageSnapAfterPalette.visible}`
+      `PDF child WebContentsView DIP bounds mismatch: slot=${JSON.stringify(domEmbedSlotRect)}, bounds=${JSON.stringify(pdfViewDipBounds)}`
+    );
+  }
+  const occ = report.pdfRuntime.occlusionMatrix;
+  if (
+    !occ.visibleBeforeModal ||
+    occ.visibleDuringCommandPalette ||
+    !occ.visibleAfterCommandPaletteEscape ||
+    occ.visibleDuringSourcesModal ||
+    !occ.visibleAfterSourcesModalEscape ||
+    occ.visibleDuringSettingsModal ||
+    occ.visibleDuringNestedSettingsAndPalette ||
+    occ.visibleAfterClosingTopPaletteOnly ||
+    !occ.visibleAfterClosingNestedSettings ||
+    !occ.visibleAt1280DrawerClosed ||
+    occ.visibleDuring1280CopilotDrawer ||
+    occ.visibleAfterClosingLowerDrawerWhilePaletteOpen ||
+    !occ.visibleAfter1280AllOverlaysClosed
+  ) {
+    throw new Error(`Native view occlusion matrix failure: ${JSON.stringify(occ)}`);
+  }
+  if (
+    nested1280FocusAfterLowerClose.activeId !== 'palette-search-field' ||
+    nested1280FocusAfterLowerClose.copilotDrawerStillMounted ||
+    !nested1280FocusAfterLowerClose.paletteStillOpen
+  ) {
+    throw new Error(
+      `Nested 1280px focus ownership failure (P1-24): ${JSON.stringify(nested1280FocusAfterLowerClose)}`
     );
   }
   if (compact1280ClosedState.copilotDrawerMounted) {
@@ -609,21 +1155,42 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       `Expected 56px rail + 300px stream at 860px, got rail=${constrained860State.railWidth}, stream=${constrained860State.streamWidth}`
     );
   }
-  if (zoom200State.readerOverflow) {
+  if (
+    zoom200State.docOverflow ||
+    zoom200State.readerOverflow ||
+    zoom200DiscoveryState.docOverflow ||
+    zoom200DiscoveryState.readerOverflow ||
+    zoom200DiscoveryState.streamOverflow ||
+    !zoom200SourcesModalFits
+  ) {
     throw new Error(
-      `WCAG 1.4.10 Reflow failure: .reader-scroll overflow at 200% zoom (culprit=${zoom200State.overflowCulprit})`
+      `WCAG 1.4.4 200% zoom failure: reader=${JSON.stringify(zoom200State)}, discovery=${JSON.stringify(zoom200DiscoveryState)}, modalFits=${zoom200SourcesModalFits}`
     );
   }
-  if (!paletteFocusAudit || paletteFocusAudit.outlineWidth !== '2px') {
+  if (reflow320State.hasHorizontalOverflow || reflow320State.readerOverflow) {
     throw new Error(
-      `WCAG 2.4.7 Focus Visible failure on #palette-search-field: ${JSON.stringify(paletteFocusAudit)}`
+      `WCAG 1.4.10 320px single-column reflow failure: ${JSON.stringify(reflow320State)}`
+    );
+  }
+  if (!paletteFocusAudit || paletteFocusAudit.outlineWidth !== '2px' || !paletteFocusAudit.notObscured) {
+    throw new Error(
+      `WCAG 2.4.7 / 2.4.11 Focus Visible / Not Obscured failure on #palette-search-field: ${JSON.stringify(paletteFocusAudit)}`
     );
   }
   if (pdfChildBuf.length < 8500) {
     throw new Error(`Expected real PDFium page render (>8500B), got ${pdfChildBuf.length}B`);
   }
-  if (!sourcesModalAuditDark.filePickerIsButton) {
-    throw new Error('Expected keyboard-accessible <button> file picker in Sources modal');
+  if (
+    !sourcesModalAuditDark.rendererBufferIsUndefined ||
+    !sourcesModalAuditDark.filePickerIsButton ||
+    !sourcesModalAuditDark.fileInputTriggeredByButton ||
+    !sourcesModalAuditDark.emptyImportRetainedInput ||
+    !sourcesModalAuditDark.opmlImportClearedOnSuccess ||
+    !liveImportedOpmlPersisted
+  ) {
+    throw new Error(
+      `Live sandboxed Sources & Bulk Import gate failure: ${JSON.stringify(report.sourcesModalAuditDark)}`
+    );
   }
 
   app.quit();

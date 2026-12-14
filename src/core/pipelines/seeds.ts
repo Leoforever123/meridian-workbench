@@ -235,8 +235,6 @@ export async function ensureSeedSourcesAndSync(
     }
   }
 
-  const totalItems =
-    db.listItems({ partition: 'all', limit: 500 }).length +
-    db.listItems({ partition: 'discovery', limit: 100 }).length;
+  const totalItems = db.countVisibleLedgerItems();
   return { seededSources, syncedSources, totalItems, upsertedItems, errors };
 }

@@ -25,7 +25,7 @@ interface MockSessionState {
     },
     cb: (res: { cancel: boolean; responseHeaders?: Record<string, string[]> }) => void
   ) => void;
-  clearStorageHook?: () => Promise<void>;
+  clearStorageHook?: (opts?: { storages?: string[] }) => Promise<void>;
   clearCount: number;
 }
 
@@ -135,10 +135,10 @@ function getOrCreateMockSession(partition: string) {
         st!.headersReceived = fn;
       },
     },
-    async clearStorageData() {
+    async clearStorageData(opts?: { storages?: string[] }) {
       st!.clearCount += 1;
       if (st!.clearStorageHook) {
-        await st!.clearStorageHook();
+        await st!.clearStorageHook(opts);
       }
     },
   };
@@ -370,18 +370,25 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     );
     expect(shortcuts).toEqual(['toggle-copilot']);
 
-    // 4. Close stage while `pdfSession.clearStorageData()` is pending -> PDF MUST NOT reappear (`P1-04`)
+      // 4. Close stage while `pdfSession.clearStorageData()` is pending -> PDF MUST NOT reappear (`P1-04`)
     const pdfSessionState = mockSessions.get(PDF_EPHEMERAL_PARTITION)!;
+    let enteredClearStorageResolve!: () => void;
+    const enteredClearStorage = new Promise<void>((r) => {
+      enteredClearStorageResolve = r;
+    });
     let releaseClearStorage!: () => void;
-    pdfSessionState.clearStorageHook = () =>
-      new Promise<void>((resolve) => {
+    pdfSessionState.clearStorageHook = () => {
+      // Clear hook immediately so `closeEmbeddedStage()`'s fire-and-forget `clearStorageData()` does not overwrite `releaseClearStorage`
+      pdfSessionState.clearStorageHook = undefined;
+      enteredClearStorageResolve();
+      return new Promise<void>((resolve) => {
         releaseClearStorage = resolve;
       });
+    };
 
     const pendingPdfLoad = manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf#page=2`);
-    await Promise.resolve();
-    await Promise.resolve();
-    // User closes embedded stage while storage clear is still suspended
+    await enteredClearStorage;
+    // User closes embedded stage while storage clear is deterministically suspended
     manager.closeEmbeddedStage();
     expect(manager.pdfView.getVisible()).toBe(false);
     expect(manager.getSnapshot().activeTarget).toBeNull();
@@ -392,6 +399,177 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(afterCancelledSnap.activeTarget).toBeNull();
     expect(manager.pdfView.getVisible()).toBe(false);
     pdfSessionState.clearStorageHook = undefined;
+
+    // 4b. `P1-03`: Occluded PDF view (`occlusionCount = 1`) MUST NOT navigate via popup handler
+    await manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf`);
+    manager.syncGeometry({
+      rect: { x: 400, y: 80, width: 700, height: 600, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'pdf',
+      occlusionCount: 1,
+    });
+    expect(manager.pdfView.getVisible()).toBe(false);
+    const occludedPopupRes = pdfWc.windowOpenHandler!({
+      url: 'https://arxiv.org/pdf/2601.99999.pdf',
+    });
+    expect(occludedPopupRes).toEqual({ action: 'deny' });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(manager.getSnapshot().currentUrl).toBe(`meridian-pdf://local/${sha}.pdf`);
+    manager.syncGeometry({
+      rect: { x: 400, y: 80, width: 700, height: 600, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'pdf',
+      occlusionCount: 0,
+    });
+
+    // 4c. `P1-04` Race A: Obsolete PDF 1 completion MUST NOT call `stop()` on an active newer PDF 2 load
+    const pdfBytes2 = Buffer.from('%PDF-1.7\n2 0 obj\n<<>>\nendobj\n%%EOF\n', 'utf8');
+    const sha2 = crypto.createHash('sha256').update(pdfBytes2).digest('hex');
+    fs.writeFileSync(path.join(pdfDir, `${sha2}.pdf`), pdfBytes2);
+
+    let enteredCookieClear1Resolve!: () => void;
+    const enteredCookieClear1 = new Promise<void>((r) => {
+      enteredCookieClear1Resolve = r;
+    });
+    let releaseCookieClear1!: () => void;
+    pdfSessionState.clearStorageHook = (opts) => {
+      if (opts?.storages?.includes('cookies')) {
+        pdfSessionState.clearStorageHook = undefined;
+        enteredCookieClear1Resolve();
+        return new Promise<void>((resolve) => {
+          releaseCookieClear1 = resolve;
+        });
+      }
+      return Promise.resolve();
+    };
+
+    const load1Promise = manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf#page=1`);
+    await enteredCookieClear1;
+
+    // Start newer PDF 2 load and suspend inside `pdfWc.loadURL`
+    let enteredLoad2Resolve!: () => void;
+    const enteredLoad2 = new Promise<void>((r) => {
+      enteredLoad2Resolve = r;
+    });
+    let releaseLoad2!: () => void;
+    pdfWc.loadHook = (u) => {
+      if (u.includes(sha2)) {
+        pdfWc.loadHook = undefined;
+        enteredLoad2Resolve();
+        return new Promise<void>((resolve) => {
+          releaseLoad2 = resolve;
+        });
+      }
+      return Promise.resolve();
+    };
+    const load2Promise = manager.safeLoadPdfURL(`meridian-pdf://local/${sha2}.pdf#page=1`);
+    await enteredLoad2;
+    expect(pdfWc.isLoading()).toBe(true);
+
+    // Complete obsolete PDF 1 -> newer PDF 2 MUST STILL be loading!
+    releaseCookieClear1();
+    await load1Promise;
+    expect(pdfWc.isLoading()).toBe(true);
+
+    releaseLoad2();
+    const finalLoad2Snap = await load2Promise;
+    expect(finalLoad2Snap.activeTarget).toBe('pdf');
+    expect(finalLoad2Snap.currentUrl).toBe(`meridian-pdf://local/${sha2}.pdf#page=1`);
+
+    // 4d. `P1-04` Race B: Reader geometry submitted before async PDF admission finishes MUST cancel pending admission
+    manager.closeEmbeddedStage();
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+    const raceBPending = manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf`);
+    // Immediately assert `stageMode: 'reader'` synchronously BEFORE `isAllowedPdfUrlAsync` finishes!
+    manager.syncGeometry({
+      rect: { x: 400, y: 80, width: 700, height: 600, visible: false },
+      stageMode: 'reader',
+      activeTarget: null,
+      occlusionCount: 0,
+    });
+    const raceBSnap = await raceBPending;
+    expect(raceBSnap.activeTarget).toBeNull();
+    expect(raceBSnap.visible).toBe(false);
+
+    // 4e. `P1-05`: Background `syncSpotifySavedPodcasts` preserves an open PDF stage via temporary hidden view
+    await manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf`);
+    manager.syncGeometry({
+      rect: { x: 400, y: 80, width: 700, height: 600, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'pdf',
+      occlusionCount: 0,
+    });
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+
+    const { syncSpotifySavedPodcasts } = await import('../src/electron/session-sync.js');
+    const viewsBeforeBg = createdViews.length;
+    const origWithBg = manager.withBackgroundMediaDocument.bind(manager);
+    vi.spyOn(manager, 'withBackgroundMediaDocument').mockImplementation(async (targetUrl, fn) => {
+      return origWithBg(targetUrl, async (bgWc) => {
+        (bgWc as unknown as MockWebContents & { executeJavaScript: () => Promise<unknown> }).executeJavaScript =
+          async () => ({
+            signedOut: false,
+            invalidDocument: false,
+            entries: [{ showId: '1A2B3C4D5E6F7G8H', title: 'The Journal.', publisher: 'WSJ' }],
+          });
+        return fn(bgWc);
+      });
+    });
+
+    const bgSpotifyRes = await syncSpotifySavedPodcasts(
+      manager,
+      {
+        call: async () => ({
+          platform: 'spotify',
+          authenticated: true,
+          imported: 1,
+          updated: 0,
+          skipped: 0,
+          ambiguous: [],
+          warnings: [],
+        }),
+      } as never
+    );
+    expect(bgSpotifyRes.imported).toBe(1);
+    expect(createdViews.length).toBe(viewsBeforeBg + 1);
+    expect(createdViews[createdViews.length - 1]!.webContents.isDestroyed()).toBe(true);
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+    manager.syncGeometry({
+      rect: { x: 400, y: 80, width: 700, height: 600, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'pdf',
+      occlusionCount: 0,
+    });
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+    expect(manager.pdfView.getVisible()).toBe(true);
+
+    // Timeout on `withBackgroundMediaDocument` destroys the background view cleanly (`P1-13`)
+    const viewsBeforeTimeout = createdViews.length;
+    await expect(
+      origWithBg(
+        'https://open.spotify.com/collection/podcasts',
+        () => new Promise<never>(() => {}),
+        25
+      )
+    ).rejects.toThrow(/后台媒体同步超时/);
+    expect(createdViews[viewsBeforeTimeout]!.webContents.isDestroyed()).toBe(true);
+
+    // 4f. `P1-08`: Synchronous navigation callbacks perform ZERO synchronous filesystem operations
+    const realpathSpy = vi.spyOn(fs, 'realpathSync');
+    const openSyncSpy = vi.spyOn(fs, 'openSync');
+    const readSyncSpy = vi.spyOn(fs, 'readSync');
+    pdfWc.emit('will-navigate', { preventDefault: () => {} }, `meridian-pdf://local/${sha}.pdf`);
+    pdfWc.emit('will-redirect', { preventDefault: () => {} }, `meridian-pdf://local/${sha}.pdf`);
+    pdfWc.emit(
+      'will-frame-navigate',
+      { preventDefault: () => {}, url: `meridian-pdf://local/${sha}.pdf`, isMainFrame: true }
+    );
+    expect(realpathSpy).not.toHaveBeenCalled();
+    expect(openSyncSpy).not.toHaveBeenCalled();
+    expect(readSyncSpy).not.toHaveBeenCalled();
+    realpathSpy.mockRestore();
+    openSyncSpy.mockRestore();
+    readSyncSpy.mockRestore();
 
     // 5. Remote HTML landing page on `arxiv.org` is cancelled by `onHeadersReceived` MIME check (`P1-07`)
     let headerOutcome: { cancel: boolean; responseHeaders?: Record<string, string[]> } | null =
@@ -562,6 +740,12 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         if (method === 'getMessage') {
           return storedMessages.get(String(params.messageId)) ?? null;
         }
+        if (method === 'deleteMessage') {
+          const mid = String(params.messageId);
+          deletedMessageIds.push(mid);
+          const existed = storedMessages.delete(mid);
+          return { deleted: existed };
+        }
         if (method === 'ingestMessage') {
           const m = params.message as Omit<MessageRecord, 'id' | 'isUnread' | 'priority' | 'aiSummary' | 'aiDraftReply' | 'aiProvenance'>;
           const id = `ing_${storedMessages.size + 1}`;
@@ -575,6 +759,9 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
             aiProvenance: 'none',
           };
           storedMessages.set(id, rec);
+          if (ingestMessageHook) {
+            await ingestMessageHook(rec);
+          }
           return { record: rec, inserted: true };
         }
         return {};
@@ -587,6 +774,26 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       stop: async () => {},
       getHealthSnapshot: () => ({}),
       syncTelegramChannelsNow: async () => ({ syncedChannels: 1, ingestedMessages: 0, errors: [] }),
+    });
+
+    const deletedMessageIds: string[] = [];
+    let ingestMessageHook: ((rec: MessageRecord) => Promise<void>) | null = null;
+    storedMessages.set('msg_botB_missing_botid', {
+      id: 'msg_botB_missing_botid',
+      platform: 'telegram',
+      bridgeType: 'telegram_bot_api',
+      threadName: 'Chat B',
+      senderName: 'Leo',
+      body: 'Missing botId metadata',
+      isRedacted: false,
+      receivedAt: '2026-12-13T12:00:00.000Z',
+      isUnread: true,
+      priority: 'normal',
+      aiSummary: null,
+      aiDraftReply: null,
+      aiProvenance: 'none',
+      dedupeKey: 'tg:bot:2002/missing-botid',
+      meta: { chatId: '2002' },
     });
 
     const recordedTelegramPaths: string[] = [];
@@ -772,6 +979,50 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         text: 'Verified reply on Bot B',
       })
     ).resolves.toEqual({ messageId: '77' });
+
+    // 6. `P0-02`: Bot API record with matching `chatId` ('2002') but MISSING `meta.botId` MUST BE REJECTED!
+    await expect(
+      sendTgReplyHandler(trustedEvent, {
+        messageId: 'msg_botB_missing_botid',
+        expectedChatId: '2002',
+        text: 'Missing botId must fail closed',
+      })
+    ).rejects.toThrow(/缺少已验证的 Bot 身份|不一致/);
+
+    // 7. `P1-31`: Clearing Telegram vault while `ingestMessage` is awaited MUST roll back the ledger row & suppress push events!
+    const clearVaultHandler = ipcHandlers.get('meridian:bridges:clearTelegramVault')!;
+    let enteredIngestResolve!: () => void;
+    const enteredIngest = new Promise<void>((r) => {
+      enteredIngestResolve = r;
+    });
+    let releaseIngest!: () => void;
+    ingestMessageHook = () => {
+      enteredIngestResolve();
+      return new Promise<void>((resolve) => {
+        releaseIngest = resolve;
+      });
+    };
+
+    const eventsBeforeStalePoll = win.webContents.sentEvents.filter(
+      (e) => e.channel === 'meridian:event:incomingMessage'
+    ).length;
+    const staleSyncPromise = syncTgHandler(trustedEvent, {}) as Promise<{
+      ingestedMessages: number;
+    }>;
+    await enteredIngest;
+
+    // Clear credentials while `ingestMessage` is mid-flight!
+    await clearVaultHandler(trustedEvent, {});
+    releaseIngest();
+    const staleSyncResult = await staleSyncPromise;
+    ingestMessageHook = null;
+
+    expect(staleSyncResult.ingestedMessages).toBe(0);
+    expect(deletedMessageIds.length).toBe(1);
+    const eventsAfterStalePoll = win.webContents.sentEvents.filter(
+      (e) => e.channel === 'meridian:event:incomingMessage'
+    ).length;
+    expect(eventsAfterStalePoll).toBe(eventsBeforeStalePoll);
 
     await mainMod.shutdownGracefully();
     mainMod.resetMainStateForTesting();

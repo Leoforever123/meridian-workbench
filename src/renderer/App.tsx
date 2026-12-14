@@ -162,6 +162,16 @@ function resolveEmbeddedPdfTargetUrl(item: FeedItem, pageNumber?: number): strin
   return null;
 }
 
+function deriveLatestSourceSyncTimestamp(srcList: SourceRecord[]): string | null {
+  return (
+    srcList
+      .map((s) => s.lastSyncedAt)
+      .filter((x): x is string => Boolean(x))
+      .sort()
+      .pop() ?? null
+  );
+}
+
 export const App: React.FC = () => {
   const api = getMeridianApi();
 
@@ -203,6 +213,10 @@ export const App: React.FC = () => {
   const [lastSyncedAt, setLastSyncedAt] = React.useState<string | null>(null);
   const [syncIssues, setSyncIssues] = React.useState<string[]>([]);
   const [showIssuesDetail, setShowIssuesDetail] = React.useState(false);
+  const lastRetryActionRef = React.useRef<
+    | { kind: 'syncAll' }
+    | { kind: 'sessionSync'; platform: 'bilibili' | 'youtube' | 'spotify' }
+  >({ kind: 'syncAll' });
   const [isOnline, setIsOnline] = React.useState(() =>
     typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
       ? navigator.onLine
@@ -265,7 +279,10 @@ export const App: React.FC = () => {
   const [isCompactViewport, setIsCompactViewport] = React.useState(initialCompact);
   const [isCopilotOpen, setIsCopilotOpen] = React.useState(!initialCompact);
   const [copilotContextMode, setCopilotContextMode] = React.useState<'item' | 'global'>('item');
-  const [copilotThread, setCopilotThread] = React.useState<CopilotMessage[]>([]);
+  const [copilotThreadState, setCopilotThreadState] = React.useState<{
+    contextKey: string;
+    messages: CopilotMessage[];
+  }>({ contextKey: '', messages: [] });
   const [isAskingCopilot, setIsAskingCopilot] = React.useState(false);
 
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = React.useState(false);
@@ -389,12 +406,38 @@ export const App: React.FC = () => {
     copilotContextMode === 'item' && effectiveCopilotItem ? 'item' : 'global';
   const activeCopilotContextId =
     activeCopilotContextKind === 'item' && effectiveCopilotItem ? effectiveCopilotItem.id : 'global';
-  const activeCopilotKeyRef = React.useRef(`${activeCopilotContextKind}:${activeCopilotContextId}`);
-  activeCopilotKeyRef.current = `${activeCopilotContextKind}:${activeCopilotContextId}`;
+  const activeCopilotKey = `${activeCopilotContextKind}:${activeCopilotContextId}`;
+  const activeCopilotKeyRef = React.useRef(activeCopilotKey);
+  activeCopilotKeyRef.current = activeCopilotKey;
+  const displayedCopilotThread = React.useMemo(
+    () =>
+      copilotThreadState.contextKey === activeCopilotKey ? copilotThreadState.messages : [],
+    [activeCopilotKey, copilotThreadState]
+  );
+
+  // Live filter snapshot read at execution time so older async callbacks NEVER query with stale filter closures (`P1-18`)
+  const liveFiltersRef = React.useRef({
+    activePartition,
+    paperVenueFilter,
+    unreadOnly,
+    starredOnly,
+    includeFilteredDiscovery,
+    searchQuery,
+  });
+  liveFiltersRef.current = {
+    activePartition,
+    paperVenueFilter,
+    unreadOnly,
+    starredOnly,
+    includeFilteredDiscovery,
+    searchQuery,
+  };
 
   const reloadItems = React.useCallback(async () => {
     const seq = ++listLoadSeqRef.current;
-    const requestedPartition = activePartition;
+    const snap = liveFiltersRef.current;
+    const requestedPartition = snap.activePartition;
+    const querySignature = JSON.stringify(snap);
     try {
       if (requestedPartition === 'messages') {
         const list = await api.listMessages();
@@ -409,21 +452,25 @@ export const App: React.FC = () => {
       }
 
       // Enforce 256-char IPC query limit cleanly (`P1-32`)
-      const boundedSearch = searchQuery.trim().slice(0, 256) || undefined;
+      const boundedSearch = snap.searchQuery.trim().slice(0, 256) || undefined;
       const list = await api.listItems({
         partition: requestedPartition,
         venue:
-          requestedPartition === 'paper' && paperVenueFilter !== 'all'
-            ? paperVenueFilter
+          requestedPartition === 'paper' && snap.paperVenueFilter !== 'all'
+            ? snap.paperVenueFilter
             : undefined,
-        unreadOnly,
-        starredOnly,
+        unreadOnly: snap.unreadOnly,
+        starredOnly: snap.starredOnly,
         includeFilteredDiscovery:
-          requestedPartition === 'discovery' ? includeFilteredDiscovery : false,
+          requestedPartition === 'discovery' ? snap.includeFilteredDiscovery : false,
         searchQuery: boundedSearch,
         limit: 120,
       });
-      if (seq !== listLoadSeqRef.current || activePartitionRef.current !== requestedPartition) {
+      if (
+        seq !== listLoadSeqRef.current ||
+        activePartitionRef.current !== requestedPartition ||
+        JSON.stringify(liveFiltersRef.current) !== querySignature
+      ) {
         return;
       }
       setItems(list);
@@ -435,16 +482,7 @@ export const App: React.FC = () => {
         showToast(`加载列表失败: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-  }, [
-    activePartition,
-    api,
-    includeFilteredDiscovery,
-    paperVenueFilter,
-    searchQuery,
-    showToast,
-    starredOnly,
-    unreadOnly,
-  ]);
+  }, [api, showToast]);
 
   const runBootstrap = React.useCallback(
     async (forceSync = false) => {
@@ -460,13 +498,7 @@ export const App: React.FC = () => {
         setDshStatus(boot.dshStatus);
         const srcList = await api.listSources(false);
         setSources(srcList);
-        const mostRecentSync =
-          srcList
-            .map((s) => s.lastSyncedAt)
-            .filter((x): x is string => Boolean(x))
-            .sort()
-            .pop() ?? new Date().toISOString();
-        setLastSyncedAt(mostRecentSync);
+        setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
         if (boot.seedReport.errors.length > 0) {
           setSyncIssues(boot.seedReport.errors.slice(0, 8));
         }
@@ -511,7 +543,17 @@ export const App: React.FC = () => {
     if (!booting && !bootError) {
       void reloadItems();
     }
-  }, [bootError, booting, reloadItems]);
+  }, [
+    activePartition,
+    bootError,
+    booting,
+    includeFilteredDiscovery,
+    paperVenueFilter,
+    reloadItems,
+    searchQuery,
+    starredOnly,
+    unreadOnly,
+  ]);
 
   // Auto-load discovery candidates when visiting Discovery tab if empty (`P1-18` generation-guarded)
   const autoDiscoveryTriggeredRef = React.useRef(false);
@@ -575,12 +617,12 @@ export const App: React.FC = () => {
           expectedPurgeGen === copilotPurgeGenRef.current &&
           activeCopilotKeyRef.current === expectedKey
         ) {
-          setCopilotThread(msgs);
+          setCopilotThreadState({ contextKey: expectedKey, messages: msgs });
         }
       })
       .catch(() => {
         if (seq === copilotThreadSeqRef.current && activeCopilotKeyRef.current === expectedKey) {
-          setCopilotThread([]);
+          setCopilotThreadState({ contextKey: expectedKey, messages: [] });
         }
       });
   }, [activeCopilotContextId, activeCopilotContextKind, api]);
@@ -599,14 +641,27 @@ export const App: React.FC = () => {
     }
   }, [activePartition, api, selectedItem?.id, stageSession]);
 
-  // Sync `#stage-embed-slot` CSS coordinates -> Main DIP bounds + occlusion lock via callback ref (`P1-05`, `P1-23`)
+  // Sync `#stage-embed-slot` CSS coordinates -> Main DIP bounds + occlusion lock via callback ref (`P1-04`, `P1-05`, `P1-23`)
   const pushStageGeometry = React.useCallback(() => {
-    if (!embedSlotEl || stageSession.mode !== 'embed' || activePartition === 'messages') {
+    if (stageSession.mode !== 'embed' || activePartition === 'messages') {
       void api
         .syncStageGeometry({
           rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
           stageMode: 'reader',
           activeTarget: null,
+          occlusionCount,
+        })
+        .then((snap) => setStageSnapshot(snap))
+        .catch(() => undefined);
+      return;
+    }
+    if (!embedSlotEl) {
+      // Transient mount frame before callback ref `setEmbedSlotEl` commits: stay in `embed` mode with hidden rect so in-flight `loadEmbeddedStage` is NOT cancelled!
+      void api
+        .syncStageGeometry({
+          rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
+          stageMode: 'embed',
+          activeTarget: stageSession.target,
           occlusionCount,
         })
         .then((snap) => setStageSnapshot(snap))
@@ -755,9 +810,15 @@ export const App: React.FC = () => {
         if (res.item) {
           setItems((prev) => prev.map((x) => (x.id === item.id ? res.item! : x)));
         }
-        showToast(
-          `已缓存并提取全文 PDF（共 ${res.pagesCount} 页），可生成 [p. N] 页级核验拆解或无痕阅读`
-        );
+        if (res.item?.fulltextStatus === 'pdf_extracted' && res.item.pagesCount > 0) {
+          showToast(
+            `已缓存并提取全文 PDF（共 ${res.item.pagesCount} 页），可生成 [p. N] 页级核验拆解或无痕阅读`
+          );
+        } else {
+          showToast(
+            'PDF 已缓存供无痕原版阅读，但未检出可提取文本层（可能为扫描版/纯图 PDF），摘要将保持为公开摘要基准'
+          );
+        }
         return res;
       } catch (err) {
         showToast(`PDF 提取提示: ${err instanceof Error ? err.message : String(err)}`);
@@ -775,9 +836,14 @@ export const App: React.FC = () => {
       const fetched = await handleFetchAndExtractPdf(item);
       if (fetched?.item) {
         await handleRunItemDigest(fetched.item);
+        if (fetched.item.fulltextStatus !== 'pdf_extracted' || fetched.item.pagesCount === 0) {
+          showToast(
+            'PDF 已缓存但未检出可提取文本层（可能为扫描版/纯图 PDF），已基于公开摘要元数据生成提炼'
+          );
+        }
       }
     },
-    [handleFetchAndExtractPdf, handleRunItemDigest]
+    [handleFetchAndExtractPdf, handleRunItemDigest, showToast]
   );
 
   const handleOpenEmbeddedStage = React.useCallback(
@@ -860,7 +926,8 @@ export const App: React.FC = () => {
       setUnreadCounts(res.unreadCounts);
       const srcList = await api.listSources(false);
       setSources(srcList);
-      setLastSyncedAt(new Date().toISOString());
+      setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
+      lastRetryActionRef.current = { kind: 'syncAll' };
       setSyncIssues(res.report.errors.slice(0, 8));
       await reloadItems();
       const errNote =
@@ -931,11 +998,12 @@ export const App: React.FC = () => {
           });
         }
         if (report.warnings.length > 0) {
+          lastRetryActionRef.current = { kind: 'sessionSync', platform };
           setSyncIssues(report.warnings.slice(0, 8));
         }
-        setLastSyncedAt(new Date().toISOString());
         const srcList = await api.listSources(false);
         setSources(srcList);
+        setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
         await reloadItems();
 
         const warnNote =
@@ -1195,22 +1263,54 @@ export const App: React.FC = () => {
     ]
   );
 
-  // Determine immutable digest grounding state (`P0-03`, `P1-22`)
+  // Determine 4-state immutable digest grounding (`P0-03`, `P1-22`):
+  // 1. `grounded_current_pdf`: generated from the current extracted PDF revision
+  // 2. `stale_previous_pdf_revision`: generated from an earlier extracted PDF revision (`localPdfPath` or `pagesCount` changed)
+  // 3. `stale_abstract_before_pdf`: generated from abstract metadata before PDF extraction
+  // 4. `abstract_or_feed` / `legacy_unknown_grounding`: current item has no extracted PDF, or legacy digest lacks grounding metadata
   const isCurrentItemPdfExtracted =
     selectedItem?.partition === 'paper' &&
     selectedItem.fulltextStatus === 'pdf_extracted' &&
     selectedItem.pagesCount > 0 &&
     Boolean(selectedItem.localPdfPath);
 
-  const isDigestGroundedToCurrentPdf = Boolean(
-    isCurrentItemPdfExtracted &&
-      selectedItem?.aiGrounding?.fulltextStatus === 'pdf_extracted' &&
-      selectedItem.aiGrounding.localPdfPath === selectedItem.localPdfPath &&
-      selectedItem.aiGrounding.pagesCount === selectedItem.pagesCount
-  );
+  const digestGroundingKind:
+    | 'grounded_current_pdf'
+    | 'stale_previous_pdf_revision'
+    | 'stale_abstract_before_pdf'
+    | 'legacy_unknown_grounding'
+    | 'abstract_or_feed' = (() => {
+    if (!selectedItem?.aiDigestMd) {
+      return 'abstract_or_feed';
+    }
+    const g = selectedItem.aiGrounding;
+    if (!g) {
+      return 'legacy_unknown_grounding';
+    }
+    if (g.fulltextStatus === 'pdf_extracted') {
+      if (
+        isCurrentItemPdfExtracted &&
+        g.localPdfPath === selectedItem.localPdfPath &&
+        g.pagesCount === selectedItem.pagesCount
+      ) {
+        return 'grounded_current_pdf';
+      }
+      return 'stale_previous_pdf_revision';
+    }
+    if (isCurrentItemPdfExtracted) {
+      return 'stale_abstract_before_pdf';
+    }
+    return 'abstract_or_feed';
+  })();
 
-  const isDigestStaleAfterPdfExtraction = Boolean(
-    isCurrentItemPdfExtracted && selectedItem?.aiDigestMd && !isDigestGroundedToCurrentPdf
+  const isDigestGroundedToCurrentPdf = digestGroundingKind === 'grounded_current_pdf';
+  const digestSuppliedPages =
+    selectedItem?.aiGrounding?.suppliedPagesCount && selectedItem.aiGrounding.suppliedPagesCount > 0
+      ? selectedItem.aiGrounding.suppliedPagesCount
+      : selectedItem?.aiGrounding?.pagesCount ?? 0;
+
+  const hasPlayablePodcastAudio = Boolean(
+    selectedItem?.mediaUrl && parseStrictPublicHttpsUrl(selectedItem.mediaUrl)
   );
 
   const shellClassName =
@@ -1428,7 +1528,14 @@ export const App: React.FC = () => {
                   type="button"
                   className="btn btn-compact"
                   disabled={isSyncing}
-                  onClick={() => void handleSyncAllSources()}
+                  onClick={() => {
+                    const act = lastRetryActionRef.current;
+                    if (act.kind === 'sessionSync') {
+                      void handleSessionSync(act.platform);
+                    } else {
+                      void handleSyncAllSources();
+                    }
+                  }}
                 >
                   重试同步
                 </button>
@@ -1603,6 +1710,7 @@ export const App: React.FC = () => {
                       else streamCardRefs.current.delete(msg.id);
                     }}
                     type="button"
+                    aria-pressed={selected}
                     className={`stream-card ${selected ? 'selected' : ''} ${
                       msg.isUnread ? '' : 'is-read'
                     }`}
@@ -1668,6 +1776,7 @@ export const App: React.FC = () => {
                     else streamCardRefs.current.delete(item.id);
                   }}
                   type="button"
+                  aria-pressed={selected}
                   className={`stream-card ${selected ? 'selected' : ''} ${
                     item.isRead ? 'is-read' : ''
                   }`}
@@ -1896,7 +2005,7 @@ export const App: React.FC = () => {
 
                 {selectedItem?.partition === 'podcast' && (
                   <>
-                    {selectedItem.mediaUrl && parseStrictPublicHttpsUrl(selectedItem.mediaUrl) ? (
+                    {hasPlayablePodcastAudio ? (
                       <button
                         type="button"
                         className="btn btn-compact btn-primary"
@@ -1974,7 +2083,10 @@ export const App: React.FC = () => {
                       <Sparkles size={12} />
                       {isSummarizing
                         ? 'DSH 分析中…'
-                        : isDigestStaleAfterPdfExtraction
+                        : digestGroundingKind === 'stale_abstract_before_pdf' ||
+                            digestGroundingKind === 'stale_previous_pdf_revision' ||
+                            (isCurrentItemPdfExtracted &&
+                              digestGroundingKind === 'legacy_unknown_grounding')
                           ? '重新生成全文页级拆解'
                           : 'DSH 深度摘要'}
                     </button>
@@ -2194,9 +2306,19 @@ export const App: React.FC = () => {
                         <div className="digest-callout-header">
                           <strong style={{ fontSize: '13.5px' }}>⚡ 结构化技术提炼</strong>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                            {isDigestStaleAfterPdfExtraction && !isSummarizing && (
+                            {!isSummarizing && digestGroundingKind === 'stale_abstract_before_pdf' && (
                               <span className="prov-pill caution">
                                 生成于全文提取前 (Abstract-Only 基准)
+                              </span>
+                            )}
+                            {!isSummarizing && digestGroundingKind === 'stale_previous_pdf_revision' && (
+                              <span className="prov-pill caution">
+                                生成于旧版 PDF 快照 ({selectedItem.aiGrounding?.pagesCount ?? '?'} 页历史版本)
+                              </span>
+                            )}
+                            {!isSummarizing && digestGroundingKind === 'legacy_unknown_grounding' && (
+                              <span className="prov-pill caution">
+                                历史摘要 (缺少基准快照)
                               </span>
                             )}
                             {isSummarizing ? (
@@ -2263,11 +2385,15 @@ export const App: React.FC = () => {
 
                             <div className="digest-disclaimer">
                               内容溯源声明：以上提炼基于{' '}
-                              {isDigestGroundedToCurrentPdf
-                                ? `本地提取的 ${selectedItem.pagesCount} 页 PDF 全文（[p. N] 页码已通过边界核验，点击页码可直跳 PDF 对应页）`
-                                : isDigestStaleAfterPdfExtraction
-                                  ? 'PDF 提取前的摘要元数据（点击上方「重新生成全文页级拆解」即可纳入新提取的 PDF 全文）'
-                                  : '当前订阅源公开摘要/正文'}{' '}
+                              {digestGroundingKind === 'grounded_current_pdf'
+                                ? `当前已提取的 ${selectedItem.pagesCount} 页 PDF 全文（送检 ${digestSuppliedPages}/${selectedItem.pagesCount} 个非空页，单页采样上限 1,700 字符，[p. N] 页码已通过边界核验，点击可直跳对应页）`
+                                : digestGroundingKind === 'stale_previous_pdf_revision'
+                                  ? `早先版本全文 PDF 快照（历史 ${selectedItem.aiGrounding?.pagesCount ?? '?'} 页；当前 PDF 已更新，页码跳转已冻结，点击上方「重生成拆解」即可对齐新版 PDF）`
+                                  : digestGroundingKind === 'stale_abstract_before_pdf'
+                                    ? 'PDF 提取前的公开摘要元数据（页码跳转已冻结，点击上方「重新生成全文页级拆解」即可纳入当前提取的 PDF 全文）'
+                                    : digestGroundingKind === 'legacy_unknown_grounding'
+                                      ? '未记录基准快照的历史摘要（页码跳转已冻结，建议点击重新生成）'
+                                      : '当前订阅源公开摘要/正文'}{' '}
                               自动生成，关键研究结论请核对原文献。
                             </div>
                           </>
@@ -2275,21 +2401,14 @@ export const App: React.FC = () => {
                       </section>
                     )}
 
-                    {/* Primary Purified Markdown Body */}
+                    {/* Primary Purified Markdown Body (untrusted article body NEVER receives page-citation authority `P1-22`) */}
                     <MarkdownArticle
                       markdown={
                         selectedItem.contentMd ||
                         selectedItem.summaryText ||
                         '*当前条目暂无扩展正文，可切换至顶部「内嵌视图 / 原网页」查看完整多媒体内容。*'
                       }
-                      verifiedPdfPageCount={
-                        isCurrentItemPdfExtracted ? selectedItem.pagesCount : 0
-                      }
-                      onJumpToPdfPage={
-                        isCurrentItemPdfExtracted
-                          ? (pageNum) => void handleOpenEmbeddedStage(selectedItem, pageNum)
-                          : undefined
-                      }
+                      verifiedPdfPageCount={0}
                     />
 
                     {/* Podcast Timed Cues vs Untimed Show-Notes Guide */}
@@ -2331,7 +2450,7 @@ export const App: React.FC = () => {
                               <div key={`${idx}-${seg.startSec ?? 'u'}`} className="transcript-row">
                                 {selectedItem.transcriptKind === 'timed' &&
                                 seg.startSec !== null &&
-                                selectedItem.mediaUrl?.startsWith('https://') ? (
+                                hasPlayablePodcastAudio ? (
                                   <button
                                     type="button"
                                     className="transcript-seek-btn"
@@ -2397,7 +2516,7 @@ export const App: React.FC = () => {
         stackZIndex={getLayerZIndex('copilot-drawer')}
         selectedItem={effectiveCopilotItem}
         contextMode={activeCopilotContextKind}
-        thread={copilotThread}
+        thread={displayedCopilotThread}
         dshStatus={dshStatus}
         dshProgress={dshProgress}
         settings={settings}
@@ -2417,10 +2536,13 @@ export const App: React.FC = () => {
             .askCopilot({ contextKind, contextId, question })
             .then((res) => {
               if (
-                expectedPurgeGen === copilotPurgeGenRef.current &&
-                activeCopilotKeyRef.current === expectedKey
+                expectedPurgeGen === copilotPurgeGenRef.current
               ) {
-                setCopilotThread(res.thread);
+                setCopilotThreadState((prev) =>
+                  activeCopilotKeyRef.current === expectedKey
+                    ? { contextKey: expectedKey, messages: res.thread }
+                    : prev
+                );
               }
               if (res.fallbackReason && expectedPurgeGen === copilotPurgeGenRef.current) {
                 showToast(`副驾已由本地确定性引擎回答 (${res.fallbackReason})`);
@@ -2454,15 +2576,17 @@ export const App: React.FC = () => {
           try {
             const res = await api.addSource(payload);
             setUnreadCounts(res.unreadCounts);
-            setSources(await api.listSources(false));
+            const nextSources = await api.listSources(false);
+            setSources(nextSources);
+            setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
             await reloadItems();
             if (res.syncRes?.error) {
+              lastRetryActionRef.current = { kind: 'syncAll' };
               setSyncIssues((prev) => [`${res.source.title}: ${res.syncRes.error}`, ...prev].slice(0, 8));
               showToast(
                 `已保存订阅源「${res.source.title}」，但首次拉取失败：${res.syncRes.error}`
               );
             } else {
-              setLastSyncedAt(new Date().toISOString());
               showToast(`已接入并同步订阅源：${res.source.title} (${res.syncRes.count} 条)`);
             }
             return true;
@@ -2492,11 +2616,25 @@ export const App: React.FC = () => {
           try {
             const res = await api.importOpmlOrCsv(format, content);
             setUnreadCounts(res.unreadCounts);
-            setSources(await api.listSources(false));
-            setLastSyncedAt(new Date().toISOString());
+            const nextSources = await api.listSources(false);
+            setSources(nextSources);
+            setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
+            if (res.syncErrors && res.syncErrors.length > 0) {
+              lastRetryActionRef.current = { kind: 'syncAll' };
+              setSyncIssues((prev) => [...res.syncErrors!, ...prev].slice(0, 8));
+            }
             await reloadItems();
+            const admitted = res.imported + res.updated;
+            if (admitted === 0) {
+              showToast(`未导入有效订阅源（共跳过 ${res.skipped} 项），已为您保留输入内容`);
+              return false;
+            }
+            const failNote =
+              res.syncFailed && res.syncFailed > 0
+                ? `（其中 ${res.syncFailed} 个源首次拉取失败，已记录至同步提示栏）`
+                : '';
             showToast(
-              `批量导入完成：新增 ${res.imported} 个源，更新 ${res.updated} 个源（跳过 ${res.skipped} 项）`
+              `批量导入完成：新增 ${res.imported} 个源，更新 ${res.updated} 个源（跳过 ${res.skipped} 项）${failNote}`
             );
             return true;
           } catch (err) {
@@ -2570,9 +2708,9 @@ export const App: React.FC = () => {
           copilotAskSeqRef.current += 1;
           setIsAskingCopilot(false);
           setDshProgress(null);
-          setCopilotThread([]);
+          setCopilotThreadState({ contextKey: '', messages: [] });
           void api.purgeCopilotHistory().then(() => {
-            setCopilotThread([]);
+            setCopilotThreadState({ contextKey: '', messages: [] });
             showToast('已彻底清空本地 SQLite 中的 AI 副驾对话历史（进行中请求亦已作废）');
           });
         }}

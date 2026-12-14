@@ -15,14 +15,41 @@ import {
   isAcceptableRemotePdfDocumentResponse,
   isAllowedMediaPermission,
   isAllowedMediaUrl,
-  isAllowedPdfUrl,
   isAllowedPdfUrlAsync,
+  isAllowedPdfUrlSyntax,
   isGoogleAuthFlowUrl,
   matchGlobalWorkbenchShortcut,
   normalizeMediaStageUrl,
   stripPdfRequestAuthHeaders,
   stripPdfResponseCookieHeaders,
 } from './security-policy.js';
+
+const EPHEMERAL_PDF_DIR_PREFIX = 'meridian-pdf-ephemeral-';
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+function reapOrphanedEphemeralPdfDirs(ramTmpRoot: string): void {
+  try {
+    for (const entry of fs.readdirSync(ramTmpRoot)) {
+      if (!entry.startsWith(EPHEMERAL_PDF_DIR_PREFIX)) continue;
+      const pidPart = entry.slice(EPHEMERAL_PDF_DIR_PREFIX.length).split('-')[0] ?? '';
+      const pid = Number(pidPart);
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && !isProcessAlive(pid)) {
+        fs.rmSync(path.join(ramTmpRoot, entry), { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // ignore best-effort orphan sweep
+  }
+}
 
 export { matchGlobalWorkbenchShortcut };
 export type { GlobalShortcutAction };
@@ -48,6 +75,7 @@ export class MediaViewsManager {
   private lastBlockedUrl: string | null = null;
   private destroyed = false;
   private readonly ephemeralPdfSessionDir: string | null;
+  private readonly onProcessExitCleanup: (() => void) | null;
   private readonly onDisplayMetricsChanged = () => {
     this.recomputeAndApplyBounds();
     this.emitSnapshot();
@@ -61,14 +89,27 @@ export class MediaViewsManager {
   ) {
     this.mediaSession = session.fromPartition(MEDIA_PARTITION);
     if (typeof session.fromPath === 'function') {
-      const baseTmp =
-        process.env.MERIDIAN_TMP_DIR ?? (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
-      const ephDir = fs.mkdtempSync(path.join(baseTmp, 'meridian-pdf-ephemeral-'));
+      // Strictly prefer Linux `/dev/shm` RAM tmpfs regardless of `MERIDIAN_TMP_DIR` so ephemeral PDF
+      // session bytes never hit persistent disk, with crash-safe dead-PID reaping & exit cleanup.
+      const ramTmpRoot = fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir();
+      reapOrphanedEphemeralPdfDirs(ramTmpRoot);
+      const ephDir = fs.mkdtempSync(
+        path.join(ramTmpRoot, `${EPHEMERAL_PDF_DIR_PREFIX}${process.pid}-`)
+      );
       fs.chmodSync(ephDir, 0o700);
       this.ephemeralPdfSessionDir = ephDir;
+      this.onProcessExitCleanup = () => {
+        try {
+          fs.rmSync(ephDir, { recursive: true, force: true });
+        } catch {
+          // ignore exit cleanup error
+        }
+      };
+      process.once('exit', this.onProcessExitCleanup);
       this.pdfSession = session.fromPath(ephDir, { cache: false });
     } else {
       this.ephemeralPdfSessionDir = null;
+      this.onProcessExitCleanup = null;
       this.pdfSession = session.fromPartition(PDF_EPHEMERAL_PARTITION);
     }
 
@@ -207,11 +248,14 @@ export class MediaViewsManager {
     });
   }
 
-  private checkMediaNavigationAllowed(targetUrl: string): boolean {
+  private checkMediaNavigationAllowed(targetUrl: string, isMainFrame = true): boolean {
     if (isAllowedMediaUrl(targetUrl, { allowGoogleAuth: this.googleAuthFlowActive })) {
       return true;
     }
-    // Automatically open scoped Google auth eligibility ONLY when an active YouTube flow redirects to Google Auth
+    // Automatically open scoped Google auth eligibility ONLY for top-level main-frame YouTube sign-in redirects (`P1-01`)
+    if (!isMainFrame) {
+      return false;
+    }
     const currentUrl = this.mediaView.webContents.isDestroyed()
       ? ''
       : this.mediaView.webContents.getURL();
@@ -264,20 +308,25 @@ export class MediaViewsManager {
       if (!details.isMainFrame && details.url === 'about:blank') {
         return;
       }
-      if (!this.checkMediaNavigationAllowed(details.url)) {
+      if (!this.checkMediaNavigationAllowed(details.url, details.isMainFrame)) {
         details.preventDefault();
         this.recordBlockedNavigation(details.url);
       }
     });
 
     wc.setWindowOpenHandler(({ url: popupUrl }) => {
-      // Inactive/hidden views must NEVER steal active stage ownership (`P1-03`)
-      if (this.stageMode !== 'embed' || this.activeTarget !== 'media') {
+      // Inactive, hidden, or modal-occluded views must NEVER initiate navigation or steal stage ownership (`P1-03`)
+      if (
+        this.stageMode !== 'embed' ||
+        this.activeTarget !== 'media' ||
+        this.occlusionCount > 0 ||
+        !this.mediaView.getVisible()
+      ) {
         this.recordBlockedNavigation(popupUrl);
         return { action: 'deny' };
       }
       const normalized = normalizeMediaStageUrl(popupUrl);
-      if (this.checkMediaNavigationAllowed(normalized)) {
+      if (this.checkMediaNavigationAllowed(normalized, true)) {
         void this.safeLoadMediaURL(normalized, {
           allowGoogleAuth: this.googleAuthFlowActive || isGoogleAuthFlowUrl(normalized),
         }).catch(() => undefined);
@@ -314,14 +363,14 @@ export class MediaViewsManager {
     });
 
     wc.on('will-navigate', (event, targetUrl) => {
-      if (!isAllowedPdfUrl(targetUrl, this.pdfCacheDir)) {
+      if (!isAllowedPdfUrlSyntax(targetUrl)) {
         event.preventDefault();
         this.recordBlockedNavigation(targetUrl);
       }
     });
 
     wc.on('will-redirect', (event, targetUrl) => {
-      if (!isAllowedPdfUrl(targetUrl, this.pdfCacheDir)) {
+      if (!isAllowedPdfUrlSyntax(targetUrl)) {
         event.preventDefault();
         this.recordBlockedNavigation(targetUrl);
       }
@@ -331,19 +380,24 @@ export class MediaViewsManager {
       if (this.isInternalChromiumPdfViewerSubframe(details.url, details.isMainFrame)) {
         return;
       }
-      if (!isAllowedPdfUrl(details.url, this.pdfCacheDir)) {
+      if (!isAllowedPdfUrlSyntax(details.url)) {
         details.preventDefault();
         this.recordBlockedNavigation(details.url);
       }
     });
 
     wc.setWindowOpenHandler(({ url: popupUrl }) => {
-      // Inactive/hidden PDF view must NEVER steal active stage ownership (`P1-03`)
-      if (this.stageMode !== 'embed' || this.activeTarget !== 'pdf') {
+      // Inactive, hidden, or modal-occluded PDF view must NEVER initiate navigation or steal stage ownership (`P1-03`)
+      if (
+        this.stageMode !== 'embed' ||
+        this.activeTarget !== 'pdf' ||
+        this.occlusionCount > 0 ||
+        !this.pdfView.getVisible()
+      ) {
         this.recordBlockedNavigation(popupUrl);
         return { action: 'deny' };
       }
-      if (isAllowedPdfUrl(popupUrl, this.pdfCacheDir)) {
+      if (isAllowedPdfUrlSyntax(popupUrl)) {
         void this.safeLoadPdfURL(popupUrl).catch(() => undefined);
       } else {
         this.recordBlockedNavigation(popupUrl);
@@ -470,17 +524,16 @@ export class MediaViewsManager {
     }
 
     await this.pdfView.webContents.loadURL(rawUrl);
-    await this.pdfSession.clearStorageData();
+    await this.pdfSession.clearStorageData({ storages: ['cookies'] });
 
+    // An obsolete load (`this.navigationSeq !== seq`) MUST NOT call `stop()` on the shared `pdfView`
+    // because a newer load (`this.navigationSeq > seq`) may already be actively navigating (`P1-04` Race A).
     if (
       this.destroyed ||
       this.navigationSeq !== seq ||
       this.stageMode !== 'embed' ||
       this.activeTarget !== 'pdf'
     ) {
-      if (!this.pdfView.webContents.isDestroyed()) {
-        this.pdfView.webContents.stop();
-      }
       this.recomputeAndApplyBounds();
       return this.getSnapshot();
     }
@@ -488,6 +541,76 @@ export class MediaViewsManager {
     this.recomputeAndApplyBounds();
     this.emitSnapshot();
     return this.getSnapshot();
+  }
+
+  /**
+   * Executes a bounded read-only DOM inspection inside a temporary hidden `WebContentsView`
+   * bound to `mediaSession`, preserving any active stage (`pdf` or `reader`) without hijacking
+   * `activeTarget` or `stageMode` (`P1-05`).
+   */
+  async withBackgroundMediaDocument<T>(
+    targetUrl: string,
+    fn: (wc: Electron.WebContents) => Promise<T>,
+    timeoutMs = 18_000
+  ): Promise<T> {
+    const normalized = normalizeMediaStageUrl(targetUrl);
+    if (!isAllowedMediaUrl(normalized, { allowGoogleAuth: false })) {
+      throw new Error(`Blocked background sync navigation outside allowlist: ${targetUrl.slice(0, 140)}`);
+    }
+    const isOffscreenGate = Boolean(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR);
+    const bgView = new WebContentsView({
+      webPreferences: {
+        session: this.mediaSession,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        navigateOnDragDrop: false,
+        offscreen: isOffscreenGate,
+      },
+    });
+    bgView.setVisible(false);
+    bgView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+    bgView.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    bgView.webContents.on('will-navigate', (ev, navUrl) => {
+      if (!isAllowedMediaUrl(navUrl, { allowGoogleAuth: false })) {
+        ev.preventDefault();
+      }
+    });
+    bgView.webContents.on('will-redirect', (ev, navUrl) => {
+      if (!isAllowedMediaUrl(navUrl, { allowGoogleAuth: false })) {
+        ev.preventDefault();
+      }
+    });
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const workPromise = (async () => {
+        await bgView.webContents.loadURL(normalized);
+        return await fn(bgView.webContents);
+      })();
+      if (timeoutMs <= 0) {
+        return await workPromise;
+      }
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`后台媒体同步超时 (${timeoutMs}ms): ${normalized}`));
+        }, timeoutMs);
+      });
+      return await Promise.race([workPromise, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      try {
+        if (!bgView.webContents.isDestroyed()) {
+          if (bgView.webContents.isLoading()) {
+            bgView.webContents.stop();
+          }
+          bgView.webContents.close();
+        }
+      } catch {
+        // ignore bg cleanup error
+      }
+    }
   }
 
   syncGeometry(payload: {
@@ -498,10 +621,19 @@ export class MediaViewsManager {
   }): StageStateSnapshot {
     const wasOccludedOrReader = this.occlusionCount > 0 || this.stageMode !== 'embed';
     this.lastRect = payload.rect;
-    if (payload.stageMode !== 'embed' && this.stageMode === 'embed') {
-      // Cancel any pending async navigation so it cannot resurface after switching to reader (`P1-04`)
+    if (payload.stageMode !== 'embed') {
+      // Unconditionally invalidate any pending async admission or load whenever React asserts `reader` (`P1-04` Race B)
       this.navigationSeq += 1;
       this.googleAuthFlowActive = false;
+      this.activeTarget = null;
+      if (!this.mediaView.webContents.isDestroyed() && this.mediaView.webContents.isLoading()) {
+        this.mediaView.webContents.stop();
+      }
+      if (!this.pdfView.webContents.isDestroyed() && this.pdfView.webContents.isLoading()) {
+        this.pdfView.webContents.stop();
+      }
+    } else if (payload.activeTarget && this.activeTarget && payload.activeTarget !== this.activeTarget) {
+      this.activeTarget = payload.activeTarget;
     }
     this.stageMode = payload.stageMode;
     this.occlusionCount = payload.occlusionCount;
@@ -634,6 +766,9 @@ export class MediaViewsManager {
       }
       if (!this.pdfView.webContents.isDestroyed()) {
         this.pdfView.webContents.close();
+      }
+      if (this.onProcessExitCleanup) {
+        process.off('exit', this.onProcessExitCleanup);
       }
       if (this.ephemeralPdfSessionDir) {
         fs.rmSync(this.ephemeralPdfSessionDir, { recursive: true, force: true });

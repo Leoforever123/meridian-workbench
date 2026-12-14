@@ -25,26 +25,50 @@ import type {
 } from '../shared/types.js';
 
 interface PreloadLocationLike {
+  href?: string;
+  origin?: string;
   protocol?: string;
   hostname?: string;
   port?: string;
   pathname?: string;
+  search?: string;
+}
+
+const TRUSTED_DOC_ARG_PREFIX = '--meridian-trusted-doc=';
+
+export function isTrustedPreloadLocationForTarget(
+  loc: PreloadLocationLike | undefined,
+  argv: readonly string[]
+): boolean {
+  if (!loc || typeof loc.href !== 'string' || !loc.href) {
+    return false;
+  }
+  const argEntry = argv.find((a) => a.startsWith(TRUSTED_DOC_ARG_PREFIX));
+  if (!argEntry) {
+    return false;
+  }
+  const expectedTarget = argEntry.slice(TRUSTED_DOC_ARG_PREFIX.length);
+  if (!expectedTarget) {
+    return false;
+  }
+  if (expectedTarget.startsWith('file://')) {
+    const cleanHref = loc.href.split('#')[0] ?? '';
+    return loc.protocol === 'file:' && cleanHref === expectedTarget && (!loc.search || loc.search === '');
+  }
+  if (/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(expectedTarget)) {
+    return (
+      loc.protocol === 'http:' &&
+      loc.origin === expectedTarget &&
+      (loc.pathname === '/' || loc.pathname === '/index.html')
+    );
+  }
+  return false;
 }
 
 function isTrustedWorkbenchDocumentLocation(): boolean {
   const loc = (globalThis as { location?: PreloadLocationLike }).location;
-  if (!loc) {
-    return false;
-  }
-  if (loc.protocol === 'file:') {
-    return true;
-  }
-  return (
-    loc.protocol === 'http:' &&
-    loc.hostname === '127.0.0.1' &&
-    Boolean(loc.port) &&
-    (loc.pathname === '/' || loc.pathname === '/index.html')
-  );
+  const argv = typeof process !== 'undefined' && Array.isArray(process.argv) ? process.argv : [];
+  return isTrustedPreloadLocationForTarget(loc, argv);
 }
 
 const meridianApi: MeridianBridgeApi = Object.freeze({

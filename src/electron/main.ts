@@ -418,6 +418,16 @@ function registerAllIpcHandlers(): void {
               inserted: boolean;
               unreadCounts?: Record<PartitionId, number>;
             }>('ingestMessage', { message: msg });
+            // Re-check vault generation AFTER awaited ledger write (`P1-31`):
+            // if credentials were cleared or replaced mid-write, roll back and never publish stale push events!
+            if (telegramVaultGeneration !== startGen) {
+              if (saved.inserted) {
+                await ledger
+                  .call('deleteMessage', { messageId: saved.record.id })
+                  .catch(() => undefined);
+              }
+              break;
+            }
             if (saved.inserted) {
               botIngested += 1;
               sendToMainWindow('meridian:event:incomingMessage', saved);
@@ -488,9 +498,11 @@ function registerAllIpcHandlers(): void {
       }
       const currentDest = telegramVault!.getPublicDestinationInfo();
       const recordedBotId =
-        typeof targetMsg.meta?.botId === 'string' ? targetMsg.meta.botId : '';
-      if (recordedBotId && currentDest.botId && recordedBotId !== currentDest.botId) {
-        throw new Error('所选消息所属 Bot 与当前已配置 Bot 不一致，已拦截跨 Bot 发送');
+        typeof targetMsg.meta?.botId === 'string' ? targetMsg.meta.botId.trim() : '';
+      if (!recordedBotId || !currentDest.botId || recordedBotId !== currentDest.botId) {
+        throw new Error(
+          '所选消息缺少受验证 Bot ID 或与当前已配置 Bot 不一致，已拦截发送（请改用剪贴板复制草稿）'
+        );
       }
       return sendTelegramBotReply(telegramVault!, text, {
         ...telegramBotFetchOptsOverride,
@@ -610,6 +622,7 @@ function registerAllIpcHandlers(): void {
 
 async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow> {
   const isVisualGate = Boolean(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR);
+  const authorizedDocTarget = trustedDevServerOrigin ?? allowedDistIndexFileUrl;
   const win = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -622,6 +635,7 @@ async function createWorkbenchWindow(pdfCacheDir: string): Promise<BrowserWindow
     paintWhenInitiallyHidden: isVisualGate,
     webPreferences: {
       preload: preloadCjsPath,
+      additionalArguments: [`--meridian-trusted-doc=${authorizedDocTarget}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,

@@ -3,10 +3,79 @@ import Markdown, { type Components } from 'react-markdown';
 import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
-import { linkifyVerifiedPageCitations, safeMarkdownUrlTransform } from '../design-tokens.js';
+import { safeMarkdownUrlTransform, splitVerifiedPageCitationText } from '../design-tokens.js';
 import { getMeridianApi } from '../meridian-api.js';
 
 export { safeMarkdownUrlTransform };
+
+interface MdastNodeLike {
+  type: string;
+  value?: string;
+  children?: MdastNodeLike[];
+  data?: Record<string, unknown>;
+}
+
+const SKIP_CITATION_NODE_TYPES = new Set([
+  'link',
+  'linkReference',
+  'definition',
+  'code',
+  'inlineCode',
+  'html',
+  'math',
+  'inlineMath',
+]);
+
+/**
+ * AST-level Remark plugin that synthesizes `<meridian-page-ref>` controls ONLY from plain `text` nodes
+ * whose `[p. N]` / `[p. N–M]` range satisfies `1 <= N <= M <= maxVerifiedPage` (`P1-22`).
+ * Supplied Markdown links (even with character references like `[p. 999](&#35;meridian-page-1)`) are
+ * skipped by `SKIP_CITATION_NODE_TYPES` and defanged by `safeMarkdownUrlTransform`, while raw HTML
+ * `<meridian-page-ref>` tags are stripped by `skipHtml={true}`.
+ */
+function createRemarkVerifiedCitationsPlugin(maxVerifiedPage: number) {
+  return () => (tree: MdastNodeLike) => {
+    if (!Number.isInteger(maxVerifiedPage) || maxVerifiedPage <= 0) {
+      return;
+    }
+    const visitContainer = (node: MdastNodeLike) => {
+      if (!Array.isArray(node.children) || SKIP_CITATION_NODE_TYPES.has(node.type)) {
+        return;
+      }
+      const nextChildren: MdastNodeLike[] = [];
+      for (const child of node.children) {
+        if (child.type === 'text' && typeof child.value === 'string') {
+          const split = splitVerifiedPageCitationText(child.value, maxVerifiedPage);
+          if (split.length === 1 && split[0]?.kind === 'text') {
+            nextChildren.push(child);
+          } else {
+            for (const part of split) {
+              if (part.kind === 'text') {
+                nextChildren.push({ type: 'text', value: part.value });
+              } else {
+                nextChildren.push({
+                  type: 'meridianPageRef',
+                  data: {
+                    hName: 'meridian-page-ref',
+                    hProperties: {
+                      'data-page': String(part.page),
+                      'data-label': part.label,
+                    },
+                  },
+                });
+              }
+            }
+          }
+        } else {
+          visitContainer(child);
+          nextChildren.push(child);
+        }
+      }
+      node.children = nextChildren;
+    };
+    visitContainer(tree);
+  };
+}
 
 export interface MarkdownArticleProps {
   markdown: string;
@@ -36,54 +105,65 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
       ? verifiedPdfPageCount
       : 0;
 
-  const preparedMarkdown = React.useMemo(
-    () => linkifyVerifiedPageCitations(markdown, effectiveMaxPage),
-    [markdown, effectiveMaxPage]
+  const remarkPlugins = React.useMemo(
+    () =>
+      effectiveMaxPage > 0
+        ? [remarkGfm, remarkMath, createRemarkVerifiedCitationsPlugin(effectiveMaxPage)]
+        : [remarkGfm, remarkMath],
+    [effectiveMaxPage]
   );
 
   const components = React.useMemo<Components>(
-    () => ({
-      a({ href, children }) {
-        const targetHref = href ?? '';
-        const pageMatch = targetHref.match(/^#meridian-page-([1-9]\d*)$/);
-        if (pageMatch && onJumpToPdfPage && effectiveMaxPage > 0) {
-          const pageNumber = Number(pageMatch[1]);
-          if (Number.isInteger(pageNumber) && pageNumber >= 1 && pageNumber <= effectiveMaxPage) {
-            return (
-              <button
-                type="button"
-                className="transcript-seek-btn"
-                style={{ margin: '0 2px', padding: '1px 6px' }}
-                title={`在无痕内嵌 PDF 视图中跳转至第 ${pageNumber} 页（共 ${effectiveMaxPage} 页）`}
-                onClick={(ev) => {
-                  ev.preventDefault();
-                  onJumpToPdfPage(pageNumber);
-                }}
-              >
-                {children}
-              </button>
-            );
+    () =>
+      ({
+        'meridian-page-ref': (props: Record<string, unknown>) => {
+          const pageNumber = Number(props['data-page']);
+          const label = typeof props['data-label'] === 'string' ? props['data-label'] : '';
+          if (
+            !onJumpToPdfPage ||
+            effectiveMaxPage <= 0 ||
+            !Number.isInteger(pageNumber) ||
+            pageNumber < 1 ||
+            pageNumber > effectiveMaxPage ||
+            !label
+          ) {
+            return <span>{label}</span>;
           }
-        }
+          return (
+            <button
+              type="button"
+              className="transcript-seek-btn"
+              style={{ margin: '0 2px', padding: '1px 6px' }}
+              title={`在无痕内嵌 PDF 视图中跳转至第 ${pageNumber} 页（共 ${effectiveMaxPage} 页）`}
+              onClick={(ev) => {
+                ev.preventDefault();
+                onJumpToPdfPage(pageNumber);
+              }}
+            >
+              {label}
+            </button>
+          );
+        },
+        a({ href, children }: { href?: string; children?: React.ReactNode }) {
+          const targetHref = href ?? '';
+          if (!targetHref.startsWith('https://')) {
+            return <span>{children}</span>;
+          }
 
-        if (!targetHref.startsWith('https://')) {
-          return <span>{children}</span>;
-        }
-
-        return (
-          <a
-            href={targetHref}
-            rel="noopener noreferrer"
-            onClick={(ev) => {
-              ev.preventDefault();
-              void getMeridianApi().openExternalSafe(targetHref);
-            }}
-          >
-            {children}
-          </a>
-        );
-      },
-      img({ src, alt }) {
+          return (
+            <a
+              href={targetHref}
+              rel="noopener noreferrer"
+              onClick={(ev) => {
+                ev.preventDefault();
+                void getMeridianApi().openExternalSafe(targetHref);
+              }}
+            >
+              {children}
+            </a>
+          );
+        },
+      img({ src, alt }: { src?: string; alt?: string }) {
         if (!src || !src.startsWith('https://')) {
           return null;
         }
@@ -118,14 +198,14 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
         }
         return <img src={src} alt={alt ?? ''} loading="lazy" referrerPolicy="no-referrer" />;
       },
-      table({ children }) {
+      table({ children }: { children?: React.ReactNode }) {
         return (
           <div className="markdown-table-wrap">
             <table>{children}</table>
           </div>
         );
       },
-    }),
+      }) as unknown as Components,
     [allowRemoteImages, effectiveMaxPage, onJumpToPdfPage, revealedImages]
   );
 
@@ -133,12 +213,12 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
     <div className={className ? `markdown-prose ${className}` : 'markdown-prose'}>
       <Markdown
         skipHtml={true}
-        remarkPlugins={[remarkGfm, remarkMath]}
+        remarkPlugins={remarkPlugins}
         rehypePlugins={[rehypeKatex]}
         urlTransform={safeMarkdownUrlTransform}
         components={components}
       >
-        {preparedMarkdown}
+        {markdown}
       </Markdown>
     </div>
   );

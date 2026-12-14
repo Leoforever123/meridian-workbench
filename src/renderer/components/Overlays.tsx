@@ -27,11 +27,16 @@ const FOCUSABLE_SELECTOR =
   'button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])';
 
 const MAX_IMPORT_FILE_BYTES = 4_800_000;
+const UTF8_ENCODER = new TextEncoder();
+
+// Tracks all open focus-trapped overlays so closing an underlying overlay NEVER steals focus from a higher open overlay (`P1-24`)
+const activeOverlayTokens = new Set<symbol>();
+let rootOverlaySessionTrigger: HTMLElement | null = null;
 
 /**
  * Stack-aware modal focus trap (`P1-24`):
  * Captures trigger element when `isOpen` becomes true, traps `Tab` / `Shift+Tab` ONLY while
- * `isTopmost` is true, and restores focus cleanly to the trigger when `isOpen` closes.
+ * `isTopmost` is true, and restores focus to the trigger ONLY when the last open overlay closes.
  */
 export function useDialogFocusTrap(
   isOpen: boolean,
@@ -40,18 +45,42 @@ export function useDialogFocusTrap(
   autoFocusFirst = true
 ): void {
   const triggerRef = React.useRef<HTMLElement | null>(null);
+  const tokenRef = React.useRef<symbol | null>(null);
+  if (tokenRef.current === null) {
+    tokenRef.current = Symbol('meridian-overlay-trap');
+  }
 
   React.useEffect(() => {
     if (!isOpen) {
       return;
     }
-    triggerRef.current = document.activeElement as HTMLElement | null;
+    const token = tokenRef.current!;
+    const currentFocused = document.activeElement as HTMLElement | null;
+    if (activeOverlayTokens.size === 0) {
+      rootOverlaySessionTrigger = currentFocused;
+    }
+    activeOverlayTokens.add(token);
+    triggerRef.current = currentFocused;
+
     return () => {
+      activeOverlayTokens.delete(token);
       const saved = triggerRef.current;
       triggerRef.current = null;
       queueMicrotask(() => {
+        // Never steal focus from a remaining topmost overlay when a lower overlay closes (`P1-24`)
+        if (activeOverlayTokens.size > 0) {
+          return;
+        }
+        const rootTrigger = rootOverlaySessionTrigger;
+        rootOverlaySessionTrigger = null;
         if (saved && typeof saved.focus === 'function' && document.contains(saved)) {
           saved.focus();
+        } else if (
+          rootTrigger &&
+          typeof rootTrigger.focus === 'function' &&
+          document.contains(rootTrigger)
+        ) {
+          rootTrigger.focus();
         }
       });
     };
@@ -178,9 +207,18 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const clampedIdx = totalEntries > 0 ? Math.min(activeIdx, totalEntries - 1) : 0;
 
   const moveSelection = (nextIdx: number) => {
+    const focusIsInResultButtons =
+      document.activeElement !== null &&
+      document.activeElement !== inputRef.current &&
+      Boolean(cardRef.current?.contains(document.activeElement));
     setActiveIdx(nextIdx);
     queueMicrotask(() => {
-      itemBtnRefs.current.get(nextIdx)?.scrollIntoView?.({ block: 'nearest' });
+      const targetBtn = itemBtnRefs.current.get(nextIdx);
+      targetBtn?.scrollIntoView?.({ block: 'nearest' });
+      // Keep roving DOM focus synchronized with visual highlight whenever a command button holds focus (`P1-26`)
+      if (focusIsInResultButtons) {
+        targetBtn?.focus();
+      }
     });
   };
 
@@ -254,6 +292,10 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             id="palette-search-field"
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded={true}
+            aria-controls="palette-results-list"
+            aria-activedescendant={totalEntries > 0 ? `palette-opt-${clampedIdx}` : undefined}
             aria-label="命令面板检索输入"
             className="palette-search-input"
             value={query}
@@ -267,10 +309,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
           <span className="keycap">ESC</span>
         </div>
 
-        <div style={{ maxHeight: '342px', paddingBottom: '4px', overflowY: 'auto' }}>
+        <div id="palette-results-list" role="listbox" aria-label="命令与条目搜索结果" style={{ maxHeight: '342px', paddingBottom: '4px', overflowY: 'auto' }}>
           {matchedCommands.map((cmd, idx) => (
             <button
               key={cmd.id}
+              id={`palette-opt-${idx}`}
+              role="option"
+              aria-selected={idx === clampedIdx}
               ref={(el) => {
                 if (el) itemBtnRefs.current.set(idx, el);
                 else itemBtnRefs.current.delete(idx);
@@ -291,6 +336,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             return (
               <button
                 key={it.id}
+                id={`palette-opt-${idx}`}
+                role="option"
+                aria-selected={idx === clampedIdx}
                 ref={(el) => {
                   if (el) itemBtnRefs.current.set(idx, el);
                   else itemBtnRefs.current.delete(idx);
@@ -699,7 +747,8 @@ export const SourcesImportModal: React.FC<SourcesImportModalProps> = ({
                 className="btn btn-compact btn-primary"
                 disabled={!importContent.trim() || isBusy}
                 onClick={async () => {
-                  if (Buffer.byteLength(importContent, 'utf8') > MAX_IMPORT_FILE_BYTES) {
+                  // Browser-native UTF-8 byte check (`P0-R2-01` — zero Node `Buffer` dependency in sandboxed renderer!)
+                  if (UTF8_ENCODER.encode(importContent).byteLength > MAX_IMPORT_FILE_BYTES) {
                     onValidationError('粘贴内容超出 4.8 MB 安全导入上限，请分批提交');
                     return;
                   }

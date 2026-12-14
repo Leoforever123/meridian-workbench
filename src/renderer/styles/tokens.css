@@ -8,6 +8,8 @@
   --bg-inset: #08090c;
   --border-subtle: rgba(255, 255, 255, 0.07);
   --border-strong: rgba(255, 255, 255, 0.14);
+  /* WCAG 2.2 SC 1.4.11 >= 3.0:1 accessible form-control boundary across Dark surfaces */
+  --border-control: #6b7385;
 
   /* WCAG 2.1 AA >= 4.5:1 across all readable tiers */
   --ink-primary: #f0f2f7;
@@ -46,6 +48,8 @@
   --bg-inset: #ebe8df;
   --border-subtle: rgba(23, 24, 28, 0.085);
   --border-strong: rgba(23, 24, 28, 0.17);
+  /* WCAG 2.2 SC 1.4.11 >= 3.0:1 accessible form-control boundary across Paper surfaces */
+  --border-control: #727887;
 
   /* WCAG 2.1 AA >= 4.5:1 across all readable tiers including --bg-inset */
   --ink-primary: #15161a;

@@ -327,9 +327,31 @@ export class MeridianDatabase {
   }
 
   markSourceSynced(sourceId: string, errorMessage: string | null = null): void {
-    this.db
-      .prepare('UPDATE sources SET last_synced_at = ?, last_error = ? WHERE id = ?')
-      .run(new Date().toISOString(), errorMessage, sourceId);
+    if (errorMessage === null) {
+      this.db
+        .prepare('UPDATE sources SET last_synced_at = ?, last_error = NULL WHERE id = ?')
+        .run(new Date().toISOString(), sourceId);
+    } else {
+      // Failed sync attempt MUST NOT overwrite `last_synced_at` with a misleading fresh timestamp (`P1-17`)
+      this.db
+        .prepare('UPDATE sources SET last_error = ? WHERE id = ?')
+        .run(errorMessage, sourceId);
+    }
+  }
+
+  countVisibleLedgerItems(): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM items i
+         LEFT JOIN sources s ON s.id = i.source_id
+         WHERE i.partition = 'discovery'
+            OR i.is_starred = 1
+            OR i.source_id IS NULL
+            OR s.subscribed = 1`
+      )
+      .get() as { cnt: number };
+    return Number(row?.cnt ?? 0);
   }
 
   listSources(includeUnsubscribed = false): SourceRecord[] {
@@ -689,6 +711,11 @@ export class MeridianDatabase {
           : provenance === 'dsh_live'
             ? this.getWorkbenchSettings().dshModel
             : null;
+    const nonBlankPagesCount =
+      current?.fulltextStatus === 'pdf_extracted'
+        ? this.getItemPages(itemId).filter((p) => p.text.trim().length > 0).length
+        : 0;
+    const suppliedCap = provenance === 'dsh_live' ? 14 : 8;
     const resolvedGrounding: ItemDigestGrounding | null =
       grounding !== undefined
         ? grounding
@@ -696,6 +723,10 @@ export class MeridianDatabase {
           ? {
               fulltextStatus: current.fulltextStatus,
               pagesCount: current.pagesCount,
+              suppliedPagesCount:
+                current.fulltextStatus === 'pdf_extracted'
+                  ? Math.min(nonBlankPagesCount, suppliedCap)
+                  : 0,
               localPdfPath: current.localPdfPath,
               generatedAt: new Date().toISOString(),
             }
@@ -847,6 +878,11 @@ export class MeridianDatabase {
       .prepare('SELECT * FROM messages WHERE id = ?')
       .get(messageId) as Record<string, unknown> | undefined;
     return row ? this.mapMessageRow(row) : null;
+  }
+
+  deleteMessageById(messageId: string): boolean {
+    const res = this.db.prepare('DELETE FROM messages WHERE id = ?').run(messageId);
+    return Number(res.changes ?? 0) > 0;
   }
 
   markMessageRead(messageId: string): MessageRecord | null {

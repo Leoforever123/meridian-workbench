@@ -163,9 +163,11 @@ export const CopilotPane: React.FC<CopilotPaneProps> = ({
             <Pin size={12} style={{ color: 'var(--accent-signal)' }} />
             上下文锚点
           </span>
-          <div className="segmented-control">
+          <div className="segmented-control" role="tablist" aria-label="副驾上下文锚点范围">
             <button
               type="button"
+              role="tab"
+              aria-selected={contextMode === 'item'}
               className={`segmented-btn ${contextMode === 'item' ? 'active' : ''}`}
               disabled={!selectedItem}
               onClick={() => onChangeContextMode('item')}
@@ -174,6 +176,8 @@ export const CopilotPane: React.FC<CopilotPaneProps> = ({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={contextMode === 'global'}
               className={`segmented-btn ${contextMode === 'global' ? 'active' : ''}`}
               onClick={() => onChangeContextMode('global')}
             >

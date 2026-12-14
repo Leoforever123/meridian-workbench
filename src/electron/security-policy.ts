@@ -115,19 +115,7 @@ export function isGoogleAuthFlowUrl(rawUrl: string): boolean {
   if (BLOCKED_GOOGLE_NON_AUTH_HOSTS.has(host)) {
     return false;
   }
-  if (matchesHostAllowlist(host, GOOGLE_AUTH_HOST_POLICY)) {
-    return true;
-  }
-  if (host.endsWith('.google.com') && host.length > '.google.com'.length) {
-    const p = parsed.pathname;
-    return (
-      p.startsWith('/accounts') ||
-      p.startsWith('/ServiceLogin') ||
-      p.startsWith('/signin') ||
-      p.startsWith('/o/oauth2')
-    );
-  }
-  return false;
+  return matchesHostAllowlist(host, GOOGLE_AUTH_HOST_POLICY);
 }
 
 export function isAllowedMediaUrl(
@@ -178,30 +166,41 @@ export function parseMeridianPdfUrl(
   };
 }
 
-export function isAllowedPdfUrl(rawUrl: string, pdfCacheDir?: string): boolean {
+/**
+ * Pure zero-I/O URL grammar & host-allowlist check for synchronous Electron navigation callbacks (`P1-08`).
+ * Local `meridian-pdf://` descriptor + `%PDF-` magic verification runs asynchronously in `isAllowedPdfUrlAsync`
+ * and `serveMeridianPdfRequest` without ever blocking the Electron main thread on synchronous filesystem I/O.
+ */
+export function isAllowedPdfUrlSyntax(rawUrl: string): boolean {
   if (hasForbiddenUrlChars(rawUrl)) {
     return false;
   }
   if (rawUrl.startsWith('meridian-pdf://')) {
-    const localParsed = parseMeridianPdfUrl(rawUrl);
-    if (!localParsed) {
-      return false;
-    }
-    if (pdfCacheDir !== undefined) {
-      try {
-        return resolveSafeLocalPdfPath(pdfCacheDir, localParsed.filename) !== null;
-      } catch {
-        return false;
-      }
-    }
-    return true;
+    return parseMeridianPdfUrl(rawUrl) !== null;
   }
-
   const parsed = parseStrictHttpsDomainUrl(rawUrl);
   if (!parsed) {
     return false;
   }
   return matchesHostAllowlist(parsed.hostname, PDF_HTTPS_HOST_POLICY);
+}
+
+export function isAllowedPdfUrl(rawUrl: string, pdfCacheDir?: string): boolean {
+  if (!isAllowedPdfUrlSyntax(rawUrl)) {
+    return false;
+  }
+  if (rawUrl.startsWith('meridian-pdf://') && pdfCacheDir !== undefined) {
+    const localParsed = parseMeridianPdfUrl(rawUrl);
+    if (!localParsed) {
+      return false;
+    }
+    try {
+      return resolveSafeLocalPdfPath(pdfCacheDir, localParsed.filename) !== null;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 const PDF_MAGIC_HEADER = Buffer.from('%PDF-');
@@ -258,6 +257,8 @@ export async function isAllowedPdfUrlAsync(
  * Rejects non-PDF remote document responses (`text/html`, scripts, landing pages) inside
  * `meridian-pdf-ephemeral` (`P1-07`).
  */
+const VALID_HTTP_REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
+
 export function isAcceptableRemotePdfDocumentResponse(details: {
   url: string;
   resourceType?: string;
@@ -271,39 +272,41 @@ export function isAcceptableRemotePdfDocumentResponse(details: {
   if (rt !== 'mainFrame' && rt !== 'subFrame') {
     return true;
   }
+  const headers = details.responseHeaders ?? {};
   const code = details.statusCode ?? 200;
+
   if (code >= 300 && code < 400) {
-    return true;
+    if (!VALID_HTTP_REDIRECT_CODES.has(code)) {
+      return false;
+    }
+    let locationHeader = '';
+    for (const [key, values] of Object.entries(headers)) {
+      if (key.toLowerCase() === 'location' && Array.isArray(values) && values.length > 0) {
+        locationHeader = (values[0] ?? '').trim();
+        break;
+      }
+    }
+    if (!locationHeader || hasForbiddenUrlChars(locationHeader)) {
+      return false;
+    }
+    try {
+      const resolvedDest = new URL(locationHeader, details.url).toString();
+      const parsedDest = parseStrictHttpsDomainUrl(resolvedDest);
+      return Boolean(parsedDest && matchesHostAllowlist(parsedDest.hostname, PDF_HTTPS_HOST_POLICY));
+    } catch {
+      return false;
+    }
   }
 
-  const headers = details.responseHeaders ?? {};
   let contentType = '';
   for (const [key, values] of Object.entries(headers)) {
     if (key.toLowerCase() === 'content-type' && Array.isArray(values) && values.length > 0) {
-      contentType = (values[0] ?? '').toLowerCase();
+      contentType = values[0] ?? '';
       break;
     }
   }
-  if (!contentType) {
-    return false;
-  }
-  if (contentType.includes('application/pdf')) {
-    return true;
-  }
-  if (
-    (contentType.includes('application/octet-stream') ||
-      contentType.includes('binary/octet-stream')) &&
-    (() => {
-      try {
-        return new URL(details.url).pathname.toLowerCase().endsWith('.pdf');
-      } catch {
-        return false;
-      }
-    })()
-  ) {
-    return true;
-  }
-  return false;
+  const mimeEssence = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  return mimeEssence === 'application/pdf';
 }
 
 /**

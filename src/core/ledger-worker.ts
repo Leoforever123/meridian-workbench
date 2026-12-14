@@ -64,13 +64,33 @@ function emitProgress(requestId: number, progress: DshProgressEvent): void {
   parentPort?.postMessage({ type: 'progress', id: requestId, progress });
 }
 
-async function syncSourcesBatched(sources: ReturnType<MeridianDatabase['listSources']>): Promise<void> {
+async function syncSourcesBatched(
+  sources: ReturnType<MeridianDatabase['listSources']>
+): Promise<{ syncedOk: number; syncFailed: number; syncErrors: string[] }> {
   const batchSize = 8;
+  let syncedOk = 0;
+  let syncFailed = 0;
+  const syncErrors: string[] = [];
   for (let i = 0; i < sources.length; i += batchSize) {
-    await Promise.allSettled(
-      sources.slice(i, i + batchSize).map((s) => syncSingleSource(db, s))
-    );
+    const batch = sources.slice(i, i + batchSize);
+    const settled = await Promise.allSettled(batch.map((s) => syncSingleSource(db, s)));
+    for (let j = 0; j < settled.length; j++) {
+      const res = settled[j]!;
+      const src = batch[j]!;
+      if (res.status === 'fulfilled') {
+        if (res.value.error) {
+          syncFailed++;
+          syncErrors.push(`${src.title}: ${res.value.error}`);
+        } else {
+          syncedOk++;
+        }
+      } else {
+        syncFailed++;
+        syncErrors.push(`${src.title}: ${String(res.reason)}`);
+      }
+    }
   }
+  return { syncedOk, syncFailed, syncErrors };
 }
 
 async function dispatch(
@@ -130,6 +150,11 @@ async function dispatch(
         format === 'youtube_csv'
           ? parseYouTubeTakeoutCsvWithStats(content)
           : parseOpmlSubscriptionsWithStats(content);
+      if (parsed.length === 0) {
+        throw new Error(
+          `未解析到任何有效订阅源（共跳过 ${skipped} 项无效输入），请核对 OPML XML 或 YouTube Takeout CSV 格式`
+        );
+      }
       let imported = 0;
       let updated = 0;
       const upsertedRecords = [];
@@ -139,14 +164,23 @@ async function dispatch(
         else updated++;
         upsertedRecords.push(res.record);
       }
+      let syncedOk = 0;
+      let syncFailed = 0;
+      let syncErrors: string[] = [];
       if (params.skipInitialSync !== true) {
-        await syncSourcesBatched(upsertedRecords);
+        const batchRes = await syncSourcesBatched(upsertedRecords);
+        syncedOk = batchRes.syncedOk;
+        syncFailed = batchRes.syncFailed;
+        syncErrors = batchRes.syncErrors;
       }
       return {
         imported,
         updated,
         skipped,
         totalParsed: parsed.length,
+        syncedOk,
+        syncFailed,
+        syncErrors,
         unreadCounts: db.getUnreadCounts(),
       };
     }
@@ -233,7 +267,10 @@ async function dispatch(
       }
 
       if (params.skipInitialSync !== true) {
-        await syncSourcesBatched(toSync);
+        const batchRes = await syncSourcesBatched(toSync);
+        for (const err of batchRes.syncErrors) {
+          warnings.push(err);
+        }
       }
       return {
         platform,
@@ -411,6 +448,12 @@ async function dispatch(
 
     case 'getMessage':
       return db.getMessageById(String(params.messageId));
+
+    case 'deleteMessage':
+      return {
+        deleted: db.deleteMessageById(String(params.messageId)),
+        unreadCounts: db.getUnreadCounts(),
+      };
 
     case 'markMessageRead': {
       const message = db.markMessageRead(String(params.messageId));

@@ -103,6 +103,9 @@ export interface MeridianBridgeApi {
     updated: number;
     skipped: number;
     totalParsed: number;
+    syncedOk?: number;
+    syncFailed?: number;
+    syncErrors?: string[];
     unreadCounts: Record<PartitionId, number>;
   }>;
   syncSessionSubscriptions(

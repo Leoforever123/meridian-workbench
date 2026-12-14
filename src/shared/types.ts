@@ -85,6 +85,7 @@ export interface DiscoveryMeta {
 export interface ItemDigestGrounding {
   fulltextStatus: FulltextStatus;
   pagesCount: number;
+  suppliedPagesCount?: number;
   localPdfPath: string | null;
   generatedAt: string;
 }

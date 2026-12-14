@@ -92,10 +92,12 @@ export function parseYouTubeHandleCandidate(rawInput: string): {
   fetchUrl: string;
 } | null {
   const trimmed = rawInput.trim();
-  if (/^@[A-Za-z0-9._-]{2,40}$/.test(trimmed)) {
+  const bareMatch = trimmed.match(/^@([\p{L}\p{N}._\-·]{2,40})$/u);
+  if (bareMatch?.[1]) {
+    const encoded = `@${encodeURIComponent(bareMatch[1]).replace(/%2E/gi, '.').replace(/%5F/gi, '_').replace(/%2D/gi, '-')}`;
     return {
-      handlePath: `/${trimmed}`,
-      fetchUrl: `https://www.youtube.com/${trimmed}`,
+      handlePath: `/@${bareMatch[1]}`,
+      fetchUrl: `https://www.youtube.com/${encoded}`,
     };
   }
   try {
@@ -108,13 +110,32 @@ export function parseYouTubeHandleCandidate(rawInput: string): {
       return null;
     }
     const cleanPath = u.pathname.replace(/\/+$/, '');
+    const segs = cleanPath.split('/').filter(Boolean);
+    if (segs.length >= 1 && segs[0]!.startsWith('@')) {
+      if (segs.length > 2 || (segs.length === 2 && !/^(?:videos|featured|streams|shorts)$/i.test(segs[1]!))) {
+        return null;
+      }
+      let decodedHandle = '';
+      try {
+        decodedHandle = decodeURIComponent(segs[0]!.slice(1));
+      } catch {
+        return null;
+      }
+      if (!/^[\p{L}\p{N}._\-·]{2,40}$/u.test(decodedHandle)) {
+        return null;
+      }
+      const encoded = `@${encodeURIComponent(decodedHandle).replace(/%2E/gi, '.').replace(/%5F/gi, '_').replace(/%2D/gi, '-')}`;
+      return {
+        handlePath: `/@${decodedHandle}`,
+        fetchUrl: `https://www.youtube.com/${encoded}`,
+      };
+    }
     if (
-      /^\/@[A-Za-z0-9._-]{2,40}(?:\/(?:videos|featured|streams|shorts))?$/i.test(cleanPath) ||
-      /^\/(?:c|user)\/[A-Za-z0-9._%-]{2,60}$/i.test(cleanPath)
+      segs.length >= 2 &&
+      /^(?:c|user)$/i.test(segs[0]!) &&
+      /^[\p{L}\p{N}._%-]{2,60}$/u.test(segs[1]!)
     ) {
-      const baseSegs = cleanPath.split('/').filter(Boolean);
-      const canonicalPath =
-        baseSegs[0]?.startsWith('@') ? `/${baseSegs[0]}` : `/${baseSegs.slice(0, 2).join('/')}`;
+      const canonicalPath = `/${segs[0]}/${segs[1]}`;
       return {
         handlePath: canonicalPath,
         fetchUrl: `https://www.youtube.com${canonicalPath}`,
@@ -1596,6 +1617,20 @@ export async function fetchUsenixVenuePapers(
   return enriched;
 }
 
+function extractAuthoritativeArxivIdFromAtomEntryId(rawId: string): string | null {
+  const trimmed = rawId.trim();
+  const urlMatch = trimmed.match(
+    /^https?:\/\/(?:export\.)?arxiv\.org\/abs\/([A-Za-z\-]+(?:\.[A-Za-z]{2})?\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?$/i
+  );
+  if (urlMatch?.[1]) {
+    return urlMatch[1];
+  }
+  const oaiMatch = trimmed.match(
+    /^oai:arXiv\.org:([A-Za-z\-]+(?:\.[A-Za-z]{2})?\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?$/i
+  );
+  return oaiMatch?.[1] ?? null;
+}
+
 export function parseArxivAtomXml(
   xml: string,
   sourceId: string | null,
@@ -1613,8 +1648,8 @@ export function parseArxivAtomXml(
     const summary = entry.summary;
     if (!rawId || !title) continue;
 
-    const arxivMatch = rawId.match(/arxiv\.org\/abs\/([^\s?#]+)/i);
-    const arxivId = (arxivMatch ? arxivMatch[1]! : rawId).replace(/v\d+$/i, '');
+    const arxivId = extractAuthoritativeArxivIdFromAtomEntryId(rawId);
+    if (!arxivId) continue;
     const absUrl = `https://arxiv.org/abs/${arxivId}`;
     const pdfUrl = `https://arxiv.org/pdf/${arxivId}.pdf`;
 
@@ -1652,8 +1687,14 @@ export function parsePaperRssOrAtomFeedXml(
   xml: string,
   source: SourceRecord
 ): UpsertItemInput[] {
-  // 1. If the feed is an arXiv Atom feed (`export.arxiv.org`), use the dedicated arXiv parser
-  if (/arxiv\.org/i.test(xml) && isStructurallyValidAtomFeedXml(xml)) {
+  // 1. Dispatch to dedicated arXiv Atom parser ONLY when Atom entry `<id>` values are authoritative arXiv identifiers (`P1-14`)
+  const atomCheck = parseValidatedAtomFeedDocument(xml);
+  if (
+    atomCheck.valid &&
+    atomCheck.entries.length > 0 &&
+    atomCheck.entries.every((e) => !e.id || extractAuthoritativeArxivIdFromAtomEntryId(e.id) !== null) &&
+    atomCheck.entries.some((e) => extractAuthoritativeArxivIdFromAtomEntryId(e.id) !== null)
+  ) {
     const arxivParsed = parseArxivAtomXml(xml, source.id, 'arXiv Systems');
     if (arxivParsed.length > 0) {
       return arxivParsed;
