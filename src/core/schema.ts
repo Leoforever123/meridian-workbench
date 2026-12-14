@@ -462,13 +462,112 @@ function normalizeOrRecoverThreadMessagesRaw(
   ];
 }
 
+/**
+ * Repairs equal-instant `Assistant -> User` turn inversions produced by the historical v14 `localeCompare` tie-breaker
+ * (`P1-15-B`), where equivalent UTC instants formatted with different timezone offsets (e.g. `07:54:12.111Z` vs `15:54:12.111+08:00`)
+ * sorted all `Z` assistant replies ahead of `+08:00` user prompts while preserving intra-role relative order.
+ *
+ * Safe recovery policy:
+ * - Only repairs unambiguous runs within an equal-instant group where `M >= 1` non-envelope `assistant` turns are immediately
+ *   followed by `M` `user` turns AND each `assistant[k].createdAt` is lexicographically strictly less than `user[k].createdAt`.
+ * - Ambiguous equal-instant groups (e.g. unequal role counts or same-role messages with unknown causal precedence) are preserved
+ *   unchanged with all turn evidence intact.
+ */
+function repairEqualInstantLocaleCompareInversions(
+  sortedMessages: Array<Record<string, unknown>>
+): Array<Record<string, unknown>> {
+  if (sortedMessages.length < 2) {
+    return sortedMessages;
+  }
+  const isRecoveryEnvelopeRecord = (msg: Record<string, unknown>): boolean =>
+    typeof msg.content === 'string' && msg.content.startsWith('[历史会话恢复记录 ');
+
+  const out: Array<Record<string, unknown>> = [];
+  let i = 0;
+  while (i < sortedMessages.length) {
+    const ti = Date.parse(String(sortedMessages[i]?.createdAt ?? ''));
+    if (!Number.isFinite(ti)) {
+      out.push(sortedMessages[i]!);
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (
+      j < sortedMessages.length &&
+      Date.parse(String(sortedMessages[j]?.createdAt ?? '')) === ti
+    ) {
+      j += 1;
+    }
+    const group = sortedMessages.slice(i, j);
+    if (group.length < 2) {
+      out.push(...group);
+      i = j;
+      continue;
+    }
+
+    let p = 0;
+    while (p < group.length) {
+      const cur = group[p]!;
+      const next = group[p + 1];
+      // Keep already-valid (user -> assistant) pairs intact
+      if (
+        cur.role === 'user' &&
+        next &&
+        next.role === 'assistant' &&
+        !isRecoveryEnvelopeRecord(next)
+      ) {
+        out.push(cur, next);
+        p += 2;
+        continue;
+      }
+
+      if (cur.role === 'assistant' && !isRecoveryEnvelopeRecord(cur)) {
+        let aEnd = p;
+        while (
+          aEnd < group.length &&
+          group[aEnd]!.role === 'assistant' &&
+          !isRecoveryEnvelopeRecord(group[aEnd]!)
+        ) {
+          aEnd += 1;
+        }
+        const mCount = aEnd - p;
+        let uEnd = aEnd;
+        while (uEnd < group.length && group[uEnd]!.role === 'user') {
+          uEnd += 1;
+        }
+        const uCount = uEnd - aEnd;
+        if (mCount >= 1 && uCount === mCount) {
+          const assistants = group.slice(p, aEnd);
+          const users = group.slice(aEnd, uEnd);
+          const matchesLexicalInversion = assistants.every(
+            (aMsg, idx) =>
+              String(aMsg.createdAt ?? '').localeCompare(String(users[idx]!.createdAt ?? '')) < 0
+          );
+          if (matchesLexicalInversion) {
+            for (let k = 0; k < mCount; k += 1) {
+              out.push(users[k]!, assistants[k]!);
+            }
+            p = uEnd;
+            continue;
+          }
+        }
+      }
+
+      out.push(cur);
+      p += 1;
+    }
+    i = j;
+  }
+  return out;
+}
+
 export function normalizeOrRecoverThreadMessages(
   rawJson: string,
   threadId: string,
   updatedAt?: string | null
 ): Array<Record<string, unknown>> {
   const rawList = normalizeOrRecoverThreadMessagesRaw(rawJson, threadId, updatedAt);
-  // Apply stable numeric chronological sort after envelope expansion and before deduplication (`P1-15-A`)
+  // Apply stable numeric chronological sort after envelope expansion and before deduplication (`P1-15-A`, `P1-15-B`)
   rawList.sort((x, y) => {
     const tx = Date.parse(String(x.createdAt ?? ''));
     const ty = Date.parse(String(y.createdAt ?? ''));
@@ -477,7 +576,8 @@ export function normalizeOrRecoverThreadMessages(
     }
     return 0;
   });
-  return assignConflictFreeMessageIds(rawList);
+  const repairedList = repairEqualInstantLocaleCompareInversions(rawList);
+  return assignConflictFreeMessageIds(repairedList);
 }
 
 function mergeCopilotThreadsOnDuplicateItem(
@@ -542,7 +642,8 @@ function mergeCopilotThreadsOnDuplicateItem(
     return 0;
   });
 
-  const mergedMessages = assignConflictFreeMessageIds(combinedChronological);
+  const repairedChronological = repairEqualInstantLocaleCompareInversions(combinedChronological);
+  const mergedMessages = assignConflictFreeMessageIds(repairedChronological);
 
   const newestUpdatedAt = pickNewestNumericIsoTimestamp([
     oldThread.updated_at,
@@ -1267,7 +1368,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) {
+  for (const migVersion of [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;

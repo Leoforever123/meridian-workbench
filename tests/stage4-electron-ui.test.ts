@@ -4326,7 +4326,13 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       }
 
       // 2. `P1-15-B`: Equivalent-instant timestamps with different timezone offsets (`+08:00` vs `Z`)
-      //    MUST preserve `User -> Assistant` ordering across duplicate-item migration and reopen!
+      //    derived dynamically relative to current clock so 30-day rolling retention never expires the fixture (`P2`).
+      const dynRefDate = new Date(Date.now() - 86_400_000);
+      dynRefDate.setUTCHours(7, 54, 12, 111);
+      const dynUtcZIso = dynRefDate.toISOString();
+      const dynPlusEightIso = dynUtcZIso.replace('T07:54:12.111Z', 'T15:54:12.111+08:00');
+      expect(Date.parse(dynPlusEightIso)).toBe(Date.parse(dynUtcZIso));
+
       const p15bDir = path.join(tmpRoot, 'p15b-equal-instant-dir');
       {
         const initDb = new MeridianDatabase(p15bDir);
@@ -4344,10 +4350,10 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           .prepare(
             `INSERT INTO items(id, source_id, platform, canonical_external_id, partition, title, url, published_at)
              VALUES
-               ('can_p15b', 'src_p15b', 'podcast', ?, 'podcast', 'Canon Episode', 'https://p15b.example/ep1', '2026-12-13T07:30:00.000Z'),
-               ('unsc_p15b', 'src_p15b', 'podcast', 'pod:p15bep1', 'podcast', 'Unscoped Episode', 'https://p15b.example/ep1', '2026-12-13T07:00:00.000Z')`
+               ('can_p15b', 'src_p15b', 'podcast', ?, 'podcast', 'Canon Episode', 'https://p15b.example/ep1', ?),
+               ('unsc_p15b', 'src_p15b', 'podcast', 'pod:p15bep1', 'podcast', 'Unscoped Episode', 'https://p15b.example/ep1', ?)`
           )
-          .run(`pod:${p15bHandle}::p15bep1`);
+          .run(`pod:${p15bHandle}::p15bep1`, dynUtcZIso, dynUtcZIso);
 
         // Both intra-thread `[User (+08:00), Assistant (Z)]` AND cross-duplicate-row merge (`User (+08:00)` on unscoped + `Assistant (Z)` on canonical)
         const olderThread = JSON.stringify([
@@ -4356,14 +4362,14 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             role: 'user',
             content: 'Explain theorem 1',
             provenance: 'none',
-            createdAt: '2026-12-13T15:54:12.111+08:00',
+            createdAt: dynPlusEightIso,
           },
           {
             id: 'msg_a1',
             role: 'assistant',
             content: 'Theorem 1 establishes monotonicity.',
             provenance: 'dsh_live',
-            createdAt: '2026-12-13T07:54:12.111Z',
+            createdAt: dynUtcZIso,
           },
         ]);
         const newerThread = JSON.stringify([
@@ -4372,24 +4378,24 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             role: 'user',
             content: 'And lemma 2?',
             provenance: 'none',
-            createdAt: '2026-12-13T15:54:12.111+08:00',
+            createdAt: dynPlusEightIso,
           },
           {
             id: 'msg_a2',
             role: 'assistant',
             content: 'Lemma 2 bounds convergence.',
             provenance: 'dsh_live',
-            createdAt: '2026-12-13T07:54:12.111Z',
+            createdAt: dynUtcZIso,
           },
         ]);
         rawSql
           .prepare(
             `INSERT INTO copilot_threads (id, context_kind, context_id, model_id, messages_json, updated_at)
              VALUES
-               ('thd_unsc_p15b', 'item', 'unsc_p15b', 'deepseek-flash', ?, '2026-12-13T07:54:12.111Z'),
-               ('thd_can_p15b', 'item', 'can_p15b', 'deepseek-flash', ?, '2026-12-13T07:54:12.111Z')`
+               ('thd_unsc_p15b', 'item', 'unsc_p15b', 'deepseek-flash', ?, ?),
+               ('thd_can_p15b', 'item', 'can_p15b', 'deepseek-flash', ?, ?)`
           )
-          .run(olderThread, newerThread);
+          .run(olderThread, dynUtcZIso, newerThread, dynUtcZIso);
         rawSql.exec('DELETE FROM schema_migrations WHERE version >= 14;');
         rawSql.close();
 
@@ -4865,6 +4871,522 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       expect(spIndependentSectionHeadingOnly.entries.map((e) => e.title)).toEqual([
         'Saved Heading Only',
       ]);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 13 regressions: preserves protected Discovery rows on fixture collisions, enforces YouTube DOM landmarks/headings/aria-labelledby & continuation invalidSurface warnings (P1-10-B/C), normalizes Spotify positive/negative identifiers & multi-grid section boundaries (P1-11-A/B), and recovers historical Round-11 v14 equal-instant inverted databases via v16 (P1-15-B)', async () => {
+    const tmpRoot = makeTempDir('meridian-r13-regressions-');
+    try {
+      const workerScriptUrl = url.pathToFileURL(
+        path.resolve(
+          path.dirname(url.fileURLToPath(import.meta.url)),
+          '../dist-electron/core/ledger-worker.js'
+        )
+      );
+
+      // 1. Protected Discovery & Item records MUST NOT be moved or retitled by `seedVisualGateFixtures`
+      const dispProtectedDir = fs.mkdtempSync(
+        path.join(tmpRoot, 'meridian-visual-gate-ledger-')
+      );
+      fs.writeFileSync(
+        path.join(dispProtectedDir, '.meridian-disposable-visual-gate'),
+        'disposable-visual-gate\n',
+        { mode: 0o600 }
+      );
+      {
+        const preDb = new MeridianDatabase(dispProtectedDir);
+        const p1 = preDb.upsertItem({
+          sourceId: null,
+          platform: 'arxiv',
+          canonicalExternalId: 'arxiv:2612.04096',
+          partition: 'discovery',
+          title: 'Original Protected 04096 Discovery Title',
+          url: 'https://arxiv.org/abs/2612.04096',
+          publishedAt: new Date().toISOString(),
+        });
+        preDb.toggleItemStar(p1.id);
+
+        const p2 = preDb.upsertItem({
+          sourceId: null,
+          platform: 'arxiv',
+          canonicalExternalId: 'arxiv:2612.08192',
+          partition: 'discovery',
+          title: 'Original Protected 08192 Digested Title',
+          url: 'https://arxiv.org/abs/2612.08192',
+          publishedAt: new Date().toISOString(),
+        });
+        preDb.saveItemDigest(p2.id, 'User digest on 08192', 'dsh_live', 'deepseek-v4');
+
+        const p3 = preDb.upsertItem({
+          sourceId: null,
+          platform: 'arxiv',
+          canonicalExternalId: 'vg-fixture:arxiv:2612.04096',
+          partition: 'discovery',
+          title: 'Original Protected Colliding VG Identity',
+          url: 'https://arxiv.org/abs/vg-fixture-2612.04096',
+          publishedAt: new Date().toISOString(),
+        });
+        preDb.toggleItemStar(p3.id);
+        preDb.close();
+      }
+
+      const prevVgEnv = process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+      try {
+        process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = '   ';
+        const wsWorker = new LedgerWorkerClient(workerScriptUrl, dispProtectedDir);
+        try {
+          await expect(wsWorker.call('seedVisualGateFixtures', {})).rejects.toThrow(
+            /disabled outside MERIDIAN_VISUAL_GATE_OUT_DIR/
+          );
+        } finally {
+          await wsWorker.shutdown();
+        }
+
+        process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = path.join(tmpRoot, 'vg-out-r13');
+        const dispWorker = new LedgerWorkerClient(workerScriptUrl, dispProtectedDir);
+        try {
+          const seeded = await dispWorker.call<{ ok: boolean }>('seedVisualGateFixtures', {});
+          expect(seeded.ok).toBe(true);
+        } finally {
+          await dispWorker.shutdown();
+        }
+      } finally {
+        if (prevVgEnv === undefined) {
+          delete process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;
+        } else {
+          process.env.MERIDIAN_VISUAL_GATE_OUT_DIR = prevVgEnv;
+        }
+      }
+
+      {
+        const afterDb = new MeridianDatabase(dispProtectedDir);
+        const discRows = afterDb.listItems({ partition: 'discovery', limit: 50 });
+        const check04096 = discRows.find((r) => r.canonicalExternalId === 'arxiv:2612.04096');
+        expect(check04096?.partition).toBe('discovery');
+        expect(check04096?.title).toBe('Original Protected 04096 Discovery Title');
+        expect(check04096?.isStarred).toBe(true);
+
+        const check08192 = discRows.find((r) => r.canonicalExternalId === 'arxiv:2612.08192');
+        expect(check08192?.partition).toBe('discovery');
+        expect(check08192?.title).toBe('Original Protected 08192 Digested Title');
+        expect(check08192?.aiDigestMd).toBe('User digest on 08192');
+
+        const checkColliding = discRows.find(
+          (r) => r.canonicalExternalId === 'vg-fixture:arxiv:2612.04096'
+        );
+        expect(checkColliding?.partition).toBe('discovery');
+        expect(checkColliding?.title).toBe('Original Protected Colliding VG Identity');
+        afterDb.close();
+      }
+
+      // 2. `P1-10-B`: YouTube DOM reader rejects headings on `ytd-section-list-renderer` & `ytd-vertical-list-renderer`,
+      //    `<aside>`, `aria-labelledby="rec"`, AND preserves unsubscribe evidence across repeated observations!
+      const runYtDomR13 = async (bodyHtml: string) => {
+        const fullHtml = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>${bodyHtml}</body></html>`;
+        const dom = parseHTML(fullHtml);
+        const fn = new Function(
+          'location',
+          'document',
+          'window',
+          `return (${STATIC_YOUTUBE_CHANNELS_DOM_READER_JS.trim().replace(/;$/, '')});`
+        );
+        return (await fn(
+          { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+          dom.document,
+          { ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) } }
+        )) as {
+          signedOut: boolean;
+          invalidDocument?: boolean;
+          entries: Array<{ channelId: string; title: string }>;
+        };
+      };
+
+      const ytDomSectionListRec = await runYtDomR13(`
+        <ytd-browse page-subtype="channels">
+          <ytd-section-list-renderer>
+            <h2 id="title">Recommended</h2>
+            <ytd-item-section-renderer>
+              <ytd-channel-renderer>
+                <a href="/channel/UC9797979797979797979791"><span id="text">SectionList Promo</span></a>
+              </ytd-channel-renderer>
+            </ytd-item-section-renderer>
+          </ytd-section-list-renderer>
+        </ytd-browse>
+      `);
+      expect(ytDomSectionListRec.entries).toEqual([]);
+
+      const ytDomVerticalListRec = await runYtDomR13(`
+        <ytd-browse page-subtype="channels">
+          <ytd-section-list-renderer>
+            <ytd-vertical-list-renderer>
+              <h3>Recommended</h3>
+              <ytd-channel-renderer>
+                <a href="/channel/UC9797979797979797979792"><span id="text">VerticalList Promo</span></a>
+              </ytd-channel-renderer>
+            </ytd-vertical-list-renderer>
+          </ytd-section-list-renderer>
+        </ytd-browse>
+      `);
+      expect(ytDomVerticalListRec.entries).toEqual([]);
+
+      const ytDomAsideAndAriaRef = await runYtDomR13(`
+        <span id="rec-lbl">Recommended</span>
+        <ytd-browse page-subtype="channels">
+          <aside>
+            <ytd-channel-renderer>
+              <a href="/channel/UC9797979797979797979793"><span id="text">Aside Promo</span></a>
+            </ytd-channel-renderer>
+          </aside>
+          <ytd-section-list-renderer>
+            <section aria-labelledby="rec-lbl">
+              <ytd-channel-renderer>
+                <a href="/channel/UC9797979797979797979794"><span id="text">AriaRef Promo</span></a>
+              </ytd-channel-renderer>
+            </section>
+            <ytd-item-section-renderer>
+              <ytd-channel-renderer>
+                <a href="/channel/UC9797979797979797979795"><span id="text">Repeated Contradicted</span></a>
+              </ytd-channel-renderer>
+              <ytd-channel-renderer subscribed="false">
+                <a href="/channel/UC9797979797979797979795"><span id="text">Repeated Contradicted</span></a>
+              </ytd-channel-renderer>
+              <ytd-channel-renderer>
+                <a href="/channel/UC9797979797979797979799"><span id="text">Valid Subscribed</span></a>
+              </ytd-channel-renderer>
+            </ytd-item-section-renderer>
+          </ytd-section-list-renderer>
+        </ytd-browse>
+      `);
+      expect(ytDomAsideAndAriaRef.entries).toEqual([
+        { channelId: 'UC9797979797979797979799', title: 'Valid Subscribed' },
+      ]);
+
+      // 3. `P1-10-C`: Continuation `invalidSurface` fails closed AND emits actionable recovery warnings
+      const ytValidPage1Html = `<html><head><script>ytcfg.set({"LOGGED_IN":true,"INNERTUBE_API_KEY":"AIzaSyTestKey123456789012345","INNERTUBE_CLIENT_VERSION":"2.20261213.00.00"});</script></head><body><script>var ytInitialData = ${JSON.stringify(
+        {
+          contents: {
+            twoColumnBrowseResultsRenderer: {
+              tabs: [
+                {
+                  tabRenderer: {
+                    selected: true,
+                    endpoint: { browseEndpoint: { browseId: 'FEchannels' } },
+                    content: {
+                      sectionListRenderer: {
+                        targetId: 'channels-list',
+                        contents: [
+                          {
+                            itemSectionRenderer: {
+                              contents: [
+                                {
+                                  channelRenderer: {
+                                    channelId: 'UC9898989898989898989891',
+                                    title: { simpleText: 'Page 1 Accepted' },
+                                  },
+                                },
+                              ],
+                            },
+                          },
+                          {
+                            continuationItemRenderer: {
+                              continuationEndpoint: {
+                                continuationCommand: {
+                                  token: 'CONT_R13_PH',
+                                  targetId: 'channels-list',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        }
+      )};</script></body></html>`;
+
+      for (const contCase of [
+        {
+          label: 'contradicting-profile-continuation',
+          body: {
+            header: { pageHeaderRenderer: {} },
+            onResponseReceivedActions: [
+              {
+                appendContinuationItemsAction: {
+                  targetId: 'channels-list',
+                  continuationItems: [
+                    {
+                      channelRenderer: {
+                        channelId: 'UC9898989898989898989891',
+                        subscribed: false,
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+        {
+          label: 'profile-only-continuation',
+          body: {
+            header: { pageHeaderRenderer: {} },
+          },
+        },
+      ]) {
+        let importedContEntries: unknown[] = [];
+        const contReport = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async (reqUrl: string) =>
+                reqUrl.includes('/feed/channels')
+                  ? new Response(ytValidPage1Html, { status: 200 })
+                  : new Response(JSON.stringify(contCase.body), { status: 200 }),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          {
+            call: async (_m, p) => {
+              importedContEntries = (p as { entries: unknown[] }).entries;
+              return {
+                platform: 'youtube',
+                authenticated: true,
+                imported: 0,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(importedContEntries, contCase.label).toEqual([]);
+        expect(contReport.warnings.length, contCase.label).toBeGreaterThan(0);
+        expect(contReport.warnings[0], contCase.label).toContain('Takeout');
+      }
+
+      // 4. `P1-11-A` & `P1-11-B`: Spotify identifier normalization & multi-grid independent section ownership
+      const runSpDomR13 = async (bodyHtml: string) => {
+        const dom = parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`);
+        const fn = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        return (await fn(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          dom.document
+        )) as {
+          signedOut: boolean;
+          invalidDocument: boolean;
+          entries: Array<{ showId: string; title: string; publisher: string }>;
+        };
+      };
+
+      const spNormMatrix = await runSpDomR13(`
+        <main>
+          <section data-testid="shows_grid">
+            <article>
+              <h3>Fresh Finds Podcast</h3>
+              <a href="/show/abc123456781">Fresh Finds Podcast</a>
+            </article>
+            <article data-testid="new-releases">
+              <a href="/show/abc123456782">Card Level Promo</a>
+            </article>
+          </section>
+          <section data-testid="showsGrid">
+            <a href="/show/abc123456783">Camel Grid Saved</a>
+          </section>
+          <section data-testid="now-playing">
+            <div data-testid="shows-grid"><a href="/show/abc123456784">NP Kebab</a></div>
+          </section>
+          <section data-testid="now_playing">
+            <div data-testid="shows-grid"><a href="/show/abc123456785">NP Snake</a></div>
+          </section>
+          <section data-testid="nowPlaying">
+            <div data-testid="shows-grid"><a href="/show/abc123456786">NP Camel</a></div>
+          </section>
+        </main>
+      `);
+      expect(spNormMatrix.invalidDocument).toBe(false);
+      expect(spNormMatrix.entries.map((e) => e.title)).toEqual([
+        'Fresh Finds Podcast',
+        'Camel Grid Saved',
+      ]);
+
+      const spMultiGridAria = await runSpDomR13(`
+        <main>
+          <h2>New releases</h2>
+          <div role="grid"><a href="/show/abc123456780">Promo</a></div>
+          <section aria-label="Your podcasts">
+            <div role="grid"><a href="/show/abc123456781">Saved Aria 1</a></div>
+            <div role="grid"><a href="/show/abc123456782">Saved Aria 2</a></div>
+          </section>
+        </main>
+      `);
+      expect(spMultiGridAria.invalidDocument).toBe(false);
+      expect(spMultiGridAria.entries.map((e) => e.title)).toEqual([
+        'Saved Aria 1',
+        'Saved Aria 2',
+      ]);
+
+      const spMultiGridHeaded = await runSpDomR13(`
+        <main>
+          <h2>New releases</h2>
+          <div role="grid"><a href="/show/abc123456780">Promo</a></div>
+          <section>
+            <h2>Your podcasts</h2>
+            <div role="grid"><a href="/show/abc123456781">Saved Headed 1</a></div>
+            <div role="grid"><a href="/show/abc123456782">Saved Headed 2</a></div>
+          </section>
+        </main>
+      `);
+      expect(spMultiGridHeaded.invalidDocument).toBe(false);
+      expect(spMultiGridHeaded.entries.map((e) => e.title)).toEqual([
+        'Saved Headed 1',
+        'Saved Headed 2',
+      ]);
+
+      const spClosedEmptySection = await runSpDomR13(`
+        <main>
+          <h1>Podcasts</h1>
+          <section></section>
+          <div role="grid">
+            <a href="/show/abc123456789">Unidentified After Empty Section</a>
+          </div>
+        </main>
+      `);
+      expect(spClosedEmptySection.invalidDocument).toBe(true);
+      expect(spClosedEmptySection.entries).toEqual([]);
+
+      // 5. `P1-15-B`: Genuine historical Round-11 `v14`-merged database upgraded through `v16`
+      const histRefDate = new Date(Date.now() - 2 * 86_400_000);
+      histRefDate.setUTCHours(7, 54, 12, 111);
+      const histUtcZ = histRefDate.toISOString();
+      const histPlus8 = histUtcZ.replace('T07:54:12.111Z', 'T15:54:12.111+08:00');
+
+      const histV14Dir = path.join(tmpRoot, 'historical-v14-merged-ledger');
+      {
+        const initDb = new MeridianDatabase(histV14Dir);
+        initDb.close();
+
+        const rawV14 = new DatabaseSync(path.join(histV14Dir, 'meridian.sqlite'));
+        rawV14
+          .prepare(
+            `INSERT INTO sources(id, kind, platform, canonical_handle, title, feed_url, site_url)
+             VALUES ('src_hist14', 'podcast', 'podcast', 'rss:https://hist14.example/rss.xml', 'Hist14', 'https://hist14.example/rss.xml', 'https://hist14.example')`
+          )
+          .run();
+        rawV14
+          .prepare(
+            `INSERT INTO items(id, source_id, platform, canonical_external_id, partition, title, url, published_at)
+             VALUES
+               ('itm_hist14_merged', 'src_hist14', 'podcast', 'pod:rss:https://hist14.example/rss.xml::ep1', 'podcast', 'Merged Ep', 'https://hist14.example/ep1', ?),
+               ('itm_hist14_ambig', 'src_hist14', 'podcast', 'pod:rss:https://hist14.example/rss.xml::ep2', 'podcast', 'Ambig Ep', 'https://hist14.example/ep2', ?)`
+          )
+          .run(histUtcZ, histUtcZ);
+
+        const corruptedV14Payload = JSON.stringify([
+          {
+            id: 'm_a1',
+            role: 'assistant',
+            content: 'Reply 1',
+            provenance: 'dsh_live',
+            createdAt: histUtcZ,
+          },
+          {
+            id: 'm_a2',
+            role: 'assistant',
+            content: 'Reply 2',
+            provenance: 'dsh_live',
+            createdAt: histUtcZ,
+          },
+          {
+            id: 'm_u1',
+            role: 'user',
+            content: 'Question 1',
+            provenance: 'none',
+            createdAt: histPlus8,
+          },
+          {
+            id: 'm_u2',
+            role: 'user',
+            content: 'Question 2',
+            provenance: 'none',
+            createdAt: histPlus8,
+          },
+        ]);
+
+        const ambiguousV14Payload = JSON.stringify([
+          {
+            id: 'amb_a1',
+            role: 'assistant',
+            content: 'Ambig Reply',
+            provenance: 'dsh_live',
+            createdAt: histUtcZ,
+          },
+          {
+            id: 'amb_u1',
+            role: 'user',
+            content: 'Ambig Question A',
+            provenance: 'none',
+            createdAt: histPlus8,
+          },
+          {
+            id: 'amb_u2',
+            role: 'user',
+            content: 'Ambig Question B',
+            provenance: 'none',
+            createdAt: histPlus8,
+          },
+        ]);
+
+        rawV14
+          .prepare(
+            `INSERT INTO copilot_threads (id, context_kind, context_id, model_id, messages_json, updated_at)
+             VALUES
+               ('thd_hist14_merged', 'item', 'itm_hist14_merged', 'deepseek-flash', ?, ?),
+               ('thd_hist14_ambig', 'item', 'itm_hist14_ambig', 'deepseek-flash', ?, ?)`
+          )
+          .run(corruptedV14Payload, histUtcZ, ambiguousV14Payload, histUtcZ);
+        rawV14.exec('DELETE FROM schema_migrations WHERE version > 14;');
+        rawV14.close();
+
+        const upgradedDb = new MeridianDatabase(histV14Dir);
+        const repairedTurns = upgradedDb.getCopilotMessages('item', 'itm_hist14_merged');
+        expect(repairedTurns.map((m) => m.role)).toEqual([
+          'user',
+          'assistant',
+          'user',
+          'assistant',
+        ]);
+        expect(repairedTurns.map((m) => m.content)).toEqual([
+          'Question 1',
+          'Reply 1',
+          'Question 2',
+          'Reply 2',
+        ]);
+
+        const ambigTurns = upgradedDb.getCopilotMessages('item', 'itm_hist14_ambig');
+        expect(ambigTurns.map((m) => m.content)).toEqual([
+          'Ambig Reply',
+          'Ambig Question A',
+          'Ambig Question B',
+        ]);
+        upgradedDb.close();
+
+        const reopenedHistDb = new MeridianDatabase(histV14Dir);
+        expect(
+          reopenedHistDb.getCopilotMessages('item', 'itm_hist14_merged').map((m) => m.content)
+        ).toEqual(['Question 1', 'Reply 1', 'Question 2', 'Reply 2']);
+        reopenedHistDb.close();
+      }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

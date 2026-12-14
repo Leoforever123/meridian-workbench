@@ -47,9 +47,10 @@ try {
   if (res.stderr) process.stderr.write(res.stderr);
   if (res.status !== 0) {
     console.error(`[Visual Gate Exit ${res.status} signal=${res.signal}]`);
-    process.exit(res.status ?? 1);
+    process.exitCode = res.status ?? 1;
+  } else {
+    console.log(`[Visual Gate OK] Evidence written to ${outDir}`);
   }
-  console.log(`[Visual Gate OK] Evidence written to ${outDir}`);
 } finally {
   fs.rmSync(tempDataDir, { recursive: true, force: true });
 }

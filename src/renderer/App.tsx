@@ -302,7 +302,15 @@ export const App: React.FC = () => {
       } else {
         diagnosticGroupGenRef.current[key] = (diagnosticGroupGenRef.current[key] ?? 0) + 1;
       }
-      const cleaned = messages.map((m) => m.trim()).filter((m) => m.length > 0);
+      const seenMessages = new Set<string>();
+      const cleaned: string[] = [];
+      for (const rawMsg of messages) {
+        const trimmed = rawMsg.trim();
+        if (trimmed.length > 0 && !seenMessages.has(trimmed)) {
+          seenMessages.add(trimmed);
+          cleaned.push(trimmed);
+        }
+      }
       setSyncDiagnosticGroups((prev) => {
         const rest = prev.filter((g) => g.key !== key);
         if (cleaned.length === 0) {

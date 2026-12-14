@@ -3977,5 +3977,43 @@ process.exit(0);
     expect(retriedNinePayloads).toHaveLength(9);
     expect(retriedNinePayloads.some((p) => p.includes('payload-1.example'))).toBe(true);
     expect(retriedNinePayloads.some((p) => p.includes('payload-9.example'))).toBe(true);
+
+    // Round-13 `P1-17` P2: Diagnostic messages with duplicate trimmed strings deduplicate cleanly (8 distinct out of 9 raw)!
+    harness.api.syncAllSources = async () => ({
+      report: {
+        seededSources: 0,
+        syncedSources: 0,
+        totalItems: 20,
+        upsertedItems: 0,
+        errors: [
+          '  Feed timeout on source 1  ',
+          'Feed timeout on source 1',
+          'HTTP 502 on source 2',
+          'Invalid XML on source 3',
+          'Rate limited on source 4',
+          'TLS handshake timeout on source 5',
+          'DNS NXDOMAIN on source 6',
+          'Empty Atom feed on source 7',
+          'Redirect blocked on source 8',
+        ],
+      },
+      unreadCounts: {
+        all: 2,
+        video: 1,
+        podcast: 0,
+        newsletter: 0,
+        paper: 1,
+        discovery: 0,
+        messages: 2,
+      },
+    });
+    await act(async () => {
+      railSyncBtn.click();
+      await new Promise((r) => setTimeout(r, 35));
+    });
+    const dedupPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
+      (b) => (b.textContent ?? '').includes('条同步提示')
+    );
+    expect(dedupPill?.textContent).toContain('8 条同步提示');
   });
 });

@@ -864,7 +864,18 @@ export async function shutdownGracefully(): Promise<void> {
   }
 }
 
-export const VISUAL_GATE_DISPOSABLE_SENTINEL = '.meridian-disposable-visual-gate';
+import {
+  VISUAL_GATE_DIR_PREFIX,
+  VISUAL_GATE_DISPOSABLE_SENTINEL,
+  resolveActiveVisualGateOutDir,
+  verifyCanonicalDisposableVisualGateDir,
+} from '../shared/visual-gate-policy.js';
+export {
+  VISUAL_GATE_DISPOSABLE_SENTINEL,
+  resolveActiveVisualGateOutDir,
+  verifyCanonicalDisposableVisualGateDir,
+};
+
 let autoAllocatedVisualGateDir: string | null = null;
 
 export function resolveWorkbenchLedgerDataDir(options: {
@@ -872,56 +883,86 @@ export function resolveWorkbenchLedgerDataDir(options: {
   visualGateOutDir?: string;
   userDataDir: string;
   tmpBaseDir?: string;
-}): { dataDir: string; autoAllocatedVisualGateDir: string | null } {
+}): { dataDir: string; autoAllocatedVisualGateDir: string | null; activeVisualGateOutDir: string | null } {
   const userDataRoot = path.resolve(options.userDataDir);
   const durableLedgerDir = path.join(userDataRoot, 'ledger');
+  const activeVisualGateOutDir = resolveActiveVisualGateOutDir(options.visualGateOutDir);
 
-  if (options.visualGateOutDir && options.visualGateOutDir.trim().length > 0) {
-    const requested = options.envDataDir ? path.resolve(options.envDataDir) : null;
-    const touchesUserData =
-      requested !== null &&
-      (requested === userDataRoot ||
-        requested === durableLedgerDir ||
-        requested.startsWith(`${userDataRoot}${path.sep}`));
-    const isDisposableVisualDir =
-      requested !== null &&
-      !touchesUserData &&
-      path.basename(requested).startsWith('meridian-visual-gate-ledger-') &&
-      fs.existsSync(path.join(requested, VISUAL_GATE_DISPOSABLE_SENTINEL));
-
-    if (requested && isDisposableVisualDir) {
-      return { dataDir: requested, autoAllocatedVisualGateDir: null };
+  if (activeVisualGateOutDir !== null) {
+    if (options.envDataDir && options.envDataDir.trim().length > 0) {
+      const verified = verifyCanonicalDisposableVisualGateDir({
+        candidateDir: options.envDataDir,
+        durableRoots: [userDataRoot, durableLedgerDir],
+      });
+      if (verified.ok && verified.canonicalDir) {
+        return {
+          dataDir: verified.canonicalDir,
+          autoAllocatedVisualGateDir: null,
+          activeVisualGateOutDir,
+        };
+      }
     }
 
-    const baseTmp =
+    const rawBaseTmp =
       options.tmpBaseDir ??
       process.env.MERIDIAN_TMP_DIR ??
       (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
+    const canonicalBaseTmp = fs.existsSync(rawBaseTmp)
+      ? fs.realpathSync(rawBaseTmp)
+      : path.resolve(rawBaseTmp);
     const disposableDir = fs.mkdtempSync(
-      path.join(baseTmp, 'meridian-visual-gate-ledger-')
+      path.join(canonicalBaseTmp, VISUAL_GATE_DIR_PREFIX)
     );
     fs.writeFileSync(
       path.join(disposableDir, VISUAL_GATE_DISPOSABLE_SENTINEL),
       'disposable-visual-gate\n',
       { mode: 0o600 }
     );
-    return { dataDir: disposableDir, autoAllocatedVisualGateDir: disposableDir };
+    const allocatedVerify = verifyCanonicalDisposableVisualGateDir({
+      candidateDir: disposableDir,
+      durableRoots: [userDataRoot, durableLedgerDir],
+    });
+    if (!allocatedVerify.ok || !allocatedVerify.canonicalDir) {
+      fs.rmSync(disposableDir, { recursive: true, force: true });
+      throw new Error(
+        `Failed to allocate isolated visual-gate ledger directory: ${allocatedVerify.reason ?? 'unknown'}`
+      );
+    }
+    return {
+      dataDir: allocatedVerify.canonicalDir,
+      autoAllocatedVisualGateDir: allocatedVerify.canonicalDir,
+      activeVisualGateOutDir,
+    };
   }
 
   return {
-    dataDir: options.envDataDir ? path.resolve(options.envDataDir) : durableLedgerDir,
+    dataDir:
+      options.envDataDir && options.envDataDir.trim().length > 0
+        ? path.resolve(options.envDataDir)
+        : durableLedgerDir,
     autoAllocatedVisualGateDir: null,
+    activeVisualGateOutDir: null,
   };
 }
 
 export async function bootMeridianApp(): Promise<void> {
   isShuttingDown = false;
-  const resolvedLedgerDir = resolveWorkbenchLedgerDataDir({
-    envDataDir: process.env.MERIDIAN_DATA_DIR,
-    visualGateOutDir: process.env.MERIDIAN_VISUAL_GATE_OUT_DIR,
-    userDataDir: app.getPath('userData'),
-  });
+  const userDataDir = app.getPath('userData');
+  let resolvedLedgerDir: ReturnType<typeof resolveWorkbenchLedgerDataDir>;
+  try {
+    resolvedLedgerDir = resolveWorkbenchLedgerDataDir({
+      envDataDir: process.env.MERIDIAN_DATA_DIR,
+      visualGateOutDir: process.env.MERIDIAN_VISUAL_GATE_OUT_DIR,
+      userDataDir,
+    });
+  } catch (err) {
+    const diagnostic = err instanceof Error ? err.message : String(err);
+    console.error('[Meridian Fatal Visual-Gate Isolation Gate]', diagnostic);
+    app.exit(1);
+    return;
+  }
   const dataDir = resolvedLedgerDir.dataDir;
+  const activeVisualGateOutDir = resolvedLedgerDir.activeVisualGateOutDir;
   autoAllocatedVisualGateDir = resolvedLedgerDir.autoAllocatedVisualGateDir;
   const pdfCacheDir = path.join(dataDir, 'pdfs');
   fs.mkdirSync(pdfCacheDir, { recursive: true, mode: 0o700 });
@@ -947,7 +988,9 @@ export async function bootMeridianApp(): Promise<void> {
   }
 
   if (!ledgerClient) {
-    ledgerClient = new LedgerWorkerClient(workerJsUrl, dataDir);
+    ledgerClient = new LedgerWorkerClient(workerJsUrl, dataDir, 'meridian.sqlite', {
+      durableUserDataDir: userDataDir,
+    });
   }
   telegramVault = new TelegramCredentialVault(dataDir, {
     isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
@@ -996,8 +1039,7 @@ export async function bootMeridianApp(): Promise<void> {
     console.warn('[Meridian BridgeManager startup warning]', err);
   });
 
-  if (process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) {
-    const outDir = path.resolve(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR);
+  if (activeVisualGateOutDir !== null) {
     void runVisualGateSuite({
       win,
       mediaViews: mediaViews!,
@@ -1005,7 +1047,7 @@ export async function bootMeridianApp(): Promise<void> {
       bridgeManager: bridgeManager!,
       dataDir,
       pdfCacheDir,
-      outDir,
+      outDir: activeVisualGateOutDir,
     }).catch((err) => {
       console.error('[Meridian Visual Gate Failed]', err);
       app.exit(1);
@@ -1014,7 +1056,7 @@ export async function bootMeridianApp(): Promise<void> {
 }
 
 if (process.env.MERIDIAN_IMPORT_ONLY !== '1') {
-  if (process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) {
+  if (resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) !== null) {
     app.disableHardwareAcceleration();
   }
   app.on('before-quit', (event) => {

@@ -94,7 +94,7 @@ Meridian spawns `dsh --profile headless --patch meridian-safe-analysis.cordis.pa
 - **Bounded Context & Completion Validation**:
   - Input payloads are sanitized, XML-delimiter-escaped, and truncated to bounded budgets (`<= 24,000` chars per item/paper extract; `<= 4,000` chars for opted-in IM batch).
   - Output parser emits **step-committed NDJSON progress phases** (`turn_start` → `thinking` → `text` → `final`) to the UI and accepts a result **ONLY** when child exit code `=== 0` AND a `final` event arrives with `reason.kind === 'completed'`. Any non-zero exit, timeout (`45s`), `ACCOUNT_SIGN_IN_REQUIRED`, or `reason.kind === 'error'` transparently triggers the local deterministic extractive analyzer and badges the output `Local Extractive` (with actionable status reason).
-- **Local Retention**: Copilot Q&A threads stored in local SQLite `copilot_threads` retain all non-expired conversation turns within the 30-day rolling retention window by default (including lossless chronological merging across duplicate-item schema migrations) and provide a 1-click **"Purge Local AI History"** action in Settings.
+- **Local Retention**: Copilot Q&A threads stored in local SQLite `copilot_threads` retain all non-expired conversation turns within the 30-day rolling retention window by default (including lossless stable-epoch chronological merging across duplicate-item schema migrations; migration `v16` deterministically repairs balanced equal-instant `Assistant -> User` lexical offset inversions from historical `v14` merges while preserving ambiguous equal-instant same-role/unbalanced groups intact without fabricating turn order) and provide a 1-click **"Purge Local AI History"** action in Settings.
 
 ---
 

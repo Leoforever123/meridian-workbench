@@ -5,11 +5,20 @@ import { parentPort, workerData } from 'node:worker_threads';
 import type {
   CopilotMessage,
   DiscoverySettings,
+  FeedItem,
   MessagePlatform,
   PartitionId,
   WorkbenchSettings,
 } from '../shared/types.js';
-import { MeridianDatabase, type UpsertSourceInput } from './database.js';
+import {
+  resolveActiveVisualGateOutDir,
+  verifyCanonicalDisposableVisualGateDir,
+} from '../shared/visual-gate-policy.js';
+import {
+  MeridianDatabase,
+  type UpsertItemInput,
+  type UpsertSourceInput,
+} from './database.js';
 import {
   askCopilotWithDsh,
   type DshProgressEvent,
@@ -32,8 +41,31 @@ import { ensureSeedSourcesAndSync, syncSingleSource } from './pipelines/seeds.js
 const initData = (workerData ?? {}) as {
   dataDir: string;
   dbFilename?: string;
+  durableUserDataDir?: string;
   maintenanceIntervalMs?: number;
 };
+
+// Enforce canonical visual-gate ledger isolation BEFORE opening SQLite whenever a durable `userData` root is known
+if (
+  resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) !== null &&
+  initData.durableUserDataDir &&
+  initData.dataDir !== ':memory:'
+) {
+  const preOpenVerify = verifyCanonicalDisposableVisualGateDir({
+    candidateDir: initData.dataDir,
+    durableRoots: [
+      initData.durableUserDataDir,
+      path.join(initData.durableUserDataDir, 'ledger'),
+    ],
+    dbFilename: initData.dbFilename ?? 'meridian.sqlite',
+  });
+  if (!preOpenVerify.ok) {
+    throw new Error(
+      `Refusing to open ledger database in visual-gate mode: ${preOpenVerify.reason ?? 'non-disposable directory'}`
+    );
+  }
+}
+
 const db = new MeridianDatabase(initData.dataDir, initData.dbFilename ?? 'meridian.sqlite');
 
 // Periodic background 30-day Copilot retention enforcement during long-running sessions
@@ -630,27 +662,48 @@ async function dispatch(
       return getDshRuntimeStatus(db.getWorkbenchSettings());
 
     case 'seedVisualGateFixtures': {
-      if (!process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) {
+      if (resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) === null) {
         throw new Error('seedVisualGateFixtures is disabled outside MERIDIAN_VISUAL_GATE_OUT_DIR');
       }
-      const resolvedDataDir = initData.dataDir ? path.resolve(initData.dataDir) : '';
-      const isIsolatedDisposableDir =
-        Boolean(resolvedDataDir) &&
-        initData.dataDir !== ':memory:' &&
-        path.basename(resolvedDataDir).startsWith('meridian-visual-gate-ledger-') &&
-        fs.existsSync(path.join(resolvedDataDir, '.meridian-disposable-visual-gate'));
-      if (!isIsolatedDisposableDir) {
+      const durableRoots = initData.durableUserDataDir
+        ? [initData.durableUserDataDir, path.join(initData.durableUserDataDir, 'ledger')]
+        : [];
+      const dirVerification = verifyCanonicalDisposableVisualGateDir({
+        candidateDir: initData.dataDir,
+        durableRoots,
+        dbFilename: initData.dbFilename ?? 'meridian.sqlite',
+      });
+      if (!dirVerification.ok) {
         throw new Error(
-          'seedVisualGateFixtures refused: active ledger is not an isolated disposable visual-gate directory'
+          `seedVisualGateFixtures refused: active ledger is not an isolated disposable visual-gate directory (${dirVerification.reason ?? 'invalid'})`
         );
       }
       const localPdfPath = String(params.localPdfPath ?? '');
       const nowIso = new Date().toISOString();
 
-      db.upsertItem({
+      // Guard helper: never overwrite an existing starred or AI-digested item record even on identity or URL collision
+      const isProtectedItemConflict = (input: UpsertItemInput): boolean => {
+        const hit = db.db
+          .prepare(
+            `SELECT 1 FROM items
+             WHERE ((platform = ? AND canonical_external_id = ?) OR url = ?)
+               AND (is_starred = 1 OR (ai_digest_md IS NOT NULL AND trim(ai_digest_md) != ''))
+             LIMIT 1`
+          )
+          .get(input.platform.trim().toLowerCase(), input.canonicalExternalId.trim(), input.url);
+        return Boolean(hit);
+      };
+      const upsertVisualFixtureIfUnprotected = (input: UpsertItemInput): FeedItem | null => {
+        if (isProtectedItemConflict(input)) {
+          return null;
+        }
+        return db.upsertItem(input);
+      };
+
+      upsertVisualFixtureIfUnprotected({
         sourceId: null,
         platform: 'bilibili',
-        canonicalExternalId: 'bili:BV1MeridianVisual01',
+        canonicalExternalId: 'vg-fixture:bili:BV1MeridianVisual01',
         partition: 'video',
         title: '【内核架构】Linux 6.14 eBPF 零拷贝调度器与 Wayland Hyprland 渲染管线深度剖析',
         url: 'https://www.bilibili.com/video/BV1xx411c7mD',
@@ -663,10 +716,10 @@ async function dispatch(
           '## 视频技术要点\n\n- **零拷贝环形缓冲**：通过 `BPF_MAP_TYPE_RINGBUF` 降低内核态到用户态切换开销。\n- **持久化画质会话**：内嵌独立 `persist:meridian-media` 分区保留大会员高码率状态。',
       });
 
-      const wsjPod = db.upsertItem({
+      const wsjPod = upsertVisualFixtureIfUnprotected({
         sourceId: null,
         platform: 'podcast',
-        canonicalExternalId: 'wsj:visual-gate-ep1',
+        canonicalExternalId: 'vg-fixture:wsj:visual-gate-ep1',
         partition: 'podcast',
         title: 'The Journal. · Sovereign Local-First AI & Next-Gen Silicon Supply Chains',
         url: 'https://www.wsj.com/podcasts/the-journal',
@@ -684,17 +737,19 @@ async function dispatch(
           { startSec: 74, endSec: 132, text: 'Every AI summary carries immutable provenance badges distinguishing live DeepSeek Harness turns from deterministic local extractive fallbacks.' },
         ],
       });
-      db.saveItemDigest(
-        wsjPod.id,
-        '- **核心论点**：本地优先架构将订阅元数据主权归还给用户本地 SQLite 账本。\n- **安全边界**：零工具 Cordis 微内核彻底阻断被动信息流的 Prompt Injection 工具越权。',
-        'dsh_live',
-        'deepseek-flash'
-      );
+      if (wsjPod) {
+        db.saveItemDigest(
+          wsjPod.id,
+          '- **核心论点**：本地优先架构将订阅元数据主权归还给用户本地 SQLite 账本。\n- **安全边界**：零工具 Cordis 微内核彻底阻断被动信息流的 Prompt Injection 工具越权。',
+          'dsh_live',
+          'deepseek-flash'
+        );
+      }
 
-      const nlItem = db.upsertItem({
+      const nlItem = upsertVisualFixtureIfUnprotected({
         sourceId: null,
         platform: 'rss',
-        canonicalExternalId: 'nl:visual-gate-monograph',
+        canonicalExternalId: 'vg-fixture:nl:visual-gate-monograph',
         partition: 'newsletter',
         title: 'Editorial Monograph: Designing Deterministic Simplex Ranking & Offline Typography',
         url: 'https://systems-monograph.org/posts/simplex-ranking',
@@ -724,76 +779,80 @@ async function dispatch(
           '```',
         ].join('\n'),
       });
-      db.saveItemDigest(
-        nlItem.id,
-        '- **数学透明性**：将深度、时效与新颖度投影至三维单位单纯形 $\\Delta^2$，权重恒和为 `1.00`。\n- **隐私护盾**：第三方外部图片默认拦截追踪请求，需用户显式点击加载。',
-        'dsh_live',
-        'deepseek-flash'
-      );
+      if (nlItem) {
+        db.saveItemDigest(
+          nlItem.id,
+          '- **数学透明性**：将深度、时效与新颖度投影至三维单位单纯形 $\\Delta^2$，权重恒和为 `1.00`。\n- **隐私护盾**：第三方外部图片默认拦截追踪请求，需用户显式点击加载。',
+          'dsh_live',
+          'deepseek-flash'
+        );
+      }
 
-      const osdiItem = db.upsertItem({
+      const osdiItem = upsertVisualFixtureIfUnprotected({
         sourceId: null,
         platform: 'usenix',
-        canonicalExternalId: 'osdi26:meridian-ebpf',
+        canonicalExternalId: 'vg-fixture:osdi26:meridian-ebpf',
         partition: 'paper',
         venue: 'OSDI',
         title: 'MeridianFS: Page-Grounded Local Research Ledgers with Ephemeral Cookie-Free PDF Sandboxes',
-        url: 'https://www.usenix.org/conference/osdi26/presentation/meridianfs',
-        pdfUrl: 'https://www.usenix.org/system/files/osdi26-meridianfs.pdf',
+        url: 'https://www.usenix.org/conference/osdi26/presentation/meridianfs-vg',
+        pdfUrl: 'https://www.usenix.org/system/files/osdi26-meridianfs-vg.pdf',
         author: 'Q. Chen, L. Zhang, H. Sato (USENIX OSDI)',
         publishedAt: nowIso,
         summaryText: 'We present MeridianFS, an Arch Linux desktop research workbench combining SQLite WAL+FTS5 ledgers with ephemeral PDFium isolation and page-verified digests.',
         contentMd:
           '### Abstract\n\nModern research workflows suffer from fragmented web tabs and ungrounded LLM hallucinations. MeridianFS enforces `O_NOFOLLOW` descriptor-verified local PDF streaming and 1-based `pdftotext` page grounding.',
       });
-      if (localPdfPath && fs.existsSync(localPdfPath)) {
-        db.savePaperExtraction(osdiItem.id, localPdfPath, [
-          {
-            page: 1,
-            text: 'USENIX OSDI Systems Monograph - Page 1\nZero-Copy eBPF Scheduler & Local-First Sovereign Ledger\nVerified by Meridian Ephemeral Cookie-Free PDFium Sandbox.',
-          },
-          {
-            page: 2,
-            text: 'USENIX OSDI Systems Monograph - Page 2\nSection 4: Evaluation - 99th Percentile Tail Latency < 1.2 ms',
-          },
-        ]);
+      if (osdiItem) {
+        if (localPdfPath && fs.existsSync(localPdfPath)) {
+          db.savePaperExtraction(osdiItem.id, localPdfPath, [
+            {
+              page: 1,
+              text: 'USENIX OSDI Systems Monograph - Page 1\nZero-Copy eBPF Scheduler & Local-First Sovereign Ledger\nVerified by Meridian Ephemeral Cookie-Free PDFium Sandbox.',
+            },
+            {
+              page: 2,
+              text: 'USENIX OSDI Systems Monograph - Page 2\nSection 4: Evaluation - 99th Percentile Tail Latency < 1.2 ms',
+            },
+          ]);
+        }
+        db.saveItemDigest(
+          osdiItem.id,
+          '### 核心贡献拆解\n\n1. **无痕 PDFium 隔离沙箱**：通过独立 `meridian-pdf-ephemeral` 会话与 `O_NOFOLLOW` 流式协议消除追踪 Cookie [p. 1]。\n2. **尾延迟实证评估**：在 Arch Linux / Wayland 环境下第 99 百分位检索与渲染延迟低于 `1.2 ms` [p. 2]。',
+          'dsh_live',
+          'deepseek-v4-pro'
+        );
       }
-      db.saveItemDigest(
-        osdiItem.id,
-        '### 核心贡献拆解\n\n1. **无痕 PDFium 隔离沙箱**：通过独立 `meridian-pdf-ephemeral` 会话与 `O_NOFOLLOW` 流式协议消除追踪 Cookie [p. 1]。\n2. **尾延迟实证评估**：在 Arch Linux / Wayland 环境下第 99 百分位检索与渲染延迟低于 `1.2 ms` [p. 2]。',
-        'dsh_live',
-        'deepseek-v4-pro'
-      );
 
-      db.upsertItem({
+      upsertVisualFixtureIfUnprotected({
         sourceId: null,
         platform: 'arxiv',
-        canonicalExternalId: 'arxiv:2612.04096',
+        canonicalExternalId: 'vg-fixture:arxiv:2612.04096',
         partition: 'paper',
         venue: 'arXiv Systems',
         title: 'sched_ext in Production: Deterministic Latency Isolation on Arch & CachyOS Workstations',
-        url: 'https://arxiv.org/abs/2612.04096',
-        pdfUrl: 'https://arxiv.org/pdf/2612.04096.pdf',
+        url: 'https://arxiv.org/abs/vg-fixture-2612.04096',
+        pdfUrl: 'https://arxiv.org/pdf/vg-fixture-2612.04096.pdf',
         author: 'M. Lindqvist et al.',
         publishedAt: nowIso,
         summaryText: 'Empirical analysis of pluggable eBPF kernel schedulers under mixed interactive Wayland compositor and compilation workloads.',
       });
 
-      // Deterministic 21-result Discovery fixture inside isolated disposable visual-gate ledger (never deleting starred/digested rows)
+      // Deterministic 21-result Discovery fixture inside isolated disposable visual-gate ledger (never deleting or overwriting starred/digested rows)
       db.db
         .prepare(
           "DELETE FROM items WHERE partition = 'discovery' AND is_starred = 0 AND (ai_digest_md IS NULL OR trim(ai_digest_md) = '')"
         )
         .run();
-      db.upsertItem({
+      upsertVisualFixtureIfUnprotected({
         sourceId: null,
         platform: 'arxiv',
-        canonicalExternalId: 'arxiv:2612.08192',
+        canonicalExternalId: 'vg-fixture:arxiv:2612.08192',
         partition: 'discovery',
         venue: 'arXiv AI',
         title: 'Zero-Tool Harnesses: Provable Prompt-Injection Containment for Passive Feed Summarizers',
-        url: 'https://arxiv.org/abs/2612.08192',
-        pdfUrl: 'https://arxiv.org/pdf/2612.08192.pdf',
+        url: 'https://arxiv.org/abs/vg-fixture-2612.08192',
+        pdfUrl: 'https://arxiv.org/pdf/vg-fixture-2612.08192.pdf',
         author: 'S. Narayan, E. Kowalski',
         publishedAt: nowIso,
         summaryText: 'Formal verification of Cordis microkernel plugin isolation when summarizing untrusted RSS, OPML, and D-Bus IM notifications.',
@@ -810,15 +869,15 @@ async function dispatch(
         const padded = String(idx).padStart(2, '0');
         const score = Number((0.91 - idx * 0.01).toFixed(2));
         const itemTs = new Date(Date.parse(nowIso) - idx * 60_000).toISOString();
-        db.upsertItem({
+        upsertVisualFixtureIfUnprotected({
           sourceId: null,
           platform: 'arxiv',
-          canonicalExternalId: `arxiv:2612.090${padded}`,
+          canonicalExternalId: `vg-fixture:arxiv:2612.090${padded}`,
           partition: 'discovery',
           venue: idx % 2 === 0 ? 'arXiv Systems' : 'arXiv AI',
           title: `Deterministic Systems & AI Discovery Monograph #${padded}: eBPF, RDMA & Local-First Ledgers`,
-          url: `https://arxiv.org/abs/2612.090${padded}`,
-          pdfUrl: `https://arxiv.org/pdf/2612.090${padded}.pdf`,
+          url: `https://arxiv.org/abs/vg-fixture-2612.090${padded}`,
+          pdfUrl: `https://arxiv.org/pdf/vg-fixture-2612.090${padded}.pdf`,
           author: `Systems Research Group ${padded}`,
           publishedAt: itemTs,
           summaryText: `Deterministic Discovery evaluation fixture #${padded} verifying scrollable 21-card stream reachability under 200% text zoom.`,

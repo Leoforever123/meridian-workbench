@@ -1665,6 +1665,67 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(reusedVisual.dataDir).toBe(omittedEnvVisual.dataDir);
     expect(reusedVisual.autoAllocatedVisualGateDir).toBeNull();
 
+    // Round-13 Visual-Gate Isolation:
+    // (a) Whitespace-only `MERIDIAN_VISUAL_GATE_OUT_DIR` resolves inactive identically across predicate and resolver!
+    expect(mainMod.resolveActiveVisualGateOutDir('   \t\n  ')).toBeNull();
+    const whitespaceVisual = mainMod.resolveWorkbenchLedgerDataDir({
+      visualGateOutDir: '   \t\n  ',
+      userDataDir: fakeUserData,
+      tmpBaseDir: baseTmp,
+    });
+    expect(whitespaceVisual.activeVisualGateOutDir).toBeNull();
+    expect(whitespaceVisual.dataDir).toBe(durableLedger);
+    expect(whitespaceVisual.autoAllocatedVisualGateDir).toBeNull();
+
+    // (b) Symlink named `meridian-visual-gate-ledger-*` pointing at `durableLedger` (even with sentinel file inside) MUST be rejected!
+    fs.mkdirSync(durableLedger, { recursive: true });
+    fs.writeFileSync(
+      path.join(durableLedger, mainMod.VISUAL_GATE_DISPOSABLE_SENTINEL),
+      'forged-sentinel\n'
+    );
+    fs.writeFileSync(path.join(durableLedger, 'meridian.sqlite'), 'durable-db-placeholder');
+    const symlinkDirPath = path.join(
+      baseTmp,
+      `meridian-visual-gate-ledger-sym-${Date.now()}`
+    );
+    fs.symlinkSync(durableLedger, symlinkDirPath);
+    cleanupDirs.push(symlinkDirPath);
+
+    const symVerify = mainMod.verifyCanonicalDisposableVisualGateDir({
+      candidateDir: symlinkDirPath,
+      durableRoots: [fakeUserData, durableLedger],
+    });
+    expect(symVerify.ok).toBe(false);
+
+    const symResolved = mainMod.resolveWorkbenchLedgerDataDir({
+      envDataDir: symlinkDirPath,
+      visualGateOutDir: '/tmp/vg-out',
+      userDataDir: fakeUserData,
+      tmpBaseDir: baseTmp,
+    });
+    cleanupDirs.push(symResolved.dataDir);
+    expect(symResolved.dataDir).not.toBe(durableLedger);
+    expect(symResolved.dataDir).not.toBe(symlinkDirPath);
+
+    // (c) Hardlinked `meridian.sqlite` inside a disposable dir sharing inode with `durableLedger/meridian.sqlite` MUST be rejected!
+    const hardlinkDispDir = fs.mkdtempSync(
+      path.join(baseTmp, 'meridian-visual-gate-ledger-')
+    );
+    cleanupDirs.push(hardlinkDispDir);
+    fs.writeFileSync(
+      path.join(hardlinkDispDir, mainMod.VISUAL_GATE_DISPOSABLE_SENTINEL),
+      'disposable-visual-gate\n'
+    );
+    fs.linkSync(
+      path.join(durableLedger, 'meridian.sqlite'),
+      path.join(hardlinkDispDir, 'meridian.sqlite')
+    );
+    const hardlinkVerify = mainMod.verifyCanonicalDisposableVisualGateDir({
+      candidateDir: hardlinkDispDir,
+      durableRoots: [fakeUserData, durableLedger],
+    });
+    expect(hardlinkVerify.ok).toBe(false);
+
     await mainMod.shutdownGracefully();
     mainMod.resetMainStateForTesting();
   });

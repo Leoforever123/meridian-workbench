@@ -1087,22 +1087,60 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   }
   const POSITIVE_SAVED_LIBRARY_RE =
     /^(your\\s+(shows|podcasts|library|episodes)|podcasts|shows|saved\\s+(shows|podcasts)|library|你的播客|你的节目|播客|已收藏|我的播客|收藏的播客)$/i;
-  const POSITIVE_LIBRARY_TESTIDS = new Set([
-    'podcasts-grid',
-    'shows-grid',
-    'library-grid',
-    'collection-podcasts-grid',
+  const NORMALIZED_POSITIVE_LIBRARY_TESTIDS = new Set([
+    'podcasts grid',
+    'shows grid',
+    'library grid',
+    'collection podcasts grid',
     'rootlist',
   ]);
+  const NORMALIZED_GRID_TESTIDS = new Set([
+    'grid container',
+    'rootlist',
+    'infinite scroll list',
+    'podcasts grid',
+    'shows grid',
+    'library grid',
+    'collection podcasts grid',
+  ]);
   const NEGATIVE_RECOMMEND_RE =
-    /recommend|featured|popular|trending|suggested|discover|browse|now-playing|new\\s+releases?|recently\\s+played|up\\s+next|top\\s+(shows|podcasts|episodes)|charts?|latest\\s+episodes|also\\s+like|might\\s+(also\\s+)?like|you\\s+might\\s+enjoy|made\\s+for\\s+you|similar|more\\s+like|editors?\\s*'?\\s*picks?|staff\\s+picks?|handpicked|curated|spotlight|sponsored|fresh\\s+finds|推荐|热门|为你|猜你喜欢|你可能也喜欢|相似|精选|最新发布|最近播放|排行榜/i;
-  const GRID_ITEM_SEL =
-    '[data-testid="grid-container"], [data-testid="rootlist"], [role="grid"], [data-testid="infinite-scroll-list"], [data-testid="podcasts-grid"], [data-testid="shows-grid"], [data-testid="library-grid"], [data-testid="collection-podcasts-grid"]';
+    /recommend|featured|popular|trending|suggested|discover|browse|now\\s+playing|new\\s+releases?|recently\\s+played|up\\s+next|top\\s+(shows|podcasts|episodes)|charts?|latest\\s+episodes|also\\s+like|might\\s+(also\\s+)?like|you\\s+might\\s+enjoy|made\\s+for\\s+you|similar|more\\s+like|editors?\\s*'?\\s*picks?|staff\\s+picks?|handpicked|curated|spotlight|sponsored|fresh\\s+finds|推荐|热门|为你|猜你喜欢|你可能也喜欢|相似|精选|最新发布|最近播放|排行榜/i;
   const CARD_ITEM_SEL =
     '[data-encore-id="card"], [role="gridcell"], [role="row"], [role="listitem"], li, article';
   const HEADING_SEL = 'h1, h2, h3, h4, h5, h6, [role="heading"]';
 
-  const isGridLikeNode = (node) => Boolean(node && node.matches && node.matches(GRID_ITEM_SEL));
+  const normalizeLabelForMatch = (raw) =>
+    String(raw || '')
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/[-_./:]+/g, ' ')
+      .replace(/\\s+/g, ' ')
+      .trim();
+
+  const isPositiveLibraryTestId = (rawTid) =>
+    Boolean(rawTid && NORMALIZED_POSITIVE_LIBRARY_TESTIDS.has(normalizeLabelForMatch(rawTid).toLowerCase()));
+
+  const isGridLikeNode = (node) => {
+    if (!node || !node.getAttribute) return false;
+    const role = (node.getAttribute('role') || '').trim().toLowerCase();
+    if (role === 'grid') return true;
+    const rawTid = (node.getAttribute('data-testid') || '').trim();
+    if (!rawTid) return false;
+    return NORMALIZED_GRID_TESTIDS.has(normalizeLabelForMatch(rawTid).toLowerCase());
+  };
+
+  const queryAllGridLikeDescendants = (rootEl) => {
+    if (!rootEl || !rootEl.querySelectorAll) return [];
+    return Array.from(rootEl.querySelectorAll('[role="grid"], [data-testid]')).filter(isGridLikeNode);
+  };
+
+  const findNearestEnclosingGrid = (node) => {
+    let cur = node;
+    while (cur && cur !== document.body) {
+      if (isGridLikeNode(cur)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  };
 
   const extractDistinctShowIds = (el) => {
     const ids = new Set();
@@ -1115,18 +1153,10 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return ids;
   };
 
-  const normalizeLabelForMatch = (raw) =>
-    String(raw || '')
-      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-      .replace(/[-_./:]+/g, ' ')
-      .replace(/\\s+/g, ' ')
-      .trim();
   const isNegativeTestId = (tid) => {
     if (!tid) return false;
-    return (
-      NEGATIVE_RECOMMEND_RE.test(tid) ||
-      NEGATIVE_RECOMMEND_RE.test(normalizeLabelForMatch(tid))
-    );
+    const norm = normalizeLabelForMatch(tid);
+    return NEGATIVE_RECOMMEND_RE.test(tid) || NEGATIVE_RECOMMEND_RE.test(norm);
   };
   const isPositiveLibraryLabel = (lbl) => {
     const norm = normalizeLabelForMatch(lbl);
@@ -1256,66 +1286,78 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         (isGridLikeNode(node) ||
           (node.matches && node.matches('a[href*="/show/"]')) ||
           (node.querySelector &&
-            (node.querySelector(GRID_ITEM_SEL) || node.querySelector('a[href*="/show/"]'))))
+            (queryAllGridLikeDescendants(node).length > 0 || node.querySelector('a[href*="/show/"]'))))
     );
 
-  // Strict immediate preceding headings (stops at any earlier grid/section/show-link) — used ONLY for positive admission (P1-11).
-  const findImmediatePrecedingHeadingTexts = (node) => {
-    const out = [];
-    let prev = node ? node.previousElementSibling : null;
-    while (prev) {
-      if (isRegionHeadingElement(prev)) {
-        for (const t of extractHeadingTexts(prev)) {
-          if (t && !out.includes(t)) out.push(t);
-        }
-        prev = prev.previousElementSibling;
-        continue;
-      }
-      const tag = prev.tagName;
-      if (tag === 'SECTION' || tag === 'ARTICLE' || containsGridOrShowLink(prev)) {
-        break;
-      }
-      const wrapperHeadings = findRegionHeadingsInsideHeaderWrapper(prev);
-      if (wrapperHeadings.length > 0) {
-        for (const t of wrapperHeadings) {
-          if (t && !out.includes(t)) out.push(t);
-        }
-      }
-      prev = prev.previousElementSibling;
+  const isDisallowedLandmarkNode = (el) => {
+    if (!el) return false;
+    const tag = el.tagName;
+    if (tag === 'ASIDE' || tag === 'NAV' || tag === 'FOOTER' || tag === 'HEADER') {
+      return true;
     }
-    return out;
+    const role = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+    return role === 'complementary' || role === 'navigation' || role === 'banner' || role === 'contentinfo';
   };
 
-  // Governing active section headings before node (skips sibling grids under the same shared section header, stopping once
-  // the nearest preceding section heading group or closed <section> boundary is reached) — used to reject all sibling grids
-  // sharing a contradictory heading like <section><h2>New releases</h2><div shows-grid/><div shows-grid/></section> (P1-11).
-  const findGoverningPrecedingHeadingTexts = (node) => {
-    const out = [];
-    let prev = node ? node.previousElementSibling : null;
-    while (prev) {
-      if (isRegionHeadingElement(prev)) {
-        for (const t of extractHeadingTexts(prev)) {
-          if (t && !out.includes(t)) out.push(t);
-        }
-        prev = prev.previousElementSibling;
-        continue;
+  // Top-to-bottom section-heading state machine inside parent.children up to targetChild (P1-11-B):
+  // - Propagates active section headings across sibling grids sharing the same section;
+  // - Terminates active headings whenever a closed non-grid section boundary (<section>, <article>,
+  //   <aside>, <nav>, or an ARIA-labelled / internally headed non-grid wrapper) closes before targetChild.
+  const getGoverningHeadingGroupInParent = (parent, targetChild) => {
+    const result = { headings: [], crossedGrid: false, crossedClosedSection: false };
+    if (!parent || !parent.children) return result;
+    let activeHeadings = [];
+    let lastWasHeading = false;
+    let crossedGrid = false;
+    let crossedClosedSection = false;
+    for (const child of Array.from(parent.children)) {
+      if (child === targetChild) {
+        return {
+          headings: activeHeadings,
+          crossedGrid,
+          crossedClosedSection,
+        };
       }
-      if (!containsGridOrShowLink(prev)) {
-        const wrapperHeadings = findRegionHeadingsInsideHeaderWrapper(prev);
-        if (wrapperHeadings.length > 0) {
-          for (const t of wrapperHeadings) {
-            if (t && !out.includes(t)) out.push(t);
+      const childTag = child.tagName;
+      const childIsGrid = isGridLikeNode(child);
+      const isSectionTag =
+        childTag === 'SECTION' ||
+        childTag === 'ARTICLE' ||
+        childTag === 'ASIDE' ||
+        childTag === 'NAV';
+      if (!childIsGrid && !isSectionTag && !containsGridOrShowLink(child)) {
+        const hTexts = isRegionHeadingElement(child)
+          ? extractHeadingTexts(child)
+          : findRegionHeadingsInsideHeaderWrapper(child);
+        if (hTexts.length > 0) {
+          if (!lastWasHeading) {
+            activeHeadings = [];
+            crossedGrid = false;
           }
-          prev = prev.previousElementSibling;
+          for (const t of hTexts) {
+            if (t && !activeHeadings.includes(t)) activeHeadings.push(t);
+          }
+          lastWasHeading = true;
           continue;
         }
       }
-      if (out.length > 0) {
-        break;
+      lastWasHeading = false;
+      const isClosedSectionBoundary =
+        !childIsGrid &&
+        (isSectionTag ||
+          extractElementAccessibleLabels(child).length > 0 ||
+          findRegionHeadingsInsideHeaderWrapper(child).length > 0);
+      if (isClosedSectionBoundary) {
+        activeHeadings = [];
+        crossedGrid = false;
+        crossedClosedSection = true;
+        continue;
       }
-      prev = prev.previousElementSibling;
+      if (containsGridOrShowLink(child) && activeHeadings.length > 0) {
+        crossedGrid = true;
+      }
     }
-    return out;
+    return result;
   };
 
   // Used inside an accepted collection grid to detect inline sub-section headings placed among show links or cards (P1-11).
@@ -1346,7 +1388,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           continue;
         }
       }
-      if (out.length > 0 || tag === 'SECTION' || isGridLikeNode(prev) || (prev.querySelector && prev.querySelector(GRID_ITEM_SEL))) {
+      if (out.length > 0 || tag === 'SECTION' || isGridLikeNode(prev) || queryAllGridLikeDescendants(prev).length > 0) {
         break;
       }
       prev = prev.previousElementSibling;
@@ -1378,94 +1420,42 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return out;
   };
 
-  const hasDisjointSiblingGrids = (wrapperEl, targetEl) => {
-    if (!wrapperEl || !wrapperEl.querySelectorAll) return false;
-    const grids = Array.from(wrapperEl.querySelectorAll(GRID_ITEM_SEL));
-    for (const g of grids) {
-      if (g !== targetEl && !g.contains(targetEl) && !targetEl.contains(g)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const isUnrelatedRecommendationNode = (node) => {
-    let cur = node;
-    let prevChildInAnc = null;
-    let establishedPositiveSectionTitle = false;
-    while (cur && cur !== document.body) {
-      if (cur.tagName === 'ASIDE' || cur.tagName === 'NAV' || cur.tagName === 'FOOTER') {
-        return true;
-      }
-      const isMainRoot = cur.tagName === 'MAIN';
-      if (!isSingleShowCardNode(cur) && cur.tagName !== 'A') {
-        const tid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim();
-        if (isNegativeTestId(tid)) {
-          return true;
-        }
-        const regionLabels = extractElementAccessibleLabels(cur);
-        if (regionLabels.some(isNonLibraryLabel)) {
-          return true;
-        }
-        const immSibHeadings = isMainRoot ? [] : findImmediatePrecedingHeadingTexts(cur);
-        if (immSibHeadings.some(isNonLibraryLabel)) {
-          return true;
-        }
-        const hasMultiGrids = hasDisjointSiblingGrids(cur, node);
-        const govSibHeadings = isMainRoot ? [] : findGoverningPrecedingHeadingTexts(cur);
-        const childGovHeadings = prevChildInAnc ? findGoverningPrecedingHeadingTexts(prevChildInAnc) : [];
-        const ownHeadings = findLeadingDirectHeadingTexts(cur);
-        if (!hasMultiGrids && ownHeadings.some(isNonLibraryLabel)) {
-          return true;
-        }
-        if (
-          !hasMultiGrids &&
-          ((regionLabels.length > 0 && regionLabels.every(isPositiveLibraryLabel)) ||
-            (immSibHeadings.length > 0 && immSibHeadings.every(isPositiveLibraryLabel)) ||
-            (ownHeadings.length > 0 && ownHeadings.every(isPositiveLibraryLabel)))
-        ) {
-          establishedPositiveSectionTitle = true;
-        }
-        if (!establishedPositiveSectionTitle) {
-          if (!isMainRoot && govSibHeadings.some(isNonLibraryLabel)) {
-            return true;
-          }
-          if (hasMultiGrids && childGovHeadings.length === 0 && ownHeadings.some(isNonLibraryLabel)) {
-            return true;
-          }
-        }
-      }
-      if (isMainRoot) {
-        break;
-      }
-      prevChildInAnc = cur;
-      cur = cur.parentElement;
-    }
-    return false;
+  const extractSingleShowCardTitle = (cardEl) => {
+    const a = cardEl && cardEl.querySelector ? cardEl.querySelector('a[href*="/show/"]') : null;
+    return a ? ((a.textContent || a.getAttribute('aria-label') || '') + '').trim() : '';
   };
 
   const isExcludedSubRegionInsideRoot = (anchor, nearestRoot) => {
     let cur = anchor;
     while (cur && cur !== nearestRoot && cur !== document.body) {
-      if (cur.tagName === 'ASIDE' || cur.tagName === 'NAV' || cur.tagName === 'FOOTER') {
+      if (isDisallowedLandmarkNode(cur)) {
+        return true;
+      }
+      // Always honor explicit recommendation data-testid even on individual cards / <article> / <a> (P1-11-A)
+      const rawTid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim();
+      if (isNegativeTestId(rawTid)) {
         return true;
       }
       const inlineSibHeadings = findPrecedingInlineRegionHeadingTexts(cur);
       if (inlineSibHeadings.some(isNonLibraryLabel)) {
         return true;
       }
-      if (cur !== anchor && !isSingleShowCardNode(cur)) {
-        const tid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim();
-        if (isNegativeTestId(tid)) {
-          return true;
-        }
-        const regionLabels = extractElementAccessibleLabels(cur);
-        if (regionLabels.some(isNonLibraryLabel)) {
-          return true;
-        }
-        const ownHeadings = findLeadingDirectHeadingTexts(cur);
-        if (ownHeadings.some(isNonLibraryLabel)) {
-          return true;
+      if (cur !== anchor) {
+        if (isSingleShowCardNode(cur)) {
+          const cardShowTitle = extractSingleShowCardTitle(cur);
+          const cardLabels = extractElementAccessibleLabels(cur);
+          if (cardLabels.some((lbl) => lbl !== cardShowTitle && isNonLibraryLabel(lbl))) {
+            return true;
+          }
+        } else {
+          const regionLabels = extractElementAccessibleLabels(cur);
+          if (regionLabels.some(isNonLibraryLabel)) {
+            return true;
+          }
+          const ownHeadings = findLeadingDirectHeadingTexts(cur);
+          if (ownHeadings.some(isNonLibraryLabel)) {
+            return true;
+          }
         }
       }
       cur = cur.parentElement;
@@ -1475,81 +1465,90 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
   const isPositivelyIdentifiedSavedLibraryContainer = (el) => {
     let cur = el;
-    let prevChildInAnc = null;
     let foundPositiveEvidence = false;
-    let enteredMultiGridWrapper = false;
-    let establishedPositiveSectionTitle = false;
+    let establishedIndependentSection = false;
+    let crossedClosedSectionInMain = false;
+    let reachedMain = false;
+
     while (cur && cur !== document.body) {
-      const hasMultiGrids = cur !== el && hasDisjointSiblingGrids(cur, el);
-      if (hasMultiGrids) {
-        enteredMultiGridWrapper = true;
+      if (isDisallowedLandmarkNode(cur)) {
+        return false;
       }
       const isMainRoot = cur.tagName === 'MAIN';
+      if (isMainRoot) {
+        reachedMain = true;
+      }
       const rawTid = ((cur.getAttribute && (cur.getAttribute('data-testid') || '')) || '').trim();
-      const tid = rawTid.toLowerCase();
-      const regionLabels = extractElementAccessibleLabels(cur);
-      const immSibHeadings = isMainRoot ? [] : findImmediatePrecedingHeadingTexts(cur);
-      const govSibHeadings = isMainRoot ? [] : findGoverningPrecedingHeadingTexts(cur);
-      const childGovHeadings = prevChildInAnc ? findGoverningPrecedingHeadingTexts(prevChildInAnc) : [];
-      const canInspectStructureHeadings =
-        isMainRoot || cur.tagName === 'SECTION' || cur.tagName === 'DIV' || cur.tagName === 'ARTICLE';
-      const ownHeadings = canInspectStructureHeadings ? findLeadingDirectHeadingTexts(cur) : [];
-
       if (isNegativeTestId(rawTid)) {
         return false;
       }
+      const regionLabels = extractElementAccessibleLabels(cur);
       if (regionLabels.some(isNonLibraryLabel)) {
         return false;
       }
-      if (immSibHeadings.some(isNonLibraryLabel)) {
-        return false;
-      }
-      if (!enteredMultiGridWrapper && ownHeadings.some(isNonLibraryLabel)) {
-        return false;
-      }
 
-      if (
-        !enteredMultiGridWrapper &&
-        ((regionLabels.length > 0 && regionLabels.every(isPositiveLibraryLabel)) ||
-          (immSibHeadings.length > 0 && immSibHeadings.every(isPositiveLibraryLabel)) ||
-          (ownHeadings.length > 0 && ownHeadings.every(isPositiveLibraryLabel)))
-      ) {
-        establishedPositiveSectionTitle = true;
-      }
-
-      if (!establishedPositiveSectionTitle) {
-        if (govSibHeadings.some(isNonLibraryLabel)) {
+      if (cur === el) {
+        const ownGridHeadings = findLeadingDirectHeadingTexts(el);
+        if (ownGridHeadings.some(isNonLibraryLabel)) {
           return false;
         }
-        if (enteredMultiGridWrapper && childGovHeadings.length === 0 && ownHeadings.some(isNonLibraryLabel)) {
-          return false;
+        if (ownGridHeadings.length > 0 && ownGridHeadings.every(isPositiveLibraryLabel)) {
+          foundPositiveEvidence = true;
+          establishedIndependentSection = true;
+        }
+        if (isPositiveLibraryTestId(rawTid)) {
+          foundPositiveEvidence = true;
         }
       }
 
-      if (
-        !enteredMultiGridWrapper &&
-        (POSITIVE_LIBRARY_TESTIDS.has(tid) ||
-          (regionLabels.length > 0 && regionLabels.every(isPositiveLibraryLabel)) ||
-          (immSibHeadings.length > 0 && immSibHeadings.every(isPositiveLibraryLabel)) ||
-          (ownHeadings.length > 0 && ownHeadings.every(isPositiveLibraryLabel)))
+      if (!isMainRoot && regionLabels.length > 0 && regionLabels.every(isPositiveLibraryLabel)) {
+        foundPositiveEvidence = true;
+        establishedIndependentSection = true;
+      } else if (
+        isMainRoot &&
+        !crossedClosedSectionInMain &&
+        regionLabels.length > 0 &&
+        regionLabels.every(isPositiveLibraryLabel)
       ) {
         foundPositiveEvidence = true;
       }
+
+      if (!isMainRoot && cur.parentElement) {
+        const gov = getGoverningHeadingGroupInParent(cur.parentElement, cur);
+        if (cur.parentElement.tagName === 'MAIN') {
+          crossedClosedSectionInMain = gov.crossedClosedSection;
+        }
+        if (!gov.crossedGrid) {
+          if (gov.headings.some(isNonLibraryLabel)) {
+            return false;
+          }
+          if (gov.headings.length > 0 && gov.headings.every(isPositiveLibraryLabel)) {
+            foundPositiveEvidence = true;
+            establishedIndependentSection = true;
+          }
+        } else if (!establishedIndependentSection) {
+          if (gov.headings.some(isNonLibraryLabel)) {
+            return false;
+          }
+          if (gov.headings.length > 0 && gov.headings.every(isPositiveLibraryLabel)) {
+            foundPositiveEvidence = true;
+            establishedIndependentSection = true;
+          }
+        }
+      }
+
       if (isMainRoot) {
         break;
       }
-      prevChildInAnc = cur;
       cur = cur.parentElement;
     }
-    return foundPositiveEvidence;
+    return reachedMain && foundPositiveEvidence;
   };
 
   const collectionContainers = Array.from(
-    document.querySelectorAll(
-      'main [data-testid="grid-container"], main [data-testid="rootlist"], main [role="grid"], main [data-testid="infinite-scroll-list"], main [data-testid="podcasts-grid"], main [data-testid="shows-grid"], main [data-testid="library-grid"], main [data-testid="collection-podcasts-grid"]'
-    )
+    document.querySelectorAll('main [role="grid"], main [data-testid]')
   ).filter(
-    (el) => !isUnrelatedRecommendationNode(el) && isPositivelyIdentifiedSavedLibraryContainer(el)
+    (el) => isGridLikeNode(el) && isPositivelyIdentifiedSavedLibraryContainer(el)
   );
   if (collectionContainers.length === 0) {
     return { signedOut: false, invalidDocument: true, entries: [] };
@@ -1562,11 +1561,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       for (const anchor of showAnchors) {
         // Bind each anchor strictly to its nearest enclosing candidate grid so an accepted outer
         // container can NEVER harvest anchors belonging to an unaccepted descendant grid (P1-11).
-        const nearestGrid = anchor.closest ? anchor.closest(GRID_ITEM_SEL) : null;
+        const nearestGrid = findNearestEnclosingGrid(anchor);
         if (nearestGrid !== root || !acceptedContainerSet.has(nearestGrid)) {
           continue;
         }
-        if (isUnrelatedRecommendationNode(anchor) || isExcludedSubRegionInsideRoot(anchor, nearestGrid)) {
+        if (isExcludedSubRegionInsideRoot(anchor, nearestGrid)) {
           continue;
         }
         const href = anchor.getAttribute('href') || '';
@@ -1625,6 +1624,7 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     return { signedOut: false, invalidDocument: true, entries: [] };
   }
   const found = new Map();
+  const domExcluded = new Set();
   const POSITIVE_SUBS_HEADING_RE = /^(all\\s+subscriptions|subscriptions|channels|subscribed|your\\s+subscriptions|全部订阅|订阅频道|已订阅|所有订阅)$/i;
   const NEGATIVE_YT_TARGET_RE = /recommend|suggest|featured|promo|related|watch|guide|sidebar|explore|trending|merch|ad|shorts/i;
   const POSITIVE_YT_TARGET_RE = /^(?:channels?|subscriptions?|sub|fechannels|section-list|item-section|grid|rich-grid)(?:[-_:][a-z0-9_-]+)?$/i;
@@ -1647,12 +1647,52 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     'ytd-grid-channel-renderer',
   ]);
   const YT_DOM_SECTION_CONTAINER_SEL =
-    'ytd-shelf-renderer, ytd-rich-shelf-renderer, ytd-item-section-renderer, ytd-expanded-shelf-contents-renderer, ytd-grid-renderer, ytd-rich-grid-renderer, section';
+    'ytd-browse, ytd-two-column-browse-results-renderer, ytd-section-list-renderer, ytd-item-section-renderer, ytd-shelf-renderer, ytd-rich-shelf-renderer, ytd-expanded-shelf-contents-renderer, ytd-grid-renderer, ytd-rich-grid-renderer, ytd-rich-grid-row, ytd-rich-item-renderer, ytd-vertical-list-renderer, section, article, aside';
+  const YT_HEADING_QUERY_SEL = '#title, h1, h2, h3, h4, h5, h6, [id="title-text"], [role="heading"]';
+
+  const resolveYtAriaLabelledBy = (el) => {
+    const out = [];
+    if (!el || !el.getAttribute) return out;
+    const rawIds = (el.getAttribute('aria-labelledby') || '').trim();
+    if (!rawIds) return out;
+    for (const id of rawIds.split(/\\s+/)) {
+      if (!id) continue;
+      const refEl = document.getElementById(id);
+      if (refEl) {
+        const refAria = ((refEl.getAttribute && refEl.getAttribute('aria-label')) || '').trim();
+        const refTxt = (refEl.textContent || '').trim();
+        if (refAria && !out.includes(refAria)) out.push(refAria);
+        if (refTxt && !out.includes(refTxt)) out.push(refTxt);
+      }
+    }
+    return out;
+  };
+
+  const collectYtHeadingTexts = (hEl) => {
+    const out = [];
+    if (!hEl) return out;
+    const aria = ((hEl.getAttribute && hEl.getAttribute('aria-label')) || '').trim();
+    if (aria) out.push(aria);
+    for (const lbl of resolveYtAriaLabelledBy(hEl)) {
+      if (!out.includes(lbl)) out.push(lbl);
+    }
+    const txt = (hEl.textContent || '').trim();
+    if (txt && !out.includes(txt)) out.push(txt);
+    return out;
+  };
+
   const hasDisallowedShelfAncestor = (channelNode) => {
-    // Start at channelNode itself AND inspect all ancestors up to and including mainContainer (P1-10)
+    // Start at channelNode itself AND inspect all ancestors up to and including mainContainer (P1-10-B)
     let anc = channelNode;
     while (anc && anc !== document.body) {
       const tag = (anc.tagName || '').toLowerCase();
+      if (tag === 'aside' || tag === 'nav' || tag === 'footer' || tag === 'header') {
+        return true;
+      }
+      const role = ((anc.getAttribute && anc.getAttribute('role')) || '').trim().toLowerCase();
+      if (role === 'complementary' || role === 'navigation' || role === 'banner' || role === 'contentinfo') {
+        return true;
+      }
       if (tag.includes('-') && !ALLOWED_YT_DOM_CUSTOM_ANCESTOR_TAGS.has(tag)) {
         return true;
       }
@@ -1670,6 +1710,11 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         if (rawTitleAttr && !POSITIVE_SUBS_HEADING_RE.test(rawTitleAttr)) {
           return true;
         }
+        for (const ariaRefText of resolveYtAriaLabelledBy(anc)) {
+          if (ariaRefText && !POSITIVE_SUBS_HEADING_RE.test(ariaRefText)) {
+            return true;
+          }
+        }
       }
       const rawTid = ((anc.getAttribute && anc.getAttribute('target-id')) || '').trim();
       const rawSid = ((anc.getAttribute && anc.getAttribute('section-identifier')) || '').trim();
@@ -1684,16 +1729,57 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       }
       if (anc !== channelNode && anc.matches && anc.matches(YT_DOM_SECTION_CONTAINER_SEL)) {
         const headingCandidates = Array.from(
-          anc.querySelectorAll('#title, h1, h2, h3, h4, [id="title-text"], [role="heading"]')
-        ).filter(
-          (h) =>
-            !(h.closest && h.closest('ytd-channel-renderer, ytd-grid-channel-renderer')) &&
-            h.closest(YT_DOM_SECTION_CONTAINER_SEL) === anc
-        );
+          anc.querySelectorAll(YT_HEADING_QUERY_SEL)
+        ).filter((h) => {
+          if (h.closest && h.closest('ytd-channel-renderer, ytd-grid-channel-renderer')) {
+            return false;
+          }
+          if (!h.closest || h.closest(YT_DOM_SECTION_CONTAINER_SEL) !== anc) {
+            return false;
+          }
+          const hDiv = h.closest('div');
+          if (
+            hDiv &&
+            anc.contains(hDiv) &&
+            hDiv.querySelector &&
+            hDiv.querySelector('ytd-channel-renderer, ytd-grid-channel-renderer') &&
+            !hDiv.contains(channelNode)
+          ) {
+            return false;
+          }
+          return true;
+        });
         for (const h of headingCandidates) {
-          const headingText = (h.textContent || '').trim();
-          if (headingText && !POSITIVE_SUBS_HEADING_RE.test(headingText)) {
-            return true;
+          for (const headingText of collectYtHeadingTexts(h)) {
+            if (headingText && !POSITIVE_SUBS_HEADING_RE.test(headingText)) {
+              return true;
+            }
+          }
+        }
+      }
+      if (anc !== channelNode && (tag === 'div' || tag === 'main') && anc.children) {
+        for (const child of Array.from(anc.children)) {
+          if (child.contains && child.contains(channelNode)) {
+            break;
+          }
+          const childHasRenderers = Boolean(
+            (child.matches && child.matches('ytd-channel-renderer, ytd-grid-channel-renderer')) ||
+            (child.querySelector && child.querySelector('ytd-channel-renderer, ytd-grid-channel-renderer'))
+          );
+          if (!childHasRenderers) {
+            const directHeadings = [];
+            if (child.matches && child.matches(YT_HEADING_QUERY_SEL)) {
+              directHeadings.push(...collectYtHeadingTexts(child));
+            } else if (child.querySelectorAll) {
+              for (const nh of Array.from(child.querySelectorAll(YT_HEADING_QUERY_SEL))) {
+                directHeadings.push(...collectYtHeadingTexts(nh));
+              }
+            }
+            for (const dht of directHeadings) {
+              if (dht && !POSITIVE_SUBS_HEADING_RE.test(dht)) {
+                return true;
+              }
+            }
           }
         }
       }
@@ -1705,42 +1791,50 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     return false;
   };
   const harvest = () => {
-    const renderers = Array.from(mainContainer.querySelectorAll('ytd-channel-renderer, ytd-grid-channel-renderer'));
+    const renderers = Array.from(document.querySelectorAll('ytd-channel-renderer, ytd-grid-channel-renderer'));
     for (const node of renderers) {
-      if (
+      const link = node.querySelector && node.querySelector('a[href*="/channel/UC"]');
+      const href = link ? link.getAttribute('href') || '' : '';
+      const m = href.match(/\\/channel\\/(UC[a-zA-Z0-9_-]{20,28})/);
+      const cid = m ? m[1] : '';
+
+      const outsideMain = !mainContainer.contains(node);
+      const inExcludedRegion = Boolean(
         node.closest &&
         node.closest(
-          'ytd-guide-renderer, ytd-mini-guide-renderer, #secondary, [id="secondary"], [slot="secondary"], [hidden], [aria-hidden="true"]'
+          'ytd-guide-renderer, ytd-mini-guide-renderer, #secondary, [id="secondary"], [slot="secondary"], aside, nav, footer, header, [hidden], [aria-hidden="true"]'
         )
-      ) {
-        continue;
-      }
-      if (hasDisallowedShelfAncestor(node)) {
-        continue;
-      }
-      if (
+      );
+      const explicitAttrUnsub = Boolean(
         (node.getAttribute &&
           (node.getAttribute('subscribed') === 'false' ||
             node.getAttribute('data-subscribed') === 'false' ||
             node.getAttribute('is-subscribed') === 'false')) ||
         (node.querySelector &&
           node.querySelector('[subscribed="false"], [data-subscribed="false"], [is-subscribed="false"]'))
-      ) {
-        continue;
-      }
+      );
       const subBtn = node.querySelector ? node.querySelector('#subscribe-button button, ytd-subscribe-button-renderer button') : null;
       const subAria = subBtn ? (subBtn.getAttribute('aria-label') || subBtn.textContent || '').trim() : '';
-      if (/^subscribe(\\b|\\s|$)/i.test(subAria) || /^订阅$/.test(subAria)) {
+      const subBtnPressedFalse = Boolean(subBtn && subBtn.getAttribute && subBtn.getAttribute('aria-pressed') === 'false');
+      const explicitBtnUnsub = subBtnPressedFalse || /^subscribe(\\b|\\s|$)/i.test(subAria) || /^订阅$/.test(subAria);
+
+      if (
+        outsideMain ||
+        inExcludedRegion ||
+        explicitAttrUnsub ||
+        explicitBtnUnsub ||
+        hasDisallowedShelfAncestor(node)
+      ) {
+        if (cid) {
+          domExcluded.add(cid);
+          found.delete(cid);
+        }
         continue;
       }
-      const link = node.querySelector && node.querySelector('a[href*="/channel/UC"]');
-      const href = link ? link.getAttribute('href') || '' : '';
-      const m = href.match(/\\/channel\\/(UC[a-zA-Z0-9_-]{20,28})/);
-      if (!m) continue;
-      const cid = m[1];
+      if (!cid || domExcluded.has(cid)) continue;
       const titleNode = node.querySelector ? node.querySelector('#text, yt-formatted-string#text') : null;
       const title = ((titleNode && titleNode.textContent) || (link && link.textContent) || cid).trim().slice(0, 200);
-      if (cid && !found.has(cid)) {
+      if (!found.has(cid)) {
         found.set(cid, { channelId: cid, title: title || cid });
       }
       if (found.size >= 400) break;
@@ -2263,13 +2357,15 @@ export async function syncYouTubeSubscriptions(
         excludedIds.add(ex);
         mergedMap.delete(ex);
       }
-      if (contExtracted.exclusionBudgetExhausted) {
-        // Fail closed across the entire sync if any continuation exceeds its exclusion verification budget,
-        // so unvisited unsubscribe evidence cannot leave an earlier channel admitted (`P1-10`).
+      if (contExtracted.exclusionBudgetExhausted || contExtracted.invalidSurface) {
+        // Fail closed across the entire sync if any continuation returns an invalid non-subscription surface
+        // or exceeds its exclusion verification budget (`P1-10-C`), emitting actionable recovery guidance.
         mergedMap.clear();
         tokenQueue.length = 0;
         warnings.push(
-          'YouTube 续页校验预算耗尽，已安全拒绝不完整导入，请使用 Takeout subscriptions.csv 导入。'
+          contExtracted.invalidSurface
+            ? 'YouTube 订阅续页返回了非订阅页数据结构，已安全拒绝不完整导入；请刷新重试或使用 Google Takeout subscriptions.csv 导入。'
+            : 'YouTube 续页校验预算耗尽，已安全拒绝不完整导入，请使用 Takeout subscriptions.csv 导入。'
         );
         break;
       }

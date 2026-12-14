@@ -17,10 +17,19 @@ export class LedgerWorkerClient {
   constructor(
     workerScriptUrl: URL | string,
     dataDir: string,
-    dbFilename = 'meridian.sqlite'
+    dbFilename = 'meridian.sqlite',
+    extraOptions?: {
+      durableUserDataDir?: string;
+      maintenanceIntervalMs?: number;
+    }
   ) {
     this.worker = new Worker(workerScriptUrl, {
-      workerData: { dataDir, dbFilename },
+      workerData: {
+        dataDir,
+        dbFilename,
+        durableUserDataDir: extraOptions?.durableUserDataDir,
+        maintenanceIntervalMs: extraOptions?.maintenanceIntervalMs,
+      },
     });
 
     this.worker.on(
