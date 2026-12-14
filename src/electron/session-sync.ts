@@ -3449,7 +3449,8 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
         const allMeasured =
           snap.cardEntries.length > 0 && snap.cardEntries.every((c) => c.h > 0);
-        const hasExplicitRowWrappers = snap.cardEntries.some((c) => Boolean(c.explicitRowEl));
+        const hasExplicitRowWrappers =
+          snap.cardEntries.length > 0 && snap.cardEntries.every((c) => Boolean(c.explicitRowEl));
         const hasFiniteRectTops =
           allMeasured && snap.cardEntries.every((c) => c.top !== null);
         let scrollerRectTop = 0;
@@ -3664,7 +3665,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         for (const sid of snap.liveShowIds) {
           seenBefore.add(sid);
         }
-        const candidateEnds = Array.from(candidateEndsSet).sort((a, b) => a - b);
+        const candidateEnds = Array.from(candidateEndsSet);
         lastNonEmptyWindowByScroller.set(sc, {
           top: st,
           exactRows,
@@ -3711,22 +3712,24 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       return Math.max(1, Math.min(ch, Math.floor(targetY - st)));
     }
     if (geom && geom.liveAnchorCount === 0) {
-      const candidates = [];
+      let minPositiveDelta = Infinity;
       if (maxKnownMinEndY > st && (sh === 0 || maxKnownMinEndY < sh)) {
-        candidates.push(maxKnownMinEndY - st);
+        minPositiveDelta = maxKnownMinEndY - st;
       }
       const prevWin = lastNonEmptyWindowByScroller.get(scroller);
       if (prevWin && prevWin.candidateEnds) {
         for (let i = 0; i < prevWin.candidateEnds.length; i++) {
           const ce = prevWin.candidateEnds[i];
           if (ce > st && (sh === 0 || ce < sh)) {
-            candidates.push(ce - st);
+            const delta = ce - st;
+            if (delta < minPositiveDelta) {
+              minPositiveDelta = delta;
+            }
           }
         }
       }
-      if (candidates.length > 0) {
-        candidates.sort((a, b) => a - b);
-        return Math.max(1, Math.min(ch, Math.ceil(candidates[0])));
+      if (Number.isFinite(minPositiveDelta)) {
+        return Math.max(1, Math.min(ch, Math.ceil(minPositiveDelta)));
       }
     }
     return fallbackStep;
@@ -3756,29 +3759,23 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         if (!firstWin || !lastWin) {
           return true;
         }
-        if (docBounds) {
-          if (!isDocIntervalCoveredByInspectedRanges(ranges, 0, docBounds.minStart)) {
-            return true;
-          }
-          if (!isDocIntervalCoveredByInspectedRanges(ranges, docBounds.maxEnd, sh)) {
-            return true;
-          }
-        } else {
-          if (
-            ch <= 0 ||
-            !isDocIntervalCoveredByInspectedRanges(
-              ranges,
-              0,
-              firstWin.top + ch - firstWin.minSpan
-            ) ||
-            !isDocIntervalCoveredByInspectedRanges(
-              ranges,
-              lastWin.top + lastWin.minSpan,
-              sh
-            )
-          ) {
-            return true;
-          }
+        const leadingEnd = firstWin.hasExactDocBounds
+          ? docBounds
+            ? Math.min(firstWin.winDocStart, docBounds.minStart)
+            : firstWin.winDocStart
+          : firstWin.top + ch - firstWin.minSpan;
+        const trailingStart = lastWin.hasExactDocBounds
+          ? docBounds
+            ? Math.max(lastWin.winDocEnd, docBounds.maxEnd)
+            : lastWin.winDocEnd
+          : lastWin.top + lastWin.minSpan;
+        if (
+          (!firstWin.hasExactDocBounds && ch <= 0) ||
+          (!lastWin.hasExactDocBounds && ch <= 0) ||
+          !isDocIntervalCoveredByInspectedRanges(ranges, 0, leadingEnd) ||
+          !isDocIntervalCoveredByInspectedRanges(ranges, trailingStart, sh)
+        ) {
+          return true;
         }
       } else if (bFlags && sh > ch && sh > 0 && (bFlags.topEmpty || bFlags.bottomEmpty)) {
         return true;

@@ -640,6 +640,8 @@ function openVerifiedFixtureParentDirectorySync(
   }
 }
 
+const linuxOPathFlag = 0o10000000;
+
 function boundedAirlockPrefix(leafName: string): string {
   const truncated = Buffer.from(leafName, 'utf8')
     .subarray(0, 32)
@@ -647,6 +649,60 @@ function boundedAirlockPrefix(leafName: string): string {
     .replace(/\uFFFD/g, '')
     .replace(/[/\\\0]/g, '_');
   return truncated.length > 0 ? truncated : 'fixture';
+}
+
+function mkdirZeroModeVerifiedSync(boundDirPath: string): void {
+  try {
+    fs.mkdirSync(boundDirPath, { mode: 0o000 });
+  } catch (mkErr) {
+    let createdZeroModeDir = false;
+    try {
+      const checkSt = fs.lstatSync(boundDirPath);
+      createdZeroModeDir =
+        !checkSt.isSymbolicLink() &&
+        checkSt.isDirectory() &&
+        checkSt.nlink === 2 &&
+        (checkSt.mode & 0o777) === 0o000;
+    } catch {
+      createdZeroModeDir = false;
+    }
+    if (!createdZeroModeDir) {
+      throw mkErr;
+    }
+  }
+}
+
+function hasExclusiveDirectoryDescriptorSync(
+  ownDirFd: number,
+  expectedDev: number,
+  expectedIno: number
+): boolean {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync('/proc/self/fd');
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    const fdNum = Number(entry);
+    if (!Number.isInteger(fdNum) || fdNum < 0 || fdNum === ownDirFd) continue;
+    let st: { dev: number; ino: number } | null = null;
+    try {
+      const fst = fs.fstatSync(fdNum);
+      st = { dev: fst.dev, ino: fst.ino };
+    } catch {
+      try {
+        const pst = fs.statSync(`/proc/self/fd/${fdNum}`);
+        st = { dev: pst.dev, ino: pst.ino };
+      } catch {
+        st = null;
+      }
+    }
+    if (st && st.dev === expectedDev && st.ino === expectedIno) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function writeDisposableVisualGateFixtureFileSync(options: {
@@ -971,16 +1027,49 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                 return;
               }
               boundCleanDir = `/proc/self/fd/${cleanAirFd}/q`;
-              fs.mkdirSync(boundCleanDir, { mode: 0o700 });
+              // Create `q` with mode `0o000` FIRST, acquire an `O_PATH` descriptor to `q`, and seal `cleanAirFd` (`0o000`)
+              // BEFORE unlocking `q` (`0o700`) so `min(mode(outer), mode(q)) === 0o000` at every nanosecond (`P1-01`)!
+              mkdirZeroModeVerifiedSync(boundCleanDir);
               cleanInnerCreated = true;
-              const innerSt = fs.lstatSync(boundCleanDir);
-              if (innerSt.isSymbolicLink() || !innerSt.isDirectory()) {
+              const innerZeroSt = fs.lstatSync(boundCleanDir);
+              if (
+                innerZeroSt.isSymbolicLink() ||
+                !innerZeroSt.isDirectory() ||
+                innerZeroSt.nlink !== 2 ||
+                (innerZeroSt.mode & 0o777) !== 0o000
+              ) {
                 return;
               }
-              const cleanDirFd = fs.openSync(
+              let cleanPathFd = fs.openSync(
                 boundCleanDir,
-                fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
+                linuxOPathFlag | directoryFlagDefault | noFollowFlagDefault
               );
+              let cleanDirFd = -1;
+              try {
+                fs.fchmodSync(cleanAirFd, 0o000);
+                cleanAirLocked = true;
+                fs.chmodSync(`/proc/self/fd/${cleanPathFd}`, 0o700);
+                cleanDirFd = fs.openSync(
+                  `/proc/self/fd/${cleanPathFd}`,
+                  fs.constants.O_RDONLY | directoryFlagDefault
+                );
+              } finally {
+                if (cleanPathFd >= 0) {
+                  if (cleanDirFd < 0) {
+                    try {
+                      fs.chmodSync(`/proc/self/fd/${cleanPathFd}`, 0o700);
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  try {
+                    fs.closeSync(cleanPathFd);
+                  } catch {
+                    // ignore
+                  }
+                  cleanPathFd = -1;
+                }
+              }
               try {
                 const cleanFdSt = fs.fstatSync(cleanDirFd);
                 let procCleanSt: fs.Stats | null = null;
@@ -993,8 +1082,8 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   !cleanFdSt.isDirectory() ||
                   cleanFdSt.nlink !== 2 ||
                   (cleanFdSt.mode & 0o777) !== 0o700 ||
-                  cleanFdSt.dev !== innerSt.dev ||
-                  cleanFdSt.ino !== innerSt.ino ||
+                  cleanFdSt.dev !== innerZeroSt.dev ||
+                  cleanFdSt.ino !== innerZeroSt.ino ||
                   !procCleanSt ||
                   !procCleanSt.isDirectory() ||
                   procCleanSt.dev !== cleanFdSt.dev ||
@@ -1002,9 +1091,6 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                 ) {
                   return;
                 }
-                // Seal outer quarantine directory via descriptor (`0o000`) before moving any entry into `q` (`P1-01`)!
-                fs.fchmodSync(cleanAirFd, 0o000);
-                cleanAirLocked = true;
                 const cleanLockedCtimeNs = fs.fstatSync(cleanAirFd, { bigint: true }).ctimeNs;
                 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6);
 
@@ -1020,7 +1106,16 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   }
                 };
 
-                const slotLeaf = '.quarantine-slot';
+                let slotLeaf = '.quarantine-slot';
+                if (
+                  inspectRollbackStatSync(
+                    `/proc/self/fd/${cleanDirFd}/${slotLeaf}`,
+                    cleanDirFd,
+                    slotLeaf
+                  ) !== null
+                ) {
+                  slotLeaf = `.quarantine-slot-${crypto.randomBytes(8).toString('hex')}`;
+                }
                 const boundSlotPath = `/proc/self/fd/${cleanDirFd}/${slotLeaf}`;
                 const moveNoClobberSync = (
                   srcFd: number,
@@ -1078,7 +1173,12 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     !preSt.isFile() ||
                     preSt.dev !== expectedDev ||
                     preSt.ino !== expectedIno ||
-                    !isCleanAirlockUntouchedSync()
+                    !isCleanAirlockUntouchedSync() ||
+                    !hasExclusiveDirectoryDescriptorSync(
+                      cleanDirFd,
+                      cleanFdSt.dev,
+                      cleanFdSt.ino
+                    )
                   ) {
                     return;
                   }
@@ -1097,7 +1197,12 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                     !postSt.isFile() ||
                     postSt.dev !== expectedDev ||
                     postSt.ino !== expectedIno ||
-                    !isCleanAirlockUntouchedSync()
+                    !isCleanAirlockUntouchedSync() ||
+                    !hasExclusiveDirectoryDescriptorSync(
+                      cleanDirFd,
+                      cleanFdSt.dev,
+                      cleanFdSt.ino
+                    )
                   ) {
                     return;
                   }
@@ -1265,16 +1370,58 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
             if (airEntrySt.isSymbolicLink() || !airEntrySt.isDirectory()) {
               throw new Error(`Airlock staging entry invalid at ${displayFinalPath}`);
             }
-            fs.mkdirSync(boundInnerStageDir, { mode: 0o700 });
+            // Create `stage` with mode `0o000` FIRST, open via `O_PATH`, and lock `boundAirlockDir` (`0o000`)
+            // BEFORE unlocking `stage` (`0o700`) so `stage` is never open while `boundAirlockDir` is unlocked (`P1-01`)!
+            mkdirZeroModeVerifiedSync(boundInnerStageDir);
             stageCreated = true;
             const innerEntrySt = fs.lstatSync(boundInnerStageDir);
-            if (innerEntrySt.isSymbolicLink() || !innerEntrySt.isDirectory()) {
+            if (
+              innerEntrySt.isSymbolicLink() ||
+              !innerEntrySt.isDirectory() ||
+              innerEntrySt.nlink !== 2 ||
+              (innerEntrySt.mode & 0o777) !== 0o000
+            ) {
               throw new Error(`Inner staging entry invalid at ${displayFinalPath}`);
             }
-            const stageDirFd = fs.openSync(
+            let stagePathFd = fs.openSync(
               boundInnerStageDir,
-              fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
+              linuxOPathFlag | directoryFlagDefault | noFollowFlagDefault
             );
+            let stageDirFd = -1;
+            try {
+              const verifyAirBeforeLock = fs.lstatSync(boundAirlockDir);
+              if (
+                verifyAirBeforeLock.isSymbolicLink() ||
+                !verifyAirBeforeLock.isDirectory() ||
+                verifyAirBeforeLock.dev !== airEntrySt.dev ||
+                verifyAirBeforeLock.ino !== airEntrySt.ino
+              ) {
+                throw new Error(`Airlock staging entry changed before lock at ${displayFinalPath}`);
+              }
+              fs.chmodSync(boundAirlockDir, 0o000);
+              airlockLocked = true;
+              fs.chmodSync(`/proc/self/fd/${stagePathFd}`, 0o700);
+              stageDirFd = fs.openSync(
+                `/proc/self/fd/${stagePathFd}`,
+                fs.constants.O_RDONLY | directoryFlagDefault
+              );
+            } finally {
+              if (stagePathFd >= 0) {
+                if (stageDirFd < 0) {
+                  try {
+                    fs.chmodSync(`/proc/self/fd/${stagePathFd}`, 0o700);
+                  } catch {
+                    // ignore
+                  }
+                }
+                try {
+                  fs.closeSync(stagePathFd);
+                } catch {
+                  // ignore
+                }
+                stagePathFd = -1;
+              }
+            }
             try {
               const stageDirStat = fs.fstatSync(stageDirFd);
               let procStageStat: fs.Stats | null = null;
@@ -1300,45 +1447,10 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                 throw new Error(`Staging directory descriptor mismatch at ${displayFinalPath}`);
               }
 
-              fs.chmodSync(boundAirlockDir, 0o000);
-              airlockLocked = true;
-
               const tmpLeafName = `.${shortLeaf}.vg-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
               const boundTmpPath = `/proc/self/fd/${stageDirFd}/${tmpLeafName}`;
-              const lnStage = cp.spawnSync(
-                '/usr/bin/ln',
-                ['-L', '-T', '/proc/self/fd/3', `/proc/self/fd/4/${tmpLeafName}`],
-                {
-                  stdio: ['ignore', 'pipe', 'pipe', tmpFd, stageDirFd],
-                  encoding: 'utf8',
-                }
-              );
-              if (lnStage.status !== 0) {
-                throw new Error(
-                  `Failed to materialize staged descriptor at ${displayFinalPath}: ${(lnStage.stderr || '').trim()}`
-                );
-              }
-
-              const airlockLockedCtimeNs = fs.lstatSync(boundAirlockDir, { bigint: true }).ctimeNs;
-              // Advance past one coarse kernel timestamp tick (~6ms) after locking the airlock so any subsequent
-              // chmod/traversal on `boundAirlockDir` before `mv --exchange` deterministically advances `ctimeNs`!
-              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6);
-
-              let publicationCommitted = false;
-              let exchangeRolledBack = false;
-              const isAirlockUntouchedSinceLockSync = (): boolean => {
-                try {
-                  return fs.lstatSync(boundAirlockDir, { bigint: true }).ctimeNs === airlockLockedCtimeNs;
-                } catch {
-                  try {
-                    return fs.statSync(boundAirlockDir, { bigint: true }).ctimeNs === airlockLockedCtimeNs;
-                  } catch {
-                    return true;
-                  }
-                }
-              };
               const inodeKey = (dev: number, ino: number): string => `${dev}:${ino}`;
-              // Track causal stage-retirement ownership persistently across all rollback/cleanup phases (`P1-01`):
+              // Track causal stage-retirement ownership persistently across all staged-link, rollback, and cleanup phases (`P1-01`):
               // ONLY our own `O_TMPFILE` and inodes provably superseded by a strictly newer destination writer
               // are ever eligible for stage unlinking; an unrecovered newer writer in staging is NEVER unlinked!
               const retirableStageInodes = new Set<string>([inodeKey(origTmpDev, origTmpIno)]);
@@ -1349,7 +1461,12 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   !preSt ||
                   preSt.isSymbolicLink() ||
                   !preSt.isFile() ||
-                  !retirableStageInodes.has(inodeKey(preSt.dev, preSt.ino))
+                  !retirableStageInodes.has(inodeKey(preSt.dev, preSt.ino)) ||
+                  !hasExclusiveDirectoryDescriptorSync(
+                    stageDirFd,
+                    stageDirStat.dev,
+                    stageDirStat.ino
+                  )
                 ) {
                   return;
                 }
@@ -1366,7 +1483,12 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   !postSt ||
                   postSt.isSymbolicLink() ||
                   !postSt.isFile() ||
-                  !retirableStageInodes.has(inodeKey(postSt.dev, postSt.ino))
+                  !retirableStageInodes.has(inodeKey(postSt.dev, postSt.ino)) ||
+                  !hasExclusiveDirectoryDescriptorSync(
+                    stageDirFd,
+                    stageDirStat.dev,
+                    stageDirStat.ino
+                  )
                 ) {
                   return;
                 }
@@ -1376,6 +1498,40 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   // ignore
                 }
               };
+
+              try {
+                const lnStage = cp.spawnSync(
+                  '/usr/bin/ln',
+                  ['-L', '-T', '/proc/self/fd/3', `/proc/self/fd/4/${tmpLeafName}`],
+                  {
+                    stdio: ['ignore', 'pipe', 'pipe', tmpFd, stageDirFd],
+                    encoding: 'utf8',
+                  }
+                );
+                if (!lnStage || lnStage.status !== 0) {
+                  throw new Error(
+                    `Failed to materialize staged descriptor at ${displayFinalPath}: ${(lnStage?.stderr || '').trim()}`
+                  );
+                }
+
+                const airlockLockedCtimeNs = fs.lstatSync(boundAirlockDir, { bigint: true }).ctimeNs;
+                // Advance past one coarse kernel timestamp tick (~6ms) after locking the airlock so any subsequent
+                // chmod/traversal on `boundAirlockDir` before `mv --exchange` deterministically advances `ctimeNs`!
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6);
+
+                let publicationCommitted = false;
+                let exchangeRolledBack = false;
+                const isAirlockUntouchedSinceLockSync = (): boolean => {
+                  try {
+                    return fs.lstatSync(boundAirlockDir, { bigint: true }).ctimeNs === airlockLockedCtimeNs;
+                  } catch {
+                    try {
+                      return fs.statSync(boundAirlockDir, { bigint: true }).ctimeNs === airlockLockedCtimeNs;
+                    } catch {
+                      return true;
+                    }
+                  }
+                };
               let expectedAtTarget = { dev: origTmpDev, ino: origTmpIno };
               let rollbackBudgetRemaining = 16;
               let rollbackExhaustedOrBlocked = false;
@@ -1604,7 +1760,6 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                 rollbackExhaustedOrBlocked = true;
               };
 
-              try {
                 assertInitialDestinationUnchangedSync();
                 const liveTmpFdSt = inspectTmpDescriptorSync(tmpFd);
                 const liveTmpEntrySt = fs.lstatSync(boundTmpPath);
@@ -1625,17 +1780,23 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   );
                 }
 
-                const exRes = cp.spawnSync(
-                  '/usr/bin/mv',
-                  ['--exchange', '-T', `/proc/self/fd/3/${tmpLeafName}`, `/proc/self/fd/4/${leafName}`],
-                  {
-                    stdio: ['ignore', 'pipe', 'pipe', stageDirFd, dirHandle.parentDirFd],
-                    encoding: 'utf8',
-                  }
-                );
-                if (exRes.status !== 0) {
-                  // If `/usr/bin/mv --exchange` already completed the kernel exchange before signal termination (`initial-signal`),
-                  // `boundTmpPath` no longer holds `(origTmpDev, origTmpIno)` — unwind via `rollbackExchangeSync()` before throwing!
+                let exRes: cp.SpawnSyncReturns<string> | null = null;
+                let exSpawnErr: unknown = null;
+                try {
+                  exRes = cp.spawnSync(
+                    '/usr/bin/mv',
+                    ['--exchange', '-T', `/proc/self/fd/3/${tmpLeafName}`, `/proc/self/fd/4/${leafName}`],
+                    {
+                      stdio: ['ignore', 'pipe', 'pipe', stageDirFd, dirHandle.parentDirFd],
+                      encoding: 'utf8',
+                    }
+                  );
+                } catch (err) {
+                  exSpawnErr = err;
+                }
+                if (exSpawnErr !== null || !exRes || exRes.status !== 0) {
+                  // If `/usr/bin/mv --exchange` already completed the kernel exchange before signal termination (`initial-signal`)
+                  // or before a helper exception (`existing-mv-throw`), unwind via `rollbackExchangeSync()` before rethrowing!
                   const postExStageSt = inspectRollbackStatSync(
                     boundTmpPath,
                     stageDirFd,
@@ -1648,8 +1809,11 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   ) {
                     rollbackExchangeSync();
                   }
+                  if (exSpawnErr !== null) {
+                    throw exSpawnErr;
+                  }
                   throw new Error(
-                    `Atomic fixture exchange failed at ${displayFinalPath}: ${(exRes.stderr || '').trim()}`
+                    `Atomic fixture exchange failed at ${displayFinalPath}: ${(exRes?.stderr || '').trim()}`
                   );
                 }
 
@@ -1894,16 +2058,51 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
         let qAirLocked = false;
         let qCreated = false;
         try {
-          fs.mkdirSync(boundQuarantineDir, { mode: 0o700 });
+          mkdirZeroModeVerifiedSync(boundQuarantineDir);
           qCreated = true;
-          const qDirFd = fs.openSync(
+          let qPathFd = fs.openSync(
             boundQuarantineDir,
-            fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
+            linuxOPathFlag | directoryFlagDefault | noFollowFlagDefault
           );
+          let qDirFd = -1;
           try {
             fs.chmodSync(boundQAirlock, 0o000);
             qAirLocked = true;
-            const qSlotName = '.vg-qslot';
+            fs.chmodSync(`/proc/self/fd/${qPathFd}`, 0o700);
+            qDirFd = fs.openSync(
+              `/proc/self/fd/${qPathFd}`,
+              fs.constants.O_RDONLY | directoryFlagDefault
+            );
+          } finally {
+            if (qPathFd >= 0) {
+              if (qDirFd < 0) {
+                try {
+                  fs.chmodSync(`/proc/self/fd/${qPathFd}`, 0o700);
+                } catch {
+                  // ignore
+                }
+              }
+              try {
+                fs.closeSync(qPathFd);
+              } catch {
+                // ignore
+              }
+              qPathFd = -1;
+            }
+          }
+          try {
+            const qDirSt = fs.fstatSync(qDirFd);
+            let qSlotName = '.vg-qslot';
+            let slotPreOccupied = false;
+            try {
+              fs.lstatSync(`/proc/self/fd/${qDirFd}/${qSlotName}`);
+              slotPreOccupied = true;
+            } catch {
+              slotPreOccupied = false;
+            }
+            if (slotPreOccupied) {
+              qSlotName = `.vg-qslot-${crypto.randomBytes(8).toString('hex')}`;
+            }
             const boundQSlot = `/proc/self/fd/${qDirFd}/${qSlotName}`;
             fs.renameSync(boundFinalPath, boundQSlot);
 
@@ -1917,9 +2116,11 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               // Restore the replacement file back to `boundFinalPath` untouched!
               try {
                 fs.linkSync(boundQSlot, boundFinalPath);
-                cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
-                  stdio: ['ignore', 'pipe', 'pipe', qDirFd],
-                });
+                if (hasExclusiveDirectoryDescriptorSync(qDirFd, qDirSt.dev, qDirSt.ino)) {
+                  cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
+                    stdio: ['ignore', 'pipe', 'pipe', qDirFd],
+                  });
+                }
               } catch {
                 cp.spawnSync(
                   '/usr/bin/mv',
@@ -1932,14 +2133,16 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               );
             }
 
-            const ulRes = cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
-              stdio: ['ignore', 'pipe', 'pipe', qDirFd],
-              encoding: 'utf8',
-            });
-            if (ulRes.status !== 0) {
-              throw new Error(
-                `Quarantine unlink failed at ${displayFinalPath}: ${(ulRes.stderr || '').trim()}`
-              );
+            if (hasExclusiveDirectoryDescriptorSync(qDirFd, qDirSt.dev, qDirSt.ino)) {
+              const ulRes = cp.spawnSync('/usr/bin/unlink', [`/proc/self/fd/3/${qSlotName}`], {
+                stdio: ['ignore', 'pipe', 'pipe', qDirFd],
+                encoding: 'utf8',
+              });
+              if (!ulRes || ulRes.status !== 0) {
+                throw new Error(
+                  `Quarantine unlink failed at ${displayFinalPath}: ${(ulRes?.stderr || '').trim()}`
+                );
+              }
             }
           } finally {
             fs.closeSync(qDirFd);

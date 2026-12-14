@@ -14244,6 +14244,204 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             expect(leftovers, extraDirectMode).toEqual([]);
           }
         }
+
+        // Round 33 P1-01 regressions:
+        // (a) `held-q` & `held-before` (`0o000` inner birth mode prevents opening `/q` while outer directory is unlocked,
+        //     and still reconciles rejected direct publications cleanly with zero leftovers),
+        // (b) `held-live-qfd` & `held-live-before` (when a previously acquired directory descriptor `qfd` IS open on `/q`,
+        //     `hasExclusiveDirectoryDescriptorSync` & collision-free slot naming remove the rejected publication from `target`
+        //     while preserving `externalLinks === 1`),
+        // (c) `existing-ln-signal`, `existing-ln-throw`, `existing-mv-throw`, and `existing-mv-signal` (existing-destination
+        //     interrupted/thrown staged-link creation & thrown primary exchange rollback leave `previous` intact and `leftovers === 0`)!
+        for (const r33FsMode of [
+          'held-q',
+          'held-before',
+          'held-live-qfd',
+          'held-live-before',
+          'existing-ln-signal',
+          'existing-ln-throw',
+          'existing-mv-throw',
+          'existing-mv-signal',
+        ] as const) {
+          const dispDir = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+          const sentinel = '.meridian-disposable-visual-gate';
+          origFs.writeFileSync(path.join(dispDir, sentinel), 'disposable-visual-gate\n', {
+            mode: 0o600,
+          });
+          const target = path.join(dispDir, 'sample.pdf');
+          const isExisting = r33FsMode.startsWith('existing-');
+          if (isExisting) {
+            origFs.writeFileSync(target, 'previous', { mode: 0o600 });
+          }
+          let qfd = -1;
+          let extFd = -1;
+          let hit = false;
+          let unlinkInjected = false;
+          let mkdirOpenBlocked = false;
+          const origMkdirR33 = fs.mkdirSync.bind(fs);
+          const injectInto = (destPath: string) => {
+            const w = path.join(tmpRoot, `r33-rep-${Math.random().toString(16).slice(2)}`);
+            origFs.writeFileSync(w, 'concurrent', { mode: 0o600 });
+            extFd = origFs.openSync(w, 'r');
+            origFs.renameSync(w, destPath);
+            hit = true;
+          };
+
+          const mkSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(((
+            p: fs.PathLike,
+            ...a: unknown[]
+          ) => {
+            const r = (origMkdirR33 as (...x: unknown[]) => unknown)(p, ...a);
+            if (
+              (r33FsMode === 'held-q' || r33FsMode === 'held-before') &&
+              String(p).endsWith('/q')
+            ) {
+              const cleanDirName = fs
+                .readdirSync(dispDir)
+                .find((s: string) => s.includes('.vg-newclean-'));
+              if (cleanDirName) {
+                const qPath = path.join(dispDir, cleanDirName, 'q');
+                try {
+                  qfd = origFs.openSync(
+                    qPath,
+                    fs.constants.O_DIRECTORY | fs.constants.O_RDONLY
+                  );
+                  if (r33FsMode === 'held-before') {
+                    injectInto(path.join(qPath, '.quarantine-slot'));
+                  }
+                } catch (e) {
+                  if ((e as NodeJS.ErrnoException)?.code === 'EACCES') {
+                    mkdirOpenBlocked = true;
+                  }
+                  throw e;
+                }
+              }
+            }
+            return r as string | undefined;
+          }) as typeof fs.mkdirSync);
+
+          const openLiveSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+            p: fs.PathLike,
+            flags: fs.OpenMode,
+            mode?: fs.Mode
+          ) => {
+            const fd = origFs.openSync(p, flags, mode);
+            if (
+              (r33FsMode === 'held-live-qfd' || r33FsMode === 'held-live-before') &&
+              qfd < 0 &&
+              typeof flags === 'number' &&
+              (flags & fs.constants.O_DIRECTORY) !== 0 &&
+              (flags & (0o10000000 | 0o20000000 | fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0 &&
+              String(p).startsWith('/proc/self/fd/') &&
+              !/\/proc\/self\/fd\/\d+\//.test(String(p))
+            ) {
+              qfd = origFs.openSync(
+                `/proc/self/fd/${fd}`,
+                fs.constants.O_DIRECTORY | fs.constants.O_RDONLY
+              );
+              if (r33FsMode === 'held-live-before') {
+                injectInto(`/proc/self/fd/${qfd}/.quarantine-slot`);
+              }
+            }
+            return fd;
+          }) as typeof fs.openSync);
+
+          const sp3 = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+            exe: string,
+            args?: readonly string[],
+            opt?: unknown
+          ) => {
+            if (
+              exe.endsWith('/unlink') &&
+              r33FsMode === 'held-live-qfd' &&
+              qfd >= 0 &&
+              !unlinkInjected
+            ) {
+              const leaf = args?.[0] ? path.basename(args[0]) : '.quarantine-slot';
+              injectInto(`/proc/self/fd/${qfd}/${leaf}`);
+              unlinkInjected = true;
+            }
+            const r = origSpawnSync(exe, args as never, opt as never);
+            if (exe.endsWith('/ln') && r.status === 0) {
+              if (r33FsMode === 'existing-ln-throw') {
+                hit = true;
+                throw new Error('after ln');
+              }
+              if (r33FsMode === 'existing-ln-signal' || !isExisting) {
+                hit = true;
+                return { ...r, status: null, signal: 'SIGTERM' } as unknown as ReturnType<
+                  typeof cp.spawnSync
+                >;
+              }
+            }
+            if (
+              exe.endsWith('/mv') &&
+              Array.isArray(args) &&
+              args.includes('--exchange') &&
+              r.status === 0 &&
+              !hit
+            ) {
+              if (r33FsMode === 'existing-mv-throw') {
+                hit = true;
+                throw new Error('after exchange');
+              }
+              if (r33FsMode === 'existing-mv-signal') {
+                hit = true;
+                return { ...r, status: null, signal: 'SIGTERM' } as unknown as ReturnType<
+                  typeof cp.spawnSync
+                >;
+              }
+            }
+            return r;
+          }) as typeof cp.spawnSync);
+
+          let caughtR33 = false;
+          try {
+            writeDisposableVisualGateFixtureFileSync({
+              targetPath: target,
+              content: 'ours',
+              disposableRootDir: dispDir,
+              durableRoots: [path.join(tmpRoot, 'dur-r33')],
+            });
+          } catch {
+            caughtR33 = true;
+          } finally {
+            sp3.mockRestore();
+            openLiveSpy.mockRestore();
+            mkSpy.mockRestore();
+          }
+
+          expect(caughtR33, r33FsMode).toBe(true);
+          if (isExisting) {
+            expect(hit, r33FsMode).toBe(true);
+            expect(fs.readFileSync(target, 'utf8'), r33FsMode).toBe('previous');
+            const rest = fs
+              .readdirSync(dispDir, { recursive: true })
+              .map(String)
+              .filter((e: string) => e !== sentinel && e !== 'sample.pdf');
+            expect(rest, r33FsMode).toEqual([]);
+          } else if (r33FsMode === 'held-q' || r33FsMode === 'held-before') {
+            expect(mkdirOpenBlocked, r33FsMode).toBe(true);
+            expect(fs.existsSync(target), r33FsMode).toBe(false);
+            const rest = fs
+              .readdirSync(dispDir, { recursive: true })
+              .map(String)
+              .filter((e: string) => e !== sentinel);
+            expect(rest, r33FsMode).toEqual([]);
+          } else {
+            expect(qfd, r33FsMode).toBeGreaterThanOrEqual(0);
+            expect(fs.existsSync(target), r33FsMode).toBe(false);
+            if (r33FsMode === 'held-live-qfd') {
+              // Confirm `/usr/bin/unlink` was proactively skipped when duplicate `qfd` was detected:
+              expect(unlinkInjected, r33FsMode).toBe(false);
+              injectInto(`/proc/self/fd/${qfd}/.quarantine-slot`);
+            }
+            expect(extFd, r33FsMode).toBeGreaterThanOrEqual(0);
+            expect(origFs.fstatSync(extFd).nlink, r33FsMode).toBe(1);
+          }
+          if (qfd >= 0) fs.closeSync(qfd);
+          if (extFd >= 0) fs.closeSync(extFd);
+        }
       }
 
       // 2. P1-11-B: Consumed Spotify banner ownership across all 11 structures + production syncSpotifySavedPodcasts()!
@@ -14910,15 +15108,134 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(rSkew650.titles).toHaveLength(6);
         expect(rSkew650.warnings).toHaveLength(1);
 
-        // Automated O(N) grouping complexity assertions across 1,280 shuffled cards (BOTH coordinate-bearing AND coordinate-free mixed heights)!
+        // Mixed explicit row wrappers (only first row wrapped in `<div role="row">`, remaining rows unwrapped, `skew = 20`)
+        // via production `syncSpotifySavedPodcasts()`: full harvest on <=600px rows and incomplete-scroll warning on >600px rows!
+        const runMixedWrapperR33 = async (heights: number[], wrapMask: boolean[]) => {
+          const cols = 2;
+          const skew = 20;
+          const vh = 600;
+          const total = heights.reduce((a, b) => a + b, 0);
+          let top = 0;
+          const mDom = parseHTML(`<!doctype html><html><body>
+            <main>
+              <div id="v33-vp" data-overlayscrollbars-viewport="true">
+                <div id="v33-grid" data-testid="showsGrid"></div>
+              </div>
+            </main>
+          </body></html>`);
+          const vpEl = mDom.document.getElementById('v33-vp')!;
+          const render = () => {
+            const g = mDom.document.getElementById('v33-grid')!;
+            let y = 0;
+            const vis: number[] = [];
+            for (let i = 0; i < heights.length; i++) {
+              if (y >= top && y + heights[i]! <= top + vh) vis.push(i);
+              y += heights[i]!;
+            }
+            g.innerHTML = vis
+              .map((rIdx) => {
+                const cardsHtml = Array.from({ length: cols }, (_, cIdx) => {
+                  const idNum = rIdx * cols + cIdx;
+                  return `<article><a href="/show/showR33M${String(idNum).padStart(6, '0')}">Row${idNum}</a></article>`;
+                }).join('');
+                return wrapMask[rIdx] ? `<div role="row">${cardsHtml}</div>` : cardsHtml;
+              })
+              .join('');
+            Array.from(g.querySelectorAll('article')).forEach((el, k) => {
+              const rIdx = vis[Math.floor(k / cols)]!;
+              const cIdx = k % cols;
+              const h = heights[rIdx]! - (cIdx ? skew : 0);
+              (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+                height: h,
+              });
+            });
+          };
+          render();
+          Object.defineProperties(vpEl, {
+            clientHeight: { configurable: true, get: () => vh },
+            scrollHeight: { configurable: true, get: () => total },
+            scrollTop: {
+              configurable: true,
+              get: () => top,
+              set: (v: number) => {
+                const clamped = Math.min(Math.max(0, total - vh), Math.max(0, v));
+                if (clamped !== top) {
+                  top = clamped;
+                  render();
+                }
+              },
+            },
+          });
+          let importedTitles: string[] = [];
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({ committed: true }) as never,
+              withBackgroundMediaDocument: async (_url, cb) =>
+                cb({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (code: string) => {
+                    const runner = new Function(
+                      'location',
+                      'document',
+                      `return (${code.trim().replace(/;$/, '')});`
+                    );
+                    return runner(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      mDom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async (_op: string, param: unknown) => {
+                importedTitles = (
+                  (param as { entries: Array<{ title: string }> })?.entries ?? []
+                ).map((e) => e.title);
+                return {
+                  platform: 'spotify',
+                  authenticated: true,
+                  imported: importedTitles.length,
+                  updated: 0,
+                  skipped: 0,
+                  ambiguous: [],
+                  warnings: [],
+                } as never;
+              },
+            }
+          );
+          return { titles: importedTitles, warnings: rep.warnings };
+        };
+
+        const rMixFull = await runMixedWrapperR33([150, 150, 350, 300], [true, false, false, false]);
+        expect(rMixFull.titles).toEqual(Array.from({ length: 8 }, (_, i) => `Row${i}`));
+        expect(rMixFull.warnings).toEqual([]);
+
+        const rMix650 = await runMixedWrapperR33([100, 200, 650, 100], [true, false, false, false]);
+        expect(rMix650.titles).toHaveLength(6);
+        expect(rMix650.warnings).toHaveLength(1);
+
+        const rMix601 = await runMixedWrapperR33([200, 300, 601], [true, false, false]);
+        expect(rMix601.titles).toHaveLength(4);
+        expect(rMix601.warnings).toHaveLength(1);
+
+        // Automated O(N) grouping complexity assertions across 1,280 non-uniform shuffled cards
+        // AND active candidate-enumeration boundaries at 63, 64, and 65 coordinate-free cards!
         expect(STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.includes('.sids.slice().sort()')).toBe(
           false
         );
+        expect(
+          STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.includes('Array.from(candidateEndsSet).sort(')
+        ).toBe(false);
         const fullMeteredSource = STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim()
           .replace(/;$/, '')
           .replace(
             'Math.abs(list[li].top - ce.top) <= 2',
             '(window.__bHits++, Math.abs(list[li].top - ce.top) <= 2)'
+          )
+          .replace(
+            'if (snap.cardEntries[j].h > tupleMaxH)',
+            'window.__cardVisits++; if (snap.cardEntries[j].h > tupleMaxH)'
           )
           .replace(
             'sp += tupleMaxH;',
@@ -14929,6 +15246,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             'window.__coordFreeJoins += allSids.length; const rkAll = allSids.join('
           );
         expect(fullMeteredSource).toContain('window.__bHits++');
+        expect(fullMeteredSource).toContain('window.__cardVisits++');
         expect(fullMeteredSource).toContain('window.__candIters++');
         expect(fullMeteredSource).toContain('window.__coordFreeJoins +=');
         const fullMeteredFn = new Function(
@@ -14938,13 +15256,28 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           'setTimeout',
           `return (${fullMeteredSource});`
         );
-        const wideCardsCount = 1280;
-        const wideRows = wideCardsCount / 2;
-        const buildWideDom = (withCoords: boolean) => {
+        const buildCardDom = (cardCount: number, withCoords: boolean) => {
+          const rowCount = Math.ceil(cardCount / 2);
+          const rowOrder = Array.from({ length: rowCount }, (_, i) => i);
+          let seed = 97;
+          for (let i = rowOrder.length - 1; i > 0; i--) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            const j = seed % (i + 1);
+            const tmp = rowOrder[i]!;
+            rowOrder[i] = rowOrder[j]!;
+            rowOrder[j] = tmp;
+          }
+          const rowHeights = Array.from({ length: rowCount }, (_, r) => 18 + ((r * 7) % 17));
+          const rowTops: number[] = [];
+          let accY = 0;
+          for (let r = 0; r < rowCount; r++) {
+            rowTops.push(accY);
+            accY += rowHeights[r]!;
+          }
           const wDom = parseHTML(`<!doctype html><html><body>
             <main>
               <div id="wide-vp" data-overlayscrollbars-viewport="true">
-                <div id="wide-g" data-testid="showsGrid">${Array.from({ length: wideCardsCount }, (_, k) => {
+                <div id="wide-g" data-testid="showsGrid">${Array.from({ length: cardCount }, (_, k) => {
                   const shuffled = ((Math.imul(k ^ 34723, 2654435761) >>> 0) % 1000000000)
                     .toString()
                     .padStart(10, '0');
@@ -14954,14 +15287,15 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             </main>
           </body></html>`);
           Array.from(wDom.document.querySelectorAll('article')).forEach((el, k) => {
-            const rIdx = Math.floor(k / 2);
-            const h = !withCoords && k >= wideCardsCount / 2 && k % 2 === 1 ? 19 : 20;
+            const physRow = rowOrder[Math.floor(k / 2)]!;
+            const baseRowH = rowHeights[physRow]!;
+            const h = k % 2 === 1 ? Math.max(12, baseRowH - 3) : baseRowH;
             (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () =>
               withCoords
                 ? {
-                    top: rIdx * 20,
-                    bottom: rIdx * 20 + 20,
-                    height: 20,
+                    top: rowTops[physRow]!,
+                    bottom: rowTops[physRow]! + h,
+                    height: h,
                     left: (k % 2) * 200,
                     width: 200,
                   }
@@ -14970,36 +15304,90 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           const wVp = wDom.document.getElementById('wide-vp')!;
           (wVp as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
             top: 0,
-            bottom: wideRows * 20,
-            height: wideRows * 20,
+            bottom: accY,
+            height: accY,
             left: 0,
             width: 800,
           });
           Object.defineProperties(wVp, {
-            clientHeight: { configurable: true, get: () => wideRows * 20 },
-            scrollHeight: { configurable: true, get: () => wideRows * 20 + 20 },
+            clientHeight: { configurable: true, get: () => accY },
+            scrollHeight: { configurable: true, get: () => accY + 20 },
             scrollTop: { configurable: true, get: () => 0, set: () => {} },
           });
           return wDom;
         };
 
-        // (a) Coordinate-bearing 1,280-card grid -> positive bucket hits bounded by O(N)!
-        const coordDom = buildWideDom(true);
-        const coordCounters = { __bHits: 0, __candIters: 0, __coordFreeJoins: 0 };
-        const wideCoordRes = (await fullMeteredFn(
-          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
-          coordDom.document,
-          coordCounters,
-          (cb: () => void) => cb()
-        )) as { entries: unknown[]; truncatedCount: number };
+        // Active candidate-enumeration boundaries at 63, 64, and 65 coordinate-free cards!
+        for (const boundaryCount of [63, 64, 65] as const) {
+          const bDom = buildCardDom(boundaryCount, false);
+          const bCounters = {
+            __bHits: 0,
+            __cardVisits: 0,
+            __candIters: 0,
+            __coordFreeJoins: 0,
+          };
+          const bRes = (await fullMeteredFn(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            bDom.document,
+            bCounters,
+            (cb: () => void) => cb()
+          )) as { entries: unknown[] };
+          expect(bRes.entries).toHaveLength(boundaryCount);
+          if (boundaryCount <= 64) {
+            expect(bCounters.__candIters, `active tuples at ${boundaryCount}`).toBeGreaterThan(0);
+            expect(bCounters.__candIters, `tuple cap at ${boundaryCount}`).toBeLessThanOrEqual(268);
+            expect(bCounters.__cardVisits, `visit cap at ${boundaryCount}`).toBeLessThanOrEqual(512);
+          } else {
+            expect(bCounters.__candIters, `bypass tuples at ${boundaryCount}`).toBe(0);
+            expect(bCounters.__cardVisits, `bypass visits at ${boundaryCount}`).toBe(0);
+          }
+        }
+
+        const wideCardsCount = 1280;
+        // (a) Coordinate-bearing 1,280-card non-uniform shuffled grid -> positive bucket hits bounded by O(N) & 0 numeric sorts!
+        const coordDom = buildCardDom(wideCardsCount, true);
+        const coordCounters = {
+          __bHits: 0,
+          __cardVisits: 0,
+          __candIters: 0,
+          __coordFreeJoins: 0,
+        };
+        let numericSortCalls = 0;
+        const origSortForCoord = Array.prototype.sort;
+        Array.prototype.sort = function (
+          this: unknown[],
+          compareFn?: (a: unknown, b: unknown) => number
+        ) {
+          if (this.length > 0 && typeof this[0] === 'number') {
+            numericSortCalls += 1;
+          }
+          return origSortForCoord.call(this, compareFn as never);
+        };
+        let wideCoordRes: { entries: unknown[]; truncatedCount: number };
+        try {
+          wideCoordRes = (await fullMeteredFn(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            coordDom.document,
+            coordCounters,
+            (cb: () => void) => cb()
+          )) as { entries: unknown[]; truncatedCount: number };
+        } finally {
+          Array.prototype.sort = origSortForCoord;
+        }
         expect(wideCoordRes.entries).toHaveLength(250);
         expect(wideCoordRes.truncatedCount).toBe(1030);
         expect(coordCounters.__bHits).toBeGreaterThan(0);
         expect(coordCounters.__bHits).toBeLessThanOrEqual(wideCardsCount * 3);
+        expect(numericSortCalls).toBe(0);
 
         // (b) Coordinate-free mixed-height 1,280-card grid -> 0 identifier string sorts & O(1)-bounded candidate enumeration!
-        const cfDom = buildWideDom(false);
-        const cfCounters = { __bHits: 0, __candIters: 0, __coordFreeJoins: 0 };
+        const cfDom = buildCardDom(wideCardsCount, false);
+        const cfCounters = {
+          __bHits: 0,
+          __cardVisits: 0,
+          __candIters: 0,
+          __coordFreeJoins: 0,
+        };
         let stringSortCalls = 0;
         const origArraySort = Array.prototype.sort;
         Array.prototype.sort = function (
