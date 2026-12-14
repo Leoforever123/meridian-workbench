@@ -1386,21 +1386,21 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
 import fs from 'node:fs';
 const args = process.argv.slice(2);
 if (args.includes('--version')) {
-  process.stdout.write('0.2.2-rc.5\\n');
+  fs.writeSync(1, '0.2.2-rc.5\\n');
   process.exit(0);
 }
 if (args.includes('--dump-config')) {
   const patchIdx = args.indexOf('--patch');
   const patchFile = patchIdx >= 0 ? args[patchIdx + 1] : '';
-  process.stdout.write(fs.readFileSync(patchFile, 'utf8'));
+  fs.writeSync(1, fs.readFileSync(patchFile, 'utf8'));
   process.exit(0);
 }
 const promptText = fs.readFileSync(0, 'utf8');
 const pageBlocks = (promptText.match(/\\[PAGE \\d+\\]/g) || []);
 fs.writeFileSync(${JSON.stringify(promptLogPath)}, JSON.stringify(pageBlocks));
-const reply = 'Core result [p. 1], unsupplied [p. 18], and blank [p. 19].';
-process.stdout.write(JSON.stringify({ type: 'text', text: reply }) + '\\n');
-process.stdout.write(JSON.stringify({ type: 'final', reason: { kind: 'completed' }, text: reply }) + '\\n');
+const reply = 'Core result [p. 1], boundary [p. 14], unsupplied [p. 18], and blank [p. 19].';
+fs.writeSync(1, JSON.stringify({ type: 'text', text: reply }) + '\\n');
+fs.writeSync(1, JSON.stringify({ type: 'final', reason: { kind: 'completed' }, text: reply }) + '\\n');
 process.exit(0);
 `,
       { mode: 0o755 }
@@ -1864,5 +1864,527 @@ process.exit(0);
       await new Promise((r) => setTimeout(r, 15));
     });
     expect(document.activeElement?.id).toBe('setting-dsh-model');
+    // Close Settings modal
+    await act(async () => {
+      dispatchDomKeyDown(dshModelSelect, { key: 'Escape' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+  });
+
+  it('verifies Round-5 adversarial regressions: 24k prompt-budget page coverage & count-only historical freeze (P0-03), pending PDF extraction item-switch & delayed auth completion (P1-04), source-scoped retry & login diagnostic clearing (P1-17), context-scoped Copilot busy state (P1-18), and 1280px lower-drawer unmount focus restoration (P1-24)', async () => {
+    const { win } = setupLinkedomGlobals(1280);
+
+    // 1. `P0-03` Bug A: 20-page PDF with 2,480 chars/page + long author `'Systems Lab, '.repeat(150)` exceeding 24,000-char prompt budget!
+    const r5Dir = makeTempDir('meridian-r5-prov-');
+    cleanupDirs.push(r5Dir);
+    const mockDshPath = path.join(r5Dir, 'mock-dsh-r5.mjs');
+    const promptLogPath = path.join(r5Dir, 'prompt-pages-r5.json');
+    fs.writeFileSync(
+      mockDshPath,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  fs.writeSync(1, '0.2.2-rc.5\\n');
+  process.exit(0);
+}
+if (args.includes('--dump-config')) {
+  const patchIdx = args.indexOf('--patch');
+  fs.writeSync(1, fs.readFileSync(args[patchIdx + 1], 'utf8'));
+  process.exit(0);
+}
+const promptText = fs.readFileSync(0, 'utf8');
+const pageBlocks = (promptText.match(/\\[PAGE \\d+\\]/g) || []);
+fs.writeFileSync(${JSON.stringify(promptLogPath)}, JSON.stringify(pageBlocks));
+const reply = 'Verified [p. 1] and truncated boundary [p. 14].';
+fs.writeSync(1, JSON.stringify({ type: 'text', text: reply }) + '\\n');
+fs.writeSync(1, JSON.stringify({ type: 'final', reason: { kind: 'completed' }, text: reply }) + '\\n');
+process.exit(0);
+`,
+      { mode: 0o755 }
+    );
+
+    const dbR5 = new MeridianDatabase(r5Dir);
+    const heavyPages = Array.from({ length: 20 }, (_, i) => ({
+      page: i + 1,
+      text:
+        i + 1 === 19
+          ? '   '
+          : `Page ${i + 1} ` + 'Systems kernel scheduling empirical evaluation '.repeat(55), // > 2,480 chars
+    }));
+    const heavyPaper = dbR5.upsertItem({
+      sourceId: null,
+      platform: 'arxiv',
+      canonicalExternalId: 'arxiv:2612.77777',
+      partition: 'paper',
+      venue: 'OSDI',
+      title: 'Budget-Bounded Twenty-Page Paper',
+      author: 'Systems Lab, '.repeat(150),
+      url: 'https://arxiv.org/abs/2612.77777',
+      pdfUrl: 'https://arxiv.org/pdf/2612.77777.pdf',
+      publishedAt: '2026-12-13T00:00:00.000Z',
+      summaryText: 'Abstract',
+      contentMd: 'Abstract',
+    });
+    const fakePdfPath = path.join(r5Dir, 'pdfs', `${'c'.repeat(64)}.pdf`);
+    fs.mkdirSync(path.dirname(fakePdfPath), { recursive: true });
+    fs.writeFileSync(fakePdfPath, '%PDF-1.7');
+    dbR5.savePaperExtraction(heavyPaper.id, fakePdfPath, heavyPages);
+    dbR5.close();
+
+    const prevDshBin = process.env.MERIDIAN_DSH_BIN;
+    const prevAuthHome = process.env.MERIDIAN_DSH_AUTH_HOME;
+    const fakeAuthHome = path.join(r5Dir, 'fake-home');
+    fs.mkdirSync(path.join(fakeAuthHome, '.dsh'), { recursive: true });
+    fs.writeFileSync(path.join(fakeAuthHome, '.dsh', 'auth.json'), '{"token":"mock"}');
+    process.env.MERIDIAN_DSH_BIN = mockDshPath;
+    process.env.MERIDIAN_DSH_AUTH_HOME = fakeAuthHome;
+
+    let truncatedPersistedPaper!: FeedItem;
+    const workerEntry = path.resolve(process.cwd(), 'dist-electron/core/ledger-worker.js');
+    const r5Worker = new LedgerWorkerClient(workerEntry, r5Dir);
+    try {
+      const sumRes = await r5Worker.call<{ item: FeedItem; fallbackReason?: string }>(
+        'summarizeItem',
+        { itemId: heavyPaper.id }
+      );
+      expect(sumRes.fallbackReason).toBeUndefined();
+      truncatedPersistedPaper = sumRes.item;
+      const actualSentBlocks = JSON.parse(fs.readFileSync(promptLogPath, 'utf8')) as string[];
+      // Persisted `suppliedPagesCount` & `suppliedPageNumbers` MUST match the exact blocks reaching `stdin` (< 14)!
+      expect(actualSentBlocks.length).toBeLessThan(14);
+      expect(actualSentBlocks).not.toContain('[PAGE 14]');
+      expect(truncatedPersistedPaper.aiGrounding?.suppliedPagesCount).toBe(
+        actualSentBlocks.length
+      );
+      expect(truncatedPersistedPaper.aiGrounding?.suppliedPageNumbers?.length).toBe(
+        actualSentBlocks.length
+      );
+      expect(truncatedPersistedPaper.aiGrounding?.suppliedPageNumbers).not.toContain(14);
+      expect(truncatedPersistedPaper.aiDigestMd).not.toContain('[p. 14]');
+    } finally {
+      await r5Worker.shutdown();
+      if (prevDshBin === undefined) delete process.env.MERIDIAN_DSH_BIN;
+      else process.env.MERIDIAN_DSH_BIN = prevDshBin;
+      if (prevAuthHome === undefined) delete process.env.MERIDIAN_DSH_AUTH_HOME;
+      else process.env.MERIDIAN_DSH_AUTH_HOME = prevAuthHome;
+    }
+
+    // 2. Mount React `<App />` at `1280px` and test `P0-03` B (count-only historical 8/8 rejected), `P1-04` A & B, `P1-17`, `P1-18`, and `P1-24`
+    const harness = createBaseMockBridge();
+    const countOnlyHistoricalPaper = makeSampleFeedItem({
+      id: 'paper_count_only_8',
+      partition: 'paper',
+      title: 'Count-Only Historical Local Extractive Paper',
+      venue: 'NSDI',
+      fulltextStatus: 'pdf_extracted',
+      pagesCount: 8,
+      localPdfPath: fakePdfPath,
+      aiDigestMd: 'Historical count-only citation [p. 7].',
+      aiProvenance: 'local_extractive',
+      aiModelId: 'local-extractive',
+      aiGrounding: {
+        fulltextStatus: 'pdf_extracted',
+        pagesCount: 8,
+        suppliedPagesCount: 8,
+        localPdfPath: fakePdfPath,
+        generatedAt: '2026-12-10T00:00:00.000Z',
+      },
+    });
+    const uncachedPaper = makeSampleFeedItem({
+      id: 'paper_uncached_nav',
+      partition: 'paper',
+      title: 'Uncached Paper Pending Extraction',
+      venue: 'OSDI',
+      fulltextStatus: 'abstract_only',
+      pagesCount: 0,
+      pdfUrl: 'https://arxiv.org/pdf/2612.11111.pdf',
+      localPdfPath: null,
+    });
+    const videoItem = makeSampleFeedItem({
+      id: 'vid_r5',
+      partition: 'video',
+      platform: 'youtube',
+      title: 'Video Target Item',
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    });
+    const newsletterItem = makeSampleFeedItem({
+      id: 'news_r5',
+      partition: 'newsletter',
+      platform: 'rss',
+      title: 'Newsletter Context Item',
+      url: 'https://jvns.ca/blog/2026/',
+    });
+
+    harness.itemsByPartition.all = [
+      {
+        ...truncatedPersistedPaper,
+        aiDigestMd: 'Verified [p. 1] and injected unsupplied [p. 14].',
+      },
+      countOnlyHistoricalPaper,
+      uncachedPaper,
+      videoItem,
+      newsletterItem,
+    ];
+    harness.itemsByPartition.paper = [
+      harness.itemsByPartition.all[0]!,
+      countOnlyHistoricalPaper,
+      uncachedPaper,
+    ];
+    harness.itemsByPartition.video = [videoItem];
+    harness.itemsByPartition.newsletter = [newsletterItem];
+
+    const { App } = await import('../src/renderer/App.js');
+    (win as unknown as { meridian: MeridianBridgeApi }).meridian = harness.api;
+    const root = createRoot(document.getElementById('root')!);
+    mountedRoot = root;
+
+    await act(async () => {
+      root.render(<App />);
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    // Verify `P0-03` A in React: shows actual `<14/19` supplied count and ONLY `[p. 1]` is clickable (NOT `[p. 14]`)!
+    const expectedSupplied = truncatedPersistedPaper.aiGrounding!.suppliedPagesCount!;
+    expect(document.body.textContent).toContain(`有效文本页 19 页，送检 ${expectedSupplied}/19 个非空页`);
+    const pBtns = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.digest-callout .transcript-seek-btn')
+    );
+    expect(pBtns.map((b) => b.textContent)).toEqual(['[p. 1]']);
+
+    // Verify `P0-03` B: Select `countOnlyHistoricalPaper` -> `0` clickable citations, never claims `8/8`!
+    const countOnlyCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
+      (b) => (b.textContent ?? '').includes('Count-Only Historical')
+    )!;
+    await act(async () => {
+      countOnlyCard.click();
+    });
+    expect(document.body.textContent).not.toContain('8/8');
+    expect(document.querySelectorAll('.digest-callout .transcript-seek-btn')).toHaveLength(0);
+
+    // 3. `P1-04` Bug A: Start native PDF open on `uncachedPaper` (suspending `fetchAndExtractPaperPdf`), switch to `videoItem`, then resolve extraction!
+    let resolvePendingPdfExtract!: () => void;
+    const embeddedLoads: Array<{ target: string; url: string }> = [];
+    harness.api.loadEmbeddedStage = async (target, targetUrl) => {
+      embeddedLoads.push({ target, url: targetUrl });
+      return {
+        activeTarget: target,
+        currentUrl: targetUrl,
+        isLoading: false,
+        lastBlockedUrl: null,
+        visible: true,
+        embeddedFocused: false,
+      };
+    };
+    harness.api.fetchAndExtractPaperPdf = () =>
+      new Promise((resolve) => {
+        resolvePendingPdfExtract = () =>
+          resolve({
+            item: { ...uncachedPaper, localPdfPath: fakePdfPath, fulltextStatus: 'pdf_extracted', pagesCount: 5 },
+            sha256: 'c'.repeat(64),
+            pagesCount: 5,
+            meridianPdfUrl: `meridian-pdf://local/${'c'.repeat(64)}.pdf`,
+          });
+      });
+
+    const uncachedCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
+      (b) => (b.textContent ?? '').includes('Uncached Paper Pending Extraction')
+    )!;
+    await act(async () => {
+      uncachedCard.click();
+    });
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'b' });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    // Switch to `videoItem` while `fetchAndExtractPaperPdf` is still pending!
+    const vidCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
+      (b) => (b.textContent ?? '').includes('Video Target Item')
+    )!;
+    await act(async () => {
+      vidCard.click();
+    });
+    await act(async () => {
+      resolvePendingPdfExtract();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    // `loadEmbeddedStage('pdf', ...)` MUST NEVER have been called for the obsolete paper!
+    expect(embeddedLoads.filter((x) => x.target === 'pdf')).toHaveLength(0);
+
+    // 4. `P1-17` & `P1-04` Bug B:
+    // (a) Spotify `invalid_surface` warning followed by legitimate login prompt clears the stale warning!
+    let spotifyAttempt = 0;
+    harness.api.syncSessionSubscriptions = async (plat) => {
+      if (plat === 'spotify') {
+        spotifyAttempt += 1;
+        if (spotifyAttempt === 1) {
+          return {
+            platform: 'spotify',
+            authenticated: false,
+            loginStageOpened: false,
+            failureKind: 'invalid_surface',
+            imported: 0,
+            updated: 0,
+            skipped: 0,
+            ambiguous: [],
+            warnings: ['Spotify 收藏网格未挂载'],
+          };
+        }
+        return {
+          platform: 'spotify',
+          authenticated: false,
+          loginStageOpened: true,
+          failureKind: 'unauthenticated',
+          imported: 0,
+          updated: 0,
+          skipped: 0,
+          ambiguous: [],
+          warnings: ['请登录 Spotify'],
+        };
+      }
+      return {
+        platform: plat,
+        authenticated: true,
+        imported: 1,
+        updated: 0,
+        skipped: 0,
+        ambiguous: [],
+        warnings: [],
+      };
+    };
+
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    const runSpotCmd = () =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>('.palette-item')).find((b) =>
+        (b.textContent ?? '').includes('同步 Spotify 播客')
+      )!;
+    await act(async () => {
+      runSpotCmd().click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.body.textContent).toContain('1 条同步提示');
+
+    // Retry Spotify -> transitions to login stage -> stale `invalid_surface` diagnostic MUST clear!
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    await act(async () => {
+      runSpotCmd().click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('条同步提示');
+
+    // (b) `P1-04` Bug B: Start post-login sync on Spotify auth stage (suspended), open native `videoItem`, then resolve Spotify sync!
+    let resolveDelayedAuthSync!: () => void;
+    harness.api.syncSessionSubscriptions = () =>
+      new Promise((resolve) => {
+        resolveDelayedAuthSync = () =>
+          resolve({
+            platform: 'spotify',
+            authenticated: true,
+            imported: 1,
+            updated: 0,
+            skipped: 0,
+            ambiguous: [],
+            warnings: [],
+          });
+      });
+    const postLoginSyncBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => (b.textContent ?? '').includes('已完成登录，立即同步订阅')
+    )!;
+    await act(async () => {
+      postLoginSyncBtn.click();
+    });
+    // Switch to Videos (`2`) and open native video (`b`) BEFORE `resolveDelayedAuthSync` completes!
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: '2' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'b' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+    await act(async () => {
+      resolveDelayedAuthSync();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    // Newer video embed MUST still be open!
+    expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+    expect(harness.geometryCalls[harness.geometryCalls.length - 1]?.stageMode).toBe('embed');
+
+    // Return to reader mode & All stream (`1`)
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'b' });
+      dispatchDomKeyDown(win, { key: '1' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    // (c) `P1-17` Source-specific retry target on `addSource` failure calls `syncSources([id])`, NOT `syncAllSources`!
+    const syncedSourceBatches: string[][] = [];
+    let syncAllCalled = 0;
+    harness.api.syncAllSources = async () => {
+      syncAllCalled += 1;
+      return {
+        report: { seededSources: 0, syncedSources: 0, totalItems: 5, upsertedItems: 0, errors: [] },
+        unreadCounts: { all: 5, video: 1, podcast: 0, newsletter: 1, paper: 3, discovery: 0, messages: 0 },
+      };
+    };
+    harness.api.syncSources = async (ids) => {
+      syncedSourceBatches.push(ids);
+      return {
+        syncedOk: ids.length,
+        syncFailed: 0,
+        syncErrors: [],
+        failedSourceIds: [],
+        unreadCounts: { all: 5, video: 1, podcast: 0, newsletter: 1, paper: 3, discovery: 0, messages: 0 },
+      };
+    };
+    harness.api.addSource = async () => ({
+      source: {
+        id: 'src_specific_retry_42',
+        kind: 'newsletter',
+        platform: 'rss',
+        canonicalHandle: 'rss:https://flaky.example.com/feed.xml',
+        title: 'Flaky Source',
+        feedUrl: 'https://flaky.example.com/feed.xml',
+        siteUrl: 'https://flaky.example.com',
+        avatarUrl: null,
+        subscribed: true,
+        enabled: true,
+        lastSyncedAt: null,
+        lastError: 'HTTP 503',
+        meta: {},
+        createdAt: '2026-12-13T00:00:00.000Z',
+      },
+      syncRes: { sourceId: 'src_specific_retry_42', count: 0, error: 'HTTP 503' },
+      unreadCounts: { all: 5, video: 1, podcast: 0, newsletter: 1, paper: 3, discovery: 0, messages: 0 },
+    });
+
+    await act(async () => {
+      document.getElementById('rail-open-sources-btn')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const addUrlInp = document.getElementById('add-src-url') as HTMLInputElement;
+    addUrlInp.value = 'https://flaky.example.com/feed.xml';
+    const addUrlPropsKey = Object.keys(addUrlInp).find((k) => k.startsWith('__reactProps$'));
+    await act(async () => {
+      if (addUrlPropsKey) {
+        (addUrlInp as unknown as Record<string, { onChange?: (e: unknown) => void }>)[
+          addUrlPropsKey
+        ]?.onChange?.({ target: addUrlInp, currentTarget: addUrlInp });
+      }
+      await Promise.resolve();
+    });
+    const addForm = document.querySelector('.sources-add-form') as HTMLFormElement;
+    const formPropsKey = Object.keys(addForm).find((k) => k.startsWith('__reactProps$'));
+    await act(async () => {
+      await (
+        addForm as unknown as Record<string, { onSubmit?: (e: { preventDefault: () => void }) => Promise<void> }>
+      )[formPropsKey!]?.onSubmit?.({ preventDefault: () => {} });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'Escape' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.body.textContent).toContain('1 条同步提示');
+    const srcIssuesPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
+      (b) => (b.textContent ?? '').includes('条同步提示')
+    )!;
+    await act(async () => {
+      srcIssuesPill.click();
+    });
+    const srcRetryBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent === '重试同步'
+    )!;
+    await act(async () => {
+      srcRetryBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(syncedSourceBatches).toEqual([['src_specific_retry_42']]);
+    expect(syncAllCalled).toBe(0);
+    expect(document.body.textContent).not.toContain('条同步提示');
+
+    // 5. `P1-18` & `P1-24`: At `1280px`, focus `#toolbar-toggle-copilot-btn` -> `Ctrl+J` opens Copilot drawer -> start Copilot question on `videoItem` -> switch to `newsletterItem` (busy state MUST NOT carry over!) -> open `Ctrl+K` Palette -> close lower Copilot drawer (`Ctrl+J`) -> `Escape` on Palette restores `#toolbar-toggle-copilot-btn`!
+    const selectCardByTitle = async (substr: string) => {
+      const c = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find((b) =>
+        (b.textContent ?? '').includes(substr)
+      )!;
+      await act(async () => {
+        c.click();
+      });
+    };
+    await selectCardByTitle('Video Target Item');
+
+    let releaseVideoCopilot!: () => void;
+    harness.api.askCopilot = () =>
+      new Promise((resolve) => {
+        releaseVideoCopilot = () => resolve({ thread: [], provenance: 'local_extractive' });
+      });
+
+    const copilotToolbarBtn = document.getElementById(
+      'toolbar-toggle-copilot-btn'
+    ) as HTMLButtonElement;
+    expect(copilotToolbarBtn).toBeTruthy();
+    copilotToolbarBtn.focus();
+    expect(document.activeElement?.id).toBe('toolbar-toggle-copilot-btn');
+
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'j', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const quickPromptBtns = () =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>('.copilot-pane .filter-pill'));
+    await act(async () => {
+      quickPromptBtns()[0]!.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(quickPromptBtns()[0]!.disabled).toBe(true);
+
+    // Switch to `Newsletter Context Item` while Video's Copilot question is still pending -> Newsletter Copilot MUST NOT be busy!
+    await selectCardByTitle('Newsletter Context Item');
+    expect(quickPromptBtns()[0]!.disabled).toBe(false);
+    expect(document.querySelector('.copilot-pane')?.textContent).not.toContain('DSH starting');
+
+    // Re-focus `#toolbar-toggle-copilot-btn`, close & re-open drawer cleanly to test exact 1280px lower-drawer-close stack sequence:
+    // Focus `#toolbar-toggle-copilot-btn` -> `Ctrl+J` (open drawer) -> `Ctrl+K` (open Palette) -> `Ctrl+J` (close lower drawer) -> `Escape` (close Palette) -> `#toolbar-toggle-copilot-btn`!
+    await act(async () => {
+      releaseVideoCopilot();
+      dispatchDomKeyDown(win, { key: 'j', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    copilotToolbarBtn.focus();
+    expect(document.activeElement?.id).toBe('toolbar-toggle-copilot-btn');
+
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'j', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.activeElement?.id).toBe('palette-search-field');
+
+    // Close lower Copilot drawer via `Ctrl+J` while Palette stays open
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'j', ctrlKey: true });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.activeElement?.id).toBe('palette-search-field');
+
+    // Close remaining Command Palette via `Escape` -> focus MUST restore to `#toolbar-toggle-copilot-btn` (NOT `BODY`)!
+    const paletteDialog = document.querySelector('[aria-label="全局命令面板"]') as HTMLElement;
+    await act(async () => {
+      dispatchDomKeyDown(paletteDialog, { key: 'Escape' });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(document.activeElement?.id).toBe('toolbar-toggle-copilot-btn');
   });
 });

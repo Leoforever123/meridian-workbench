@@ -66,11 +66,17 @@ function emitProgress(requestId: number, progress: DshProgressEvent): void {
 
 async function syncSourcesBatched(
   sources: ReturnType<MeridianDatabase['listSources']>
-): Promise<{ syncedOk: number; syncFailed: number; syncErrors: string[] }> {
+): Promise<{
+  syncedOk: number;
+  syncFailed: number;
+  syncErrors: string[];
+  failedSourceIds: string[];
+}> {
   const batchSize = 8;
   let syncedOk = 0;
   let syncFailed = 0;
   const syncErrors: string[] = [];
+  const failedSourceIds: string[] = [];
   for (let i = 0; i < sources.length; i += batchSize) {
     const batch = sources.slice(i, i + batchSize);
     const settled = await Promise.allSettled(batch.map((s) => syncSingleSource(db, s)));
@@ -81,16 +87,18 @@ async function syncSourcesBatched(
         if (res.value.error) {
           syncFailed++;
           syncErrors.push(`${src.title}: ${res.value.error}`);
+          failedSourceIds.push(src.id);
         } else {
           syncedOk++;
         }
       } else {
         syncFailed++;
         syncErrors.push(`${src.title}: ${String(res.reason)}`);
+        failedSourceIds.push(src.id);
       }
     }
   }
-  return { syncedOk, syncFailed, syncErrors };
+  return { syncedOk, syncFailed, syncErrors, failedSourceIds };
 }
 
 async function dispatch(
@@ -143,6 +151,19 @@ async function dispatch(
       return { report, unreadCounts: db.getUnreadCounts() };
     }
 
+    case 'syncSources': {
+      const ids = Array.isArray(params.sourceIds)
+        ? params.sourceIds.map((x) => String(x)).filter(Boolean)
+        : [];
+      const wanted = new Set(ids);
+      const matching = db.listSources(false).filter((s) => wanted.has(s.id));
+      const batchRes = await syncSourcesBatched(matching);
+      return {
+        ...batchRes,
+        unreadCounts: db.getUnreadCounts(),
+      };
+    }
+
     case 'importOpmlOrCsv': {
       const format = String(params.format);
       const content = String(params.content ?? '');
@@ -167,11 +188,13 @@ async function dispatch(
       let syncedOk = 0;
       let syncFailed = 0;
       let syncErrors: string[] = [];
+      let failedSourceIds: string[] = [];
       if (params.skipInitialSync !== true) {
         const batchRes = await syncSourcesBatched(upsertedRecords);
         syncedOk = batchRes.syncedOk;
         syncFailed = batchRes.syncFailed;
         syncErrors = batchRes.syncErrors;
+        failedSourceIds = batchRes.failedSourceIds;
       }
       return {
         imported,
@@ -181,6 +204,7 @@ async function dispatch(
         syncedOk,
         syncFailed,
         syncErrors,
+        failedSourceIds,
         unreadCounts: db.getUnreadCounts(),
       };
     }

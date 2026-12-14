@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-14T04:46:29.246Z",
+  "generatedAt": "2026-12-14T05:10:34.391Z",
   "electronVersion": "40.10.6",
   "chromeVersion": "144.0.7559.236",
   "nodeVersion": "24.15.0",
@@ -62,7 +62,8 @@
     "paletteMixedInputAudit": {
       "beforeHoverActiveId": "palette-opt-1",
       "afterHoverActiveId": "palette-opt-3",
-      "opt3AriaSelected": "true"
+      "opt3AriaSelected": "true",
+      "opt3NotObscured": true
     },
     "settingsDshModelBeforePalette": {
       "activeId": "setting-dsh-model",
@@ -93,6 +94,10 @@
     },
     "railFocusAfterSourcesEscape": {
       "activeId": "rail-open-sources-btn",
+      "notObscured": true
+    },
+    "final1280WorkbenchFocusAfterPaletteEscape": {
+      "activeId": "toolbar-toggle-copilot-btn",
       "notObscured": true
     }
   },
@@ -814,37 +819,37 @@
   "screenshots": [
     {
       "filename": "01-dark-1440-all-stream.png",
-      "bytes": 284079,
+      "bytes": 283902,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "02-dark-1440-videos-partition.png",
-      "bytes": 276936,
+      "bytes": 276720,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "03-dark-1440-podcast-audiobar.png",
-      "bytes": 334947,
+      "bytes": 334896,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "04-dark-1440-newsletter-gfm-katex.png",
-      "bytes": 316597,
+      "bytes": 316411,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "05-dark-1440-paper-grounded-digest.png",
-      "bytes": 338300,
+      "bytes": 332436,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "06-dark-1440-paper-pdfium-stage.png",
-      "bytes": 242449,
+      "bytes": 236688,
       "width": 1440,
       "height": 920
     },
@@ -856,79 +861,79 @@
     },
     {
       "filename": "06c-dark-1440-composed-pdfium-stage.png",
-      "bytes": 255745,
+      "bytes": 249956,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "07-dark-1440-command-palette-occlusion.png",
-      "bytes": 244853,
+      "bytes": 240139,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "08-dark-1440-discovery-simplex.png",
-      "bytes": 257054,
+      "bytes": 258331,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "09-dark-1440-messages-bridge.png",
-      "bytes": 332403,
+      "bytes": 332119,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "10-dark-1440-sources-modal-a11y.png",
-      "bytes": 288769,
+      "bytes": 288553,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "11-paper-1440-editorial-papers.png",
-      "bytes": 345627,
+      "bytes": 339688,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "12-paper-1440-settings-vault.png",
-      "bytes": 326030,
+      "bytes": 322161,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "13-paper-1280-compact-reader.png",
-      "bytes": 270613,
+      "bytes": 270478,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "14-dark-1280-copilot-drawer.png",
-      "bytes": 254380,
+      "bytes": 254244,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "15-paper-860-icon-rail-reflow.png",
-      "bytes": 182241,
+      "bytes": 182250,
       "width": 860,
       "height": 720
     },
     {
       "filename": "16-dark-1440-zoom-200pct.png",
-      "bytes": 222241,
+      "bytes": 222251,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "17-paper-1440-discovery-zoom-200pct.png",
-      "bytes": 201331,
+      "bytes": 201353,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "18-dark-320px-wcag-reflow.png",
-      "bytes": 77125,
+      "bytes": 77134,
       "width": 640,
       "height": 920
     },

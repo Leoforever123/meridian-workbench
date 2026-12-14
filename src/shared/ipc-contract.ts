@@ -34,6 +34,7 @@ export interface StageStateSnapshotPayload {
   lastBlockedUrl: string | null;
   visible: boolean;
   embeddedFocused: boolean;
+  committed?: boolean;
 }
 
 export interface DshUiProgressPayload {
@@ -97,6 +98,13 @@ export interface MeridianBridgeApi {
     report: SeedSyncReportPayload;
     unreadCounts: Record<PartitionId, number>;
   }>;
+  syncSources?(sourceIds: string[]): Promise<{
+    syncedOk: number;
+    syncFailed: number;
+    syncErrors: string[];
+    failedSourceIds: string[];
+    unreadCounts: Record<PartitionId, number>;
+  }>;
   importOpmlOrCsv(
     format: 'opml' | 'youtube_csv',
     content: string
@@ -108,6 +116,7 @@ export interface MeridianBridgeApi {
     syncedOk?: number;
     syncFailed?: number;
     syncErrors?: string[];
+    failedSourceIds?: string[];
     unreadCounts: Record<PartitionId, number>;
   }>;
   syncSessionSubscriptions(

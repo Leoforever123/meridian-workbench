@@ -487,62 +487,74 @@ export class MediaViewsManager {
       throw new Error(`Blocked media navigation outside allowlist: ${rawUrl.slice(0, 140)}`);
     }
     const seq = ++this.navigationSeq;
+    const prevTarget = this.activeTarget;
+    const prevDesiredTarget = this.desiredGeometryTarget;
+    const prevStageMode = this.stageMode;
     this.googleAuthFlowActive = allowAuth && isGoogleAuthFlowUrl(normalized);
     this.lastBlockedUrl = null;
+
+    const rollbackOrResetFailedMediaLoad = () => {
+      if (!this.destroyed && this.navigationSeq === seq) {
+        this.navigationSeq += 1;
+        this.googleAuthFlowActive = false;
+        if (prevTarget === 'pdf') {
+          // Preserve an already-open PDF document when foreground media/login navigation fails (`P1-05`)
+          this.activeTarget = 'pdf';
+          this.desiredGeometryTarget = prevDesiredTarget ?? 'pdf';
+          this.stageMode = prevStageMode;
+        } else {
+          // Never expose a previously loaded unrelated media document on failed navigation (`P1-05`)
+          this.stageMode = 'reader';
+          this.activeTarget = null;
+          this.desiredGeometryTarget = null;
+        }
+        if (!this.mediaView.webContents.isDestroyed() && this.mediaView.webContents.isLoading()) {
+          this.mediaView.webContents.stop();
+        }
+        this.recomputeAndApplyBounds();
+        this.emitSnapshot();
+      }
+    };
+
+    const loadPromise = this.mediaView.webContents.loadURL(normalized);
+    try {
+      if (options.timeoutMs && options.timeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            loadPromise,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                rollbackOrResetFailedMediaLoad();
+                reject(new Error(`媒体视图导航超时 (${options.timeoutMs}ms): ${normalized}`));
+              }, options.timeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } else {
+        await loadPromise;
+      }
+    } catch (err) {
+      rollbackOrResetFailedMediaLoad();
+      throw err;
+    }
+
+    if (this.destroyed || this.navigationSeq !== seq) {
+      // Superseded by a newer stage navigation (`safeLoadPdfURL`, `closeEmbeddedStage`, or `syncGeometry(reader)`):
+      // report `committed: false` without stealing `activeTarget` (`P1-06`)
+      this.recomputeAndApplyBounds();
+      return { ...this.getSnapshot(), committed: false };
+    }
+
     this.activeTarget = 'media';
     this.desiredGeometryTarget = 'media';
     this.stageMode = 'embed';
     this.pdfFocused = false;
     this.recomputeAndApplyBounds();
     this.emitSnapshot();
-
-    const loadPromise = this.mediaView.webContents.loadURL(normalized);
-    if (options.timeoutMs && options.timeoutMs > 0) {
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      try {
-        await Promise.race([
-          loadPromise,
-          new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => {
-              // Cancel & clean up foreground load ONLY if this operation still owns `navigationSeq` (`P1-13`)
-              if (!this.destroyed && this.navigationSeq === seq) {
-                this.navigationSeq += 1;
-                this.googleAuthFlowActive = false;
-                this.stageMode = 'reader';
-                this.activeTarget = null;
-                this.desiredGeometryTarget = null;
-                if (
-                  !this.mediaView.webContents.isDestroyed() &&
-                  this.mediaView.webContents.isLoading()
-                ) {
-                  this.mediaView.webContents.stop();
-                }
-                this.recomputeAndApplyBounds();
-                this.emitSnapshot();
-              }
-              reject(new Error(`媒体视图导航超时 (${options.timeoutMs}ms): ${normalized}`));
-            }, options.timeoutMs);
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-    } else {
-      await loadPromise;
-    }
-
-    if (
-      this.destroyed ||
-      this.navigationSeq !== seq ||
-      this.stageMode !== 'embed' ||
-      this.activeTarget !== 'media'
-    ) {
-      this.recomputeAndApplyBounds();
-      return this.getSnapshot();
-    }
-    this.recomputeAndApplyBounds();
-    this.emitSnapshot();
-    return this.getSnapshot();
+    return { ...this.getSnapshot(), committed: true };
   }
 
   async safeLoadPdfURL(rawUrl: string): Promise<StageStateSnapshot> {

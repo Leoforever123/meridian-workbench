@@ -32,6 +32,7 @@ const UTF8_ENCODER = new TextEncoder();
 interface OverlayFocusLayer {
   token: symbol;
   containerRef: React.RefObject<HTMLElement | null>;
+  containerEl: HTMLElement | null;
   trigger: HTMLElement | null;
 }
 
@@ -77,6 +78,7 @@ export function useDialogFocusTrap(
     overlayFocusStack.push({
       token,
       containerRef,
+      containerEl: containerRef.current,
       trigger: capturedTrigger,
     });
 
@@ -87,14 +89,20 @@ export function useDialogFocusTrap(
       const [removed] = overlayFocusStack.splice(idx, 1);
       if (!removed) return;
 
-      // If the bottom-most layer closed beneath a higher layer, preserve its original workbench trigger on the new bottom layer
-      if (!wasTopmost && idx === 0 && overlayFocusStack.length > 0) {
-        const nextBottom = overlayFocusStack[0]!;
+      // If a non-topmost layer closed beneath a higher layer (e.g. 1280px Copilot drawer closed via Ctrl+J
+      // beneath Command Palette), React has ALREADY cleared `removed.containerRef.current = null` and detached
+      // `removed.containerEl` before running effect cleanup (`P1-24`). Use the captured `removed.containerEl`
+      // (and `!document.contains(nextLayer.trigger)`) to transfer `removed.trigger` onto the surviving layer above it!
+      if (!wasTopmost && idx < overlayFocusStack.length) {
+        const nextLayer = overlayFocusStack[idx]!;
+        const closedRoot = removed.containerEl ?? removed.containerRef.current;
         if (
           removed.trigger &&
-          (!nextBottom.trigger || removed.containerRef.current?.contains(nextBottom.trigger))
+          (!nextLayer.trigger ||
+            !document.contains(nextLayer.trigger) ||
+            Boolean(closedRoot?.contains(nextLayer.trigger)))
         ) {
-          nextBottom.trigger = removed.trigger;
+          nextLayer.trigger = removed.trigger;
         }
       }
 

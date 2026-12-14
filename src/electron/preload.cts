@@ -106,6 +106,16 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     return ipcRenderer.invoke('meridian:sources:syncAll', {});
   },
 
+  syncSources(sourceIds: string[]): Promise<{
+    syncedOk: number;
+    syncFailed: number;
+    syncErrors: string[];
+    failedSourceIds: string[];
+    unreadCounts: Record<PartitionId, number>;
+  }> {
+    return ipcRenderer.invoke('meridian:sources:syncBatch', { sourceIds });
+  },
+
   importOpmlOrCsv(
     format: 'opml' | 'youtube_csv',
     content: string

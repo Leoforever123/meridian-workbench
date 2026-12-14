@@ -256,6 +256,14 @@ function registerAllIpcHandlers(): void {
   });
 
   registerVerifiedIpcHandler(
+    'meridian:sources:syncBatch',
+    IpcSchemas.syncSourcesBatch,
+    async ({ sourceIds }) => {
+      return requireLedger().call('syncSources', { sourceIds });
+    }
+  );
+
+  registerVerifiedIpcHandler(
     'meridian:sources:importOpmlOrCsv',
     IpcSchemas.importOpmlOrCsv,
     async ({ format, content }) => {
@@ -413,16 +421,42 @@ function registerAllIpcHandlers(): void {
         );
         if (telegramVaultGeneration === startGen) {
           let batchCompletedWithoutAbort = true;
-          for (const msg of botPoll.messages) {
+          let hasPriorUncommittedUpdate = false;
+          const sortedBotMessages = [...botPoll.messages].sort((a, b) => {
+            const ua =
+              typeof a.meta?.telegramUpdateId === 'number' &&
+              Number.isSafeInteger(a.meta.telegramUpdateId)
+                ? a.meta.telegramUpdateId
+                : Number.MAX_SAFE_INTEGER;
+            const ub =
+              typeof b.meta?.telegramUpdateId === 'number' &&
+              Number.isSafeInteger(b.meta.telegramUpdateId)
+                ? b.meta.telegramUpdateId
+                : Number.MAX_SAFE_INTEGER;
+            return ua - ub;
+          });
+          for (const msg of sortedBotMessages) {
             if (telegramVaultGeneration !== startGen) {
               batchCompletedWithoutAbort = false;
               break;
             }
-            const saved = await ledger.call<{
+            let saved: {
               record: MessageRecord;
               inserted: boolean;
               unreadCounts?: Record<PartitionId, number>;
-            }>('ingestMessage', { message: msg });
+            };
+            try {
+              saved = await ledger.call<{
+                record: MessageRecord;
+                inserted: boolean;
+                unreadCounts?: Record<PartitionId, number>;
+              }>('ingestMessage', { message: msg });
+            } catch (ingErr) {
+              // Never advance offset beyond any uncommitted update (`P1-31`)
+              hasPriorUncommittedUpdate = true;
+              errors.push(ingErr instanceof Error ? ingErr.message : String(ingErr));
+              continue;
+            }
             // Re-check vault generation AFTER awaited ledger write (`P1-31`):
             // if credentials were cleared or replaced mid-write, roll back and never advance offset or publish stale push events!
             if (telegramVaultGeneration !== startGen) {
@@ -451,13 +485,13 @@ function registerAllIpcHandlers(): void {
               break;
             }
 
-            // Advance offset ONLY AFTER durable ledger persistence (`P1-31` Bug A)
+            // Advance offset ONLY AFTER durable ledger persistence AND ONLY while no lower update failed (`P1-31`)
             const msgUpdId =
               typeof msg.meta?.telegramUpdateId === 'number' &&
               Number.isSafeInteger(msg.meta.telegramUpdateId)
                 ? msg.meta.telegramUpdateId
                 : null;
-            if (msgUpdId !== null) {
+            if (!hasPriorUncommittedUpdate && msgUpdId !== null) {
               const prevOff = telegramBotOffsetsByIdentity.get(identityKey) ?? currentOffset;
               telegramBotOffsetsByIdentity.set(identityKey, Math.max(prevOff, msgUpdId + 1));
             }
@@ -466,7 +500,11 @@ function registerAllIpcHandlers(): void {
               sendToMainWindow('meridian:event:incomingMessage', saved);
             }
           }
-          if (batchCompletedWithoutAbort && telegramVaultGeneration === startGen) {
+          if (
+            !hasPriorUncommittedUpdate &&
+            batchCompletedWithoutAbort &&
+            telegramVaultGeneration === startGen
+          ) {
             const prevOff = telegramBotOffsetsByIdentity.get(identityKey) ?? currentOffset;
             telegramBotOffsetsByIdentity.set(identityKey, Math.max(prevOff, botPoll.nextOffset));
           }

@@ -547,6 +547,14 @@ function reconcilePodcastRssSources(db: DatabaseSync): void {
     .prepare(
       `SELECT
          leg.id AS leg_id,
+         leg.author AS leg_author,
+         leg.media_url AS leg_media_url,
+         leg.thumbnail_url AS leg_thumbnail_url,
+         leg.duration_sec AS leg_duration_sec,
+         leg.summary_text AS leg_summary_text,
+         leg.content_md AS leg_content_md,
+         leg.transcript_kind AS leg_transcript_kind,
+         leg.transcript_json AS leg_transcript_json,
          leg.is_read AS leg_read,
          leg.is_starred AS leg_star,
          leg.ai_digest_md AS leg_digest,
@@ -554,9 +562,20 @@ function reconcilePodcastRssSources(db: DatabaseSync): void {
          leg.ai_model_id AS leg_model,
          leg.ai_grounding_json AS leg_grounding,
          can.id AS can_id,
+         can.author AS can_author,
+         can.media_url AS can_media_url,
+         can.thumbnail_url AS can_thumbnail_url,
+         can.duration_sec AS can_duration_sec,
+         can.summary_text AS can_summary_text,
+         can.content_md AS can_content_md,
+         can.transcript_kind AS can_transcript_kind,
+         can.transcript_json AS can_transcript_json,
          can.is_read AS can_read,
          can.is_starred AS can_star,
-         can.ai_digest_md AS can_digest
+         can.ai_digest_md AS can_digest,
+         can.ai_provenance AS can_prov,
+         can.ai_model_id AS can_model,
+         can.ai_grounding_json AS can_grounding
        FROM items leg
        JOIN items can
          ON can.platform = 'podcast'
@@ -565,6 +584,14 @@ function reconcilePodcastRssSources(db: DatabaseSync): void {
     )
     .all() as Array<{
     leg_id: string;
+    leg_author: string | null;
+    leg_media_url: string | null;
+    leg_thumbnail_url: string | null;
+    leg_duration_sec: number | null;
+    leg_summary_text: string;
+    leg_content_md: string;
+    leg_transcript_kind: string;
+    leg_transcript_json: string;
     leg_read: number;
     leg_star: number;
     leg_digest: string | null;
@@ -572,10 +599,40 @@ function reconcilePodcastRssSources(db: DatabaseSync): void {
     leg_model: string | null;
     leg_grounding: string | null;
     can_id: string;
+    can_author: string | null;
+    can_media_url: string | null;
+    can_thumbnail_url: string | null;
+    can_duration_sec: number | null;
+    can_summary_text: string;
+    can_content_md: string;
+    can_transcript_kind: string;
+    can_transcript_json: string;
     can_read: number;
     can_star: number;
     can_digest: string | null;
+    can_prov: string;
+    can_model: string | null;
+    can_grounding: string | null;
   }>;
+
+  const rankTranscript = (kind: string, rawJson: string): number => {
+    const trimmed = (rawJson ?? '').trim();
+    if (!trimmed || trimmed === '[]') return 0;
+    if (kind === 'timed') return 3;
+    if (kind === 'untimed_guide') return 2;
+    return 1;
+  };
+  const rankProvenance = (prov: string, digest: string | null): number => {
+    if (!digest || !digest.trim()) return 0;
+    if (prov === 'dsh_live') return 2;
+    if (prov === 'local_extractive') return 1;
+    return 1;
+  };
+  const pickNonEmpty = (primary: string | null, fallback: string | null): string | null => {
+    if (primary && primary.trim().length > 0) return primary;
+    if (fallback && fallback.trim().length > 0) return fallback;
+    return primary ?? fallback ?? null;
+  };
 
   if (collidingPodcastItems.length > 0) {
     // Ensure external-content FTS5 index is synchronized before firing `AFTER DELETE ON items` trigger (`P1-15`)
@@ -585,45 +642,74 @@ function reconcilePodcastRssSources(db: DatabaseSync): void {
   for (const col of collidingPodcastItems) {
     const mergedRead = Math.max(col.leg_read, col.can_read);
     const mergedStar = Math.max(col.leg_star, col.can_star);
-    if (!col.can_digest && col.leg_digest) {
-      db.prepare(
-        `UPDATE items
-         SET is_read = ?,
-             is_starred = ?,
-             ai_digest_md = ?,
-             ai_provenance = ?,
-             ai_model_id = ?,
-             ai_grounding_json = ?
-         WHERE id = ?`
-      ).run(
-        mergedRead,
-        mergedStar,
-        col.leg_digest,
-        col.leg_prov,
-        col.leg_model,
-        col.leg_grounding,
-        col.can_id
-      );
-    } else {
-      db.prepare('UPDATE items SET is_read = ?, is_starred = ? WHERE id = ?').run(
-        mergedRead,
-        mergedStar,
-        col.can_id
-      );
-    }
+    const mergedAuthor = pickNonEmpty(col.can_author, col.leg_author);
+    const mergedMediaUrl = pickNonEmpty(col.can_media_url, col.leg_media_url);
+    const mergedThumbUrl = pickNonEmpty(col.can_thumbnail_url, col.leg_thumbnail_url);
+    const mergedDuration = col.can_duration_sec ?? col.leg_duration_sec ?? null;
+    const mergedSummary = pickNonEmpty(col.can_summary_text, col.leg_summary_text) ?? '';
+    const mergedContentMd =
+      col.can_content_md.trim().length >= col.leg_content_md.trim().length &&
+      col.can_content_md.trim().length > 0
+        ? col.can_content_md
+        : col.leg_content_md.trim().length > 0
+          ? col.leg_content_md
+          : col.can_content_md;
 
-    const canThread = db
-      .prepare("SELECT id FROM copilot_threads WHERE context_kind = 'item' AND context_id = ?")
-      .get(col.can_id) as { id: string } | undefined;
-    if (!canThread) {
-      db.prepare(
-        "UPDATE copilot_threads SET context_id = ? WHERE context_kind = 'item' AND context_id = ?"
-      ).run(col.can_id, col.leg_id);
-    } else {
-      db.prepare(
-        "DELETE FROM copilot_threads WHERE context_kind = 'item' AND context_id = ?"
-      ).run(col.leg_id);
-    }
+    const useLegTranscript =
+      rankTranscript(col.leg_transcript_kind, col.leg_transcript_json) >
+      rankTranscript(col.can_transcript_kind, col.can_transcript_json);
+    const mergedTranscriptKind = useLegTranscript
+      ? col.leg_transcript_kind
+      : col.can_transcript_kind;
+    const mergedTranscriptJson = useLegTranscript
+      ? col.leg_transcript_json
+      : col.can_transcript_json;
+
+    const useLegDigest =
+      rankProvenance(col.leg_prov, col.leg_digest) >
+      rankProvenance(col.can_prov, col.can_digest);
+    const mergedDigest = useLegDigest ? col.leg_digest : col.can_digest;
+    const mergedProv = useLegDigest ? col.leg_prov : col.can_prov;
+    const mergedModel = useLegDigest ? col.leg_model : col.can_model;
+    const mergedGrounding = useLegDigest ? col.leg_grounding : col.can_grounding;
+
+    db.prepare(
+      `UPDATE items
+       SET author = ?,
+           media_url = ?,
+           thumbnail_url = ?,
+           duration_sec = ?,
+           summary_text = ?,
+           content_md = ?,
+           transcript_kind = ?,
+           transcript_json = ?,
+           is_read = ?,
+           is_starred = ?,
+           ai_digest_md = ?,
+           ai_provenance = ?,
+           ai_model_id = ?,
+           ai_grounding_json = ?
+       WHERE id = ?`
+    ).run(
+      mergedAuthor,
+      mergedMediaUrl,
+      mergedThumbUrl,
+      mergedDuration,
+      mergedSummary,
+      mergedContentMd,
+      mergedTranscriptKind,
+      mergedTranscriptJson,
+      mergedRead,
+      mergedStar,
+      mergedDigest,
+      mergedProv,
+      mergedModel,
+      mergedGrounding,
+      col.can_id
+    );
+
+    // Non-destructively merge distinct Copilot messages from both `can_id` and `leg_id` (`P1-15`)
+    mergeCopilotThreadsOnDuplicateItem(db, col.can_id, col.leg_id);
 
     db.prepare('DELETE FROM items WHERE id = ?').run(col.leg_id);
   }
@@ -691,34 +777,20 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  const v6Applied = db
-    .prepare('SELECT version FROM schema_migrations WHERE version = 6')
-    .get() as { version: number } | undefined;
-  if (!v6Applied) {
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      // Strictly reconcile `podcast_rss` -> `podcast` collisions ONLY; never re-enable unrelated disabled sources (`P1-15`)
-      reconcilePodcastRssSources(db);
-      db.prepare('INSERT INTO schema_migrations(version) VALUES (6)').run();
-      db.exec('COMMIT;');
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
-    }
-  }
-
-  const v7Applied = db
-    .prepare('SELECT version FROM schema_migrations WHERE version = 7')
-    .get() as { version: number } | undefined;
-  if (!v7Applied) {
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      reconcilePodcastRssSources(db);
-      db.prepare('INSERT INTO schema_migrations(version) VALUES (7)').run();
-      db.exec('COMMIT;');
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
+  for (const migVersion of [6, 7, 8]) {
+    const applied = db
+      .prepare('SELECT version FROM schema_migrations WHERE version = ?')
+      .get(migVersion) as { version: number } | undefined;
+    if (!applied) {
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        reconcilePodcastRssSources(db);
+        db.prepare('INSERT INTO schema_migrations(version) VALUES (?)').run(migVersion);
+        db.exec('COMMIT;');
+      } catch (err) {
+        db.exec('ROLLBACK;');
+        throw err;
+      }
     }
   }
 }

@@ -139,6 +139,8 @@ type OverlayLayerId = 'copilot-drawer' | 'sources' | 'settings' | 'palette';
 
 type SyncRetryTarget =
   | { kind: 'syncAll' }
+  | { kind: 'syncSources'; groupKey: string; sourceIds: string[] }
+  | { kind: 'importPayload'; groupKey: string; format: 'opml' | 'youtube_csv'; content: string }
   | { kind: 'sessionSync'; platform: 'bilibili' | 'youtube' | 'spotify' }
   | { kind: 'telegram' };
 
@@ -290,8 +292,10 @@ export const App: React.FC = () => {
   );
   const [isDigestCollapsed, setIsDigestCollapsed] = React.useState(false);
 
-  // Authoritative Stage Session & Embedded WebContentsView state (`P1-05`, `P1-06`, `P1-23`)
+  // Authoritative Stage Session & Embedded WebContentsView state (`P1-04`, `P1-05`, `P1-06`, `P1-23`)
   const [stageSession, setStageSession] = React.useState<StageSession>({ mode: 'reader' });
+  const stageSessionRef = React.useRef<StageSession>(stageSession);
+  stageSessionRef.current = stageSession;
   const [stageSnapshot, setStageSnapshot] = React.useState<StageStateSnapshotPayload>({
     activeTarget: null,
     currentUrl: null,
@@ -311,7 +315,7 @@ export const App: React.FC = () => {
   } | null>(null);
   const [podcastPlayToggleNonce, setPodcastPlayToggleNonce] = React.useState(0);
 
-  // Copilot & Ordered Overlay Stack (`P1-24`, `P2-01`)
+  // Copilot & Ordered Overlay Stack (`P1-18`, `P1-24`, `P2-01`)
   const [isCompactViewport, setIsCompactViewport] = React.useState(initialCompact);
   const [isCopilotOpen, setIsCopilotOpen] = React.useState(!initialCompact);
   const [copilotContextMode, setCopilotContextMode] = React.useState<'item' | 'global'>('item');
@@ -319,7 +323,9 @@ export const App: React.FC = () => {
     contextKey: string;
     messages: CopilotMessage[];
   }>({ contextKey: '', messages: [] });
-  const [isAskingCopilot, setIsAskingCopilot] = React.useState(false);
+  const [askingCopilotSeqByContext, setAskingCopilotSeqByContext] = React.useState<
+    Record<string, number>
+  >({});
 
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = React.useState(false);
   const [isSourcesModalOpen, setIsSourcesModalOpen] = React.useState(false);
@@ -418,6 +424,13 @@ export const App: React.FC = () => {
     () => items.find((it) => it.id === selectedItemId) ?? items[0] ?? null,
     [items, selectedItemId]
   );
+  const selectedItemIdLiveRef = React.useRef<string | null>(null);
+  selectedItemIdLiveRef.current = selectedItem?.id ?? null;
+
+  React.useEffect(() => {
+    // Invalidate any pending reader-mode stage preparation (such as pending PDF extraction) on partition switch (`P1-04`)
+    stageNavSeqRef.current += 1;
+  }, [activePartition]);
 
   React.useEffect(() => {
     setIsDigestCollapsed(false);
@@ -785,9 +798,11 @@ export const App: React.FC = () => {
   // Actions
   const handleSelectFeedItem = React.useCallback(
     async (item: FeedItem) => {
+      // Unconditionally invalidate any pending async stage preparation (including reader-mode PDF extraction `P1-04`)
+      stageNavSeqRef.current += 1;
+      selectedItemIdLiveRef.current = item.id;
       setSelectedItemId(item.id);
-      if (stageSession.mode === 'embed') {
-        stageNavSeqRef.current += 1;
+      if (stageSessionRef.current.mode === 'embed') {
         setStageSession({ mode: 'reader' });
         void api.closeEmbeddedStage().then((snap) => setStageSnapshot(snap));
       }
@@ -803,11 +818,12 @@ export const App: React.FC = () => {
         }
       }
     },
-    [api, stageSession.mode]
+    [api]
   );
 
   const handleSelectMessage = React.useCallback(
     async (msg: MessageRecord) => {
+      stageNavSeqRef.current += 1;
       setSelectedMessageId(msg.id);
       if (msg.isUnread) {
         try {
@@ -942,12 +958,17 @@ export const App: React.FC = () => {
   const handleOpenEmbeddedStage = React.useCallback(
     async (item: FeedItem, pdfPage?: number) => {
       const navSeq = ++stageNavSeqRef.current;
+      const expectedPartition = activePartitionRef.current;
       try {
         if (item.partition === 'paper') {
           let targetPdfUrl = resolveEmbeddedPdfTargetUrl(item, pdfPage);
           if (!targetPdfUrl || (!item.localPdfPath && item.pdfUrl)) {
             const fetched = await handleFetchAndExtractPdf(item);
-            if (navSeq !== stageNavSeqRef.current) {
+            if (
+              navSeq !== stageNavSeqRef.current ||
+              activePartitionRef.current !== expectedPartition ||
+              selectedItemIdLiveRef.current !== item.id
+            ) {
               return;
             }
             if (fetched) {
@@ -955,7 +976,11 @@ export const App: React.FC = () => {
               targetPdfUrl = `${fetched.meridianPdfUrl}${frag}`;
             }
           }
-          if (navSeq !== stageNavSeqRef.current) {
+          if (
+            navSeq !== stageNavSeqRef.current ||
+            activePartitionRef.current !== expectedPartition ||
+            selectedItemIdLiveRef.current !== item.id
+          ) {
             return;
           }
           if (!targetPdfUrl) {
@@ -968,7 +993,7 @@ export const App: React.FC = () => {
             target: 'pdf',
             url: targetPdfUrl,
             ownerItemId: item.id,
-            ownerPartition: activePartitionRef.current,
+            ownerPartition: expectedPartition,
             authProvider: null,
           });
           const snap = await api.loadEmbeddedStage('pdf', targetPdfUrl);
@@ -980,12 +1005,18 @@ export const App: React.FC = () => {
         }
 
         if (item.partition === 'video') {
+          if (
+            activePartitionRef.current !== expectedPartition ||
+            selectedItemIdLiveRef.current !== item.id
+          ) {
+            return;
+          }
           setStageSession({
             mode: 'embed',
             target: 'media',
             url: item.url,
             ownerItemId: item.id,
-            ownerPartition: activePartitionRef.current,
+            ownerPartition: expectedPartition,
             authProvider: null,
           });
           const snap = await api.loadEmbeddedStage('media', item.url);
@@ -1075,8 +1106,83 @@ export const App: React.FC = () => {
     }
   }, [api, reloadItems, showToast, updateSyncDiagnosticGroup]);
 
+  const handleSyncSpecificSources = React.useCallback(
+    async (groupKey: string, sourceIds: string[]) => {
+      if (sourceIds.length === 0 || typeof api.syncSources !== 'function') {
+        await handleSyncAllSources();
+        return;
+      }
+      setIsSyncing(true);
+      try {
+        const res = await api.syncSources(sourceIds);
+        setUnreadCounts(res.unreadCounts);
+        const srcList = await api.listSources(false);
+        setSources(srcList);
+        setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
+        updateSyncDiagnosticGroup(groupKey, res.syncErrors, {
+          kind: 'syncSources',
+          groupKey,
+          sourceIds: res.failedSourceIds.length > 0 ? res.failedSourceIds : sourceIds,
+        });
+        await reloadItems();
+        showToast(
+          res.syncFailed > 0
+            ? `定向重试完成：成功 ${res.syncedOk} 个源，仍有 ${res.syncFailed} 个源异常`
+            : `定向重试完成：${res.syncedOk} 个订阅源已恢复正常`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        updateSyncDiagnosticGroup(groupKey, [msg], {
+          kind: 'syncSources',
+          groupKey,
+          sourceIds,
+        });
+        showToast(`定向重试失败: ${msg}`);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [api, handleSyncAllSources, reloadItems, showToast, updateSyncDiagnosticGroup]
+  );
+
+  const handleRetryImportPayload = React.useCallback(
+    async (groupKey: string, format: 'opml' | 'youtube_csv', content: string) => {
+      setIsSyncing(true);
+      try {
+        const res = await api.importOpmlOrCsv(format, content);
+        setUnreadCounts(res.unreadCounts);
+        const nextSources = await api.listSources(false);
+        setSources(nextSources);
+        setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
+        const failedIds = res.failedSourceIds ?? [];
+        updateSyncDiagnosticGroup(
+          groupKey,
+          res.syncErrors ?? [],
+          failedIds.length > 0
+            ? { kind: 'syncSources', groupKey, sourceIds: failedIds }
+            : { kind: 'importPayload', groupKey, format, content }
+        );
+        await reloadItems();
+        showToast(`批量导入重试完成：新增 ${res.imported} 个源，更新 ${res.updated} 个源`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        updateSyncDiagnosticGroup(groupKey, [msg], {
+          kind: 'importPayload',
+          groupKey,
+          format,
+          content,
+        });
+        showToast(`批量导入重试失败: ${msg}`);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [api, reloadItems, showToast, updateSyncDiagnosticGroup]
+  );
+
   const handleSessionSync = React.useCallback(
     async (platform: 'bilibili' | 'youtube' | 'spotify') => {
+      const syncStartNavSeq = stageNavSeqRef.current;
       setIsSyncing(true);
       try {
         const report = await api.syncSessionSubscriptions(platform);
@@ -1085,15 +1191,29 @@ export const App: React.FC = () => {
             report.loginStageOpened === true ||
             (report.loginStageOpened === undefined && report.failureKind === undefined);
           if (!shouldOpenLoginStage) {
-            // Provider error, blocked redirect, or missing collection grid (`P1-05`, `P1-06`, `P1-12`):
+            // Provider error, blocked redirect, superseded login, or missing collection grid (`P1-05`, `P1-06`, `P1-12`):
             // NEVER switch stage geometry to `media` (which could expose an unrelated document or clobber an open PDF).
-            updateSyncDiagnosticGroup(`session:${platform}`, report.warnings, {
-              kind: 'sessionSync',
-              platform,
-            });
-            showToast(
-              report.warnings[0] ?? `${platform.toUpperCase()} 会话页面状态异常，请确认登录后重试`
+            updateSyncDiagnosticGroup(
+              `session:${platform}`,
+              report.failureKind === 'unauthenticated' ? [] : report.warnings,
+              {
+                kind: 'sessionSync',
+                platform,
+              }
             );
+            if (report.warnings[0]) {
+              showToast(report.warnings[0]);
+            }
+            return;
+          }
+
+          // Legitimate login prompt opened: clear any previous `invalid_surface`/`blocked` warning for this platform (`P1-17`)
+          updateSyncDiagnosticGroup(`session:${platform}`, [], {
+            kind: 'sessionSync',
+            platform,
+          });
+          // Do NOT overwrite a newer stage navigation started while session inspection was in flight (`P1-04`, `P1-06`)
+          if (stageNavSeqRef.current !== syncStartNavSeq) {
             return;
           }
 
@@ -1127,8 +1247,10 @@ export const App: React.FC = () => {
           return;
         }
 
-        // Successfully synced authenticated session: return auth stage cleanly to reader if it was an auth prompt
-        if (stageSession.mode === 'embed' && stageSession.authProvider === platform) {
+        // Successfully synced authenticated session: read LIVE `stageSessionRef.current` so a newer non-auth stage
+        // (such as a video or PDF opened while sync was pending) is NEVER closed by stale closure state (`P1-04` Bug B)!
+        const liveStage = stageSessionRef.current;
+        if (liveStage.mode === 'embed' && liveStage.authProvider === platform) {
           handleCloseEmbeddedStage();
         }
         if (report.unreadCounts) {
@@ -1176,7 +1298,7 @@ export const App: React.FC = () => {
         setIsSyncing(false);
       }
     },
-    [api, handleCloseEmbeddedStage, reloadItems, showToast, stageSession, updateSyncDiagnosticGroup]
+    [api, handleCloseEmbeddedStage, reloadItems, showToast, updateSyncDiagnosticGroup]
   );
 
   const handleRetryActiveDiagnostics = React.useCallback(() => {
@@ -1187,18 +1309,36 @@ export const App: React.FC = () => {
     const executed = new Set<string>();
     for (const group of syncDiagnosticGroups) {
       const t = group.retryTarget;
-      const sig = t.kind === 'sessionSync' ? `session:${t.platform}` : t.kind;
+      const sig =
+        t.kind === 'sessionSync'
+          ? `session:${t.platform}`
+          : t.kind === 'syncSources'
+            ? `sources:${t.groupKey}:${t.sourceIds.join(',')}`
+            : t.kind === 'importPayload'
+              ? `import:${t.groupKey}`
+              : t.kind;
       if (executed.has(sig)) continue;
       executed.add(sig);
       if (t.kind === 'telegram') {
         void handleSyncTelegram();
       } else if (t.kind === 'sessionSync') {
         void handleSessionSync(t.platform);
+      } else if (t.kind === 'syncSources') {
+        void handleSyncSpecificSources(t.groupKey, t.sourceIds);
+      } else if (t.kind === 'importPayload') {
+        void handleRetryImportPayload(t.groupKey, t.format, t.content);
       } else {
         void handleSyncAllSources();
       }
     }
-  }, [handleSessionSync, handleSyncAllSources, handleSyncTelegram, syncDiagnosticGroups]);
+  }, [
+    handleRetryImportPayload,
+    handleSessionSync,
+    handleSyncAllSources,
+    handleSyncSpecificSources,
+    handleSyncTelegram,
+    syncDiagnosticGroups,
+  ]);
 
   const handleSaveWorkbenchSettings = React.useCallback(
     async (patch: Partial<WorkbenchSettings>, announceSuccess = false): Promise<boolean> => {
@@ -1482,8 +1622,14 @@ export const App: React.FC = () => {
 
   const isDigestGroundedToCurrentPdf = digestGroundingKind === 'grounded_current_pdf';
   const currentGrounding = selectedItem?.aiGrounding ?? null;
-  const hasKnownPageCoverage =
+  // Require BOTH an explicit `suppliedPageNumbers` list AND `suppliedPagesCount > 0`;
+  // never reconstruct page citations from count-only historical metadata (`P0-03` Bug B).
+  const hasExactSuppliedPageNumbers =
     isDigestGroundedToCurrentPdf &&
+    Array.isArray(currentGrounding?.suppliedPageNumbers) &&
+    currentGrounding.suppliedPageNumbers.length > 0;
+  const hasKnownPageCoverage =
+    hasExactSuppliedPageNumbers &&
     typeof currentGrounding?.suppliedPagesCount === 'number' &&
     currentGrounding.suppliedPagesCount > 0;
   const effectiveNonBlankPages =
@@ -1491,28 +1637,18 @@ export const App: React.FC = () => {
     currentGrounding.nonBlankPagesCount > 0
       ? currentGrounding.nonBlankPagesCount
       : selectedItem?.pagesCount ?? 0;
-  const digestSuppliedPages = hasKnownPageCoverage ? currentGrounding!.suppliedPagesCount! : 0;
+  const digestSuppliedPages = hasKnownPageCoverage
+    ? currentGrounding!.suppliedPageNumbers!.length
+    : 0;
   const isLocalExtractiveSampling =
     currentGrounding?.samplingMode === 'local_extractive_3p' ||
     selectedItem?.aiProvenance === 'local_extractive';
 
   const verifiedAllowedPdfPages: readonly number[] = React.useMemo(() => {
-    if (!hasKnownPageCoverage || !selectedItem?.aiGrounding) {
+    if (!hasKnownPageCoverage || !Array.isArray(selectedItem?.aiGrounding?.suppliedPageNumbers)) {
       return [];
     }
-    const g = selectedItem.aiGrounding;
-    if (Array.isArray(g.suppliedPageNumbers)) {
-      return g.suppliedPageNumbers;
-    }
-    if (
-      typeof g.suppliedPagesCount === 'number' &&
-      g.suppliedPagesCount > 0 &&
-      g.suppliedPagesCount === selectedItem.pagesCount &&
-      (g.nonBlankPagesCount === undefined || g.nonBlankPagesCount === selectedItem.pagesCount)
-    ) {
-      return Array.from({ length: selectedItem.pagesCount }, (_, idx) => idx + 1);
-    }
-    return [];
+    return selectedItem.aiGrounding.suppliedPageNumbers;
   }, [hasKnownPageCoverage, selectedItem]);
 
   const isSelectedItemSummarizing = Boolean(
@@ -1525,6 +1661,7 @@ export const App: React.FC = () => {
     ? (digestProgressByItem[selectedItem.id] ?? null)
     : null;
   const activeCopilotProgress = copilotProgressByContext[activeCopilotKey] ?? null;
+  const isActiveCopilotAsking = Boolean(askingCopilotSeqByContext[activeCopilotKey]);
 
   const hasPlayablePodcastAudio = Boolean(
     selectedItem?.mediaUrl && parseStrictPublicHttpsUrl(selectedItem.mediaUrl)
@@ -2319,6 +2456,7 @@ export const App: React.FC = () => {
                 )}
 
                 <button
+                  id="toolbar-toggle-copilot-btn"
                   type="button"
                   className="btn btn-compact"
                   aria-expanded={isCopilotOpen}
@@ -2734,7 +2872,7 @@ export const App: React.FC = () => {
         dshStatus={dshStatus}
         dshProgress={activeCopilotProgress}
         settings={settings}
-        isAsking={isAskingCopilot}
+        isAsking={isActiveCopilotAsking}
         onChangeContextMode={setCopilotContextMode}
         onChangeModel={(model) => void handleSaveWorkbenchSettings({ dshModel: model })}
         onAskQuestion={(question) => {
@@ -2745,7 +2883,7 @@ export const App: React.FC = () => {
           const expectedPurgeGen = copilotPurgeGenRef.current;
 
           activeCopilotReqKeyRef.current = expectedKey;
-          setIsAskingCopilot(true);
+          setAskingCopilotSeqByContext((prev) => ({ ...prev, [expectedKey]: reqSeq }));
           setCopilotProgressByContext((prev) => ({
             ...prev,
             [expectedKey]: {
@@ -2785,9 +2923,12 @@ export const App: React.FC = () => {
                 delete next[expectedKey];
                 return next;
               });
-              if (reqSeq === copilotAskSeqRef.current) {
-                setIsAskingCopilot(false);
-              }
+              setAskingCopilotSeqByContext((prev) => {
+                if (prev[expectedKey] !== reqSeq) return prev;
+                const next = { ...prev };
+                delete next[expectedKey];
+                return next;
+              });
             });
         }}
         onClose={() => setIsCopilotOpen(false)}
@@ -2811,16 +2952,22 @@ export const App: React.FC = () => {
             setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
             await reloadItems();
             if (res.syncRes?.error) {
+              const groupKey = `addSource:${res.source.id}`;
               updateSyncDiagnosticGroup(
-                `addSource:${res.source.id}`,
+                groupKey,
                 [`${res.source.title}: ${res.syncRes.error}`],
-                { kind: 'syncAll' }
+                { kind: 'syncSources', groupKey, sourceIds: [res.source.id] }
               );
               showToast(
                 `已保存订阅源「${res.source.title}」，但首次拉取失败：${res.syncRes.error}`
               );
             } else {
-              updateSyncDiagnosticGroup(`addSource:${res.source.id}`, [], { kind: 'syncAll' });
+              const groupKey = `addSource:${res.source.id}`;
+              updateSyncDiagnosticGroup(groupKey, [], {
+                kind: 'syncSources',
+                groupKey,
+                sourceIds: [res.source.id],
+              });
               showToast(`已接入并同步订阅源：${res.source.title} (${res.syncRes.count} 条)`);
             }
             return true;
@@ -2853,7 +3000,17 @@ export const App: React.FC = () => {
             const nextSources = await api.listSources(false);
             setSources(nextSources);
             setLastSyncedAt(deriveLatestSourceSyncTimestamp(nextSources));
-            updateSyncDiagnosticGroup('import', res.syncErrors ?? [], { kind: 'syncAll' });
+            const failedIds =
+              res.failedSourceIds && res.failedSourceIds.length > 0
+                ? res.failedSourceIds
+                : nextSources.filter((s) => Boolean(s.lastError)).map((s) => s.id);
+            updateSyncDiagnosticGroup(
+              'import',
+              res.syncErrors ?? [],
+              failedIds.length > 0
+                ? { kind: 'syncSources', groupKey: 'import', sourceIds: failedIds }
+                : { kind: 'importPayload', groupKey: 'import', format, content }
+            );
             await reloadItems();
             const admitted = res.imported + res.updated;
             if (admitted === 0) {
@@ -2869,7 +3026,14 @@ export const App: React.FC = () => {
             );
             return true;
           } catch (err) {
-            showToast(`批量导入异常: ${err instanceof Error ? err.message : String(err)}`);
+            const msg = err instanceof Error ? err.message : String(err);
+            updateSyncDiagnosticGroup('import', [msg], {
+              kind: 'importPayload',
+              groupKey: 'import',
+              format,
+              content,
+            });
+            showToast(`批量导入异常: ${msg}`);
             return false;
           } finally {
             setIsSyncing(false);
@@ -2938,7 +3102,7 @@ export const App: React.FC = () => {
           copilotPurgeGenRef.current += 1;
           copilotAskSeqRef.current += 1;
           activeCopilotReqKeyRef.current = null;
-          setIsAskingCopilot(false);
+          setAskingCopilotSeqByContext({});
           setCopilotProgressByContext({});
           setCopilotThreadState({ contextKey: '', messages: [] });
           void api.purgeCopilotHistory().then(() => {

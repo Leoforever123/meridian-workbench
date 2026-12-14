@@ -637,7 +637,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   await sleep(160);
   const pdfVisibleDuringNestedSettingsAndPalette = mediaViews.getSnapshot().visible;
 
-  // Test mixed keyboard focus + pointer hover sync inside Command Palette (`P1-26`)
+  // Test mixed keyboard focus + pointer hover sync inside Command Palette (`P1-26`, Gap 6 `elementFromPoint`)
   const paletteMixedInputAudit = await win.webContents.executeJavaScript(`
     (async () => {
       const opt1 = document.getElementById('palette-opt-1');
@@ -648,10 +648,13 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       opt3.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
       opt3.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
       await new Promise((r) => setTimeout(r, 30));
+      const r3 = opt3.getBoundingClientRect();
+      const hit3 = document.elementFromPoint(r3.left + r3.width / 2, r3.top + r3.height / 2);
       return {
         beforeHoverActiveId,
         afterHoverActiveId: document.activeElement?.id ?? null,
         opt3AriaSelected: opt3.getAttribute('aria-selected'),
+        opt3NotObscured: hit3 === opt3 || Boolean(opt3.contains(hit3)),
       };
     })()
   `);
@@ -713,10 +716,17 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     })()
   `);
 
-  // Also test 1280px compact Copilot Drawer occlusion + nested overlay focus ownership (`P1-24`) over active PDF stage!
+  // Also test 1280px compact Copilot Drawer occlusion + nested overlay focus ownership (`P1-24`, Gap 6) over active PDF stage!
   win.setContentSize(1280, 860);
   await sleep(300);
   const pdfVisibleAt1280DrawerClosed = mediaViews.getSnapshot().visible;
+  // Focus `#toolbar-toggle-copilot-btn` BEFORE opening 1280px Copilot Drawer so final Escape must restore it!
+  await win.webContents.executeJavaScript(`
+    (() => {
+      const btn = document.getElementById('toolbar-toggle-copilot-btn');
+      if (btn) btn.focus();
+    })()
+  `);
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'j', modifiers: ['control'] });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'j', modifiers: ['control'] });
   for (let i = 0; i < 25; i += 1) {
@@ -741,14 +751,27 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   `);
   const pdfVisibleAfterClosingLowerDrawerWhilePaletteOpen = mediaViews.getSnapshot().visible;
 
-  // Escape closes remaining Command Palette -> PDF stage restores at 1280px!
+  // Escape closes remaining Command Palette -> PDF stage restores at 1280px AND focus returns to `#toolbar-toggle-copilot-btn` (`P1-24`, Gap 6)!
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   for (let i = 0; i < 25; i += 1) {
     if (mediaViews.getSnapshot().visible) break;
     await sleep(60);
   }
+  await sleep(120);
   const pdfVisibleAfter1280AllOverlaysClosed = mediaViews.getSnapshot().visible;
+  const final1280WorkbenchFocusAfterPaletteEscape = await win.webContents.executeJavaScript(`
+    (() => {
+      const active = document.activeElement;
+      if (!active) return null;
+      const r = active.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return {
+        activeId: active.id || null,
+        notObscured: hit === active || Boolean(active.contains(hit)),
+      };
+    })()
+  `);
 
   // Restore 1440x920 desktop geometry for remaining desktop partition captures
   win.setContentSize(1440, 920);
@@ -1372,6 +1395,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       sourcesInitialFocusAudit,
       submitBtnFocusAudit,
       railFocusAfterSourcesEscape,
+      final1280WorkbenchFocusAfterPaletteEscape,
     },
     audioBarMetrics,
     paletteFocusAudit,
@@ -1546,6 +1570,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     paletteMixedInputAudit.beforeHoverActiveId !== 'palette-opt-1' ||
     paletteMixedInputAudit.afterHoverActiveId !== 'palette-opt-3' ||
     paletteMixedInputAudit.opt3AriaSelected !== 'true' ||
+    !paletteMixedInputAudit.opt3NotObscured ||
     !settingsDshModelBeforePalette?.notObscured ||
     settingsFocusAfterClosingNestedPalette?.activeId !== 'setting-dsh-model' ||
     !settingsFocusAfterClosingNestedPalette?.notObscured ||
@@ -1558,7 +1583,9 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     submitBtnFocusAudit?.activeId !== 'sources-batch-import-btn' ||
     !submitBtnFocusAudit?.notObscured ||
     railFocusAfterSourcesEscape?.activeId !== 'rail-open-sources-btn' ||
-    !railFocusAfterSourcesEscape?.notObscured
+    !railFocusAfterSourcesEscape?.notObscured ||
+    final1280WorkbenchFocusAfterPaletteEscape?.activeId !== 'toolbar-toggle-copilot-btn' ||
+    !final1280WorkbenchFocusAfterPaletteEscape?.notObscured
   ) {
     throw new Error(
       `WCAG 2.4.7 / 2.4.11 Focus Visible, Restoration & Non-Obscuration failure: ${JSON.stringify(

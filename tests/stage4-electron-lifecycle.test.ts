@@ -749,7 +749,77 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(manager.getSnapshot().activeTarget).toBe('pdf');
     expect(manager.mediaView.getVisible()).toBe(false);
 
-    // 9. `P1-13`: `safeLoadMediaURL` enforces bounded `timeoutMs` and respects `navigationSeq` ownership
+    // 8b. `P1-05` Bug A: Rejected foreground Spotify login over open PDF MUST preserve PDF and NEVER expose previous YouTube media!
+    await manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf`);
+    manager.syncGeometry({
+      rect: { x: 520, y: 120, width: 560, height: 700, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'pdf',
+      occlusionCount: 0,
+    });
+    mediaWc.loadHook = async () => {
+      throw new Error('ERR_CONNECTION_RESET');
+    };
+    const rejectedLoginSpotify = await syncSpotifySavedPodcasts(
+      {
+        mediaView: manager.mediaView,
+        safeLoadMediaURL: manager.safeLoadMediaURL.bind(manager),
+        withBackgroundMediaDocument: async (_url, fn) =>
+          fn({
+            getURL: () => 'https://accounts.spotify.com/en/login',
+            executeJavaScript: async () => ({}),
+          } as never),
+      },
+      { call: async () => ({}) as never }
+    );
+    mediaWc.loadHook = undefined;
+    expect(rejectedLoginSpotify.loginStageOpened).toBe(false);
+    expect(rejectedLoginSpotify.failureKind).toBe('blocked');
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+    expect(manager.pdfView.getVisible()).toBe(true);
+    expect(manager.mediaView.getVisible()).toBe(false);
+
+    // 8c. `P1-06` Bug B: Superseded foreground Bilibili login MUST report `loginStageOpened: false` and leave newer PDF visible!
+    const { syncBilibiliFollowings } = await import('../src/electron/session-sync.js');
+    let biliLoadStarted!: () => void;
+    const waitForBiliLoad = new Promise<void>((r) => {
+      biliLoadStarted = r;
+    });
+    let resumeBiliLoad!: () => void;
+    mediaWc.loadHook = async () => {
+      biliLoadStarted();
+      await new Promise<void>((r) => {
+        resumeBiliLoad = r;
+      });
+    };
+    const supersededBiliPromise = syncBilibiliFollowings(
+      {
+        mediaSession: {
+          fetch: async () =>
+            new Response(JSON.stringify({ code: -101, data: null }), { status: 200 }),
+        } as never,
+        safeLoadMediaURL: manager.safeLoadMediaURL.bind(manager),
+      },
+      { call: async () => ({}) as never }
+    );
+    await waitForBiliLoad;
+    await manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf`);
+    manager.syncGeometry({
+      rect: { x: 520, y: 120, width: 560, height: 700, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'pdf',
+      occlusionCount: 0,
+    });
+    resumeBiliLoad();
+    mediaWc.loadHook = undefined;
+    const supersededBiliRes = await supersededBiliPromise;
+    expect(supersededBiliRes.loginStageOpened).toBe(false);
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+    expect(manager.pdfView.getVisible()).toBe(true);
+    expect(manager.mediaView.getVisible()).toBe(false);
+
+    // 9. `P1-13`: `safeLoadMediaURL` enforces bounded `timeoutMs` and resets to `null` when no PDF was active
+    manager.closeEmbeddedStage();
     mediaWc.loadHook = () =>
       new Promise<void>(() => {
         // Hung navigation
@@ -941,6 +1011,33 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
                     date: 1765000000,
                     text: 'Hello Bot A',
                     chat: { id: 1001, title: 'Chat A' },
+                    from: { first_name: 'Leo' },
+                  },
+                },
+              ],
+            };
+          } else if (reqPath.includes('bot555555555')) {
+            // Adversarial out-of-order batch `[8, 7]` (`P1-31`)
+            payload = {
+              ok: true,
+              result: [
+                {
+                  update_id: 8,
+                  message: {
+                    message_id: 80,
+                    date: 1765000200,
+                    text: 'Out-of-order Update 8',
+                    chat: { id: 2002, title: 'Chat B' },
+                    from: { first_name: 'Leo' },
+                  },
+                },
+                {
+                  update_id: 7,
+                  message: {
+                    message_id: 70,
+                    date: 1765000150,
+                    text: 'Out-of-order Update 7',
+                    chat: { id: 2002, title: 'Chat B' },
                     from: { first_name: 'Leo' },
                   },
                 },
@@ -1229,6 +1326,40 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         (e) => e.includes('回滚失败') && e.includes('simulated deleteMessage fault')
       )
     ).toBe(true);
+
+    // 10. `P1-31` Out-of-order batch `[8, 7]` where update 8 persists and update 7 rejects MUST NOT advance offset past 7!
+    await saveVaultHandler(trustedEvent, {
+      credentials: {
+        mode: 'bot',
+        botToken: '555555555:FFHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
+        allowedChatId: '2002',
+      },
+    });
+    recordedTelegramPaths.length = 0;
+    ingestMessageHook = async (rec) => {
+      if (rec.body === 'Out-of-order Update 7') {
+        storedMessages.delete(rec.id);
+        throw new Error('simulated update 7 write fault');
+      }
+    };
+    const outOfOrderFirst = (await syncTgHandler(trustedEvent, {})) as {
+      ingestedMessages: number;
+      errors: string[];
+    };
+    expect(outOfOrderFirst.ingestedMessages).toBe(1);
+    expect(outOfOrderFirst.errors.some((e) => e.includes('simulated update 7 write fault'))).toBe(
+      true
+    );
+    expect(recordedTelegramPaths[0]).toContain('offset=0');
+
+    // Next poll MUST still request `offset=0` (NOT `offset=9`!) so update 7 is recovered!
+    ingestMessageHook = null;
+    const outOfOrderSecond = (await syncTgHandler(trustedEvent, {})) as {
+      ingestedMessages: number;
+      errors: string[];
+    };
+    expect(recordedTelegramPaths[1]).toContain('offset=0');
+    expect(outOfOrderSecond.errors).toEqual([]);
 
     await mainMod.shutdownGracefully();
     mainMod.resetMainStateForTesting();

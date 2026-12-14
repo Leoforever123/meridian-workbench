@@ -571,7 +571,19 @@ export async function pollTelegramBotUpdates(
 
   let nextOffset = offset;
   const messages: ParsedTelegramChannelMessage[] = [];
-  for (const upd of payload.result) {
+  // Sort updates strictly ascending by `update_id` so out-of-order batches NEVER advance past uncommitted updates (`P1-31`)
+  const sortedUpdates = [...payload.result].sort((a, b) => {
+    const ua =
+      typeof a?.update_id === 'number' && Number.isSafeInteger(a.update_id)
+        ? a.update_id
+        : Number.MAX_SAFE_INTEGER;
+    const ub =
+      typeof b?.update_id === 'number' && Number.isSafeInteger(b.update_id)
+        ? b.update_id
+        : Number.MAX_SAFE_INTEGER;
+    return ua - ub;
+  });
+  for (const upd of sortedUpdates) {
     if (
       typeof upd.update_id === 'number' &&
       Number.isSafeInteger(upd.update_id) &&

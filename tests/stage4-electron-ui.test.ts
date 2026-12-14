@@ -436,14 +436,14 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
     expect(signedOutParsed.signedOut).toBe(true);
     expect(signedOutParsed.entries).toEqual([]);
 
-    // 2. Signed-in YouTube fixture with continuation token consumes continuation pages & deduplicates (`P1-09`)
+    // 2. Signed-in YouTube fixture with affirmative `FEchannels` tab & continuation token consumes continuation pages & deduplicates (`P1-09`, `P1-10`)
     const signedInPage1Html = `
       <script>
         ytcfg.set({"LOGGED_IN":true,"INNERTUBE_API_KEY":"AIzaSyDummyTestKey1234567890","INNERTUBE_CLIENT_VERSION":"2.20261201.00.00"});
-        var ytInitialData = {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"sectionListRenderer":{"contents":[
+        var ytInitialData = {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"selected":true,"endpoint":{"browseEndpoint":{"browseId":"FEchannels"}},"content":{"sectionListRenderer":{"contents":[
           {"channelRenderer":{"channelId":"UC_x5XG1OV2P6uZZ5FSM9Ttw","title":{"simpleText":"Google Developers \\u4e2d\\u6587"}}},
           {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"CONT_TOKEN_PAGE_2"}}}}
-        ]}}]}}};
+        ]}}}}]}}};
       </script>
     `;
     const ytFetchCalls: string[] = [];
@@ -1572,12 +1572,14 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       VALUES
         ('src_disabled_nl', 'newsletter', 'rss', 'rss:https://disabled.example.com/feed.xml', 'Intentionally Paused Newsletter', 'https://disabled.example.com/feed.xml', 'https://disabled.example.com', 1, 0),
         ('src_pod_can', 'podcast', 'podcast', 'rss:https://pod.example.com/feed.xml', 'Canonical Podcast', 'https://pod.example.com/feed.xml', 'https://pod.example.com', 1, 1);
-      INSERT INTO items (id, source_id, platform, canonical_external_id, partition, title, url, published_at, is_read, is_starred, ai_digest_md, ai_provenance)
+      INSERT INTO items (id, source_id, platform, canonical_external_id, partition, title, url, media_url, transcript_kind, transcript_json, published_at, is_read, is_starred, ai_digest_md, ai_provenance)
       VALUES
-        ('item_pod_can', 'src_pod_can', 'podcast', 'pod:rss:https://pod.example.com/feed.xml::ep-1', 'podcast', 'Episode 1 Canonical', 'https://pod.example.com/ep1', '2026-12-12T00:00:00.000Z', 0, 0, NULL, 'none'),
-        ('item_pod_leg', 'src_pod_can', 'podcast_rss', 'pod:rss:https://pod.example.com/feed.xml::ep-1', 'podcast', 'Episode 1 Legacy', 'https://pod.example.com/ep1', '2026-12-12T00:00:00.000Z', 1, 1, 'Preserved legacy digest', 'local_extractive');
+        ('item_pod_can', 'src_pod_can', 'podcast', 'pod:rss:https://pod.example.com/feed.xml::ep-1', 'podcast', 'Episode 1 Canonical', 'https://pod.example.com/ep1', NULL, 'none', '[]', '2026-12-12T00:00:00.000Z', 0, 0, NULL, 'none'),
+        ('item_pod_leg', 'src_pod_can', 'podcast_rss', 'pod:rss:https://pod.example.com/feed.xml::ep-1', 'podcast', 'Episode 1 Legacy', 'https://pod.example.com/ep1', 'https://video-api.wsj.com/podcast/ep1.mp3', 'timed', '[{"startSec":5,"text":"Verified WSJ timed intro"}]', '2026-12-12T00:00:00.000Z', 1, 1, 'Preserved legacy digest', 'local_extractive');
       INSERT INTO copilot_threads (id, context_kind, context_id, messages_json)
-      VALUES ('thr_leg_ep1', 'item', 'item_pod_leg', '[{"id":"m1","role":"assistant","content":"Saved thread","createdAt":"2026-12-12T00:00:00.000Z"}]');
+      VALUES
+        ('thr_can_ep1', 'item', 'item_pod_can', '[{"id":"m_can","role":"assistant","content":"Canonical thread msg","createdAt":"2026-12-12T02:00:00.000Z"}]'),
+        ('thr_leg_ep1', 'item', 'item_pod_leg', '[{"id":"m_leg","role":"user","content":"Legacy thread msg","createdAt":"2026-12-12T01:00:00.000Z"}]');
     `);
     rawV5.close();
 
@@ -1593,10 +1595,104 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       expect(podItems[0]!.platform).toBe('podcast');
       expect(podItems[0]!.isRead).toBe(true);
       expect(podItems[0]!.isStarred).toBe(true);
+      expect(podItems[0]!.mediaUrl).toBe('https://video-api.wsj.com/podcast/ep1.mp3');
+      expect(podItems[0]!.transcriptKind).toBe('timed');
+      expect(podItems[0]!.transcript).toEqual([
+        { startSec: 5, text: 'Verified WSJ timed intro' },
+      ]);
       expect(podItems[0]!.aiDigestMd).toBe('Preserved legacy digest');
-      expect(upgradedV5.getCopilotMessages('item', 'item_pod_can')).toHaveLength(1);
+      const mergedThread = upgradedV5.getCopilotMessages('item', 'item_pod_can');
+      expect(mergedThread.map((m) => m.id)).toEqual(['m_leg', 'm_can']);
     } finally {
       upgradedV5.close();
     }
+
+    // 6. Round-5 `P1-10` & `P1-11` strict container ownership checks:
+    // (a) Selected YouTube `Channels` tab WITHOUT `browseId` -> rejected
+    const ytMissingBrowseIdHtml = `
+      <script>
+        ytcfg.set({"LOGGED_IN":true});
+        var ytInitialData = {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[
+          {"tabRenderer":{"selected":true,"title":"Channels","content":{"sectionListRenderer":{"contents":[
+            {"channelRenderer":{"channelId":"UC6666666666666666666666","title":{"simpleText":"Foreign Channels Tab"}}}
+          ]}}}}
+        ]}}};
+      </script>
+    `;
+    expect(extractYouTubeChannelsFromHtml(ytMissingBrowseIdHtml).entries).toEqual([]);
+
+    // (b) Single tab missing `selected: true` and `browseId` -> rejected
+    const ytUnselectedSingleTabHtml = `
+      <script>
+        ytcfg.set({"LOGGED_IN":true});
+        var ytInitialData = {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[
+          {"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+            {"channelRenderer":{"channelId":"UC7777777777777777777777","title":{"simpleText":"Unidentified Single Tab"}}}
+          ]}}}}
+        ]}}};
+      </script>
+    `;
+    expect(extractYouTubeChannelsFromHtml(ytUnselectedSingleTabHtml).entries).toEqual([]);
+
+    // (c) Valid `FEchannels` tab containing a subscribed channel AND a `"You might enjoy"` shelf -> rejects `"You might enjoy"`!
+    const ytMightEnjoyHtml = `
+      <script>
+        ytcfg.set({"LOGGED_IN":true});
+        var ytInitialData = {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[
+          {"tabRenderer":{"selected":true,"endpoint":{"browseEndpoint":{"browseId":"FEchannels"}},"content":{"sectionListRenderer":{"contents":[
+            {"itemSectionRenderer":{"contents":[{"channelRenderer":{"channelId":"UC_x5XG1OV2P6uZZ5FSM9Ttw","title":{"simpleText":"True Subscription"}}}]}},
+            {"shelfRenderer":{"title":{"simpleText":"You might enjoy"},"content":{"expandedShelfContentsRenderer":{"items":[
+              {"channelRenderer":{"channelId":"UC8888888888888888888888","title":{"simpleText":"Promo Might Enjoy"}}}
+            ]}}}}
+          ]}}}}
+        ]}}};
+      </script>
+    `;
+    expect(extractYouTubeChannelsFromHtml(ytMightEnjoyHtml).entries).toEqual([
+      { channelId: 'UC_x5XG1OV2P6uZZ5FSM9Ttw', title: 'True Subscription' },
+    ]);
+
+    // (d) Spotify `<main><h1>Podcasts</h1>` MUST NOT bless an unidentified sibling `<div role="grid">`,
+    //     `Made for you` inside a `<div>` MUST be rejected, and `data-testid="collection-podcasts-grid"` MUST be accepted!
+    const spotifyMainH1SiblingRes = await runSpotifyReader(`
+      <main>
+        <h1>Podcasts</h1>
+        <section>
+          <h2>Your shows</h2>
+          <div role="grid">
+            <a href="/show/1SavedShowId12345678">Saved</a>
+          </div>
+        </section>
+        <div role="grid">
+          <a href="/show/9UnidentGrid87654321">Unidentified</a>
+        </div>
+      </main>
+    `);
+    expect(spotifyMainH1SiblingRes.entries.map((e) => e.title)).toEqual(['Saved']);
+
+    const spotifyMadeForYouDivRes = await runSpotifyReader(`
+      <main>
+        <div>
+          <h2>Made for you</h2>
+          <div role="grid">
+            <a href="/show/8MadeForYou87654321">Made For You Promo</a>
+          </div>
+        </div>
+      </main>
+    `);
+    expect(spotifyMadeForYouDivRes.invalidDocument).toBe(true);
+    expect(spotifyMadeForYouDivRes.entries).toEqual([]);
+
+    const spotifyExplicitTestIdRes = await runSpotifyReader(`
+      <main>
+        <div data-testid="collection-podcasts-grid">
+          <a href="/show/1SavedShowId12345678">Direct Collection Grid Show</a>
+        </div>
+      </main>
+    `);
+    expect(spotifyExplicitTestIdRes.invalidDocument).toBe(false);
+    expect(spotifyExplicitTestIdRes.entries.map((e) => e.showId)).toEqual([
+      '1SavedShowId12345678',
+    ]);
   });
 });

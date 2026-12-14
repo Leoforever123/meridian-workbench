@@ -756,6 +756,11 @@ export const IpcSchemas = {
       url: z.string().min(1).max(4096),
     })
     .strict(),
+  syncSourcesBatch: z
+    .object({
+      sourceIds: z.array(z.string().min(1).max(160)).min(1).max(250),
+    })
+    .strict(),
 } as const;
 
 export function isVerifiedMainFrameSenderSnapshot(snapshot: {

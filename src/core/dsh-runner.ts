@@ -1079,6 +1079,76 @@ function formatTimedSegmentsForPrompt(segments: TranscriptSegment[]): string {
     .join('\n');
 }
 
+function extractSerializedPageNumbers(serializedContext: string): number[] {
+  const withoutTruncTail = serializedContext.replace(/\n\.\.\.\[TRUNCATED\]$/, '');
+  const re = /\[PAGE (\d+)\]\n([\s\S]*?)(?=\n\n\[PAGE \d+\]\n|$)/g;
+  const pages: number[] = [];
+  const seen = new Set<number>();
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(withoutTruncTail)) !== null) {
+    const pageNum = Number(match[1]);
+    const body = (match[2] ?? '').trim();
+    if (Number.isInteger(pageNum) && pageNum >= 1 && body.length > 0 && !seen.has(pageNum)) {
+      seen.add(pageNum);
+      pages.push(pageNum);
+    }
+  }
+  return pages;
+}
+
+function buildBoundedPaperGroundedContext(
+  item: FeedItem,
+  totalExtractedPages: number,
+  sampledPages: PaperPage[],
+  maxContextChars = MAX_ITEM_CONTEXT_CHARS
+): { contextBody: string; suppliedPageNumbers: number[] } {
+  const boundedTitle = item.title.slice(0, 600);
+  const boundedAuthors = (item.author ?? '').slice(0, 2000);
+  const header = `Title: ${boundedTitle}\nVenue: ${
+    item.venue ?? 'Paper'
+  }\nAuthors: ${boundedAuthors}\nTotal Extracted Pages: ${totalExtractedPages}`;
+
+  const acceptedBlocks: string[] = [];
+  for (const p of sampledPages) {
+    const trimmed = p.text.trim();
+    if (!trimmed) continue;
+    const rawSlice = p.text.slice(0, 1700);
+    const fullCandidateBlock = `[PAGE ${p.page}]\n${rawSlice}`;
+    const candidatePayload = `${header}\n\n${[...acceptedBlocks, fullCandidateBlock].join('\n\n')}`;
+    const sanitizedFull = sanitizeUntrustedPayload(candidatePayload, maxContextChars);
+    if (!sanitizedFull.endsWith('\n...[TRUNCATED]')) {
+      acceptedBlocks.push(fullCandidateBlock);
+      continue;
+    }
+
+    // Only fall back to partial page slicing if even the VERY FIRST page could not fit alongside metadata
+    if (acceptedBlocks.length === 0) {
+      const prefix = `${header}\n\n[PAGE ${p.page}]\n`;
+      const sanitizedPrefix = sanitizeUntrustedPayload(prefix, maxContextChars);
+      const availableForBody = maxContextChars - sanitizedPrefix.length - 32;
+      if (availableForBody >= 32) {
+        const fittedBody = rawSlice.slice(0, availableForBody).trimEnd();
+        if (fittedBody.length > 0) {
+          const fittedBlock = `[PAGE ${p.page}]\n${fittedBody}`;
+          const fittedCandidate = `${header}\n\n${fittedBlock}`;
+          if (!sanitizeUntrustedPayload(fittedCandidate, maxContextChars).endsWith('\n...[TRUNCATED]')) {
+            acceptedBlocks.push(fittedBlock);
+          }
+        }
+      }
+    }
+    break;
+  }
+
+  const contextBody =
+    acceptedBlocks.length > 0 ? `${header}\n\n${acceptedBlocks.join('\n\n')}` : header;
+  const finalSerialized = sanitizeUntrustedPayload(contextBody, maxContextChars);
+  return {
+    contextBody,
+    suppliedPageNumbers: extractSerializedPageNumbers(finalSerialized),
+  };
+}
+
 export async function summarizeFeedItemWithDsh(
   item: FeedItem,
   pages: PaperPage[],
@@ -1098,18 +1168,20 @@ export async function summarizeFeedItemWithDsh(
   const nonBlankPages = pages.filter((p) => p.text.trim().length > 0);
   const isPdfGrounded = item.fulltextStatus === 'pdf_extracted' && nonBlankPages.length > 0;
   const sampledDshPages = isPdfGrounded ? nonBlankPages.slice(0, 14) : [];
-  const dshSuppliedPageNumbers = sampledDshPages.map((p) => p.page);
+  let dshSuppliedPageNumbers: number[] = [];
 
   if (item.partition === 'paper') {
     if (isPdfGrounded) {
-      const pageBlocks = sampledDshPages
-        .map((p) => `[PAGE ${p.page}]\n${p.text.slice(0, 1700)}`)
-        .join('\n\n');
+      const packed = buildBoundedPaperGroundedContext(
+        item,
+        pages.length,
+        sampledDshPages,
+        MAX_ITEM_CONTEXT_CHARS
+      );
       instruction =
         '请对这篇计算机系统/前沿学术论文进行严谨拆解，输出 Markdown（包含：1. 核心解决的问题；2. 关键系统机制与架构创新；3. 实验收益与局限性）。每个关键论断必须附上文中对应的真实页码标记，格式严格为 `[p. N]`（仅限输入中出现的页码）。';
-      contextBody = `Title: ${item.title}\nVenue: ${item.venue ?? 'Paper'}\nAuthors: ${
-        item.author ?? ''
-      }\nTotal Extracted Pages: ${pages.length}\n\n${pageBlocks}`;
+      contextBody = packed.contextBody;
+      dshSuppliedPageNumbers = packed.suppliedPageNumbers;
     } else {
       instruction =
         '当前仅获取到该论文的元数据/摘要（尚未提取 PDF 全文）。请基于现有摘要输出简明 Markdown 速览（研究问题、核心思路、是否值得下载全文精读），并明确注明“当前基于摘要预览，未引用具体页码”，严禁编造任何 `[p. N]` 页码。';
