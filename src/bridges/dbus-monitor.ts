@@ -732,10 +732,43 @@ type ParsedTextVariantValue =
   | { kind: 'number'; value: number }
   | { kind: 'other' };
 
+interface ParsedNotifyFrame {
+  hasEmbeddedNul: boolean;
+  appName: string;
+  replacesId: number;
+  appIcon: string;
+  summary: string;
+  body: string;
+  actions: string[];
+  hints: Record<string, string | number | boolean>;
+  expireTimeout: number;
+}
+
+type FrameAnalysisResult =
+  | { kind: 'complete'; value: ParsedNotifyFrame }
+  | { kind: 'incomplete_in_string' }
+  | { kind: 'incomplete_outside_string' }
+  | { kind: 'invalid' };
+
+type StrictLexStringResult =
+  | { kind: 'ok'; value: string; nextIdx: number; singleLine: boolean }
+  | { kind: 'incomplete_in_string' }
+  | { kind: 'incomplete_outside_string' }
+  | { kind: 'invalid' };
+
+type StrictValueResult =
+  | { kind: 'ok'; val: ParsedTextVariantValue; nextIdx: number }
+  | { kind: 'incomplete_in_string' }
+  | { kind: 'incomplete_outside_string' }
+  | { kind: 'invalid' };
+
+const MAX_TEXT_FRAME_LINES = 8192;
+
 /**
  * Parses `dbus-monitor --session` text output frames for `org.freedesktop.Notifications.Notify`
  * (`(susssasa{sv}i)`), ignoring `signal`, `method return`, and `error` frames and supporting
- * multiline `summary` / `body` strings and `desktop-entry` hints.
+ * multiline `summary` / `body` / `actions` / `hints` strings with linear `O(L)` grammar validation
+ * and automatic re-synchronization after malformed frames.
  */
 export class DbusTextNotifyParser {
   private decoder = new StringDecoder('utf8');
@@ -747,6 +780,7 @@ export class DbusTextNotifyParser {
   } | null = null;
   private frameLines: string[] = [];
   private currentFramePoisoned = false;
+  private tentativeBoundaryIndices: number[] = [];
 
   constructor(private readonly onNotification: (notif: ParsedDbusNotification) => void) {}
 
@@ -803,6 +837,25 @@ export class DbusTextNotifyParser {
     this.currentHeader = null;
     this.frameLines = [];
     this.currentFramePoisoned = false;
+    this.tentativeBoundaryIndices = [];
+  }
+
+  /**
+   * Discards the current invalid/unterminated frame and replays from the earliest buffered top-level
+   * boundary header (if any) so subsequent valid notifications are never lost.
+   */
+  private recoverFromInvalidFrame(pendingNextLine?: string): void {
+    const savedLines =
+      pendingNextLine !== undefined ? [...this.frameLines, pendingNextLine] : [...this.frameLines];
+    const firstBoundaryIdx = this.tentativeBoundaryIndices[0];
+    this.resetCurrentFrame();
+    if (firstBoundaryIdx !== undefined) {
+      for (let i = firstBoundaryIdx; i < savedLines.length; i++) {
+        this.processLine(savedLines[i]!);
+      }
+    } else if (pendingNextLine !== undefined) {
+      this.processLine(pendingNextLine);
+    }
   }
 
   private processLine(line: string): void {
@@ -816,31 +869,55 @@ export class DbusTextNotifyParser {
         };
         this.frameLines = [];
         this.currentFramePoisoned = line.includes('\u0000');
+        this.tentativeBoundaryIndices = [];
       }
       return;
     }
 
-    // Genuine top-level D-Bus message header begins -> finalize or discard previous frame and start new message!
+    // Genuine top-level D-Bus message header begins -> finalize, buffer inside open string, or discard invalid frame!
     if (this.isTopLevelBoundaryLine(line)) {
       if (this.currentFramePoisoned) {
-        // Poisoned frames (e.g. embedded NUL in header, replaces_id, or expire_timeout) cannot parse cleanly,
-        // so discard immediately on the next top-level header boundary without losing the following frame!
         this.resetCurrentFrame();
         this.processLine(line);
         return;
       }
-      const parsed = this.parseNotifyFrameLines(this.frameLines);
-      if (parsed) {
-        this.emitParsedAndReset(parsed);
+      const analysis = this.analyzeNotifyFrameLines(
+        this.frameLines,
+        this.tentativeBoundaryIndices[0]
+      );
+      if (analysis.kind === 'complete') {
+        this.emitParsedAndReset(analysis.value);
         this.processLine(line);
         return;
       }
+      if (analysis.kind === 'invalid' || analysis.kind === 'incomplete_outside_string') {
+        // Outside an open string literal, a column-0 top-level header CANNOT belong to the current frame!
+        this.recoverFromInvalidFrame(line);
+        return;
+      }
+      // `analysis.kind === 'incomplete_in_string'`: tentatively inside an open multiline string literal.
+      this.tentativeBoundaryIndices.push(this.frameLines.length);
     }
 
     if (line.includes('\u0000')) {
       this.currentFramePoisoned = true;
     }
     this.frameLines.push(line);
+
+    if (this.frameLines.length > MAX_TEXT_FRAME_LINES) {
+      this.recoverFromInvalidFrame();
+      return;
+    }
+
+    if (!this.currentFramePoisoned && this.tentativeBoundaryIndices.length > 0) {
+      const postAnalysis = this.analyzeNotifyFrameLines(
+        this.frameLines,
+        this.tentativeBoundaryIndices[0]
+      );
+      if (postAnalysis.kind === 'invalid') {
+        this.recoverFromInvalidFrame();
+      }
+    }
   }
 
   private tryFinalizeFrameOnBoundary(): void {
@@ -849,25 +926,23 @@ export class DbusTextNotifyParser {
       this.resetCurrentFrame();
       return;
     }
-    const parsed = this.parseNotifyFrameLines(this.frameLines);
-    if (!parsed) {
-      this.resetCurrentFrame();
+    const analysis = this.analyzeNotifyFrameLines(
+      this.frameLines,
+      this.tentativeBoundaryIndices[0]
+    );
+    if (analysis.kind === 'complete') {
+      this.emitParsedAndReset(analysis.value);
       return;
     }
-    this.emitParsedAndReset(parsed);
+    if (this.tentativeBoundaryIndices.length > 0) {
+      this.recoverFromInvalidFrame();
+      this.tryFinalizeFrameOnBoundary();
+      return;
+    }
+    this.resetCurrentFrame();
   }
 
-  private emitParsedAndReset(parsed: {
-    hasEmbeddedNul: boolean;
-    appName: string;
-    replacesId: number;
-    appIcon: string;
-    summary: string;
-    body: string;
-    actions: string[];
-    hints: Record<string, string | number | boolean>;
-    expireTimeout: number;
-  }): void {
+  private emitParsedAndReset(parsed: ParsedNotifyFrame): void {
     if (!this.currentHeader) return;
     const hdr = this.currentHeader;
     const wasPoisoned = this.currentFramePoisoned;
@@ -893,209 +968,281 @@ export class DbusTextNotifyParser {
   }
 
   /**
-   * Exact top-to-bottom grammar parser for `org.freedesktop.Notifications.Notify` `(susssasa{sv}i)`.
-   * Every string (`app_name`, `app_icon`, `summary`, `body`, `actions` elements, `hints` keys, and `hints` string values)
-   * MUST terminate with an unescaped `"`, and both `actions` and `hints` containers MUST consume 100% of their lines
-   * with zero skipped/unterminated entries before the terminal `   int32 <expire_timeout>` line.
+   * Deterministic `O(1)`-per-character escaped string lexer:
+   * - Stops immediately at the FIRST unescaped `"` (which MUST be at EOL, or before ` + \0` when `allowNulByteArraySuffix`).
+   * - Rejects any interior unescaped `"` followed by trailing characters on the same line as `{ kind: 'invalid' }`
+   *   so an unclosed string can NEVER swallow the opening quote of a subsequent structural field!
    */
-  private parseNotifyFrameLines(lines: string[]): {
-    hasEmbeddedNul: boolean;
-    appName: string;
-    replacesId: number;
-    appIcon: string;
-    summary: string;
-    body: string;
-    actions: string[];
-    hints: Record<string, string | number | boolean>;
-    expireTimeout: number;
-  } | null {
-    if (lines.length < 7) return null;
-    if (!/^   int32 (-?\d+)$/.test(lines[lines.length - 1]!)) return null;
-    const hasEmbeddedNul = lines.some((line) => line.includes('\u0000'));
+  private lexStrictQuotedString(
+    lines: string[],
+    startIdx: number,
+    openPrefix: string,
+    allowNulByteArraySuffix = false
+  ): StrictLexStringResult {
+    if (startIdx >= lines.length) return { kind: 'incomplete_outside_string' };
+    const firstLine = lines[startIdx]!;
+    if (!firstLine.startsWith(openPrefix)) return { kind: 'invalid' };
 
-    let steps = 0;
-    const tick = (): boolean => ++steps <= 8192;
+    let out = '';
+    for (let lineIdx = startIdx; lineIdx < lines.length; lineIdx++) {
+      const line = lines[lineIdx]!;
+      let col = lineIdx === startIdx ? openPrefix.length : 0;
+      if (lineIdx > startIdx) out += '\n';
 
-    const findQuotedSpanEndings = (
-      startIdx: number,
-      openPrefix: string
-    ): Array<{ value: string; nextIdx: number; singleLine: boolean }> => {
-      if (startIdx >= lines.length || !lines[startIdx]!.startsWith(openPrefix)) {
-        return [];
-      }
-      const results: Array<{ value: string; nextIdx: number; singleLine: boolean }> = [];
-      let joined = '';
-      for (let endIdx = startIdx; endIdx < lines.length; endIdx++) {
-        if (!tick()) break;
-        joined = endIdx === startIdx ? lines[endIdx]! : `${joined}\n${lines[endIdx]!}`;
-        if (endsWithUnescapedQuote(joined, openPrefix.length)) {
-          results.push({
-            value: this.unescapeTextMonitorString(joined.slice(openPrefix.length, -1)),
-            nextIdx: endIdx + 1,
-            singleLine: endIdx === startIdx,
-          });
-        }
-      }
-      return results;
-    };
-
-    const parseValuePayload = (
-      idx: number,
-      linePrefix: string,
-      containerIndent: string,
-      isDirectTopVariant: boolean,
-      cont: (val: ParsedTextVariantValue, nextIdx: number) => boolean
-    ): boolean => {
-      if (!tick() || idx >= lines.length) return false;
-      const line = lines[idx]!;
-      if (!line.startsWith(linePrefix)) return false;
-      const rest = line.slice(linePrefix.length);
-
-      if (rest.startsWith('string "')) {
-        for (const cand of findQuotedSpanEndings(idx, `${linePrefix}string "`)) {
-          if (
-            cont(
-              isDirectTopVariant
-                ? { kind: 'direct_string', value: cand.value, singleLine: cand.singleLine }
-                : { kind: 'other' },
-              cand.nextIdx
-            )
-          ) {
-            return true;
+      while (col < line.length) {
+        const ch = line[col]!;
+        if (ch === '\\') {
+          if (col + 1 < line.length && (line[col + 1] === '"' || line[col + 1] === '\\')) {
+            out += line[col + 1]!;
+            col += 2;
+          } else {
+            out += '\\';
+            col += 1;
           }
-        }
-        return false;
-      }
-
-      if (rest.startsWith('object path "') || rest.startsWith('signature "')) {
-        const kw = rest.startsWith('object path "') ? 'object path "' : 'signature "';
-        for (const cand of findQuotedSpanEndings(idx, `${linePrefix}${kw}`)) {
-          if (cont({ kind: 'other' }, cand.nextIdx)) return true;
-        }
-        return false;
-      }
-
-      if (rest.startsWith('array of bytes "')) {
-        const openPrefix = `${linePrefix}array of bytes "`;
-        let joined = '';
-        for (let endIdx = idx; endIdx < lines.length; endIdx++) {
-          if (!tick()) break;
-          joined = endIdx === idx ? lines[endIdx]! : `${joined}\n${lines[endIdx]!}`;
-          const closedPlain = endsWithUnescapedQuote(joined, openPrefix.length);
-          const closedWithNulSuffix =
-            joined.endsWith(' + \\0') &&
-            endsWithUnescapedQuote(joined.slice(0, -5), openPrefix.length);
-          if (closedPlain || closedWithNulSuffix) {
-            if (cont({ kind: 'other' }, endIdx + 1)) return true;
+        } else if (ch === '"') {
+          if (col === line.length - 1) {
+            return {
+              kind: 'ok',
+              value: out,
+              nextIdx: lineIdx + 1,
+              singleLine: lineIdx === startIdx,
+            };
           }
+          if (allowNulByteArraySuffix && line.slice(col + 1) === ' + \\0') {
+            return {
+              kind: 'ok',
+              value: out,
+              nextIdx: lineIdx + 1,
+              singleLine: lineIdx === startIdx,
+            };
+          }
+          return { kind: 'invalid' };
+        } else {
+          out += ch;
+          col += 1;
         }
-        return false;
       }
+    }
 
-      if (rest.startsWith('boolean ')) {
-        const bm = rest.match(/^boolean\s+(true|false)$/);
-        if (!bm) return false;
-        return cont(
-          isDirectTopVariant ? { kind: 'boolean', value: bm[1] === 'true' } : { kind: 'other' },
-          idx + 1
-        );
-      }
+    return { kind: 'incomplete_in_string' };
+  }
 
-      const nm = rest.match(
-        /^(?:byte|int16|uint16|int32|uint32|int64|uint64|double)\s+([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)$/
+  private lexStrictValue(
+    lines: string[],
+    idx: number,
+    linePrefix: string,
+    containerIndent: string,
+    isDirectTopVariant: boolean
+  ): StrictValueResult {
+    if (idx >= lines.length) return { kind: 'incomplete_outside_string' };
+    const line = lines[idx]!;
+    if (!line.startsWith(linePrefix)) return { kind: 'invalid' };
+    const rest = line.slice(linePrefix.length);
+
+    if (rest.startsWith('string "')) {
+      const sRes = this.lexStrictQuotedString(lines, idx, `${linePrefix}string "`);
+      if (sRes.kind !== 'ok') return sRes;
+      return {
+        kind: 'ok',
+        val: isDirectTopVariant
+          ? { kind: 'direct_string', value: sRes.value, singleLine: sRes.singleLine }
+          : { kind: 'other' },
+        nextIdx: sRes.nextIdx,
+      };
+    }
+
+    if (rest.startsWith('object path "') || rest.startsWith('signature "')) {
+      const kw = rest.startsWith('object path "') ? 'object path "' : 'signature "';
+      const sRes = this.lexStrictQuotedString(lines, idx, `${linePrefix}${kw}`);
+      if (sRes.kind !== 'ok') return sRes;
+      return { kind: 'ok', val: { kind: 'other' }, nextIdx: sRes.nextIdx };
+    }
+
+    if (rest.startsWith('array of bytes "')) {
+      const sRes = this.lexStrictQuotedString(
+        lines,
+        idx,
+        `${linePrefix}array of bytes "`,
+        true
       );
-      if (nm) {
-        const num = Number(nm[1]);
-        if (!Number.isFinite(num)) return false;
-        return cont(
-          isDirectTopVariant ? { kind: 'number', value: num } : { kind: 'other' },
-          idx + 1
-        );
-      }
+      if (sRes.kind !== 'ok') return sRes;
+      return { kind: 'ok', val: { kind: 'other' }, nextIdx: sRes.nextIdx };
+    }
 
-      const vm = rest.match(/^variant\s+/);
-      if (vm) {
-        return parseValuePayload(idx, `${linePrefix}${vm[0]}`, containerIndent, false, cont);
-      }
+    if (rest.startsWith('boolean ')) {
+      const bm = rest.match(/^boolean\s+(true|false)$/);
+      if (!bm) return { kind: 'invalid' };
+      return {
+        kind: 'ok',
+        val: isDirectTopVariant ? { kind: 'boolean', value: bm[1] === 'true' } : { kind: 'other' },
+        nextIdx: idx + 1,
+      };
+    }
 
-      if (rest === 'array [' || rest === 'struct {') {
-        const closeLine = `${containerIndent}${rest === 'array [' ? ']' : '}'}`;
-        const childIndent = `${containerIndent}   `;
-        const parseElements = (curIdx: number): boolean => {
-          if (!tick() || curIdx >= lines.length) return false;
-          if (lines[curIdx] === closeLine) {
-            return cont({ kind: 'other' }, curIdx + 1);
-          }
-          return parseValuePayload(curIdx, childIndent, childIndent, false, (_v, nextIdx) =>
-            parseElements(nextIdx)
-          );
-        };
-        return parseElements(idx + 1);
-      }
+    const nm = rest.match(
+      /^(?:byte|int16|uint16|int32|uint32|int64|uint64|double)\s+([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)$/
+    );
+    if (nm) {
+      const num = Number(nm[1]);
+      if (!Number.isFinite(num)) return { kind: 'invalid' };
+      return {
+        kind: 'ok',
+        val: isDirectTopVariant ? { kind: 'number', value: num } : { kind: 'other' },
+        nextIdx: idx + 1,
+      };
+    }
 
-      if (rest === 'array of bytes [') {
-        const closeLine = `${containerIndent}]`;
-        let curIdx = idx + 1;
-        while (curIdx < lines.length && lines[curIdx] !== closeLine) {
-          if (!tick()) return false;
-          if (!/^ +[0-9a-fA-F]{2}(?: [0-9a-fA-F]{2})*\s*$/.test(lines[curIdx]!)) {
-            return false;
-          }
-          curIdx++;
+    const vm = rest.match(/^variant\s+/);
+    if (vm) {
+      return this.lexStrictValue(idx < lines.length ? lines : lines, idx, `${linePrefix}${vm[0]}`, containerIndent, false);
+    }
+
+    if (rest === 'array [' || rest === 'struct {') {
+      const closeLine = `${containerIndent}${rest === 'array [' ? ']' : '}'}`;
+      const childIndent = `${containerIndent}   `;
+      let curIdx = idx + 1;
+      while (curIdx < lines.length) {
+        if (lines[curIdx] === closeLine) {
+          return { kind: 'ok', val: { kind: 'other' }, nextIdx: curIdx + 1 };
         }
-        if (curIdx >= lines.length) return false;
-        return cont({ kind: 'other' }, curIdx + 1);
+        const elemRes = this.lexStrictValue(lines, curIdx, childIndent, childIndent, false);
+        if (elemRes.kind !== 'ok') return elemRes;
+        curIdx = elemRes.nextIdx;
       }
+      return { kind: 'incomplete_outside_string' };
+    }
 
-      if (rest === 'dict entry(') {
-        const closeLine = `${containerIndent})`;
-        const childIndent = `${containerIndent}   `;
-        return parseValuePayload(idx + 1, childIndent, childIndent, false, (_k, valIdx) =>
-          parseValuePayload(valIdx, childIndent, childIndent, false, (_v, closeIdx) =>
-            closeIdx < lines.length &&
-            lines[closeIdx] === closeLine &&
-            cont({ kind: 'other' }, closeIdx + 1)
-          )
-        );
+    if (rest === 'array of bytes [') {
+      const closeLine = `${containerIndent}]`;
+      let curIdx = idx + 1;
+      while (curIdx < lines.length) {
+        if (lines[curIdx] === closeLine) {
+          return { kind: 'ok', val: { kind: 'other' }, nextIdx: curIdx + 1 };
+        }
+        if (!/^ +[0-9a-fA-F]{2}(?: [0-9a-fA-F]{2})*\s*$/.test(lines[curIdx]!)) {
+          return { kind: 'invalid' };
+        }
+        curIdx += 1;
       }
+      return { kind: 'incomplete_outside_string' };
+    }
 
-      return false;
-    };
+    if (rest === 'dict entry(') {
+      const closeLine = `${containerIndent})`;
+      const childIndent = `${containerIndent}   `;
+      const kRes = this.lexStrictValue(lines, idx + 1, childIndent, childIndent, false);
+      if (kRes.kind !== 'ok') return kRes;
+      const vRes = this.lexStrictValue(lines, kRes.nextIdx, childIndent, childIndent, false);
+      if (vRes.kind !== 'ok') return vRes;
+      if (vRes.nextIdx >= lines.length) return { kind: 'incomplete_outside_string' };
+      if (lines[vRes.nextIdx] !== closeLine) return { kind: 'invalid' };
+      return { kind: 'ok', val: { kind: 'other' }, nextIdx: vRes.nextIdx + 1 };
+    }
 
-    let matchedResult: {
-      hasEmbeddedNul: boolean;
-      appName: string;
-      replacesId: number;
-      appIcon: string;
-      summary: string;
-      body: string;
-      actions: string[];
-      hints: Record<string, string | number | boolean>;
-      expireTimeout: number;
-    } | null = null;
+    return { kind: 'invalid' };
+  }
 
-    const buildHintsMap = (
-      entries: Array<{ key: string; val: ParsedTextVariantValue }>
-    ): Record<string, string | number | boolean> => {
+  /**
+   * Linear `O(L)` deterministic parser for `(susssasa{sv}i)` that distinguishes:
+   * - `'complete'`: full valid Notify frame ending at `lines.length - 1`
+   * - `'incomplete_in_string'`: valid prefix currently open inside an unclosed string literal
+   * - `'incomplete_outside_string'`: valid prefix awaiting structural lines between strings/containers
+   * - `'invalid'`: definitive lexical or structural syntax violation
+   */
+  private analyzeNotifyFrameLines(
+    lines: string[],
+    earliestBoundaryIdx?: number
+  ): FrameAnalysisResult {
+    if (lines.length === 0) return { kind: 'incomplete_outside_string' };
+
+    const appRes = this.lexStrictQuotedString(lines, 0, '   string "');
+    if (appRes.kind !== 'ok') return appRes;
+
+    if (appRes.nextIdx >= lines.length) return { kind: 'incomplete_outside_string' };
+    const uintMatch = lines[appRes.nextIdx]!.match(/^   uint32 (\d+)$/);
+    if (!uintMatch) return { kind: 'invalid' };
+    const replacesId = Number(uintMatch[1]);
+
+    const iconRes = this.lexStrictQuotedString(lines, appRes.nextIdx + 1, '   string "');
+    if (iconRes.kind !== 'ok') return iconRes;
+
+    const sumRes = this.lexStrictQuotedString(lines, iconRes.nextIdx, '   string "');
+    if (sumRes.kind !== 'ok') return sumRes;
+
+    const bodyStartIdx = sumRes.nextIdx;
+    if (bodyStartIdx >= lines.length) return { kind: 'incomplete_outside_string' };
+    const bodyPrefix = '   string "';
+    if (!lines[bodyStartIdx]!.startsWith(bodyPrefix)) return { kind: 'invalid' };
+
+    const parseActionsAndHintsDeterministic = (
+      actionsElemStartIdx: number
+    ):
+      | {
+          kind: 'tail_complete';
+          actions: string[];
+          hints: Record<string, string | number | boolean>;
+          expireTimeout: number;
+          expIdx: number;
+        }
+      | { kind: 'incomplete_in_string' }
+      | { kind: 'incomplete_outside_string' }
+      | { kind: 'invalid' } => {
+      const actions: string[] = [];
+      let aIdx = actionsElemStartIdx;
+      while (aIdx < lines.length && lines[aIdx] !== '   ]') {
+        const actRes = this.lexStrictQuotedString(lines, aIdx, '      string "');
+        if (actRes.kind !== 'ok') return actRes;
+        actions.push(actRes.value);
+        aIdx = actRes.nextIdx;
+      }
+      if (aIdx >= lines.length) return { kind: 'incomplete_outside_string' };
+
+      const hintsOpenIdx = aIdx + 1;
+      if (hintsOpenIdx >= lines.length) return { kind: 'incomplete_outside_string' };
+      if (lines[hintsOpenIdx] !== '   array [') return { kind: 'invalid' };
+
       const hints: Record<string, string | number | boolean> = {};
       const seenSecurityHintKeys = new Set<string>();
-      for (const { key, val } of entries) {
+      let hIdx = hintsOpenIdx + 1;
+      while (hIdx < lines.length && lines[hIdx] !== '   ]') {
+        if (lines[hIdx] !== '      dict entry(') return { kind: 'invalid' };
+        const keyRes = this.lexStrictQuotedString(lines, hIdx + 1, '         string "');
+        if (keyRes.kind !== 'ok') return keyRes;
+
+        if (keyRes.nextIdx >= lines.length) return { kind: 'incomplete_outside_string' };
+        const vMatch = lines[keyRes.nextIdx]!.match(/^(         variant\s+)/);
+        if (!vMatch) return { kind: 'invalid' };
+
+        const valRes = this.lexStrictValue(
+          lines,
+          keyRes.nextIdx,
+          vMatch[1]!,
+          '         ',
+          true
+        );
+        if (valRes.kind !== 'ok') return valRes;
+
+        if (valRes.nextIdx >= lines.length) return { kind: 'incomplete_outside_string' };
+        if (lines[valRes.nextIdx] !== '      )') return { kind: 'invalid' };
+
+        const key = keyRes.value;
+        const val = valRes.val;
         const isSecuritySensitiveKey =
           key === 'x-kde-origin-name' || key === 'desktop-entry';
         if (isSecuritySensitiveKey) {
           if (seenSecurityHintKeys.has(key)) {
             hints[key] = '__invalid_hint_variant__';
-            continue;
-          }
-          seenSecurityHintKeys.add(key);
-          if (val.kind === 'direct_string' && val.singleLine) {
-            const isValid =
-              key === 'x-kde-origin-name'
-                ? isValidOriginHintString(val.value)
-                : isCleanSingleLineIdentifier(val.value);
-            hints[key] = isValid ? val.value : '__invalid_hint_variant__';
           } else {
-            hints[key] = '__invalid_hint_variant__';
+            seenSecurityHintKeys.add(key);
+            if (val.kind === 'direct_string' && val.singleLine) {
+              const isValid =
+                key === 'x-kde-origin-name'
+                  ? isValidOriginHintString(val.value)
+                  : isCleanSingleLineIdentifier(val.value);
+              hints[key] = isValid ? val.value : '__invalid_hint_variant__';
+            } else {
+              hints[key] = '__invalid_hint_variant__';
+            }
           }
         } else if (val.kind === 'direct_string') {
           hints[key] = val.value;
@@ -1104,99 +1251,80 @@ export class DbusTextNotifyParser {
         } else if (val.kind === 'number') {
           hints[key] = val.value;
         }
+
+        hIdx = valRes.nextIdx + 1;
       }
-      return hints;
+      if (hIdx >= lines.length) return { kind: 'incomplete_outside_string' };
+
+      const expIdx = hIdx + 1;
+      if (expIdx >= lines.length) return { kind: 'incomplete_outside_string' };
+      const expMatch = lines[expIdx]!.match(/^   int32 (-?\d+)$/);
+      if (!expMatch) return { kind: 'invalid' };
+
+      return {
+        kind: 'tail_complete',
+        actions,
+        hints,
+        expireTimeout: Number(expMatch[1]),
+        expIdx,
+      };
     };
 
-    for (const appCand of findQuotedSpanEndings(0, '   string "')) {
-      if (appCand.nextIdx >= lines.length) continue;
-      const uintMatch = lines[appCand.nextIdx]!.match(/^   uint32 (\d+)$/);
-      if (!uintMatch) continue;
-      const replacesId = Number(uintMatch[1]);
-
-      for (const iconCand of findQuotedSpanEndings(appCand.nextIdx + 1, '   string "')) {
-        for (const sumCand of findQuotedSpanEndings(iconCand.nextIdx, '   string "')) {
-          for (const bodyCand of findQuotedSpanEndings(sumCand.nextIdx, '   string "')) {
-            if (bodyCand.nextIdx >= lines.length || lines[bodyCand.nextIdx] !== '   array [') {
-              continue;
-            }
-
-            const actionAcc: string[] = [];
-            const hintAcc: Array<{ key: string; val: ParsedTextVariantValue }> = [];
-
-            const parseHintsFrom = (hIdx: number): boolean => {
-              if (!tick() || hIdx >= lines.length) return false;
-              if (lines[hIdx] === '   ]') {
-                const expIdx = hIdx + 1;
-                if (expIdx !== lines.length - 1) return false;
-                const expMatch = lines[expIdx]!.match(/^   int32 (-?\d+)$/);
-                if (!expMatch) return false;
-                matchedResult = {
-                  hasEmbeddedNul,
-                  appName: appCand.value,
-                  replacesId,
-                  appIcon: iconCand.value,
-                  summary: sumCand.value,
-                  body: bodyCand.value,
-                  actions: [...actionAcc],
-                  hints: buildHintsMap(hintAcc),
-                  expireTimeout: Number(expMatch[1]),
-                };
-                return true;
-              }
-
-              if (lines[hIdx] !== '      dict entry(') return false;
-              for (const keyCand of findQuotedSpanEndings(hIdx + 1, '         string "')) {
-                if (keyCand.nextIdx >= lines.length) continue;
-                const vLineMatch = lines[keyCand.nextIdx]!.match(/^(         variant\s+)/);
-                if (!vLineMatch) continue;
-                const found = parseValuePayload(
-                  keyCand.nextIdx,
-                  vLineMatch[1]!,
-                  '         ',
-                  true,
-                  (valInfo, closeParenIdx) => {
-                    if (closeParenIdx >= lines.length || lines[closeParenIdx] !== '      )') {
-                      return false;
-                    }
-                    hintAcc.push({ key: keyCand.value, val: valInfo });
-                    const ok = parseHintsFrom(closeParenIdx + 1);
-                    if (!ok) hintAcc.pop();
-                    return ok;
-                  }
-                );
-                if (found) return true;
-              }
-              return false;
-            };
-
-            const parseActionsFrom = (aIdx: number): boolean => {
-              if (!tick() || aIdx >= lines.length) return false;
-              if (lines[aIdx] === '   ]') {
-                const hintsOpenIdx = aIdx + 1;
-                if (hintsOpenIdx >= lines.length || lines[hintsOpenIdx] !== '   array [') {
-                  return false;
-                }
-                return parseHintsFrom(hintsOpenIdx + 1);
-              }
-              for (const actCand of findQuotedSpanEndings(aIdx, '      string "')) {
-                actionAcc.push(actCand.value);
-                const ok = parseActionsFrom(actCand.nextIdx);
-                if (ok) return true;
-                actionAcc.pop();
-              }
-              return false;
-            };
-
-            if (parseActionsFrom(bodyCand.nextIdx + 1) && matchedResult) {
-              return matchedResult;
-            }
-          }
-        }
+    let joinedBody = '';
+    for (let bEnd = bodyStartIdx; bEnd < lines.length; bEnd++) {
+      if (
+        earliestBoundaryIdx !== undefined &&
+        bEnd > earliestBoundaryIdx &&
+        /^ {3,9}(?:string "|variant\s+string ")/.test(lines[bEnd]!)
+      ) {
+        // An unescaped structural D-Bus string argument appeared after a top-level header boundary,
+        // proving the outer `body` was genuinely unclosed rather than an escaped multiline payload!
+        return { kind: 'invalid' };
       }
+      joinedBody = bEnd === bodyStartIdx ? lines[bEnd]! : `${joinedBody}\n${lines[bEnd]!}`;
+      if (!endsWithUnescapedQuote(joinedBody, bodyPrefix.length)) {
+        continue;
+      }
+
+      if (bEnd + 1 >= lines.length) {
+        return { kind: 'incomplete_outside_string' };
+      }
+      if (lines[bEnd + 1] !== '   array [') {
+        continue;
+      }
+
+      const tailRes = parseActionsAndHintsDeterministic(bEnd + 2);
+      if (tailRes.kind === 'tail_complete') {
+        if (tailRes.expIdx === lines.length - 1) {
+          const hasEmbeddedNul = lines.some((l) => l.includes('\u0000'));
+          return {
+            kind: 'complete',
+            value: {
+              hasEmbeddedNul,
+              appName: appRes.value,
+              replacesId,
+              appIcon: iconRes.value,
+              summary: sumRes.value,
+              body: this.unescapeTextMonitorString(joinedBody.slice(bodyPrefix.length, -1)),
+              actions: tailRes.actions,
+              hints: tailRes.hints,
+              expireTimeout: tailRes.expireTimeout,
+            },
+          };
+        }
+        // Complete fake tail (`   array [\n   ]\n   array [\n   ]\n   int32 -1`) inside an unescaped multiline body:
+        // append lines through `tailRes.expIdx` into `joinedBody` and continue scanning for the real closing quote!
+        for (let k = bEnd + 1; k <= tailRes.expIdx; k++) {
+          joinedBody = `${joinedBody}\n${lines[k]!}`;
+        }
+        bEnd = tailRes.expIdx;
+        continue;
+      }
+
+      return tailRes;
     }
 
-    return null;
+    return { kind: 'incomplete_in_string' };
   }
 
   private unescapeTextMonitorString(raw: string): string {

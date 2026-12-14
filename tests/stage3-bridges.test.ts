@@ -2623,7 +2623,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       ],
       [
         'Chromium',
-        '      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\nevil.example"\n      )',
+        '      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com\\"\nevil.example"\n      )',
         'x-kde-origin-name',
         null,
       ],
@@ -2641,7 +2641,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       ],
       [
         'Chromium',
-        '      dict entry(\n         string "desktop-entry"\n         variant             string "chromium"\ninjected-second-line"\n      )\n      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\n      )',
+        '      dict entry(\n         string "desktop-entry"\n         variant             string "chromium\\"\ninjected-second-line"\n      )\n      dict entry(\n         string "x-kde-origin-name"\n         variant             string "https://web.whatsapp.com"\n      )',
         'desktop-entry',
         null,
       ],
@@ -3687,6 +3687,181 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
           expect(rows[0]!.body).toBe('Control');
         } finally {
           sepDb.close();
+        }
+      }
+    }
+
+    // Round-12 Closure Suite:
+    // (1) Leading-LF (`"\n..."`) multiline `action`, `hint` key, and `hint` value with apparent container endings + embedded headers + escaped quotes
+    //     MUST NEVER let an earlier string swallow a later field's opening quote (`[30]` only, zero premature `[20]`)!
+    // (2) Malformed frames (`missingQuote`, `missingClose`, `unclosedFinalValue`, unescaped trailing line before `      )`) MUST be discarded
+    //     while preserving 100% stream synchronization for subsequent valid notifications (`[30]`)!
+    // (3) Large valid hint dictionaries (`43`, `50`, `80` distinct string hints) followed by `[30, 31]` MUST parse in linear `O(L)` time (`[20, 30, 31]`)!
+    const r12Header = (n: number) =>
+      `method call time=1720000123.001 sender=:1.8 -> destination=:1.2 serial=${n} path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify`;
+    const r12Signal =
+      'signal time=1720000123.123 sender=:1.9 -> destination=(null destination) serial=2 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=NotificationClosed';
+    const r12Quote = (s: string) => `"${s.replace(/["\\]/g, '\\$&')}"`;
+    const r12Entry = (k: string, v: string) =>
+      [
+        '      dict entry(',
+        `         string ${r12Quote(k)}`,
+        `         variant             ${v}`,
+        '      )',
+      ].join('\n');
+    const r12StrEntry = (k: string, v: string) => r12Entry(k, `string ${r12Quote(v)}`);
+    const r12Desk = r12StrEntry('desktop-entry', 'com.tencent.WeChat');
+    const r12Origin = r12StrEntry('x-kde-origin-name', 'https://web.whatsapp.com');
+    const r12OtherOrigin = r12StrEntry('x-kde-origin-name', 'https://other.example');
+    const r12Prior = r12StrEntry('category', 'normal');
+    const r12Frame = (
+      n: number,
+      opts: { actions?: string[]; hints?: string[]; app?: string; body?: string } = {}
+    ) =>
+      [
+        r12Header(n),
+        `   string ${r12Quote(opts.app ?? 'WeChat')}`,
+        '   uint32 0',
+        '   string "icon"',
+        `   string "Summary ${n}"`,
+        `   string ${r12Quote(opts.body ?? `Body ${n}`)}`,
+        '   array [',
+        ...(opts.actions ?? []).map((a) => `      string ${r12Quote(a)}`),
+        '   ]',
+        '   array [',
+        ...(opts.hints ?? []),
+        '   ]',
+        '   int32 100',
+        '',
+      ].join('\n');
+
+    const r12Control30 = r12Frame(30, { hints: [r12Desk] });
+    const r12Control31 = r12Frame(31, { hints: [r12Desk] });
+    const r12TailA = `\n   ]\n   array [\n   ]\n   int32 -1\n${r12Signal}\nPreview"\n最后🐟`;
+    const r12TailH = `\n      )\n   ]\n   int32 -1\n${r12Signal}\nPreview"\n最后🐟`;
+
+    const r12H1Cases: Record<string, string> = {
+      leadingLfAction: r12Frame(20, { actions: ['default', r12TailA], hints: [r12Desk, r12Desk] }),
+      leadingLfKey: r12Frame(20, {
+        app: 'Chromium',
+        hints: [r12Origin, r12Prior, r12StrEntry(r12TailH, 'value'), r12OtherOrigin],
+      }),
+      leadingLfValue: r12Frame(20, {
+        app: 'Chromium',
+        hints: [r12Origin, r12Prior, r12StrEntry('extra', r12TailH), r12OtherOrigin],
+      }),
+      missingQuote: r12Frame(20, {
+        hints: [r12Desk, r12StrEntry('category', 'missing'), r12Desk],
+      }).replace('string "missing"', 'string "missing'),
+      missingClose: r12Frame(20, {
+        hints: [
+          r12Desk,
+          r12Entry('category', 'array [\n            string "open"\n         ]'),
+          r12Desk,
+        ],
+      }).replace('         ]\n', ''),
+      unclosedFinalValue: r12Frame(20, {
+        hints: [r12Desk, r12StrEntry('category', 'missing')],
+      }).replace('string "missing"', 'string "missing'),
+      unclosedBody: r12Frame(20, { hints: [r12Desk] }).replace('string "Body 20"', 'string "Body 20'),
+      trailingGarbageAfterQuote: r12Frame(20, {
+        app: 'Chromium',
+        hints: [
+          '      dict entry(\n         string "desktop-entry"\n         variant             string "chromium"\ninjected-second-line"\n      )',
+          r12Origin,
+        ],
+      }),
+    };
+
+    for (const [cName, badFrame20] of Object.entries(r12H1Cases)) {
+      for (const oneByte of [false, true]) {
+        const db12 = new MeridianDatabase(r5Dir, `r12-h1-${cName}-${oneByte}.sqlite`);
+        try {
+          db12.saveWorkbenchSettings({
+            telegramPublicChannels: [],
+            whatsappSidecarEnabled: false,
+          });
+          const proc = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: () => true,
+          });
+          const seen: number[] = [];
+          const mgr = new BridgeManager({
+            dataDir: r5Dir,
+            env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+            dbusOptions: {
+              wireMode: 'text',
+              spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+            },
+            ledger: {
+              getWorkbenchSettings: async () => db12.getWorkbenchSettings(),
+              ingestMessage: async (m) => {
+                seen.push(Number(m.meta?.serial));
+                return db12.upsertMessage(m);
+              },
+            },
+          });
+          await mgr.start();
+          const buf = Buffer.from(badFrame20 + r12Control30, 'utf8');
+          if (oneByte) {
+            for (let i = 0; i < buf.length; i++) proc.stdout.write(buf.subarray(i, i + 1));
+          } else {
+            proc.stdout.write(buf);
+          }
+          await mgr.stop();
+          expect(seen).toEqual([30]);
+          expect(db12.listMessages('wechat').map((m) => m.body)).toEqual(['Body 30']);
+          expect(db12.listMessages('whatsapp')).toEqual([]);
+        } finally {
+          db12.close();
+        }
+      }
+    }
+
+    for (const hintCount of [43, 50, 80] as const) {
+      const manyHintsFrame20 = r12Frame(20, {
+        hints: Array.from({ length: hintCount }, (_, i) => r12StrEntry(`field-${i}`, 'text')),
+      });
+      for (const oneByte of [false, true]) {
+        const dbH2 = new MeridianDatabase(r5Dir, `r12-h2-${hintCount}-${oneByte}.sqlite`);
+        try {
+          dbH2.saveWorkbenchSettings({
+            telegramPublicChannels: [],
+            whatsappSidecarEnabled: false,
+          });
+          const proc = Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: () => true,
+          });
+          const seen: number[] = [];
+          const mgr = new BridgeManager({
+            dataDir: r5Dir,
+            env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/fixture' },
+            dbusOptions: {
+              wireMode: 'text',
+              spawnImpl: (() => proc) as unknown as SpawnDbusFn,
+            },
+            ledger: {
+              getWorkbenchSettings: async () => dbH2.getWorkbenchSettings(),
+              ingestMessage: async (m) => {
+                seen.push(Number(m.meta?.serial));
+                return dbH2.upsertMessage(m);
+              },
+            },
+          });
+          await mgr.start();
+          const buf = Buffer.from(manyHintsFrame20 + r12Control30 + r12Control31, 'utf8');
+          if (oneByte) {
+            for (let i = 0; i < buf.length; i++) proc.stdout.write(buf.subarray(i, i + 1));
+          } else {
+            proc.stdout.write(buf);
+          }
+          await mgr.stop();
+          expect(seen).toEqual([20, 30, 31]);
+        } finally {
+          dbH2.close();
         }
       }
     }
