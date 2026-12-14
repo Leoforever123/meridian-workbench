@@ -818,6 +818,138 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(manager.pdfView.getVisible()).toBe(true);
     expect(manager.mediaView.getVisible()).toBe(false);
 
+    // 8d. `P1-04` Race A: Suspend Bilibili `/nav` BEFORE foreground navigation starts -> open PDF -> resolve `-101`:
+    //     MUST NOT replace the newer PDF and MUST report `loginStageOpened: false`!
+    manager.closeEmbeddedStage();
+    let biliNavEntered!: () => void;
+    const waitBiliNav = new Promise<void>((r) => {
+      biliNavEntered = r;
+    });
+    let releaseBiliNav!: () => void;
+    const preNavBiliPromise = syncBilibiliFollowings(
+      {
+        mediaSession: {
+          fetch: async () => {
+            biliNavEntered();
+            await new Promise<void>((r) => {
+              releaseBiliNav = r;
+            });
+            return new Response(JSON.stringify({ code: -101, data: null }), { status: 200 });
+          },
+        } as never,
+        safeLoadMediaURL: manager.safeLoadMediaURL.bind(manager),
+        getNavigationEpoch: manager.getNavigationEpoch.bind(manager),
+      },
+      { call: async () => ({}) as never }
+    );
+    await waitBiliNav;
+    await manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf`);
+    manager.syncGeometry({
+      rect: { x: 520, y: 120, width: 560, height: 700, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'pdf',
+      occlusionCount: 0,
+    });
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+    expect(manager.pdfView.getVisible()).toBe(true);
+
+    releaseBiliNav();
+    const preNavBiliRes = await preNavBiliPromise;
+    expect(preNavBiliRes.loginStageOpened).toBe(false);
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+    expect(manager.pdfView.getVisible()).toBe(true);
+    expect(manager.mediaView.getVisible()).toBe(false);
+    // Reapplying PDF geometry MUST keep PDF visible!
+    manager.syncGeometry({
+      rect: { x: 520, y: 120, width: 560, height: 700, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'pdf',
+      occlusionCount: 0,
+    });
+    expect(manager.getSnapshot().activeTarget).toBe('pdf');
+    expect(manager.pdfView.getVisible()).toBe(true);
+
+    // 8e. `P1-05`: Rejected foreground Spotify login over an active YouTube media stage resets native `activeTarget` to `null`
+    //     and signals `stageResetToReader: true` so React reconciles out of `embed`!
+    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    manager.syncGeometry({
+      rect: { x: 520, y: 120, width: 560, height: 700, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'media',
+      occlusionCount: 0,
+    });
+    expect(manager.getSnapshot().activeTarget).toBe('media');
+    expect(manager.mediaView.getVisible()).toBe(true);
+
+    mediaWc.loadHook = async () => {
+      throw new Error('ERR_CONNECTION_RESET');
+    };
+    const rejectedOverMedia = await syncSpotifySavedPodcasts(
+      {
+        mediaView: manager.mediaView,
+        safeLoadMediaURL: manager.safeLoadMediaURL.bind(manager),
+        getNavigationEpoch: manager.getNavigationEpoch.bind(manager),
+        withBackgroundMediaDocument: async (_url, fn) =>
+          fn({
+            getURL: () => 'https://accounts.spotify.com/en/login',
+            executeJavaScript: async () => ({}),
+          } as never),
+      },
+      { call: async () => ({}) as never }
+    );
+    mediaWc.loadHook = undefined;
+    expect(rejectedOverMedia.loginStageOpened).toBe(false);
+    expect(rejectedOverMedia.stageResetToReader).toBe(true);
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+    expect(manager.mediaView.getVisible()).toBe(false);
+
+    // 8f. `P1-06`: YouTube HTTP 302, 401, and 403 authentication branches ALL respect supersession (`loginStageOpened: false`)!
+    const { syncYouTubeSubscriptions } = await import('../src/electron/session-sync.js');
+    for (const ytStatus of [302, 401, 403] as const) {
+      manager.closeEmbeddedStage();
+      let ytLoadEntered!: () => void;
+      const waitYtLoad = new Promise<void>((r) => {
+        ytLoadEntered = r;
+      });
+      let resumeYtLoad!: () => void;
+      mediaWc.loadHook = async () => {
+        ytLoadEntered();
+        await new Promise<void>((r) => {
+          resumeYtLoad = r;
+        });
+      };
+      const headers: Record<string, string> =
+        ytStatus === 302
+          ? { location: 'https://accounts.google.com/ServiceLogin?service=youtube' }
+          : {};
+      const ytPromise = syncYouTubeSubscriptions(
+        {
+          mediaSession: {
+            fetch: async () => new Response('', { status: ytStatus, headers }),
+          } as never,
+          mediaView: manager.mediaView,
+          safeLoadMediaURL: manager.safeLoadMediaURL.bind(manager),
+          getNavigationEpoch: manager.getNavigationEpoch.bind(manager),
+        },
+        { call: async () => ({}) as never }
+      );
+      await waitYtLoad;
+      await manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf`);
+      manager.syncGeometry({
+        rect: { x: 520, y: 120, width: 560, height: 700, visible: true },
+        stageMode: 'embed',
+        activeTarget: 'pdf',
+        occlusionCount: 0,
+      });
+      resumeYtLoad();
+      mediaWc.loadHook = undefined;
+      const ytRes = await ytPromise;
+      expect(ytRes.loginStageOpened, `YouTube HTTP ${ytStatus} supersession`).toBe(false);
+      expect(manager.getSnapshot().activeTarget).toBe('pdf');
+      expect(manager.pdfView.getVisible()).toBe(true);
+      expect(manager.mediaView.getVisible()).toBe(false);
+    }
+
     // 9. `P1-13`: `safeLoadMediaURL` enforces bounded `timeoutMs` and resets to `null` when no PDF was active
     manager.closeEmbeddedStage();
     mediaWc.loadHook = () =>

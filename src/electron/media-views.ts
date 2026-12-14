@@ -74,6 +74,7 @@ export class MediaViewsManager {
   private stageMode: 'reader' | 'embed' = 'reader';
   private occlusionCount = 0;
   private navigationSeq = 0;
+  private foregroundTargetEpoch = 0;
   private googleAuthFlowActive = false;
   private mediaFocused = false;
   private pdfFocused = false;
@@ -476,22 +477,36 @@ export class MediaViewsManager {
     this.emitSnapshot();
   }
 
+  getNavigationEpoch(): number {
+    return this.foregroundTargetEpoch;
+  }
+
   async safeLoadMediaURL(
     rawUrl: string,
-    options: { allowGoogleAuth?: boolean; timeoutMs?: number } = {}
+    options: { allowGoogleAuth?: boolean; timeoutMs?: number; expectedEpoch?: number } = {}
   ): Promise<StageStateSnapshot> {
+    if (
+      options.expectedEpoch !== undefined &&
+      this.foregroundTargetEpoch !== options.expectedEpoch
+    ) {
+      // Pre-navigation supersession: a newer foreground PDF/media load or close happened while
+      // provider authentication inspection was still in flight (`P1-04` Race A, `P1-06`).
+      return { ...this.getSnapshot(), committed: false };
+    }
     const normalized = normalizeMediaStageUrl(rawUrl);
     const allowAuth = Boolean(options.allowGoogleAuth);
     if (!isAllowedMediaUrl(normalized, { allowGoogleAuth: allowAuth })) {
       this.recordBlockedNavigation(rawUrl);
       throw new Error(`Blocked media navigation outside allowlist: ${rawUrl.slice(0, 140)}`);
     }
+    this.foregroundTargetEpoch += 1;
     const seq = ++this.navigationSeq;
     const prevTarget = this.activeTarget;
     const prevDesiredTarget = this.desiredGeometryTarget;
     const prevStageMode = this.stageMode;
     this.googleAuthFlowActive = allowAuth && isGoogleAuthFlowUrl(normalized);
     this.lastBlockedUrl = null;
+    let didResetOwnedMediaStage = false;
 
     const rollbackOrResetFailedMediaLoad = () => {
       if (!this.destroyed && this.navigationSeq === seq) {
@@ -504,6 +519,7 @@ export class MediaViewsManager {
           this.stageMode = prevStageMode;
         } else {
           // Never expose a previously loaded unrelated media document on failed navigation (`P1-05`)
+          didResetOwnedMediaStage = true;
           this.stageMode = 'reader';
           this.activeTarget = null;
           this.desiredGeometryTarget = null;
@@ -538,6 +554,10 @@ export class MediaViewsManager {
       }
     } catch (err) {
       rollbackOrResetFailedMediaLoad();
+      if (err && typeof err === 'object') {
+        (err as Error & { stageResetToReader?: boolean }).stageResetToReader =
+          didResetOwnedMediaStage;
+      }
       throw err;
     }
 
@@ -558,6 +578,7 @@ export class MediaViewsManager {
   }
 
   async safeLoadPdfURL(rawUrl: string): Promise<StageStateSnapshot> {
+    this.foregroundTargetEpoch += 1;
     const seq = ++this.navigationSeq;
     const allowed = await isAllowedPdfUrlAsync(rawUrl, this.pdfCacheDir);
     if (!allowed) {
@@ -700,6 +721,13 @@ export class MediaViewsManager {
     const wasOccludedOrReader = this.occlusionCount > 0 || this.stageMode !== 'embed';
     this.lastRect = payload.rect;
     if (payload.stageMode !== 'embed') {
+      if (
+        this.stageMode === 'embed' ||
+        this.activeTarget !== null ||
+        this.desiredGeometryTarget !== null
+      ) {
+        this.foregroundTargetEpoch += 1;
+      }
       // Unconditionally invalidate any pending async admission or load whenever React asserts `reader` (`P1-04` Race B)
       this.navigationSeq += 1;
       this.googleAuthFlowActive = false;
@@ -732,6 +760,7 @@ export class MediaViewsManager {
 
   closeEmbeddedStage(): StageStateSnapshot {
     const closingPdf = this.activeTarget === 'pdf';
+    this.foregroundTargetEpoch += 1;
     this.navigationSeq += 1;
     this.googleAuthFlowActive = false;
     this.stageMode = 'reader';

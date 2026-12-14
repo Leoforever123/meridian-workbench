@@ -1086,7 +1086,8 @@ export class MeridianDatabase {
   ): CopilotMessage[] {
     const current = this.getCopilotMessages(contextKind, contextId, maxAgeDays);
     const freshIncoming = filterNonExpiredCopilotMessages(newMessages, maxAgeDays);
-    const combined = [...current, ...freshIncoming].slice(-40);
+    const maxRetained = Math.max(200, current.length + freshIncoming.length);
+    const combined = [...current, ...freshIncoming].slice(-maxRetained);
     const id = deterministicId('thd', contextKind, contextId);
 
     if (combined.length === 0) {

@@ -206,6 +206,7 @@ export interface SessionSyncReport {
   platform: 'bilibili' | 'youtube' | 'spotify' | 'manual';
   authenticated: boolean;
   loginStageOpened?: boolean;
+  stageResetToReader?: boolean;
   failureKind?: 'unauthenticated' | 'invalid_surface' | 'blocked';
   imported: number;
   updated: number;

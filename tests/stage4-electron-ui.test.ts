@@ -46,6 +46,7 @@ import {
 } from '../src/electron/security-policy.js';
 import {
   STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS,
+  extractYouTubeChannelsFromBrowseJson,
   extractYouTubeChannelsFromHtml,
   fetchSessionBoundedText,
   syncBilibiliFollowings,
@@ -1694,5 +1695,392 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
     expect(spotifyExplicitTestIdRes.entries.map((e) => e.showId)).toEqual([
       '1SavedShowId12345678',
     ]);
+
+    // 7. Round-6 `P1-15`: Upgrades from BOTH schema v5 and schema v7 preserve ALL complementary durable columns
+    //    (`source_id`, `fulltext_status`, `tags_json`, `metrics_json`, `content_md`, `media_url`, `transcript_kind`),
+    //    preserve ALL 44 distinct Copilot messages (`22 + 22`) without `.slice(-40)` truncation, AND recover corrupted JSON!
+    for (const startVersion of [5, 7] as const) {
+      const migDir = makeTempDir(`meridian-r6-v${startVersion}-mig-`);
+      cleanupDirs.push(migDir);
+      const migDbPath = path.join(migDir, 'meridian.sqlite');
+      const rawDb = new DatabaseSync(migDbPath);
+      rawDb.exec(`
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT '2026-12-13T00:00:00.000Z');
+        ${Array.from({ length: startVersion }, (_, idx) => `INSERT INTO schema_migrations(version) VALUES (${idx + 1});`).join('\n')}
+        CREATE TABLE sources (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          platform TEXT NOT NULL,
+          canonical_handle TEXT NOT NULL,
+          title TEXT NOT NULL,
+          feed_url TEXT,
+          site_url TEXT NOT NULL,
+          avatar_url TEXT,
+          subscribed INTEGER NOT NULL DEFAULT 1,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          last_synced_at TEXT,
+          last_error TEXT,
+          meta_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          UNIQUE(platform, canonical_handle)
+        );
+        CREATE TABLE items (
+          rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+          platform TEXT NOT NULL,
+          canonical_external_id TEXT NOT NULL,
+          partition TEXT NOT NULL,
+          venue TEXT,
+          title TEXT NOT NULL,
+          author TEXT,
+          url TEXT NOT NULL,
+          media_url TEXT,
+          pdf_url TEXT,
+          local_pdf_path TEXT,
+          thumbnail_url TEXT,
+          published_at TEXT NOT NULL,
+          duration_sec INTEGER,
+          summary_text TEXT NOT NULL DEFAULT '',
+          content_md TEXT NOT NULL DEFAULT '',
+          fulltext_status TEXT NOT NULL DEFAULT 'abstract_only',
+          pages_json TEXT NOT NULL DEFAULT '[]',
+          transcript_kind TEXT NOT NULL DEFAULT 'none',
+          transcript_json TEXT NOT NULL DEFAULT '[]',
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          metrics_json TEXT NOT NULL DEFAULT '{}',
+          discovery_json TEXT,
+          ai_digest_md TEXT,
+          ai_provenance TEXT NOT NULL DEFAULT 'none',
+          ai_model_id TEXT,
+          ai_grounding_json TEXT,
+          is_read INTEGER NOT NULL DEFAULT 0,
+          is_starred INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          UNIQUE(platform, canonical_external_id)
+        );
+        CREATE TABLE copilot_threads (
+          id TEXT PRIMARY KEY,
+          context_kind TEXT NOT NULL,
+          context_id TEXT NOT NULL,
+          model_id TEXT NOT NULL DEFAULT 'deepseek-flash',
+          messages_json TEXT NOT NULL DEFAULT '[]',
+          updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          UNIQUE(context_kind, context_id)
+        );
+        INSERT INTO sources (id, kind, platform, canonical_handle, title, feed_url, site_url, subscribed, enabled)
+        VALUES ('saved', 'podcast', 'podcast', 'rss:https://saved.example.com/feed.xml', 'Saved Show', 'https://saved.example.com/feed.xml', 'https://saved.example.com', 1, 1);
+      `);
+      const nowMs = Date.now();
+      const canMsgs22 = Array.from({ length: 22 }, (_, i) => ({
+        id: `can_m_${i + 1}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `Canonical conversation turn ${i + 1}`,
+        createdAt: new Date(nowMs - (50 - i) * 60_000).toISOString(),
+      }));
+      const legMsgs22 = Array.from({ length: 22 }, (_, i) => ({
+        id: `leg_m_${i + 1}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `Legacy conversation turn ${i + 1}`,
+        createdAt: new Date(nowMs - (100 - i) * 60_000).toISOString(),
+      }));
+      const longMd = 'Full podcast show-notes markdown content with deep technical breakdown. '.repeat(4);
+
+      rawDb
+        .prepare(
+          `INSERT INTO items (id, source_id, platform, canonical_external_id, partition, title, url, media_url, content_md, fulltext_status, transcript_kind, transcript_json, tags_json, metrics_json, published_at)
+           VALUES (?, ?, ?, ?, 'podcast', ?, 'https://saved.example.com/ep1', ?, ?, ?, ?, ?, ?, ?, '2026-12-13T00:00:00.000Z')`
+        )
+        .run(
+          'can_ep1',
+          null,
+          'podcast',
+          'pod:rss:https://saved.example.com/feed.xml::ep-1',
+          'Saved Episode 1',
+          null,
+          '',
+          'abstract_only',
+          'none',
+          '[]',
+          '[]',
+          '{}'
+        );
+      rawDb
+        .prepare(
+          `INSERT INTO items (id, source_id, platform, canonical_external_id, partition, title, url, media_url, content_md, fulltext_status, transcript_kind, transcript_json, tags_json, metrics_json, published_at)
+           VALUES (?, ?, ?, ?, 'podcast', ?, 'https://saved.example.com/ep1', ?, ?, ?, ?, ?, ?, ?, '2026-12-13T00:00:00.000Z')`
+        )
+        .run(
+          'leg_ep1',
+          'saved',
+          'podcast_rss',
+          'pod:rss:https://saved.example.com/feed.xml::ep-1',
+          'Saved Episode 1',
+          'https://saved.example.com/ep1.mp3',
+          longMd,
+          'markdown_full',
+          'timed',
+          '[{"startSec":12,"text":"Timed segment"}]',
+          '["Podcast","Saved Show"]',
+          '{"episode":1}'
+        );
+      rawDb
+        .prepare(
+          `INSERT INTO copilot_threads (id, context_kind, context_id, messages_json, updated_at)
+           VALUES (?, 'item', ?, ?, '2026-12-13T02:00:00.000Z')`
+        )
+        .run('thd_can_22', 'can_ep1', JSON.stringify(canMsgs22));
+      rawDb
+        .prepare(
+          `INSERT INTO copilot_threads (id, context_kind, context_id, messages_json, updated_at)
+           VALUES (?, 'item', ?, ?, '2026-12-13T01:00:00.000Z')`
+        )
+        .run('thd_leg_22', 'leg_ep1', JSON.stringify(legMsgs22));
+
+      // Second colliding pair with malformed JSON in legacy thread to verify zero silent loss (`P1-15`)
+      rawDb
+        .prepare(
+          `INSERT INTO items (id, source_id, platform, canonical_external_id, partition, title, url, published_at)
+           VALUES ('can_ep2', 'saved', 'podcast', 'pod:rss:https://saved.example.com/feed.xml::ep-2', 'podcast', 'Episode 2', 'https://saved.example.com/ep2', '2026-12-13T00:00:00.000Z'),
+                  ('leg_ep2', 'saved', 'podcast_rss', 'pod:rss:https://saved.example.com/feed.xml::ep-2', 'podcast', 'Episode 2', 'https://saved.example.com/ep2', '2026-12-13T00:00:00.000Z')`
+        )
+        .run();
+      const recentIso = new Date(nowMs - 10 * 60_000).toISOString();
+      rawDb
+        .prepare(
+          `INSERT INTO copilot_threads (id, context_kind, context_id, messages_json, updated_at)
+           VALUES ('thd_can_ep2', 'item', 'can_ep2', ?, ?),
+                  ('thd_leg_ep2_corrupt', 'item', 'leg_ep2', '{"corrupted_note":"must not be silently dropped', ?)`
+        )
+        .run(
+          JSON.stringify([
+            {
+              id: 'valid_can_ep2',
+              role: 'user',
+              content: 'Valid canonical question',
+              createdAt: recentIso,
+            },
+          ]),
+          recentIso,
+          recentIso
+        );
+      rawDb.close();
+
+      const upgraded = new MeridianDatabase(migDir);
+      try {
+        const ep1 = upgraded.getItemById('can_ep1')!;
+        expect(ep1.sourceId).toBe('saved');
+        expect(ep1.fulltextStatus).toBe('markdown_full');
+        expect(ep1.tags).toEqual(['Podcast', 'Saved Show']);
+        expect(ep1.metrics).toEqual({ episode: 1 });
+        expect(ep1.contentMd).toBe(longMd);
+        expect(ep1.mediaUrl).toBe('https://saved.example.com/ep1.mp3');
+        expect(ep1.transcriptKind).toBe('timed');
+        // Must also appear in active podcast subscription stream because `sourceId = 'saved'` is preserved!
+        expect(upgraded.listItems({ partition: 'podcast' }).map((x) => x.id)).toContain('can_ep1');
+
+        const merged44 = upgraded.getCopilotMessages('item', 'can_ep1');
+        expect(merged44).toHaveLength(44);
+        // Subsequent runtime append MUST NOT truncate 44 back down to 40!
+        const afterAppend = upgraded.appendCopilotMessages('item', 'can_ep1', 'deepseek-flash', [
+          {
+            id: 'post_mig_45',
+            role: 'user',
+            content: 'Follow-up after migration',
+            createdAt: new Date(nowMs).toISOString(),
+          },
+        ]);
+        expect(afterAppend).toHaveLength(45);
+
+        const ep2Msgs = upgraded.getCopilotMessages('item', 'can_ep2');
+        expect(ep2Msgs).toHaveLength(2);
+        expect(ep2Msgs.some((m) => m.id === 'valid_can_ep2')).toBe(true);
+        expect(ep2Msgs.some((m) => m.content.includes('must not be silently dropped'))).toBe(true);
+      } finally {
+        upgraded.close();
+      }
+    }
+
+    // 8. Round-6 `P1-10` & `P1-11` adversarial YouTube & Spotify ownership checks:
+    // (a) Signed-in initial YouTube JSON containing ONLY unowned `onResponseReceivedActions` (`targetId: "recommended-channels"`) -> rejected!
+    const ytInitialUnownedActionHtml = `
+      <script>
+        ytcfg.set({"LOGGED_IN":true});
+        var ytInitialData = {
+          "onResponseReceivedActions": [{
+            "appendContinuationItemsAction": {
+              "targetId": "recommended-channels",
+              "continuationItems": [{
+                "channelRenderer": { "channelId": "UCXXXXXXXXXXXXXXXXXXXXXX", "title": { "simpleText": "Unowned Action Channel" } }
+              }]
+            }
+          }]
+        };
+      </script>
+    `;
+    expect(extractYouTubeChannelsFromHtml(ytInitialUnownedActionHtml).entries).toEqual([]);
+
+    // (b) Valid `FEchannels` initial tab + continuation response returning `targetId: "recommended-channels"`,
+    //     `richShelfRenderer.title.content = "You might enjoy"`, and `subscriptionButton.subscribeButtonRenderer.subscribed = false`!
+    const ytComplexOwnershipHtml = `
+      <script>
+        ytcfg.set({"LOGGED_IN":true,"INNERTUBE_API_KEY":"AIzaSyTestKey123456789012345"});
+        var ytInitialData = {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[
+          {"tabRenderer":{"selected":true,"endpoint":{"browseEndpoint":{"browseId":"FEchannels"}},"content":{"sectionListRenderer":{"targetId":"channels-sub-list","contents":[
+            {"itemSectionRenderer":{"contents":[
+              {"channelRenderer":{"channelId":"UC1111111111111111111111","title":{"simpleText":"Subscribed Systems Channel"}}},
+              {"channelRenderer":{"channelId":"UC2222222222222222222222","title":{"simpleText":"Explicitly Unsubscribed Nested"},"subscriptionButton":{"subscribeButtonRenderer":{"subscribed":false}}}}
+            ]}},
+            {"richShelfRenderer":{"title":{"content":"You might enjoy"},"contents":[
+              {"channelRenderer":{"channelId":"UC3333333333333333333333","title":{"simpleText":"ViewModel Content Promo"}}}
+            ]}},
+            {"richShelfRenderer":{"title":{"unknown2027Model":{"label":"Promo"}},"contents":[
+              {"channelRenderer":{"channelId":"UC4444444444444444444444","title":{"simpleText":"Fail-Closed Unknown Title Shape"}}}
+            ]}},
+            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"CONT_OWNED_1"}}}}
+          ]}}}}
+        ]}}};
+      </script>
+    `;
+    let importedYtEntries: Array<{ channelId: string; title: string }> = [];
+    await syncYouTubeSubscriptions(
+      {
+        mediaSession: {
+          cookies: { get: async () => [] },
+          fetch: async (reqUrl: string) => {
+            if (reqUrl.includes('/feed/channels')) {
+              return new Response(ytComplexOwnershipHtml, { status: 200 });
+            }
+            // Continuation returns BOTH an unowned `recommended-channels` action AND an owned `channels-sub-list` action
+            return new Response(
+              JSON.stringify({
+                onResponseReceivedActions: [
+                  {
+                    appendContinuationItemsAction: {
+                      targetId: 'recommended-channels',
+                      continuationItems: [
+                        {
+                          channelRenderer: {
+                            channelId: 'UC5555555555555555555555',
+                            title: { simpleText: 'Recommended Continuation Channel' },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    appendContinuationItemsAction: {
+                      targetId: 'channels-sub-list',
+                      continuationItems: [
+                        {
+                          channelRenderer: {
+                            channelId: 'UC6666666666666666666666',
+                            title: { simpleText: 'Owned Continuation Channel' },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          },
+        } as never,
+        mediaView: { webContents: {} } as never,
+        safeLoadMediaURL: async () => ({} as never),
+      },
+      {
+        call: (async (_method: string, payload: unknown) => {
+          importedYtEntries = (
+            payload as { entries: Array<{ channelId: string; title: string }> }
+          ).entries;
+          return {
+            platform: 'youtube',
+            authenticated: true,
+            imported: importedYtEntries.length,
+            updated: 0,
+            skipped: 0,
+            ambiguous: [],
+            warnings: [],
+          };
+        }) as never,
+      }
+    );
+    expect(importedYtEntries).toEqual([
+      { channelId: 'UC1111111111111111111111', title: 'Subscribed Systems Channel' },
+      { channelId: 'UC6666666666666666666666', title: 'Owned Continuation Channel' },
+    ]);
+    // Also verify unowned continuation when no initial `expectedTargetId` was set still rejects `recommended-channels`
+    expect(
+      extractYouTubeChannelsFromBrowseJson(
+        {
+          onResponseReceivedActions: [
+            {
+              appendContinuationItemsAction: {
+                targetId: 'recommended-channels',
+                continuationItems: [
+                  { channelRenderer: { channelId: 'UCXXXXXXXXXXXXXXXXXXXXXX' } },
+                ],
+              },
+            },
+          ],
+        },
+        { mode: 'owned_continuation', expectedTargetId: null }
+      ).entries
+    ).toEqual([]);
+
+    // (c) Spotify Round-6 `P1-11` DOM wrapper & sub-region ownership fixtures:
+    // Fixture 1: Enclosing `<div>` inside `<main>` with `<h1>Podcasts</h1>` + `<section><h2>Your shows</h2>...</section>` + unidentified `<div role="grid">`
+    const spEnclosingDivRes = await runSpotifyReader(`
+      <main>
+        <div>
+          <h1>Podcasts</h1>
+          <section>
+            <h2>Your shows</h2>
+            <div role="grid">
+              <a href="/show/zzzzzzzzzzzz">Saved</a>
+            </div>
+          </section>
+          <div role="grid">
+            <a href="/show/abc123456789">Unidentified</a>
+          </div>
+        </div>
+      </main>
+    `);
+    expect(spEnclosingDivRes.entries.map((e) => e.title)).toEqual(['Saved']);
+
+    // Fixture 2: Two sibling grids inside one wrapper under `<h2>Your shows</h2>` and `<h2>Made for you</h2>`
+    const spSiblingHeadingsRes = await runSpotifyReader(`
+      <main>
+        <div>
+          <h2>Your shows</h2>
+          <div role="grid">
+            <a href="/show/savedSibling1234">Saved Sibling</a>
+          </div>
+          <h2>Made for you</h2>
+          <div role="grid">
+            <a href="/show/promoSibling5678">Made For You Sibling</a>
+          </div>
+        </div>
+      </main>
+    `);
+    expect(spSiblingHeadingsRes.entries.map((e) => e.title)).toEqual(['Saved Sibling']);
+
+    // Fixture 3: Nested `Staff picks` section/grid inside a positive `[data-testid="collection-podcasts-grid"]` container
+    const spNestedStaffPicksRes = await runSpotifyReader(`
+      <main>
+        <div data-testid="collection-podcasts-grid">
+          <a href="/show/savedOuterShow12">Saved Outer Show</a>
+          <section>
+            <h2>Staff picks</h2>
+            <div role="grid">
+              <a href="/show/staffPickShow345">Staff Pick Show</a>
+            </div>
+          </section>
+        </div>
+      </main>
+    `);
+    expect(spNestedStaffPicksRes.entries.map((e) => e.title)).toEqual(['Saved Outer Show']);
   });
 });

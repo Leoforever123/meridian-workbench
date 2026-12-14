@@ -1079,60 +1079,74 @@ function formatTimedSegmentsForPrompt(segments: TranscriptSegment[]): string {
     .join('\n');
 }
 
-function extractSerializedPageNumbers(serializedContext: string): number[] {
-  const withoutTruncTail = serializedContext.replace(/\n\.\.\.\[TRUNCATED\]$/, '');
-  const re = /\[PAGE (\d+)\]\n([\s\S]*?)(?=\n\n\[PAGE \d+\]\n|$)/g;
-  const pages: number[] = [];
-  const seen = new Set<number>();
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(withoutTruncTail)) !== null) {
-    const pageNum = Number(match[1]);
-    const body = (match[2] ?? '').trim();
-    if (Number.isInteger(pageNum) && pageNum >= 1 && body.length > 0 && !seen.has(pageNum)) {
-      seen.add(pageNum);
-      pages.push(pageNum);
-    }
-  }
-  return pages;
+function escapeReservedPageMarkers(raw: string): string {
+  return raw.replace(/\[\s*page\s+(\d+)\s*\]/gi, '⟦PAGE $1⟧');
 }
 
 function buildBoundedPaperGroundedContext(
   item: FeedItem,
   totalExtractedPages: number,
   sampledPages: PaperPage[],
-  maxContextChars = MAX_ITEM_CONTEXT_CHARS
-): { contextBody: string; suppliedPageNumbers: number[] } {
-  const boundedTitle = item.title.slice(0, 600);
-  const boundedAuthors = (item.author ?? '').slice(0, 2000);
-  const header = `Title: ${boundedTitle}\nVenue: ${
-    item.venue ?? 'Paper'
-  }\nAuthors: ${boundedAuthors}\nTotal Extracted Pages: ${totalExtractedPages}`;
+  options: {
+    maxContextChars?: number;
+    perPageSliceChars?: number;
+    preamble?: string;
+    includeSummaryInHeader?: boolean;
+  } = {}
+): { fullUntrustedPayload: string; contextBody: string; suppliedPageNumbers: number[] } {
+  const maxContextChars = options.maxContextChars ?? MAX_ITEM_CONTEXT_CHARS;
+  const perPageSliceChars = options.perPageSliceChars ?? 1700;
+  const preamble = escapeReservedPageMarkers(options.preamble ?? '');
+  const boundedTitle = escapeReservedPageMarkers(item.title.slice(0, 600));
+  const boundedVenue = escapeReservedPageMarkers((item.venue ?? 'Paper').slice(0, 160));
+  const boundedAuthors = escapeReservedPageMarkers((item.author ?? '').slice(0, 2000));
+  const summaryPart = options.includeSummaryInHeader
+    ? `\nFulltext Status: ${item.fulltextStatus}\nSummary: ${escapeReservedPageMarkers(
+        item.summaryText.slice(0, 2400)
+      )}`
+    : '';
+  const header = `Title: ${boundedTitle}\nVenue: ${boundedVenue}\nAuthors: ${boundedAuthors}\nTotal Extracted Pages: ${totalExtractedPages}${summaryPart}`;
 
-  const acceptedBlocks: string[] = [];
+  const acceptedBlocks: Array<{ page: number; block: string }> = [];
+  const seenPages = new Set<number>();
+
   for (const p of sampledPages) {
-    const trimmed = p.text.trim();
+    if (!Number.isInteger(p.page) || p.page < 1 || p.page > totalExtractedPages) {
+      continue;
+    }
+    if (seenPages.has(p.page)) {
+      continue;
+    }
+    const escapedPageText = escapeReservedPageMarkers(p.text);
+    const trimmed = escapedPageText.trim();
     if (!trimmed) continue;
-    const rawSlice = p.text.slice(0, 1700);
+
+    const rawSlice = escapedPageText.slice(0, perPageSliceChars);
     const fullCandidateBlock = `[PAGE ${p.page}]\n${rawSlice}`;
-    const candidatePayload = `${header}\n\n${[...acceptedBlocks, fullCandidateBlock].join('\n\n')}`;
+    const candidateBlocks = [...acceptedBlocks.map((b) => b.block), fullCandidateBlock];
+    const candidatePayload = `${preamble}${header}\n\n${candidateBlocks.join('\n\n')}`;
     const sanitizedFull = sanitizeUntrustedPayload(candidatePayload, maxContextChars);
     if (!sanitizedFull.endsWith('\n...[TRUNCATED]')) {
-      acceptedBlocks.push(fullCandidateBlock);
+      seenPages.add(p.page);
+      acceptedBlocks.push({ page: p.page, block: fullCandidateBlock });
       continue;
     }
 
     // Only fall back to partial page slicing if even the VERY FIRST page could not fit alongside metadata
     if (acceptedBlocks.length === 0) {
-      const prefix = `${header}\n\n[PAGE ${p.page}]\n`;
+      const prefix = `${preamble}${header}\n\n[PAGE ${p.page}]\n`;
       const sanitizedPrefix = sanitizeUntrustedPayload(prefix, maxContextChars);
       const availableForBody = maxContextChars - sanitizedPrefix.length - 32;
       if (availableForBody >= 32) {
         const fittedBody = rawSlice.slice(0, availableForBody).trimEnd();
-        if (fittedBody.length > 0) {
+        if (fittedBody.trim().length > 0) {
           const fittedBlock = `[PAGE ${p.page}]\n${fittedBody}`;
-          const fittedCandidate = `${header}\n\n${fittedBlock}`;
-          if (!sanitizeUntrustedPayload(fittedCandidate, maxContextChars).endsWith('\n...[TRUNCATED]')) {
-            acceptedBlocks.push(fittedBlock);
+          const fittedCandidate = `${preamble}${header}\n\n${fittedBlock}`;
+          if (
+            !sanitizeUntrustedPayload(fittedCandidate, maxContextChars).endsWith('\n...[TRUNCATED]')
+          ) {
+            seenPages.add(p.page);
+            acceptedBlocks.push({ page: p.page, block: fittedBlock });
           }
         }
       }
@@ -1141,11 +1155,19 @@ function buildBoundedPaperGroundedContext(
   }
 
   const contextBody =
-    acceptedBlocks.length > 0 ? `${header}\n\n${acceptedBlocks.join('\n\n')}` : header;
-  const finalSerialized = sanitizeUntrustedPayload(contextBody, maxContextChars);
+    acceptedBlocks.length > 0
+      ? `${header}\n\n${acceptedBlocks.map((b) => b.block).join('\n\n')}`
+      : header;
+  const fullUntrustedPayload = `${preamble}${contextBody}`;
+  const finalSerialized = sanitizeUntrustedPayload(fullUntrustedPayload, maxContextChars);
+  const suppliedPageNumbers = finalSerialized.endsWith('\n...[TRUNCATED]')
+    ? []
+    : acceptedBlocks.map((b) => b.page);
+
   return {
+    fullUntrustedPayload,
     contextBody,
-    suppliedPageNumbers: extractSerializedPageNumbers(finalSerialized),
+    suppliedPageNumbers,
   };
 }
 
@@ -1172,12 +1194,10 @@ export async function summarizeFeedItemWithDsh(
 
   if (item.partition === 'paper') {
     if (isPdfGrounded) {
-      const packed = buildBoundedPaperGroundedContext(
-        item,
-        pages.length,
-        sampledDshPages,
-        MAX_ITEM_CONTEXT_CHARS
-      );
+      const packed = buildBoundedPaperGroundedContext(item, pages.length, sampledDshPages, {
+        maxContextChars: MAX_ITEM_CONTEXT_CHARS,
+        perPageSliceChars: 1700,
+      });
       instruction =
         '请对这篇计算机系统/前沿学术论文进行严谨拆解，输出 Markdown（包含：1. 核心解决的问题；2. 关键系统机制与架构创新；3. 实验收益与局限性）。每个关键论断必须附上文中对应的真实页码标记，格式严格为 `[p. N]`（仅限输入中出现的页码）。';
       contextBody = packed.contextBody;
@@ -1336,31 +1356,47 @@ export async function askCopilotWithDsh(options: {
           ),
         ].join('\n')
       : 'No specific item is currently pinned and the local ledger has no synced items yet.';
-  const itemContext = options.item
-    ? [
-        `Selected Item Title: ${options.item.title}`,
-        `Partition: ${options.item.partition} | Platform: ${options.item.platform} | Venue: ${
-          options.item.venue ?? 'N/A'
-        }`,
-        `Fulltext Status: ${options.item.fulltextStatus}`,
-        `Summary: ${options.item.summaryText}`,
-        isPdfGrounded
-          ? nonBlankPages
-              .slice(0, 10)
-              .map((p) => `[PAGE ${p.page}]\n${p.text.slice(0, 1500)}`)
-              .join('\n\n')
-          : options.item.transcriptKind === 'timed' && options.item.transcript.length > 0
+  const historyPreamble = historyBlock ? `Recent Conversation:\n${historyBlock}\n\n---\n\n` : '';
+  let copilotSuppliedPageNumbers: number[] = [];
+  let fullUntrustedPayload: string;
+
+  if (options.item?.partition === 'paper' && isPdfGrounded) {
+    const packed = buildBoundedPaperGroundedContext(
+      options.item,
+      options.pages.length,
+      nonBlankPages.slice(0, 10),
+      {
+        maxContextChars: MAX_ITEM_CONTEXT_CHARS,
+        perPageSliceChars: 1500,
+        preamble: historyPreamble,
+        includeSummaryInHeader: true,
+      }
+    );
+    copilotSuppliedPageNumbers = packed.suppliedPageNumbers;
+    fullUntrustedPayload = packed.fullUntrustedPayload;
+  } else {
+    const itemContext = options.item
+      ? [
+          `Selected Item Title: ${options.item.title}`,
+          `Partition: ${options.item.partition} | Platform: ${options.item.platform} | Venue: ${
+            options.item.venue ?? 'N/A'
+          }`,
+          `Fulltext Status: ${options.item.fulltextStatus}`,
+          `Summary: ${options.item.summaryText}`,
+          options.item.transcriptKind === 'timed' && options.item.transcript.length > 0
             ? formatTimedSegmentsForPrompt(options.item.transcript)
             : options.item.contentMd,
-      ].join('\n\n')
-    : globalLedgerSummary;
+        ].join('\n\n')
+      : globalLedgerSummary;
+    fullUntrustedPayload = `${historyPreamble}${itemContext}`;
+  }
 
   const res = await executeZeroToolDshPrompt({
     instruction: `你是 Meridian 个人研究工作台的 AI 副驾驶。结合下方当前选中内容或全局订阅账本摘要，直接、严谨地回答用户问题：「${options.question.slice(
       0,
       1000
-    )}」。如果引用了已提取的 PDF 页面，请用 [p. N] 标注真实页码。`,
-    untrustedContent: `${historyBlock ? `Recent Conversation:\n${historyBlock}\n\n---\n\n` : ''}${itemContext}`,
+    )}」。如果引用了已提取的 PDF 页面，请用 [p. N] 标注真实页码（仅限输入中实际出现的页码）。`,
+    untrustedContent: fullUntrustedPayload,
     settings: options.settings,
     reasoningEffort: options.settings.dshModel === 'deepseek-v4-pro' ? 'high' : 'low',
     signal: options.signal,
@@ -1371,7 +1407,11 @@ export async function askCopilotWithDsh(options: {
   if (res.ok) {
     const cleaned =
       options.item?.partition === 'paper'
-        ? validatePageCitations(res.text, isPdfGrounded ? options.pages.length : 0)
+        ? validatePageCitations(
+            res.text,
+            isPdfGrounded ? options.pages.length : 0,
+            copilotSuppliedPageNumbers
+          )
         : res.text;
     return { answer: cleaned, provenance: 'dsh_live' };
   }

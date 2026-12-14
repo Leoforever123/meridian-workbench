@@ -159,6 +159,7 @@ type StageSession =
       ownerItemId: string | null;
       ownerPartition: PartitionId;
       authProvider: 'bilibili' | 'youtube' | 'spotify' | null;
+      authSessionId: number | null;
     };
 
 function resolveEmbeddedPdfTargetUrl(item: FeedItem, pageNumber?: number): string | null {
@@ -296,6 +297,7 @@ export const App: React.FC = () => {
   const [stageSession, setStageSession] = React.useState<StageSession>({ mode: 'reader' });
   const stageSessionRef = React.useRef<StageSession>(stageSession);
   stageSessionRef.current = stageSession;
+  const authSessionSeqRef = React.useRef(0);
   const [stageSnapshot, setStageSnapshot] = React.useState<StageStateSnapshotPayload>({
     activeTarget: null,
     currentUrl: null,
@@ -304,6 +306,8 @@ export const App: React.FC = () => {
     visible: false,
     embeddedFocused: false,
   });
+  const stageSnapshotRef = React.useRef<StageStateSnapshotPayload>(stageSnapshot);
+  stageSnapshotRef.current = stageSnapshot;
   const [embedSlotEl, setEmbedSlotEl] = React.useState<HTMLDivElement | null>(null);
   const streamCardRefs = React.useRef<Map<string, HTMLButtonElement>>(new Map());
 
@@ -599,7 +603,10 @@ export const App: React.FC = () => {
       });
       setSelectedMessageId((prev) => prev ?? payload.record.id);
     });
-    const unsubStage = api.onStageState((s) => setStageSnapshot(s));
+    const unsubStage = api.onStageState((s) => {
+      stageSnapshotRef.current = s;
+      setStageSnapshot(s);
+    });
 
     return () => {
       unsubProgress();
@@ -995,11 +1002,13 @@ export const App: React.FC = () => {
             ownerItemId: item.id,
             ownerPartition: expectedPartition,
             authProvider: null,
+            authSessionId: null,
           });
           const snap = await api.loadEmbeddedStage('pdf', targetPdfUrl);
           if (navSeq !== stageNavSeqRef.current) {
             return;
           }
+          stageSnapshotRef.current = snap;
           setStageSnapshot(snap);
           return;
         }
@@ -1018,11 +1027,13 @@ export const App: React.FC = () => {
             ownerItemId: item.id,
             ownerPartition: expectedPartition,
             authProvider: null,
+            authSessionId: null,
           });
           const snap = await api.loadEmbeddedStage('media', item.url);
           if (navSeq !== stageNavSeqRef.current) {
             return;
           }
+          stageSnapshotRef.current = snap;
           setStageSnapshot(snap);
           return;
         }
@@ -1108,34 +1119,63 @@ export const App: React.FC = () => {
 
   const handleSyncSpecificSources = React.useCallback(
     async (groupKey: string, sourceIds: string[]) => {
-      if (sourceIds.length === 0 || typeof api.syncSources !== 'function') {
+      const uniqueIds = [
+        ...new Set(sourceIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+      ];
+      if (uniqueIds.length === 0 || typeof api.syncSources !== 'function') {
         await handleSyncAllSources();
         return;
       }
+      const SYNC_BATCH_CHUNK_SIZE = 200; // Strictly within IPC `max(250)` schema limit (`P1-17`)
       setIsSyncing(true);
       try {
-        const res = await api.syncSources(sourceIds);
-        setUnreadCounts(res.unreadCounts);
+        let totalSyncedOk = 0;
+        let totalSyncFailed = 0;
+        const allSyncErrors: string[] = [];
+        const remainingFailedIds: string[] = [];
+        let latestUnreadCounts: Record<PartitionId, number> | null = null;
+
+        for (let offset = 0; offset < uniqueIds.length; offset += SYNC_BATCH_CHUNK_SIZE) {
+          const chunk = uniqueIds.slice(offset, offset + SYNC_BATCH_CHUNK_SIZE);
+          try {
+            const res = await api.syncSources(chunk);
+            totalSyncedOk += res.syncedOk;
+            totalSyncFailed += res.syncFailed;
+            allSyncErrors.push(...res.syncErrors);
+            remainingFailedIds.push(...res.failedSourceIds);
+            latestUnreadCounts = res.unreadCounts;
+          } catch (chunkErr) {
+            const msg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+            totalSyncFailed += chunk.length;
+            allSyncErrors.push(msg);
+            remainingFailedIds.push(...chunk);
+          }
+        }
+
+        if (latestUnreadCounts) {
+          setUnreadCounts(latestUnreadCounts);
+        }
         const srcList = await api.listSources(false);
         setSources(srcList);
         setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
-        updateSyncDiagnosticGroup(groupKey, res.syncErrors, {
+        const unresolvedIds = [...new Set(remainingFailedIds)];
+        updateSyncDiagnosticGroup(groupKey, allSyncErrors, {
           kind: 'syncSources',
           groupKey,
-          sourceIds: res.failedSourceIds.length > 0 ? res.failedSourceIds : sourceIds,
+          sourceIds: unresolvedIds,
         });
         await reloadItems();
         showToast(
-          res.syncFailed > 0
-            ? `定向重试完成：成功 ${res.syncedOk} 个源，仍有 ${res.syncFailed} 个源异常`
-            : `定向重试完成：${res.syncedOk} 个订阅源已恢复正常`
+          totalSyncFailed > 0
+            ? `定向重试完成：成功 ${totalSyncedOk} 个源，仍有 ${totalSyncFailed} 个源异常`
+            : `定向重试完成：${totalSyncedOk} 个订阅源已恢复正常`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         updateSyncDiagnosticGroup(groupKey, [msg], {
           kind: 'syncSources',
           groupKey,
-          sourceIds,
+          sourceIds: uniqueIds,
         });
         showToast(`定向重试失败: ${msg}`);
       } finally {
@@ -1183,6 +1223,11 @@ export const App: React.FC = () => {
   const handleSessionSync = React.useCallback(
     async (platform: 'bilibili' | 'youtube' | 'spotify') => {
       const syncStartNavSeq = stageNavSeqRef.current;
+      const originAuthSessionId =
+        stageSessionRef.current.mode === 'embed' &&
+        stageSessionRef.current.authProvider === platform
+          ? stageSessionRef.current.authSessionId
+          : null;
       setIsSyncing(true);
       try {
         const report = await api.syncSessionSubscriptions(platform);
@@ -1191,6 +1236,18 @@ export const App: React.FC = () => {
             report.loginStageOpened === true ||
             (report.loginStageOpened === undefined && report.failureKind === undefined);
           if (!shouldOpenLoginStage) {
+            // If an owned failed foreground login reset native media view ownership to `null`,
+            // reconcile React to `reader` while preserving any open PDF or newer stage (`P1-05`).
+            if (
+              stageNavSeqRef.current === syncStartNavSeq &&
+              stageSessionRef.current.mode === 'embed' &&
+              stageSessionRef.current.target === 'media' &&
+              (report.stageResetToReader === true ||
+                stageSnapshotRef.current.activeTarget === null)
+            ) {
+              stageNavSeqRef.current += 1;
+              setStageSession({ mode: 'reader' });
+            }
             // Provider error, blocked redirect, superseded login, or missing collection grid (`P1-05`, `P1-06`, `P1-12`):
             // NEVER switch stage geometry to `media` (which could expose an unrelated document or clobber an open PDF).
             updateSyncDiagnosticGroup(
@@ -1218,6 +1275,7 @@ export const App: React.FC = () => {
           }
 
           stageNavSeqRef.current += 1;
+          const nextAuthSessionId = ++authSessionSeqRef.current;
           setIsSourcesModalOpen(false);
           const targetPartition: PartitionId =
             activePartitionRef.current === 'messages'
@@ -1242,15 +1300,21 @@ export const App: React.FC = () => {
             ownerItemId: null,
             ownerPartition: targetPartition,
             authProvider: platform,
+            authSessionId: nextAuthSessionId,
           });
           showToast(report.warnings[0] ?? `请先在内嵌媒体视图登录 ${platform}`);
           return;
         }
 
-        // Successfully synced authenticated session: read LIVE `stageSessionRef.current` so a newer non-auth stage
-        // (such as a video or PDF opened while sync was pending) is NEVER closed by stale closure state (`P1-04` Bug B)!
+        // Successfully synced authenticated session: close ONLY the exact auth session instance (`originAuthSessionId`)
+        // from which this sync was triggered — NEVER close a newly reopened auth stage for the same provider (`P1-04` B)!
         const liveStage = stageSessionRef.current;
-        if (liveStage.mode === 'embed' && liveStage.authProvider === platform) {
+        if (
+          originAuthSessionId !== null &&
+          liveStage.mode === 'embed' &&
+          liveStage.authProvider === platform &&
+          liveStage.authSessionId === originAuthSessionId
+        ) {
           handleCloseEmbeddedStage();
         }
         if (report.unreadCounts) {

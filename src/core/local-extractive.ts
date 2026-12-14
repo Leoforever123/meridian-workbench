@@ -180,6 +180,10 @@ export function generateLocalCopilotAnswer(
     }
     return '当前处于本地离线/免云端抽取模式。请先在左侧流中同步或选择一篇论文、播客、Newsletter 或视频，或在设置中确认 DeepSeek Harness 账号连接以启用多轮推理。';
   }
+  const safeQuestionEcho =
+    item.partition === 'paper'
+      ? validatePageCitations(question.slice(0, 80), 0, [])
+      : question.slice(0, 80);
   const digest = generateLocalExtractiveItemDigest(item, pages);
-  return `*(本地抽取回退回答 — 针对你的问题：「${question.slice(0, 80)}」)*\n\n${digest}`;
+  return `*(本地抽取回退回答 — 针对你的问题：「${safeQuestionEcho}」)*\n\n${digest}`;
 }

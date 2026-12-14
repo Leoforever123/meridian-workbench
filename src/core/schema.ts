@@ -212,6 +212,36 @@ export function pickNewestNumericIsoTimestamp(
   return Number.isFinite(bestMs) ? new Date(bestMs).toISOString() : fallbackIso;
 }
 
+function parseThreadMessagesLosslessly(
+  rawJson: string,
+  threadId: string,
+  updatedAt: string
+): Array<Record<string, unknown>> {
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((m): m is Record<string, unknown> =>
+        Boolean(m && typeof m === 'object' && !Array.isArray(m))
+      );
+    }
+  } catch {
+    // Preserve unparseable raw payload as a deterministic recovery envelope below (`P1-15`)
+  }
+  const trimmed = (rawJson ?? '').trim();
+  if (!trimmed || trimmed === '[]') {
+    return [];
+  }
+  return [
+    {
+      id: `recovered_${threadId}`,
+      role: 'assistant',
+      content: `[历史会话恢复记录 ${threadId}]: ${trimmed}`,
+      provenance: 'local_extractive',
+      createdAt: updatedAt,
+    },
+  ];
+}
+
 function mergeCopilotThreadsOnDuplicateItem(
   db: DatabaseSync,
   survivingItemId: string,
@@ -231,49 +261,342 @@ function mergeCopilotThreadsOnDuplicateItem(
     .get(survivingItemId) as { id: string; messages_json: string; updated_at: string } | undefined;
 
   if (!newThread) {
-    db.prepare('UPDATE copilot_threads SET context_id = ? WHERE id = ?').run(
-      survivingItemId,
-      oldThread.id
-    );
+    const moveRes = db
+      .prepare('UPDATE copilot_threads SET context_id = ? WHERE id = ?')
+      .run(survivingItemId, oldThread.id);
+    if (Number(moveRes.changes) !== 1) {
+      throw new Error(`Failed to rebind copilot thread ${oldThread.id} onto ${survivingItemId}`);
+    }
     return;
   }
 
-  let mergedMessages: Array<{ id?: string; createdAt?: string }> = [];
-  try {
-    const a = JSON.parse(oldThread.messages_json) as Array<{ id?: string; createdAt?: string }>;
-    const b = JSON.parse(newThread.messages_json) as Array<{ id?: string; createdAt?: string }>;
-    const seenIds = new Set<string>();
-    for (const m of [...a, ...b]) {
-      const mid = typeof m.id === 'string' ? m.id : JSON.stringify(m);
-      if (!seenIds.has(mid)) {
-        seenIds.add(mid);
-        mergedMessages.push(m);
-      }
+  const oldMessages = parseThreadMessagesLosslessly(
+    oldThread.messages_json,
+    oldThread.id,
+    oldThread.updated_at
+  );
+  const newMessages = parseThreadMessagesLosslessly(
+    newThread.messages_json,
+    newThread.id,
+    newThread.updated_at
+  );
+
+  const mergedMessages: Array<Record<string, unknown>> = [];
+  const seenIds = new Set<string>();
+  for (const m of [...oldMessages, ...newMessages]) {
+    const mid =
+      typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : JSON.stringify(m);
+    if (!seenIds.has(mid)) {
+      seenIds.add(mid);
+      mergedMessages.push(m);
     }
-    mergedMessages.sort((x, y) => {
-      const tx = Date.parse(String(x.createdAt ?? ''));
-      const ty = Date.parse(String(y.createdAt ?? ''));
-      if (Number.isFinite(tx) && Number.isFinite(ty) && tx !== ty) {
-        return tx - ty;
-      }
-      return String(x.createdAt ?? '').localeCompare(String(y.createdAt ?? ''));
-    });
-  } catch {
-    mergedMessages = [];
   }
+  mergedMessages.sort((x, y) => {
+    const tx = Date.parse(String(x.createdAt ?? ''));
+    const ty = Date.parse(String(y.createdAt ?? ''));
+    if (Number.isFinite(tx) && Number.isFinite(ty) && tx !== ty) {
+      return tx - ty;
+    }
+    return String(x.createdAt ?? '').localeCompare(String(y.createdAt ?? ''));
+  });
 
   const newestUpdatedAt = pickNewestNumericIsoTimestamp([
     oldThread.updated_at,
     newThread.updated_at,
-    ...mergedMessages.map((m) => m.createdAt),
+    ...mergedMessages.map((m) => (typeof m.createdAt === 'string' ? m.createdAt : null)),
   ]);
 
-  if (mergedMessages.length > 0) {
-    db.prepare(
-      'UPDATE copilot_threads SET messages_json = ?, updated_at = ? WHERE id = ?'
-    ).run(JSON.stringify(mergedMessages.slice(-40)), newestUpdatedAt, newThread.id);
+  // Preserve ALL distinct merged messages during duplicate-item reconciliation without destructive truncation (`P1-15`),
+  // and verify the surviving row update succeeded before removing the obsolete thread row.
+  const updateRes = db
+    .prepare('UPDATE copilot_threads SET messages_json = ?, updated_at = ? WHERE id = ?')
+    .run(JSON.stringify(mergedMessages), newestUpdatedAt, newThread.id);
+  if (Number(updateRes.changes) !== 1) {
+    throw new Error(
+      `Refusing to delete legacy copilot thread ${oldThread.id}: surviving thread ${newThread.id} update affected ${String(
+        updateRes.changes
+      )} rows`
+    );
   }
   db.prepare('DELETE FROM copilot_threads WHERE id = ?').run(oldThread.id);
+}
+
+interface ReconcilableItemRow {
+  id: string;
+  source_id: string | null;
+  source_subscribed: number | null;
+  venue: string | null;
+  title: string;
+  author: string | null;
+  url: string;
+  media_url: string | null;
+  pdf_url: string | null;
+  local_pdf_path: string | null;
+  thumbnail_url: string | null;
+  duration_sec: number | null;
+  summary_text: string;
+  content_md: string;
+  fulltext_status: string;
+  pages_json: string;
+  transcript_kind: string;
+  transcript_json: string;
+  tags_json: string;
+  metrics_json: string;
+  discovery_json: string | null;
+  ai_digest_md: string | null;
+  ai_provenance: string;
+  ai_model_id: string | null;
+  ai_grounding_json: string | null;
+  is_read: number;
+  is_starred: number;
+}
+
+function loadReconcilableItemRow(db: DatabaseSync, itemId: string): ReconcilableItemRow | undefined {
+  return db
+    .prepare(
+      `SELECT
+         i.id,
+         i.source_id,
+         s.subscribed AS source_subscribed,
+         i.venue,
+         i.title,
+         i.author,
+         i.url,
+         i.media_url,
+         i.pdf_url,
+         i.local_pdf_path,
+         i.thumbnail_url,
+         i.duration_sec,
+         i.summary_text,
+         i.content_md,
+         i.fulltext_status,
+         i.pages_json,
+         i.transcript_kind,
+         i.transcript_json,
+         i.tags_json,
+         i.metrics_json,
+         i.discovery_json,
+         i.ai_digest_md,
+         i.ai_provenance,
+         i.ai_model_id,
+         i.ai_grounding_json,
+         i.is_read,
+         i.is_starred
+       FROM items i
+       LEFT JOIN sources s ON s.id = i.source_id
+       WHERE i.id = ?`
+    )
+    .get(itemId) as ReconcilableItemRow | undefined;
+}
+
+function mergeDuplicateItemRowsNonDestructively(
+  db: DatabaseSync,
+  survivingItemId: string,
+  obsoleteItemId: string
+): void {
+  const can = loadReconcilableItemRow(db, survivingItemId);
+  const leg = loadReconcilableItemRow(db, obsoleteItemId);
+  if (!can || !leg || can.id === leg.id) {
+    return;
+  }
+
+  const pickNonEmpty = (primary: string | null, fallback: string | null): string | null => {
+    if (primary && primary.trim().length > 0) return primary;
+    if (fallback && fallback.trim().length > 0) return fallback;
+    return primary ?? fallback ?? null;
+  };
+  const rankFulltext = (status: string): number => {
+    if (status === 'pdf_extracted') return 3;
+    if (status === 'markdown_full') return 2;
+    return 1;
+  };
+  const rankTranscript = (kind: string, rawJson: string): number => {
+    const trimmed = (rawJson ?? '').trim();
+    if (!trimmed || trimmed === '[]') return 0;
+    if (kind === 'timed') return 3;
+    if (kind === 'untimed_guide') return 2;
+    return 1;
+  };
+  const rankProvenance = (prov: string, digest: string | null): number => {
+    if (!digest || !digest.trim()) return 0;
+    if (prov === 'dsh_live') return 2;
+    if (prov === 'local_extractive') return 1;
+    return 1;
+  };
+  const hasNonEmptyArrayJson = (rawJson: string): boolean => {
+    const trimmed = (rawJson ?? '').trim();
+    if (!trimmed || trimmed === '[]') return false;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      return Array.isArray(parsed) && parsed.length > 0;
+    } catch {
+      return false;
+    }
+  };
+  const mergeTagsJson = (primaryRaw: string, secondaryRaw: string): string => {
+    const parseArr = (raw: string): string[] => {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          return parsed
+            .filter((x): x is string => typeof x === 'string')
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0);
+        }
+      } catch {
+        // ignore invalid tags_json
+      }
+      return [];
+    };
+    const union = [...new Set([...parseArr(primaryRaw), ...parseArr(secondaryRaw)])];
+    return JSON.stringify(union);
+  };
+  const mergeMetricsJson = (primaryRaw: string, secondaryRaw: string): string => {
+    const parseObj = (raw: string): Record<string, unknown> => {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // ignore invalid metrics_json
+      }
+      return {};
+    };
+    const merged: Record<string, unknown> = { ...parseObj(secondaryRaw) };
+    for (const [k, v] of Object.entries(parseObj(primaryRaw))) {
+      if (v !== undefined && v !== null && v !== '') {
+        merged[k] = v;
+      }
+    }
+    return JSON.stringify(merged);
+  };
+
+  let mergedSourceId: string | null = can.source_id ?? leg.source_id ?? null;
+  if (can.source_id && leg.source_id) {
+    const canSub = can.source_subscribed ?? 0;
+    const legSub = leg.source_subscribed ?? 0;
+    mergedSourceId = legSub > canSub ? leg.source_id : can.source_id;
+  }
+
+  const mergedVenue = pickNonEmpty(can.venue, leg.venue);
+  const mergedTitle = pickNonEmpty(can.title, leg.title) ?? can.title;
+  const mergedAuthor = pickNonEmpty(can.author, leg.author);
+  const mergedUrl = pickNonEmpty(can.url, leg.url) ?? can.url;
+  const mergedMediaUrl = pickNonEmpty(can.media_url, leg.media_url);
+  const mergedPdfUrl = pickNonEmpty(can.pdf_url, leg.pdf_url);
+  const mergedLocalPdfPath = pickNonEmpty(can.local_pdf_path, leg.local_pdf_path);
+  const mergedThumbUrl = pickNonEmpty(can.thumbnail_url, leg.thumbnail_url);
+  const mergedDuration = can.duration_sec ?? leg.duration_sec ?? null;
+  const mergedSummary =
+    can.summary_text.trim().length >= leg.summary_text.trim().length &&
+    can.summary_text.trim().length > 0
+      ? can.summary_text
+      : leg.summary_text.trim().length > 0
+        ? leg.summary_text
+        : can.summary_text;
+  const mergedContentMd =
+    can.content_md.trim().length >= leg.content_md.trim().length &&
+    can.content_md.trim().length > 0
+      ? can.content_md
+      : leg.content_md.trim().length > 0
+        ? leg.content_md
+        : can.content_md;
+  const mergedFulltextStatus =
+    rankFulltext(leg.fulltext_status) > rankFulltext(can.fulltext_status)
+      ? leg.fulltext_status
+      : can.fulltext_status;
+  const mergedPagesJson = hasNonEmptyArrayJson(can.pages_json)
+    ? can.pages_json
+    : hasNonEmptyArrayJson(leg.pages_json)
+      ? leg.pages_json
+      : '[]';
+
+  const useLegTranscript =
+    rankTranscript(leg.transcript_kind, leg.transcript_json) >
+    rankTranscript(can.transcript_kind, can.transcript_json);
+  const mergedTranscriptKind = useLegTranscript ? leg.transcript_kind : can.transcript_kind;
+  const mergedTranscriptJson = useLegTranscript ? leg.transcript_json : can.transcript_json;
+
+  const mergedTagsJson = mergeTagsJson(can.tags_json, leg.tags_json);
+  const mergedMetricsJson = mergeMetricsJson(can.metrics_json, leg.metrics_json);
+  const mergedDiscoveryJson = pickNonEmpty(can.discovery_json, leg.discovery_json);
+
+  const mergedRead = Math.max(leg.is_read, can.is_read);
+  const mergedStar = Math.max(leg.is_starred, can.is_starred);
+
+  const useLegDigest =
+    rankProvenance(leg.ai_provenance, leg.ai_digest_md) >
+    rankProvenance(can.ai_provenance, can.ai_digest_md);
+  const mergedDigest = useLegDigest ? leg.ai_digest_md : can.ai_digest_md;
+  const mergedProv = useLegDigest ? leg.ai_provenance : can.ai_provenance;
+  const mergedModel = useLegDigest ? leg.ai_model_id : can.ai_model_id;
+  const mergedGrounding = useLegDigest ? leg.ai_grounding_json : can.ai_grounding_json;
+
+  const updRes = db
+    .prepare(
+      `UPDATE items
+       SET source_id = ?,
+           venue = ?,
+           title = ?,
+           author = ?,
+           url = ?,
+           media_url = ?,
+           pdf_url = ?,
+           local_pdf_path = ?,
+           thumbnail_url = ?,
+           duration_sec = ?,
+           summary_text = ?,
+           content_md = ?,
+           fulltext_status = ?,
+           pages_json = ?,
+           transcript_kind = ?,
+           transcript_json = ?,
+           tags_json = ?,
+           metrics_json = ?,
+           discovery_json = ?,
+           is_read = ?,
+           is_starred = ?,
+           ai_digest_md = ?,
+           ai_provenance = ?,
+           ai_model_id = ?,
+           ai_grounding_json = ?
+       WHERE id = ?`
+    )
+    .run(
+      mergedSourceId,
+      mergedVenue,
+      mergedTitle,
+      mergedAuthor,
+      mergedUrl,
+      mergedMediaUrl,
+      mergedPdfUrl,
+      mergedLocalPdfPath,
+      mergedThumbUrl,
+      mergedDuration,
+      mergedSummary,
+      mergedContentMd,
+      mergedFulltextStatus,
+      mergedPagesJson,
+      mergedTranscriptKind,
+      mergedTranscriptJson,
+      mergedTagsJson,
+      mergedMetricsJson,
+      mergedDiscoveryJson,
+      mergedRead,
+      mergedStar,
+      mergedDigest,
+      mergedProv,
+      mergedModel,
+      mergedGrounding,
+      can.id
+    );
+  if (Number(updRes.changes) !== 1) {
+    throw new Error(`Failed to update surviving reconciled item ${can.id}`);
+  }
+
+  mergeCopilotThreadsOnDuplicateItem(db, can.id, leg.id);
+  db.prepare('DELETE FROM items WHERE id = ?').run(leg.id);
 }
 
 function reconcileLegacySourcesAndItems(db: DatabaseSync): void {
@@ -433,18 +756,7 @@ function reconcileLegacySourcesAndItems(db: DatabaseSync): void {
 
     if (duplicate && duplicate.id !== row.id) {
       db.exec("INSERT INTO items_fts(items_fts) VALUES ('rebuild');");
-      const mergedRead = Math.max(row.is_read, duplicate.is_read);
-      const mergedStar = Math.max(row.is_starred, duplicate.is_starred);
-      const mergedDigest = duplicate.ai_digest_md ?? row.ai_digest_md;
-      const mergedProv =
-        duplicate.ai_provenance !== 'none' ? duplicate.ai_provenance : row.ai_provenance;
-      db.prepare(
-        `UPDATE items
-         SET is_read = ?, is_starred = ?, ai_digest_md = ?, ai_provenance = ?
-         WHERE id = ?`
-      ).run(mergedRead, mergedStar, mergedDigest, mergedProv, duplicate.id);
-      mergeCopilotThreadsOnDuplicateItem(db, duplicate.id, row.id);
-      db.prepare('DELETE FROM items WHERE id = ?').run(row.id);
+      mergeDuplicateItemRowsNonDestructively(db, duplicate.id, row.id);
     } else if (!duplicate) {
       db.prepare('UPDATE items SET canonical_external_id = ? WHERE id = ?').run(
         nextExtId,
@@ -545,94 +857,14 @@ function reconcilePodcastRssSources(db: DatabaseSync): void {
   // Reconcile item-level `(platform, canonical_external_id)` collisions BEFORE normalizing `podcast_rss` -> `podcast` (`P1-15`)
   const collidingPodcastItems = db
     .prepare(
-      `SELECT
-         leg.id AS leg_id,
-         leg.author AS leg_author,
-         leg.media_url AS leg_media_url,
-         leg.thumbnail_url AS leg_thumbnail_url,
-         leg.duration_sec AS leg_duration_sec,
-         leg.summary_text AS leg_summary_text,
-         leg.content_md AS leg_content_md,
-         leg.transcript_kind AS leg_transcript_kind,
-         leg.transcript_json AS leg_transcript_json,
-         leg.is_read AS leg_read,
-         leg.is_starred AS leg_star,
-         leg.ai_digest_md AS leg_digest,
-         leg.ai_provenance AS leg_prov,
-         leg.ai_model_id AS leg_model,
-         leg.ai_grounding_json AS leg_grounding,
-         can.id AS can_id,
-         can.author AS can_author,
-         can.media_url AS can_media_url,
-         can.thumbnail_url AS can_thumbnail_url,
-         can.duration_sec AS can_duration_sec,
-         can.summary_text AS can_summary_text,
-         can.content_md AS can_content_md,
-         can.transcript_kind AS can_transcript_kind,
-         can.transcript_json AS can_transcript_json,
-         can.is_read AS can_read,
-         can.is_starred AS can_star,
-         can.ai_digest_md AS can_digest,
-         can.ai_provenance AS can_prov,
-         can.ai_model_id AS can_model,
-         can.ai_grounding_json AS can_grounding
+      `SELECT leg.id AS leg_id, can.id AS can_id
        FROM items leg
        JOIN items can
          ON can.platform = 'podcast'
         AND can.canonical_external_id = leg.canonical_external_id
        WHERE leg.platform = 'podcast_rss'`
     )
-    .all() as Array<{
-    leg_id: string;
-    leg_author: string | null;
-    leg_media_url: string | null;
-    leg_thumbnail_url: string | null;
-    leg_duration_sec: number | null;
-    leg_summary_text: string;
-    leg_content_md: string;
-    leg_transcript_kind: string;
-    leg_transcript_json: string;
-    leg_read: number;
-    leg_star: number;
-    leg_digest: string | null;
-    leg_prov: string;
-    leg_model: string | null;
-    leg_grounding: string | null;
-    can_id: string;
-    can_author: string | null;
-    can_media_url: string | null;
-    can_thumbnail_url: string | null;
-    can_duration_sec: number | null;
-    can_summary_text: string;
-    can_content_md: string;
-    can_transcript_kind: string;
-    can_transcript_json: string;
-    can_read: number;
-    can_star: number;
-    can_digest: string | null;
-    can_prov: string;
-    can_model: string | null;
-    can_grounding: string | null;
-  }>;
-
-  const rankTranscript = (kind: string, rawJson: string): number => {
-    const trimmed = (rawJson ?? '').trim();
-    if (!trimmed || trimmed === '[]') return 0;
-    if (kind === 'timed') return 3;
-    if (kind === 'untimed_guide') return 2;
-    return 1;
-  };
-  const rankProvenance = (prov: string, digest: string | null): number => {
-    if (!digest || !digest.trim()) return 0;
-    if (prov === 'dsh_live') return 2;
-    if (prov === 'local_extractive') return 1;
-    return 1;
-  };
-  const pickNonEmpty = (primary: string | null, fallback: string | null): string | null => {
-    if (primary && primary.trim().length > 0) return primary;
-    if (fallback && fallback.trim().length > 0) return fallback;
-    return primary ?? fallback ?? null;
-  };
+    .all() as Array<{ leg_id: string; can_id: string }>;
 
   if (collidingPodcastItems.length > 0) {
     // Ensure external-content FTS5 index is synchronized before firing `AFTER DELETE ON items` trigger (`P1-15`)
@@ -640,78 +872,7 @@ function reconcilePodcastRssSources(db: DatabaseSync): void {
   }
 
   for (const col of collidingPodcastItems) {
-    const mergedRead = Math.max(col.leg_read, col.can_read);
-    const mergedStar = Math.max(col.leg_star, col.can_star);
-    const mergedAuthor = pickNonEmpty(col.can_author, col.leg_author);
-    const mergedMediaUrl = pickNonEmpty(col.can_media_url, col.leg_media_url);
-    const mergedThumbUrl = pickNonEmpty(col.can_thumbnail_url, col.leg_thumbnail_url);
-    const mergedDuration = col.can_duration_sec ?? col.leg_duration_sec ?? null;
-    const mergedSummary = pickNonEmpty(col.can_summary_text, col.leg_summary_text) ?? '';
-    const mergedContentMd =
-      col.can_content_md.trim().length >= col.leg_content_md.trim().length &&
-      col.can_content_md.trim().length > 0
-        ? col.can_content_md
-        : col.leg_content_md.trim().length > 0
-          ? col.leg_content_md
-          : col.can_content_md;
-
-    const useLegTranscript =
-      rankTranscript(col.leg_transcript_kind, col.leg_transcript_json) >
-      rankTranscript(col.can_transcript_kind, col.can_transcript_json);
-    const mergedTranscriptKind = useLegTranscript
-      ? col.leg_transcript_kind
-      : col.can_transcript_kind;
-    const mergedTranscriptJson = useLegTranscript
-      ? col.leg_transcript_json
-      : col.can_transcript_json;
-
-    const useLegDigest =
-      rankProvenance(col.leg_prov, col.leg_digest) >
-      rankProvenance(col.can_prov, col.can_digest);
-    const mergedDigest = useLegDigest ? col.leg_digest : col.can_digest;
-    const mergedProv = useLegDigest ? col.leg_prov : col.can_prov;
-    const mergedModel = useLegDigest ? col.leg_model : col.can_model;
-    const mergedGrounding = useLegDigest ? col.leg_grounding : col.can_grounding;
-
-    db.prepare(
-      `UPDATE items
-       SET author = ?,
-           media_url = ?,
-           thumbnail_url = ?,
-           duration_sec = ?,
-           summary_text = ?,
-           content_md = ?,
-           transcript_kind = ?,
-           transcript_json = ?,
-           is_read = ?,
-           is_starred = ?,
-           ai_digest_md = ?,
-           ai_provenance = ?,
-           ai_model_id = ?,
-           ai_grounding_json = ?
-       WHERE id = ?`
-    ).run(
-      mergedAuthor,
-      mergedMediaUrl,
-      mergedThumbUrl,
-      mergedDuration,
-      mergedSummary,
-      mergedContentMd,
-      mergedTranscriptKind,
-      mergedTranscriptJson,
-      mergedRead,
-      mergedStar,
-      mergedDigest,
-      mergedProv,
-      mergedModel,
-      mergedGrounding,
-      col.can_id
-    );
-
-    // Non-destructively merge distinct Copilot messages from both `can_id` and `leg_id` (`P1-15`)
-    mergeCopilotThreadsOnDuplicateItem(db, col.can_id, col.leg_id);
-
-    db.prepare('DELETE FROM items WHERE id = ?').run(col.leg_id);
+    mergeDuplicateItemRowsNonDestructively(db, col.can_id, col.leg_id);
   }
 
   db.prepare("UPDATE items SET platform = 'podcast' WHERE platform = 'podcast_rss'").run();
@@ -777,7 +938,7 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
     }
   }
 
-  for (const migVersion of [6, 7, 8]) {
+  for (const migVersion of [6, 7, 8, 9]) {
     const applied = db
       .prepare('SELECT version FROM schema_migrations WHERE version = ?')
       .get(migVersion) as { version: number } | undefined;
