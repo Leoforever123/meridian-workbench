@@ -14787,8 +14787,14 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           const { verifyCanonicalDisposableVisualGateDir } = await import(
             '../src/shared/visual-gate-policy.js'
           );
-          for (const comboKind of ['lateAndNewer', 'postMoveAndNewer', 'hardlink'] as const) {
-            const arena = fs.mkdtempSync(path.join(tmpRoot, `r35-${comboKind}-`));
+          for (const [comboOp, comboKind] of [
+            ['new', 'lateAndNewer'],
+            ['new', 'postMoveAndNewer'],
+            ['new', 'hardlink'],
+            ['new', 'hardAndNewer'],
+            ['remove', 'hardAndNewer'],
+          ] as const) {
+            const arena = fs.mkdtempSync(path.join(tmpRoot, `r35-${comboOp}-${comboKind}-`));
             const disp = path.join(arena, 'meridian-visual-gate-ledger-test');
             fs.mkdirSync(disp, { mode: 0o700 });
             fs.writeFileSync(
@@ -14797,6 +14803,9 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               { mode: 0o600 }
             );
             const target = path.join(disp, 'sample.pdf');
+            if (comboOp === 'remove') {
+              fs.writeFileSync(target, 'previous', { mode: 0o600 });
+            }
             const pyCombo = [
               'import os,sys,time,pathlib',
               'p,inner,kind=sys.argv[1:]',
@@ -14811,7 +14820,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               '  os.rename(p+"/"+n+".tmp",p+"/"+n)',
               'send("ready",oct(os.fstat(fd).st_mode&511))',
               'slot=wait("slot")',
-              'if kind=="hardlink":',
+              'if kind.startswith("hard"):',
               '  os.link(p+"/meridian-visual-gate-ledger-test/sample.pdf",slot,dst_dir_fd=fd)',
               '  f=os.open(slot,os.O_RDONLY,dir_fd=fd)',
               'else:',
@@ -14864,7 +14873,8 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               if (
                 m === 0o700 &&
                 innerPath &&
-                fs.readlinkSync(`/proc/self/fd/${fd}`) === outerPath
+                fs.readlinkSync(`/proc/self/fd/${fd}`) === outerPath &&
+                fs.existsSync(innerPath)
               ) {
                 observedModes.push(
                   `${(fs.statSync(outerPath).mode & 0o777).toString(8)}/${(
@@ -14886,13 +14896,16 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 (argArr[argArr.length - 2] ?? '').endsWith('/sample.pdf');
               if (toSlot) {
                 mvCount += 1;
-                if (mvCount === 1 && (comboKind === 'hardlink' || comboKind === 'lateAndNewer')) {
+                if (
+                  mvCount === 1 &&
+                  (comboKind.startsWith('hard') || comboKind === 'lateAndNewer')
+                ) {
                   sendMsg('slot', leaf);
                   waitMsg('placed');
                 }
               }
               const r = origSpawnSync(bin, args as never, opts as never);
-              if (bin === '/usr/bin/ln') {
+              if (comboOp === 'new' && bin === '/usr/bin/ln') {
                 throw new Error('rejected after link');
               }
               if (toSlot && mvCount === 1) {
@@ -14909,30 +14922,48 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             }) as typeof cp.spawnSync);
 
             try {
-              expect(() =>
-                writeDisposableVisualGateFixtureFileSync({
-                  targetPath: target,
-                  content: 'ours',
-                  disposableRootDir: disp,
-                  durableRoots: [path.join(arena, 'unused')],
-                })
-              ).toThrow('rejected after link');
+              if (comboOp === 'remove') {
+                expect(() =>
+                  removeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    disposableRootDir: disp,
+                    durableRoots: [path.join(arena, 'unused')],
+                  })
+                ).toThrow(/Fixture target changed identity/);
+              } else {
+                expect(() =>
+                  writeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    content: 'ours',
+                    disposableRootDir: disp,
+                    durableRoots: [path.join(arena, 'unused')],
+                  })
+                ).toThrow('rejected after link');
+              }
             } finally {
               spComboSpy.mockRestore();
               fchmodComboSpy.mockRestore();
               mkComboSpy.mockRestore();
             }
             sendMsg('done');
-            expect(waitMsg('links'), comboKind).toBe('1');
-            expect(observedModes.includes('700/700'), comboKind).toBe(false);
+            expect(waitMsg('links'), `${comboOp}:${comboKind}`).toBe('1');
+            expect(observedModes.includes('700/700'), `${comboOp}:${comboKind}`).toBe(false);
             if (comboKind === 'hardlink') {
               expect(fs.existsSync(target)).toBe(false);
             } else {
               expect(fs.readFileSync(target, 'utf8')).toBe('latest');
             }
+            const comboVerify = verifyCanonicalDisposableVisualGateDir({
+              candidateDir: disp,
+              durableRoots: [path.join(arena, 'unused')],
+            });
+            expect(comboVerify.ok, `${comboOp}:${comboKind} ${comboVerify.reason ?? ''}`).toBe(
+              true
+            );
           }
 
-          // Inner-directory `fchmodSync(..., 0o000)` failure during teardown MUST keep outer sealed (`0` `"700/700"` pairs)!
+          // Inner-directory `fchmodSync(..., 0o000)` failure during teardown MUST emit `0` `"700/700"` pairs,
+          // retire the original inner directory (`nlink === 0`), AND pass subsequent `verifyCanonicalDisposableVisualGateDir`!
           {
             const fchmodErrArena = fs.mkdtempSync(path.join(tmpRoot, 'r35-fchmod-fail-'));
             const disp = fs.mkdtempSync(
@@ -14947,16 +14978,27 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             fs.writeFileSync(target, 'previous', { mode: 0o600 });
             const origFchmodFail = fs.fchmodSync.bind(fs);
             const badPairs: string[] = [];
+            let stagePathFd = -1;
             const fcSpy = vi.spyOn(fs, 'fchmodSync').mockImplementation(((
               fd: number,
               m: fs.Mode
             ) => {
               const linkPath = fs.readlinkSync(`/proc/self/fd/${fd}`);
               if (m === 0o000 && /\/stage$/.test(linkPath)) {
+                if (stagePathFd < 0) {
+                  stagePathFd = fs.openSync(
+                    `/proc/self/fd/${fd}`,
+                    0o10000000 | fs.constants.O_DIRECTORY
+                  );
+                }
                 throw Object.assign(new Error('inner fchmod failed'), { code: 'EPERM' });
               }
               origFchmodFail(fd, m);
-              if (m === 0o700 && linkPath.includes('.vg-airlock-')) {
+              if (
+                m === 0o700 &&
+                linkPath.includes('.vg-airlock-') &&
+                fs.existsSync(path.join(linkPath, 'stage'))
+              ) {
                 const stOuter = fs.statSync(linkPath).mode & 0o777;
                 const stInner = fs.statSync(path.join(linkPath, 'stage')).mode & 0o777;
                 badPairs.push(`${stOuter.toString(8)}/${stInner.toString(8)}`);
@@ -14973,7 +15015,15 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fcSpy.mockRestore();
             }
             expect(fs.readFileSync(target, 'utf8')).toBe('updated');
-            expect(badPairs).toEqual([]);
+            expect(badPairs.includes('700/700')).toBe(false);
+            expect(stagePathFd).toBeGreaterThanOrEqual(0);
+            expect(fs.fstatSync(stagePathFd).nlink).toBe(0);
+            fs.closeSync(stagePathFd);
+            const fcVerify = verifyCanonicalDisposableVisualGateDir({
+              candidateDir: disp,
+              durableRoots: [path.join(fchmodErrArena, 'dur')],
+            });
+            expect(fcVerify.ok, fcVerify.reason).toBe(true);
           }
 
           // Persistent `unlink` failure in `removeDisposableVisualGateFixtureFileSync`:
@@ -15190,6 +15240,231 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               durableRoots: [path.join(dwArena, 'dur')],
             });
             expect(vRes.ok, `${dwOp}:${dwKind} ${vRes.reason ?? ''}`).toBe(true);
+          }
+
+          // Round 36 regressions:
+          // (f) Strict rescue-directory `EEXIST` ownership (`rescue/EEXISTempty` & `rescue/EEXISTfull`),
+          //     transient `innerFail` & `vaultFail` sealing recovery, late `atSeal` arrival evacuation & inner retirement (`innerLinks === 0`),
+          //     and exceptional vault creation (`gateFail` EIO & `gateRemoved` ENOENT) recovery across `new`, `existing`, and `remove`!
+          for (const r36Op of ['new', 'existing', 'remove'] as const) {
+            for (const r36Sc of [
+              'innerFail',
+              'vaultFail',
+              'atSeal',
+              'rescue/EEXISTempty',
+              'rescue/EEXISTfull',
+              'gateFail',
+              'gateRemoved',
+            ] as const) {
+              const r36Base = fs.mkdtempSync(path.join(tmpRoot, `r36-${r36Op}-`));
+              const disp = path.join(r36Base, 'meridian-visual-gate-ledger-r36');
+              fs.mkdirSync(disp, { mode: 0o700 });
+              fs.writeFileSync(
+                path.join(disp, '.meridian-disposable-visual-gate'),
+                'disposable-visual-gate\n',
+                { mode: 0o600 }
+              );
+              const target = path.join(disp, 'sample.pdf');
+              const durableRoots = [path.join(r36Base, 'dur')];
+              if (r36Op !== 'new') {
+                fs.writeFileSync(target, 'previous', { mode: 0o600 });
+              }
+
+              const heldFds: number[] = [];
+              const holdFd = (p: string, flags: fs.OpenMode = 'r'): number => {
+                const h = fs.openSync(p, flags);
+                heldFds.push(h);
+                return h;
+              };
+              const origFd = r36Op !== 'new' ? holdFd(target) : -1;
+              let innerFd = -1;
+              let outerFd = -1;
+              let foreignFd = -1;
+              let foreignRescueFd = -1;
+              let foreignRescuePath = '';
+              let slotPath = '';
+              let failCount = 0;
+              const seenPairs: string[] = [];
+
+              const origMkR36 = fs.mkdirSync.bind(fs);
+              const origFcR36 = fs.fchmodSync.bind(fs);
+              const origChR36 = fs.chmodSync.bind(fs);
+
+              const sampleModes = () => {
+                if (innerFd >= 0 && outerFd >= 0) {
+                  const mOut = (fs.fstatSync(outerFd).mode & 0o777).toString(8);
+                  const mIn = (fs.fstatSync(innerFd).mode & 0o777).toString(8);
+                  seenPairs.push(`${mOut}/${mIn}`);
+                }
+              };
+              const injectConcurrent = (destFile: string) => {
+                const tmpOther = path.join(r36Base, `other-${Math.random().toString(16).slice(2)}`);
+                fs.writeFileSync(tmpOther, 'concurrent', { mode: 0o600 });
+                fs.renameSync(tmpOther, destFile);
+                foreignFd = holdFd(destFile);
+              };
+
+              const mkSpyR36 = vi.spyOn(fs, 'mkdirSync').mockImplementation(((
+                file: fs.PathLike,
+                ...rest: unknown[]
+              ) => {
+                const fStr = String(file);
+                if (
+                  fStr.includes('.vg-preserved-') &&
+                  r36Sc.startsWith('rescue/EEXIST') &&
+                  foreignRescueFd < 0
+                ) {
+                  origMkR36(file, { mode: 0o750 });
+                  foreignRescuePath = fs.realpathSync(file);
+                  foreignRescueFd = holdFd(foreignRescuePath);
+                  if (r36Sc.endsWith('full')) {
+                    fs.writeFileSync(`${foreignRescuePath}/existing`, 'independent', {
+                      mode: 0o600,
+                    });
+                  }
+                }
+                if (fStr.includes('.vg-vgate-') && r36Sc === 'gateFail') {
+                  throw Object.assign(new Error('gate EIO'), { code: 'EIO' });
+                }
+                const res = (origMkR36 as (...a: unknown[]) => unknown)(file, ...rest);
+                if (fStr.includes('.vg-vgate-') && r36Sc === 'gateRemoved') {
+                  fs.rmdirSync(file);
+                }
+                if (/\/(stage|q)$/.test(fStr)) {
+                  outerFd = holdFd(path.dirname(fStr), 0o10000000 | fs.constants.O_DIRECTORY);
+                }
+                return res as string | undefined;
+              }) as typeof fs.mkdirSync);
+
+              const fcSpyR36 = vi.spyOn(fs, 'fchmodSync').mockImplementation(((
+                fd: number,
+                m: fs.Mode
+              ) => {
+                const fp = fs.readlinkSync(`/proc/self/fd/${fd}`);
+                if (m === 0 && /\/(stage|q)$/.test(fp)) {
+                  if (innerFd < 0) {
+                    innerFd = holdFd(`/proc/self/fd/${fd}`, 0o10000000 | fs.constants.O_DIRECTORY);
+                  }
+                  if (r36Sc === 'atSeal' && foreignFd < 0) {
+                    injectConcurrent(`/proc/self/fd/${fd}/newEntry`);
+                  }
+                  if (r36Sc === 'innerFail' && ++failCount === 1) {
+                    throw Object.assign(new Error('once'), { code: 'EPERM' });
+                  }
+                }
+                if (m === 0 && fp.includes('/.vg-vsub-') && r36Sc === 'vaultFail' && ++failCount === 1) {
+                  throw Object.assign(new Error('once'), { code: 'EPERM' });
+                }
+                origFcR36(fd, m);
+                sampleModes();
+              }) as typeof fs.fchmodSync);
+
+              const chSpyR36 = vi.spyOn(fs, 'chmodSync').mockImplementation(((
+                p: fs.PathLike,
+                m: fs.Mode
+              ) => {
+                origChR36(p, m);
+                sampleModes();
+              }) as typeof fs.chmodSync);
+
+              const spSpyR36 = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+                bin: string,
+                args?: readonly string[],
+                opt?: unknown
+              ) => {
+                const argArr = Array.from(args ?? []).map(String);
+                const stdio = (opt as { stdio?: unknown[] } | undefined)?.stdio;
+                const srcFd = stdio?.[3] as number | undefined;
+                const dstFd = stdio?.[4] as number | undefined;
+                const fromArg = argArr[argArr.length - 2] ?? '';
+                if (
+                  bin.endsWith('/mv') &&
+                  argArr.includes('-n') &&
+                  typeof srcFd === 'number' &&
+                  typeof dstFd === 'number' &&
+                  fs.readlinkSync(`/proc/self/fd/${dstFd}`).includes('/.vg-vsub-')
+                ) {
+                  slotPath = `/proc/self/fd/${srcFd}/${path.basename(fromArg)}`;
+                }
+                if (bin.endsWith('/unlink') && r36Sc.startsWith('rescue/EEXIST') && slotPath) {
+                  injectConcurrent(slotPath);
+                }
+                const r = origSpawnSync(bin, args as never, opt as never);
+                if (r36Op === 'new' && bin.endsWith('/ln')) {
+                  throw new Error('reject');
+                }
+                return r;
+              }) as typeof cp.spawnSync);
+
+              let caughtMsg = '';
+              try {
+                if (r36Op === 'remove') {
+                  removeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    disposableRootDir: disp,
+                    durableRoots,
+                  });
+                } else {
+                  writeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    content: 'ours',
+                    disposableRootDir: disp,
+                    durableRoots,
+                  });
+                }
+              } catch (err) {
+                caughtMsg = err instanceof Error ? err.message : String(err);
+              } finally {
+                spSpyR36.mockRestore();
+                chSpyR36.mockRestore();
+                fcSpyR36.mockRestore();
+                mkSpyR36.mockRestore();
+              }
+
+              try {
+                const tag = `${r36Op}:${r36Sc}`;
+                expect(seenPairs.includes('700/700'), tag).toBe(false);
+                expect(innerFd, tag).toBeGreaterThanOrEqual(0);
+                expect(fs.fstatSync(innerFd).nlink, tag).toBe(0);
+
+                if (r36Op === 'remove' && (r36Sc === 'gateFail' || r36Sc === 'gateRemoved')) {
+                  expect(caughtMsg, tag).toMatch(/Quarantine unlink failed/);
+                  expect(fs.readFileSync(target, 'utf8'), tag).toBe('previous');
+                  expect(fs.fstatSync(origFd).nlink, tag).toBe(1);
+                } else if (r36Op === 'new') {
+                  expect(caughtMsg, tag).toBe('reject');
+                  expect(fs.existsSync(target), tag).toBe(false);
+                } else if (r36Op === 'existing') {
+                  expect(caughtMsg, tag).toBe('');
+                  expect(fs.readFileSync(target, 'utf8'), tag).toBe('ours');
+                } else {
+                  expect(caughtMsg, tag).toBe('');
+                  expect(fs.existsSync(target), tag).toBe(false);
+                }
+
+                if (foreignFd >= 0) {
+                  expect(fs.fstatSync(foreignFd).nlink, tag).toBe(1);
+                }
+                if (foreignRescueFd >= 0) {
+                  expect(fs.fstatSync(foreignRescueFd).nlink, tag).toBe(2);
+                  expect(fs.existsSync(foreignRescuePath), tag).toBe(true);
+                }
+
+                const vCheck = verifyCanonicalDisposableVisualGateDir({
+                  candidateDir: disp,
+                  durableRoots,
+                });
+                expect(vCheck.ok, `${tag} ${vCheck.reason ?? ''}`).toBe(true);
+              } finally {
+                for (const h of heldFds) {
+                  try {
+                    fs.closeSync(h);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            }
           }
         }
       }
