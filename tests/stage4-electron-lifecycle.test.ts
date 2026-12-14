@@ -1433,6 +1433,140 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     );
     mediaWc.loadHook = undefined;
 
+    // 14. Round 20 regressions (`P1-05` earlier redirect hop commits rejected after later redirect & `P2-02` same-URL supersession preserves YouTube -> Google auth eligibility):
+    //     (a) Replacement C redirects to D (`will-redirect` to D), then earlier hop C emits `did-navigate` -> MUST reject (`P1-05`)!
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=REDIRECTB01') {
+        const repC = 'https://www.youtube.com/watch?v=REDIRECTB01&themeRefresh=1';
+        const hopD = 'https://www.youtube.com/watch?v=REDIRECTB01&themeRefresh=1&app=desktop';
+        mediaWc.emit('will-frame-navigate', {
+          url: repC,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        setTimeout(() => {
+          mediaWc.emit('will-redirect', { isMainFrame: true }, hopD, false, true);
+          // Superseded earlier hop C commits instead of D!
+          mediaWc.currentUrl = repC;
+          mediaWc.emit('did-navigate', {}, repC);
+          mediaWc.loading = false;
+          mediaWc.emit('did-stop-loading');
+        }, 10);
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repC}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    await expect(
+      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=REDIRECTB01', { timeoutMs: 2000 })
+    ).rejects.toThrow(/ERR_ABORTED/);
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+    await new Promise((r) => setTimeout(r, 15));
+
+    //     (b) Original B redirects directly to D (`will-redirect` to D), then earlier B emits `did-navigate` -> MUST reject (`P1-05`)!
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=REDIRECTB02') {
+        const hopD = 'https://www.youtube.com/watch?v=REDIRECTB02&app=desktop';
+        mediaWc.emit('will-redirect', { isMainFrame: true }, hopD, false, true);
+        setTimeout(() => {
+          mediaWc.currentUrl = u;
+          mediaWc.emit('did-navigate', {}, u);
+          mediaWc.loading = false;
+          mediaWc.emit('did-stop-loading');
+        }, 10);
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${u}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    await expect(
+      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=REDIRECTB02', { timeoutMs: 2000 })
+    ).rejects.toThrow(/ERR_ABORTED/);
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+    await new Promise((r) => setTimeout(r, 15));
+
+    //     (c) Replacement C redirects to D (`will-redirect` to D), and latest hop D commits -> SUCCEEDS cleanly (`P1-05`)!
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=REDIRECTB03') {
+        const repC = 'https://www.youtube.com/watch?v=REDIRECTB03&themeRefresh=1';
+        const hopD = 'https://www.youtube.com/watch?v=REDIRECTB03&themeRefresh=1&app=desktop';
+        mediaWc.emit('will-frame-navigate', {
+          url: repC,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        setTimeout(() => {
+          mediaWc.emit('will-redirect', { isMainFrame: true }, hopD, false, true);
+          mediaWc.currentUrl = hopD;
+          mediaWc.emit('did-navigate', {}, hopD);
+          mediaWc.loading = false;
+          mediaWc.emit('did-finish-load');
+          mediaWc.emit('did-stop-loading');
+        }, 10);
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repC}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    const hopDSnap = await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=REDIRECTB03', {
+      timeoutMs: 2000,
+    });
+    expect(hopDSnap.committed).toBe(true);
+    expect(hopDSnap.currentUrl).toBe(
+      'https://www.youtube.com/watch?v=REDIRECTB03&themeRefresh=1&app=desktop'
+    );
+    mediaWc.loadHook = undefined;
+
+    //     (d) Two consecutive identical YouTube `safeLoadMediaURL` calls from `about:blank` MUST preserve `pendingMediaMainFrameUrl`
+    //         for the active second load so an immediate Google sign-in redirect is ALLOWED (`P2-02`)!
+    manager.closeEmbeddedStage();
+    mediaWc.currentUrl = 'about:blank';
+    let resolveSecondIdenticalLoad!: () => void;
+    let identicalCallIdx = 0;
+    mediaWc.loadHook = () => {
+      identicalCallIdx += 1;
+      if (identicalCallIdx === 1) {
+        return new Promise<void>(() => {
+          // First load never settles natively; cancelled when second identical load starts
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveSecondIdenticalLoad = () => {
+          mediaWc.currentUrl = 'https://accounts.google.com/ServiceLogin?service=youtube';
+          mediaWc.loading = false;
+          resolve();
+        };
+      });
+    };
+    const sameUrlFirst = manager.safeLoadMediaURL('https://www.youtube.com/feed/channels', {
+      timeoutMs: 5000,
+    });
+    const sameUrlSecond = manager.safeLoadMediaURL('https://www.youtube.com/feed/channels', {
+      timeoutMs: 5000,
+    });
+    const firstSameSnap = await sameUrlFirst;
+    expect(firstSameSnap.committed).toBe(false);
+    // Now, while `sameUrlSecond` is still pending and `mediaWc.getURL()` is still `'about:blank'`,
+    // emit a top-level main-frame redirect to Google sign-in: MUST NOT be prevented!
+    let googleAuthRedirectPrevented = false;
+    mediaWc.emit(
+      'will-navigate',
+      {
+        preventDefault: () => {
+          googleAuthRedirectPrevented = true;
+        },
+      },
+      'https://accounts.google.com/ServiceLogin?service=youtube'
+    );
+    expect(googleAuthRedirectPrevented).toBe(false);
+    resolveSecondIdenticalLoad();
+    const secondSameSnap = await sameUrlSecond;
+    expect(secondSameSnap.committed).toBe(true);
+    mediaWc.loadHook = undefined;
+
     manager.destroy();
   }, 20_000);
 

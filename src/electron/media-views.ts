@@ -72,7 +72,7 @@ async function loadMediaWebContentsAllowingRedirects(
   let hasCommittedCrossDocInAttempt = false;
   let committedLatestReplacement = false;
   let committedMainFrameUrl: string | null = null;
-  let activeChainPendingUrls = new Set<string>([normalizedUrl]);
+  let expectedLatestMainFrameTargetUrl: string | null = normalizedUrl;
   let cancelRequested = false;
   let cancelInnerWait = null as (() => void) | null;
 
@@ -84,20 +84,16 @@ async function loadMediaWebContentsAllowingRedirects(
       if (isRedirectHop || targetUrl !== normalizedUrl) {
         sawAllowedFollowUpMainFrameNav = true;
       }
-      // Starting a new main-frame replacement or redirect invalidates any earlier commit evidence
-      // and correlates subsequent commits strictly with the active replacement target chain (`P1-05`).
+      // Starting a new main-frame replacement OR redirect invalidates earlier redirect hops and commit evidence,
+      // requiring positive commit evidence strictly for the latest outstanding main-frame target (`P1-05`).
       committedLatestReplacement = false;
       committedMainFrameUrl = null;
-      if (isRedirectHop) {
-        activeChainPendingUrls.add(targetUrl);
-      } else {
-        activeChainPendingUrls = new Set<string>([targetUrl]);
-      }
+      expectedLatestMainFrameTargetUrl = targetUrl;
     } else {
       blockedMainFrameFollowUp = true;
       committedLatestReplacement = false;
       committedMainFrameUrl = null;
-      activeChainPendingUrls.clear();
+      expectedLatestMainFrameTargetUrl = null;
     }
   };
 
@@ -142,8 +138,9 @@ async function loadMediaWebContentsAllowingRedirects(
     if (
       typeof navUrl === 'string' &&
       navUrl !== 'about:blank' &&
-      options.isAllowedMainFrameUrl(navUrl) &&
-      activeChainPendingUrls.has(navUrl)
+      expectedLatestMainFrameTargetUrl !== null &&
+      navUrl === expectedLatestMainFrameTargetUrl &&
+      options.isAllowedMainFrameUrl(navUrl)
     ) {
       hasCommittedCrossDocInAttempt = true;
       committedLatestReplacement = true;
@@ -152,7 +149,7 @@ async function loadMediaWebContentsAllowingRedirects(
         sawAllowedFollowUpMainFrameNav = true;
       }
     } else {
-      // Unrelated or off-chain cross-document navigation invalidates active replacement commit evidence (`P1-05`)!
+      // Unrelated, off-chain, or superseded earlier-hop cross-document navigation invalidates commit evidence (`P1-05`)!
       committedLatestReplacement = false;
       committedMainFrameUrl = null;
     }
@@ -168,9 +165,11 @@ async function loadMediaWebContentsAllowingRedirects(
     }
     if (typeof navUrl === 'string' && navUrl !== 'about:blank' && options.isAllowedMainFrameUrl(navUrl)) {
       committedMainFrameUrl = navUrl;
+      expectedLatestMainFrameTargetUrl = navUrl;
     } else {
       blockedMainFrameFollowUp = true;
       committedLatestReplacement = false;
+      expectedLatestMainFrameTargetUrl = null;
     }
   };
 
@@ -198,6 +197,8 @@ async function loadMediaWebContentsAllowingRedirects(
       !hasCommittedCrossDocInAttempt ||
       !committedLatestReplacement ||
       !committedMainFrameUrl ||
+      !expectedLatestMainFrameTargetUrl ||
+      committedMainFrameUrl !== expectedLatestMainFrameTargetUrl ||
       wc.isDestroyed()
     ) {
       return false;
@@ -432,6 +433,7 @@ export class MediaViewsManager {
   private lastRendererNavSeq: number | null = null;
   private googleAuthFlowActive = false;
   private pendingMediaMainFrameUrl: string | null = null;
+  private pendingMediaMainFrameSeq = 0;
   private activeMediaLoadCancel: (() => void) | null = null;
   private mediaFocused = false;
   private pdfFocused = false;
@@ -898,6 +900,7 @@ export class MediaViewsManager {
     const prevStageMode = this.stageMode;
     this.googleAuthFlowActive = allowAuth && isGoogleAuthFlowUrl(normalized);
     this.pendingMediaMainFrameUrl = normalized;
+    this.pendingMediaMainFrameSeq = seq;
     this.lastBlockedUrl = null;
     let didResetOwnedMediaStage = false;
 
@@ -1002,8 +1005,9 @@ export class MediaViewsManager {
       if (this.activeMediaLoadCancel === abortRedirectWait) {
         this.activeMediaLoadCancel = null;
       }
-      if (this.pendingMediaMainFrameUrl === normalized) {
+      if (this.pendingMediaMainFrameSeq === seq) {
         this.pendingMediaMainFrameUrl = null;
+        this.pendingMediaMainFrameSeq = 0;
       }
     }
 
@@ -1027,6 +1031,8 @@ export class MediaViewsManager {
     this.foregroundTargetEpoch += 1;
     const seq = ++this.navigationSeq;
     this.cancelInFlightMediaLoadWait();
+    this.pendingMediaMainFrameUrl = null;
+    this.pendingMediaMainFrameSeq = 0;
     const allowed = await isAllowedPdfUrlAsync(rawUrl, this.pdfCacheDir);
     if (!allowed) {
       if (this.navigationSeq === seq) {
@@ -1206,6 +1212,8 @@ export class MediaViewsManager {
       // Unconditionally invalidate any pending async admission or load whenever React asserts `reader` (`P1-04` Race B)
       this.navigationSeq += 1;
       this.cancelInFlightMediaLoadWait();
+      this.pendingMediaMainFrameUrl = null;
+      this.pendingMediaMainFrameSeq = 0;
       this.googleAuthFlowActive = false;
       this.activeTarget = null;
       this.desiredGeometryTarget = null;
@@ -1239,6 +1247,8 @@ export class MediaViewsManager {
     this.foregroundTargetEpoch += 1;
     this.navigationSeq += 1;
     this.cancelInFlightMediaLoadWait();
+    this.pendingMediaMainFrameUrl = null;
+    this.pendingMediaMainFrameSeq = 0;
     this.googleAuthFlowActive = false;
     this.stageMode = 'reader';
     this.activeTarget = null;
@@ -1343,6 +1353,8 @@ export class MediaViewsManager {
     this.destroyed = true;
     this.navigationSeq += 1;
     this.cancelInFlightMediaLoadWait();
+    this.pendingMediaMainFrameUrl = null;
+    this.pendingMediaMainFrameSeq = 0;
     screen.off('display-metrics-changed', this.onDisplayMetricsChanged);
     try {
       this.mediaView.setVisible(false);

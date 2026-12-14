@@ -484,6 +484,131 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
  * temporary file (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`), verifies parent directory `(dev, ino)` stability,
  * and atomically renames into place.
  */
+const noFollowFlagDefault = fs.constants.O_NOFOLLOW ?? 0;
+const directoryFlagDefault = fs.constants.O_DIRECTORY ?? 0;
+
+interface VerifiedFixtureParentDirHandle {
+  curDir: string;
+  parentStat: fs.Stats;
+  parentDirFd: number;
+  boundPath: (childLeafName: string) => string;
+  assertChainIntact: () => void;
+  close: () => void;
+}
+
+/**
+ * Walks every directory component from `canonicalRoot` to `dirname(target)` verifying each ancestor is a real
+ * non-symlink directory, opens a kernel-pinned `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` descriptor on the parent
+ * directory, binds child mutations through `/proc/self/fd/<dirfd>/<leaf>` on Linux (`openat`/`renameat`/`unlinkat`
+ * VFS pinning), and provides `assertChainIntact()` to detect any late ancestor/parent identity swap (`P1-01`).
+ */
+function openVerifiedFixtureParentDirectorySync(
+  canonicalRoot: string,
+  segments: string[],
+  opLabel: 'write' | 'cleanup'
+): VerifiedFixtureParentDirHandle {
+  const expectedChainStats: Array<{ dirPath: string; dev: number; ino: number }> = [];
+  let curDir = canonicalRoot;
+  let parentDirStat = fs.lstatSync(curDir);
+  if (parentDirStat.isSymbolicLink() || !parentDirStat.isDirectory()) {
+    throw new Error(
+      `Refusing to traverse non-directory or symlink fixture root during ${opLabel}: ${curDir}`
+    );
+  }
+  expectedChainStats.push({ dirPath: curDir, dev: parentDirStat.dev, ino: parentDirStat.ino });
+
+  for (let i = 0; i < segments.length - 1; i++) {
+    curDir = path.join(curDir, segments[i]!);
+    parentDirStat = fs.lstatSync(curDir);
+    if (parentDirStat.isSymbolicLink() || !parentDirStat.isDirectory()) {
+      throw new Error(
+        `Refusing to traverse non-directory or symlink fixture parent during ${opLabel}: ${curDir}`
+      );
+    }
+    expectedChainStats.push({ dirPath: curDir, dev: parentDirStat.dev, ino: parentDirStat.ino });
+  }
+
+  const parentDirFd = fs.openSync(
+    curDir,
+    fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
+  );
+  let closed = false;
+  const close = () => {
+    if (!closed) {
+      closed = true;
+      fs.closeSync(parentDirFd);
+    }
+  };
+
+  try {
+    const fdStat = fs.fstatSync(parentDirFd);
+    if (
+      !fdStat.isDirectory() ||
+      fdStat.dev !== parentDirStat.dev ||
+      fdStat.ino !== parentDirStat.ino
+    ) {
+      throw new Error(
+        `Fixture parent directory descriptor identity mismatch during ${opLabel}: ${curDir}`
+      );
+    }
+
+    let boundDirPrefix = curDir;
+    const procFdDir = `/proc/self/fd/${parentDirFd}`;
+    try {
+      const procStat = fs.statSync(procFdDir);
+      if (
+        procStat.isDirectory() &&
+        procStat.dev === parentDirStat.dev &&
+        procStat.ino === parentDirStat.ino
+      ) {
+        boundDirPrefix = procFdDir;
+      }
+    } catch {
+      // Fallback to curDir on platforms without /proc/self/fd
+    }
+
+    const assertChainIntact = () => {
+      const liveFdStat = fs.fstatSync(parentDirFd);
+      if (
+        !liveFdStat.isDirectory() ||
+        liveFdStat.dev !== parentDirStat.dev ||
+        liveFdStat.ino !== parentDirStat.ino
+      ) {
+        throw new Error(
+          `Pinned parent directory descriptor changed identity during ${opLabel}: ${curDir}`
+        );
+      }
+      for (const item of expectedChainStats) {
+        const liveSt = fs.lstatSync(item.dirPath);
+        if (
+          liveSt.isSymbolicLink() ||
+          !liveSt.isDirectory() ||
+          liveSt.dev !== item.dev ||
+          liveSt.ino !== item.ino
+        ) {
+          throw new Error(
+            `Fixture directory ancestor changed identity during ${opLabel}: ${item.dirPath}`
+          );
+        }
+      }
+    };
+
+    assertChainIntact();
+
+    return {
+      curDir,
+      parentStat: parentDirStat,
+      parentDirFd,
+      boundPath: (childLeafName: string) => `${boundDirPrefix}/${childLeafName}`,
+      assertChainIntact,
+      close,
+    };
+  } catch (err) {
+    close();
+    throw err;
+  }
+}
+
 export function writeDisposableVisualGateFixtureFileSync(options: {
   targetPath: string;
   content: Buffer | string;
@@ -514,113 +639,143 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
     );
   }
 
-  // Verify every ancestor component from canonicalRoot to dirname(resolvedTarget) is a real non-symlink directory
   const relToRoot = path.relative(canonicalRoot, resolvedTarget);
   const segments = relToRoot.split(path.sep).filter(Boolean);
   if (segments.length === 0) {
     throw new Error('Invalid visual-gate fixture target path');
   }
-  let curDir = canonicalRoot;
-  let parentDirStat = fs.lstatSync(curDir);
-  if (parentDirStat.isSymbolicLink() || !parentDirStat.isDirectory()) {
-    throw new Error(`Refusing to traverse non-directory or symlink fixture root: ${curDir}`);
-  }
-  for (let i = 0; i < segments.length - 1; i++) {
-    curDir = path.join(curDir, segments[i]!);
-    parentDirStat = fs.lstatSync(curDir);
-    if (parentDirStat.isSymbolicLink() || !parentDirStat.isDirectory()) {
-      throw new Error(`Refusing to traverse non-directory or symlink fixture parent: ${curDir}`);
-    }
-  }
-
   const leafName = segments[segments.length - 1]!;
-  const finalTargetPath = path.join(curDir, leafName);
-  const noFollowFlag = fs.constants.O_NOFOLLOW ?? 0;
+  if (!isValidSingleDatabaseFilename(leafName)) {
+    throw new Error(`Invalid visual-gate fixture filename: ${leafName}`);
+  }
 
-  const verifyExistingTargetDescriptorSafe = () => {
-    let existingLstat: fs.Stats;
-    try {
-      existingLstat = fs.lstatSync(finalTargetPath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        return;
+  const dirHandle = openVerifiedFixtureParentDirectorySync(canonicalRoot, segments, 'write');
+  try {
+    const boundFinalPath = dirHandle.boundPath(leafName);
+    const displayFinalPath = path.join(dirHandle.curDir, leafName);
+
+    const verifyExistingTargetDescriptorSafe = () => {
+      dirHandle.assertChainIntact();
+      let existingLstat: fs.Stats;
+      try {
+        existingLstat = fs.lstatSync(boundFinalPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          dirHandle.assertChainIntact();
+          return;
+        }
+        throw err;
       }
-      throw err;
-    }
-    if (existingLstat.isSymbolicLink() || !existingLstat.isFile() || existingLstat.nlink !== 1) {
-      throw new Error(
-        `Refusing to overwrite symlink, special file, or hardlinked file at ${finalTargetPath}`
-      );
-    }
-    // Validate the opened descriptor WITHOUT O_TRUNC so multiply-linked files are never truncated (`P1-01`)!
-    const probeFd = fs.openSync(finalTargetPath, fs.constants.O_RDONLY | noFollowFlag);
-    try {
-      const probeStat = fs.fstatSync(probeFd);
       if (
-        !probeStat.isFile() ||
-        probeStat.nlink !== 1 ||
-        probeStat.dev !== existingLstat.dev ||
-        probeStat.ino !== existingLstat.ino
+        existingLstat.isSymbolicLink() ||
+        !existingLstat.isFile() ||
+        existingLstat.nlink !== 1
       ) {
         throw new Error(
-          `Refusing to overwrite multiply-linked or swapped descriptor at ${finalTargetPath}`
+          `Refusing to overwrite symlink, special file, or hardlinked file at ${displayFinalPath}`
         );
       }
-    } finally {
-      fs.closeSync(probeFd);
-    }
-  };
-
-  verifyExistingTargetDescriptorSafe();
-
-  const tmpLeafName = `.${leafName}.vg-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-  const tmpTargetPath = path.join(curDir, tmpLeafName);
-  const exclFlags =
-    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag;
-  const tmpFd = fs.openSync(tmpTargetPath, exclFlags, options.mode ?? 0o600);
-  let renamed = false;
-  try {
-    const tmpStat = fs.fstatSync(tmpFd);
-    if (!tmpStat.isFile() || tmpStat.nlink !== 1) {
-      throw new Error(`Refusing to write to non-regular or multiply-linked temp descriptor at ${tmpTargetPath}`);
-    }
-    const buf =
-      typeof options.content === 'string'
-        ? Buffer.from(options.content, 'utf8')
-        : options.content;
-    let offset = 0;
-    while (offset < buf.length) {
-      offset += fs.writeSync(tmpFd, buf, offset, buf.length - offset);
-    }
-    fs.fsyncSync(tmpFd);
-  } finally {
-    fs.closeSync(tmpFd);
-  }
-
-  try {
-    const postWriteParentStat = fs.lstatSync(curDir);
-    if (
-      postWriteParentStat.isSymbolicLink() ||
-      !postWriteParentStat.isDirectory() ||
-      postWriteParentStat.dev !== parentDirStat.dev ||
-      postWriteParentStat.ino !== parentDirStat.ino
-    ) {
-      throw new Error(`Fixture parent directory changed identity during write: ${curDir}`);
-    }
-    verifyExistingTargetDescriptorSafe();
-    fs.renameSync(tmpTargetPath, finalTargetPath);
-    renamed = true;
-  } finally {
-    if (!renamed) {
+      // Validate the opened descriptor WITHOUT O_TRUNC so multiply-linked files are never truncated (`P1-01`)!
+      const probeFd = fs.openSync(
+        boundFinalPath,
+        fs.constants.O_RDONLY | noFollowFlagDefault
+      );
       try {
-        const leftover = fs.lstatSync(tmpTargetPath);
-        if (!leftover.isSymbolicLink() && leftover.isFile() && leftover.nlink === 1) {
-          fs.unlinkSync(tmpTargetPath);
+        const probeStat = fs.fstatSync(probeFd);
+        if (
+          !probeStat.isFile() ||
+          probeStat.nlink !== 1 ||
+          probeStat.dev !== existingLstat.dev ||
+          probeStat.ino !== existingLstat.ino
+        ) {
+          throw new Error(
+            `Refusing to overwrite multiply-linked or swapped descriptor at ${displayFinalPath}`
+          );
         }
-      } catch {
-        // ignore best-effort temp cleanup
+      } finally {
+        fs.closeSync(probeFd);
+      }
+      dirHandle.assertChainIntact();
+    };
+
+    verifyExistingTargetDescriptorSafe();
+
+    const tmpLeafName = `.${leafName}.vg-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    const boundTmpPath = dirHandle.boundPath(tmpLeafName);
+    const exclFlags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      noFollowFlagDefault;
+
+    dirHandle.assertChainIntact();
+    const tmpFd = fs.openSync(boundTmpPath, exclFlags, options.mode ?? 0o600);
+    let tmpFdOpen = true;
+    let renamed = false;
+    try {
+      let expectedTmpDev = 0;
+      let expectedTmpIno = 0;
+      try {
+        const tmpStat = fs.fstatSync(tmpFd);
+        if (!tmpStat.isFile() || tmpStat.nlink !== 1) {
+          throw new Error(
+            `Refusing to write to non-regular or multiply-linked temp descriptor at ${displayFinalPath}`
+          );
+        }
+        expectedTmpDev = tmpStat.dev;
+        expectedTmpIno = tmpStat.ino;
+        const buf =
+          typeof options.content === 'string'
+            ? Buffer.from(options.content, 'utf8')
+            : options.content;
+        let offset = 0;
+        while (offset < buf.length) {
+          offset += fs.writeSync(tmpFd, buf, offset, buf.length - offset);
+        }
+        fs.fsyncSync(tmpFd);
+      } finally {
+        if (tmpFdOpen) {
+          tmpFdOpen = false;
+          fs.closeSync(tmpFd);
+        }
+      }
+
+      const tmpVerifyStat = fs.lstatSync(boundTmpPath);
+      if (
+        tmpVerifyStat.isSymbolicLink() ||
+        !tmpVerifyStat.isFile() ||
+        tmpVerifyStat.nlink !== 1 ||
+        tmpVerifyStat.dev !== expectedTmpDev ||
+        tmpVerifyStat.ino !== expectedTmpIno
+      ) {
+        throw new Error(`Temporary fixture identity changed before atomic replacement: ${displayFinalPath}`);
+      }
+      verifyExistingTargetDescriptorSafe();
+      // Re-verify parent & ancestor chain immediately before atomic replacement inside pinned parent descriptor (`P1-01`)!
+      dirHandle.assertChainIntact();
+      fs.renameSync(boundTmpPath, boundFinalPath);
+      renamed = true;
+    } finally {
+      if (!renamed) {
+        try {
+          const liveFdStat = fs.fstatSync(dirHandle.parentDirFd);
+          if (
+            liveFdStat.isDirectory() &&
+            liveFdStat.dev === dirHandle.parentStat.dev &&
+            liveFdStat.ino === dirHandle.parentStat.ino
+          ) {
+            const leftover = fs.lstatSync(boundTmpPath);
+            if (!leftover.isSymbolicLink() && leftover.isFile() && leftover.nlink === 1) {
+              fs.unlinkSync(boundTmpPath);
+            }
+          }
+        } catch {
+          // ignore best-effort temp cleanup
+        }
       }
     }
+  } finally {
+    dirHandle.close();
   }
 }
 
@@ -656,36 +811,59 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
   if (segments.length === 0) {
     return;
   }
-  let curDir = canonicalRoot;
-  for (let i = 0; i < segments.length - 1; i++) {
-    curDir = path.join(curDir, segments[i]!);
-    const dirLstat = fs.lstatSync(curDir);
-    if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
-      throw new Error(`Refusing to traverse non-directory or symlink parent during cleanup: ${curDir}`);
-    }
+  const leafName = segments[segments.length - 1]!;
+  if (!isValidSingleDatabaseFilename(leafName)) {
+    throw new Error(`Invalid visual-gate fixture filename during cleanup: ${leafName}`);
   }
-  const finalTargetPath = path.join(curDir, segments[segments.length - 1]!);
-  const noFollowFlag = fs.constants.O_NOFOLLOW ?? 0;
+
+  const dirHandle = openVerifiedFixtureParentDirectorySync(canonicalRoot, segments, 'cleanup');
   try {
-    const st = fs.lstatSync(finalTargetPath);
-    if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
-      throw new Error(`Refusing to unlink symlink, special file, or hardlinked file at ${finalTargetPath}`);
-    }
-    const fd = fs.openSync(finalTargetPath, fs.constants.O_RDONLY | noFollowFlag);
+    const boundFinalPath = dirHandle.boundPath(leafName);
+    const displayFinalPath = path.join(dirHandle.curDir, leafName);
     try {
-      const fdStat = fs.fstatSync(fd);
-      if (!fdStat.isFile() || fdStat.nlink !== 1 || fdStat.dev !== st.dev || fdStat.ino !== st.ino) {
-        throw new Error(`Descriptor identity mismatch during fixture cleanup at ${finalTargetPath}`);
+      const st = fs.lstatSync(boundFinalPath);
+      if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
+        throw new Error(
+          `Refusing to unlink symlink, special file, or hardlinked file at ${displayFinalPath}`
+        );
       }
-    } finally {
-      fs.closeSync(fd);
+      const fd = fs.openSync(boundFinalPath, fs.constants.O_RDONLY | noFollowFlagDefault);
+      try {
+        const fdStat = fs.fstatSync(fd);
+        if (
+          !fdStat.isFile() ||
+          fdStat.nlink !== 1 ||
+          fdStat.dev !== st.dev ||
+          fdStat.ino !== st.ino
+        ) {
+          throw new Error(
+            `Descriptor identity mismatch during fixture cleanup at ${displayFinalPath}`
+          );
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      // Re-verify parent & ancestor chain AND target lstat immediately before unlink inside pinned parent descriptor (`P1-01`)!
+      dirHandle.assertChainIntact();
+      const postSt = fs.lstatSync(boundFinalPath);
+      if (
+        postSt.isSymbolicLink() ||
+        !postSt.isFile() ||
+        postSt.nlink !== 1 ||
+        postSt.dev !== st.dev ||
+        postSt.ino !== st.ino
+      ) {
+        throw new Error(`Fixture target changed identity before unlink at ${displayFinalPath}`);
+      }
+      fs.unlinkSync(boundFinalPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return;
+      }
+      throw err;
     }
-    fs.unlinkSync(finalTargetPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return;
-    }
-    throw err;
+  } finally {
+    dirHandle.close();
   }
 }
 

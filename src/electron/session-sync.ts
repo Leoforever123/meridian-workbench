@@ -1086,28 +1086,6 @@ function buildYouTubeSapisidHash(sapisidValue: string, origin = 'https://www.you
 // Static, zero-interpolation reader script executed strictly on `https://open.spotify.com/collection/podcasts` (`P1-11`)
 export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 (async () => {
-  const verifySpotifySurfaceState = () => {
-    if (location.origin !== 'https://open.spotify.com' || !/^\\/collection\\/podcasts\\/?$/.test(location.pathname)) {
-      return { ok: false, signedOut: false };
-    }
-    const loginLink = document.querySelector('a[href*="accounts.spotify.com"], button[data-testid="login-button"]');
-    if (loginLink) {
-      return { ok: false, signedOut: true };
-    }
-    if (!document.querySelector('main')) {
-      return { ok: false, signedOut: false };
-    }
-    return { ok: true, signedOut: false };
-  };
-  const initialSurface = verifySpotifySurfaceState();
-  if (!initialSurface.ok) {
-    return {
-      signedOut: initialSurface.signedOut,
-      invalidDocument: !initialSurface.signedOut,
-      entries: [],
-      truncatedCount: 0,
-    };
-  }
   const POSITIVE_SAVED_LIBRARY_RE =
     /^(your\\s+(shows|podcasts|library|episodes)|podcasts|shows|saved\\s+(shows|podcasts)|library|你的播客|你的节目|播客|已收藏|我的播客|收藏的播客)$/i;
   const NORMALIZED_POSITIVE_LIBRARY_TESTIDS = new Set([
@@ -1131,16 +1109,41 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   const CARD_ITEM_SEL =
     '[data-encore-id="card"], [role="gridcell"], [role="row"], [role="listitem"], li, article';
   const HEADING_SEL = 'h1, h2, h3, h4, h5, h6, [role="heading"]';
+  const INLINE_HIDDEN_STYLE_RE = /\\b(?:display\\s*:\\s*none|visibility\\s*:\\s*hidden)\\b/i;
 
-  const normalizeLabelForMatch = (raw) =>
-    String(raw || '')
+  let spLabelInfoCache = new Map();
+  const getSpotifyLabelInfo = (raw) => {
+    const key = String(raw || '');
+    const cached = spLabelInfoCache.get(key);
+    if (cached !== undefined) return cached;
+    if (spLabelInfoCache.size > 8192) {
+      spLabelInfoCache.clear();
+    }
+    const norm = key
       .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
       .replace(/[-_./:]+/g, ' ')
       .replace(/\\s+/g, ' ')
       .trim();
+    const normLower = norm.toLowerCase();
+    const matchesNeg = Boolean(
+      norm && (NEGATIVE_RECOMMEND_RE.test(key) || NEGATIVE_RECOMMEND_RE.test(norm))
+    );
+    const matchesPos = Boolean(norm && POSITIVE_SAVED_LIBRARY_RE.test(norm));
+    const info = {
+      norm,
+      normLower,
+      isPosLabel: matchesPos && !matchesNeg,
+      isNonLibLabel: Boolean(norm && (!matchesPos || matchesNeg)),
+      isNegTid: matchesNeg,
+      isPosLibTid: Boolean(normLower && NORMALIZED_POSITIVE_LIBRARY_TESTIDS.has(normLower)),
+      isGridTid: Boolean(normLower && NORMALIZED_GRID_TESTIDS.has(normLower)),
+    };
+    spLabelInfoCache.set(key, info);
+    return info;
+  };
 
   const isPositiveLibraryTestId = (rawTid) =>
-    Boolean(rawTid && NORMALIZED_POSITIVE_LIBRARY_TESTIDS.has(normalizeLabelForMatch(rawTid).toLowerCase()));
+    Boolean(rawTid && getSpotifyLabelInfo(rawTid).isPosLibTid);
 
   const isGridLikeNode = (node) => {
     if (!node || !node.getAttribute) return false;
@@ -1148,7 +1151,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     if (role === 'grid') return true;
     const rawTid = (node.getAttribute('data-testid') || '').trim();
     if (!rawTid) return false;
-    return NORMALIZED_GRID_TESTIDS.has(normalizeLabelForMatch(rawTid).toLowerCase());
+    return getSpotifyLabelInfo(rawTid).isGridTid;
   };
 
   const queryAllGridLikeDescendants = (rootEl) => {
@@ -1176,29 +1179,67 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return ids;
   };
 
-  const isNegativeTestId = (tid) => {
-    if (!tid) return false;
-    const norm = normalizeLabelForMatch(tid);
-    return NEGATIVE_RECOMMEND_RE.test(tid) || NEGATIVE_RECOMMEND_RE.test(norm);
+  const isNegativeTestId = (tid) => Boolean(tid && getSpotifyLabelInfo(tid).isNegTid);
+  const isPositiveLibraryLabel = (lbl) => Boolean(lbl && getSpotifyLabelInfo(lbl).isPosLabel);
+  const isNonLibraryLabel = (lbl) => Boolean(lbl && getSpotifyLabelInfo(lbl).isNonLibLabel);
+
+  const isSpotifyElementHiddenOrInert = (el) => {
+    let cur = el;
+    while (cur && cur !== document.documentElement) {
+      if (
+        (cur.hasAttribute && (cur.hasAttribute('hidden') || cur.hasAttribute('inert'))) ||
+        (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true') ||
+        (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) ||
+        (cur.getAttribute && INLINE_HIDDEN_STYLE_RE.test(cur.getAttribute('style') || ''))
+      ) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
   };
-  const isPositiveLibraryLabel = (lbl) => {
-    const norm = normalizeLabelForMatch(lbl);
-    return Boolean(
-      norm &&
-        POSITIVE_SAVED_LIBRARY_RE.test(norm) &&
-        !NEGATIVE_RECOMMEND_RE.test(lbl) &&
-        !NEGATIVE_RECOMMEND_RE.test(norm)
+
+  let pinnedCollectionMain = null;
+  const resolveActiveVisibleSpotifyMain = () => {
+    const mains = Array.from(document.querySelectorAll('main')).filter(
+      (m) => !isSpotifyElementHiddenOrInert(m)
     );
+    if (mains.length !== 1) return null;
+    return mains[0];
   };
-  const isNonLibraryLabel = (lbl) => {
-    const norm = normalizeLabelForMatch(lbl);
-    return Boolean(
-      norm &&
-        (!POSITIVE_SAVED_LIBRARY_RE.test(norm) ||
-          NEGATIVE_RECOMMEND_RE.test(lbl) ||
-          NEGATIVE_RECOMMEND_RE.test(norm))
-    );
+
+  const verifySpotifySurfaceState = () => {
+    if (location.origin !== 'https://open.spotify.com' || !/^\\/collection\\/podcasts\\/?$/.test(location.pathname)) {
+      return { ok: false, signedOut: false, activeMain: null };
+    }
+    const loginLink = document.querySelector('a[href*="accounts.spotify.com"], button[data-testid="login-button"]');
+    if (loginLink && !isSpotifyElementHiddenOrInert(loginLink)) {
+      return { ok: false, signedOut: true, activeMain: null };
+    }
+    const activeMain = resolveActiveVisibleSpotifyMain();
+    if (!activeMain) {
+      return { ok: false, signedOut: false, activeMain: null };
+    }
+    if (pinnedCollectionMain && activeMain !== pinnedCollectionMain) {
+      return { ok: false, signedOut: false, activeMain: null };
+    }
+    const mainTid = ((activeMain.getAttribute && activeMain.getAttribute('data-testid')) || '').trim();
+    if (isNegativeTestId(mainTid)) {
+      return { ok: false, signedOut: false, activeMain: null };
+    }
+    return { ok: true, signedOut: false, activeMain };
   };
+
+  const initialSurface = verifySpotifySurfaceState();
+  if (!initialSurface.ok) {
+    return {
+      signedOut: initialSurface.signedOut,
+      invalidDocument: !initialSurface.signedOut,
+      entries: [],
+      truncatedCount: 0,
+    };
+  }
+  pinnedCollectionMain = initialSurface.activeMain;
 
   let spAccessibleLabelsCache = new WeakMap();
   let spHeadingTextsCache = new WeakMap();
@@ -1371,6 +1412,42 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return out;
   };
 
+  // Unified region/wrapper heading extractor: evaluates el itself first (covering <a role="heading">,
+  // <header role="heading">, <h2>, etc.) AND any section-local <header> accessible labels or descendant
+  // headings (covering <a href="/browse"><h2>Recommended</h2></a> and <header aria-label="Recommended">) (P1-11-B)!
+  const extractWrapperOrRegionHeadingTexts = (el) => {
+    if (!el || containsGridOrShowLink(el)) return [];
+    if (
+      (el.hasAttribute && (el.hasAttribute('hidden') || el.hasAttribute('inert'))) ||
+      (el.getAttribute && el.getAttribute('aria-hidden') === 'true') ||
+      (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) ||
+      (el.getAttribute && INLINE_HIDDEN_STYLE_RE.test(el.getAttribute('style') || ''))
+    ) {
+      return [];
+    }
+    const out = [];
+    const addUnique = (s) => {
+      if (s && !out.includes(s)) out.push(s);
+    };
+    if (isRegionHeadingElement(el)) {
+      for (const t of extractHeadingTexts(el)) addUnique(t);
+    }
+    const descendantHeadings = findRegionHeadingsInsideHeaderWrapper(el);
+    if (el.tagName === 'HEADER' && !isDisallowedLandmarkNode(el)) {
+      for (const lbl of extractElementAccessibleLabels(el)) addUnique(lbl);
+    } else if (el.tagName === 'A' && (descendantHeadings.length > 0 || isRegionHeadingElement(el))) {
+      for (const lbl of extractElementAccessibleLabels(el)) addUnique(lbl);
+    } else if (el.querySelectorAll) {
+      for (const innerHdr of Array.from(el.querySelectorAll('header'))) {
+        if (!isDisallowedLandmarkNode(innerHdr) && !isSpotifyElementHiddenOrInert(innerHdr)) {
+          for (const lbl of extractElementAccessibleLabels(innerHdr)) addUnique(lbl);
+        }
+      }
+    }
+    for (const t of descendantHeadings) addUnique(t);
+    return out;
+  };
+
   const isSingleShowCardNode = (el) => {
     if (!el || !el.matches) return false;
     const cached = spSingleCardCache.get(el);
@@ -1532,25 +1609,14 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         spNodeGovMap.set(child, cloneSpGovState(state));
         continue;
       }
-      // Section-local <header> (including <header aria-label="Recommended">) or anchor wrapping a heading (<a><h2>Recommended</h2></a>)
-      // streams its accessible labels and inner headings directly into the enclosing section's heading state (P1-11-B)!
+      // Evaluate <header>, heading-bearing <a> (including <a role="heading"> and <a><h2>...</h2></a>), and region headings
+      // BEFORE interactive-control skipping so wrapper & ARIA headings govern sibling grids and inline regions uniformly (P1-11-B)!
       if (
-        (child.tagName === 'HEADER' || child.tagName === 'A') &&
+        !isGridLikeNode(child) &&
         !containsGridOrShowLink(child) &&
-        !(
-          (child.hasAttribute && child.hasAttribute('hidden')) ||
-          (child.getAttribute && child.getAttribute('aria-hidden') === 'true')
-        )
+        (child.tagName === 'HEADER' || child.tagName === 'A' || isRegionHeadingElement(child))
       ) {
-        const hdrTexts = [];
-        if (child.tagName === 'HEADER') {
-          for (const lbl of extractElementAccessibleLabels(child)) {
-            if (lbl && !hdrTexts.includes(lbl)) hdrTexts.push(lbl);
-          }
-        }
-        for (const t of findRegionHeadingsInsideHeaderWrapper(child)) {
-          if (t && !hdrTexts.includes(t)) hdrTexts.push(t);
-        }
+        const hdrTexts = extractWrapperOrRegionHeadingTexts(child);
         if (hdrTexts.length > 0) {
           if (!state.lastWasHeading) {
             state.headings = [];
@@ -1561,10 +1627,13 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           }
           state.lastWasHeading = true;
           sawHeading = true;
+          continue;
         }
-        continue;
+        if (child.tagName === 'HEADER') {
+          continue;
+        }
       }
-      if (isInteractiveOrHiddenSpotifyControl(child) && !isRegionHeadingElement(child) && !isGridLikeNode(child)) {
+      if (isInteractiveOrHiddenSpotifyControl(child) && !isGridLikeNode(child)) {
         continue;
       }
       if (isGridLikeNode(child)) {
@@ -1575,21 +1644,6 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         state.lastWasHeading = false;
         if (state.headings.length > 0) {
           state.crossedGrid = true;
-        }
-        continue;
-      }
-      if (!containsGridOrShowLink(child) && isRegionHeadingElement(child)) {
-        const hTexts = extractHeadingTexts(child);
-        if (hTexts.length > 0) {
-          if (!state.lastWasHeading) {
-            state.headings = [];
-            state.crossedGrid = false;
-          }
-          for (const t of hTexts) {
-            if (t && !state.headings.includes(t)) state.headings.push(t);
-          }
-          state.lastWasHeading = true;
-          sawHeading = true;
         }
         continue;
       }
@@ -1675,32 +1729,15 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
       for (let i = 0; i < childrenArr.length; i++) {
         const sib = childrenArr[i];
         childHeadingMap.set(sib, activeInline);
-        if (isRegionHeadingElement(sib)) {
-          const hTexts = extractHeadingTexts(sib);
-          if (hTexts.length > 0) {
-            appendHeadingTexts(hTexts);
-          }
+        const hTexts = extractWrapperOrRegionHeadingTexts(sib);
+        if (hTexts.length > 0) {
+          appendHeadingTexts(hTexts);
           continue;
         }
         const tag = sib.tagName;
         if (tag === 'A' || isSingleShowCardNode(sib)) {
           lastWasInlineHeading = false;
           continue;
-        }
-        if (!containsGridOrShowLink(sib)) {
-          const wrapperHeadings = [];
-          if (sib.tagName === 'HEADER' && !isDisallowedLandmarkNode(sib)) {
-            for (const lbl of extractElementAccessibleLabels(sib)) {
-              if (lbl && !wrapperHeadings.includes(lbl)) wrapperHeadings.push(lbl);
-            }
-          }
-          for (const t of findRegionHeadingsInsideHeaderWrapper(sib)) {
-            if (t && !wrapperHeadings.includes(t)) wrapperHeadings.push(t);
-          }
-          if (wrapperHeadings.length > 0) {
-            appendHeadingTexts(wrapperHeadings);
-            continue;
-          }
         }
         if (
           tag === 'SECTION' ||
@@ -1730,23 +1767,14 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     }
     const out = [];
     for (const child of Array.from(rawContainerChildren)) {
-      if (isRegionHeadingElement(child)) {
-        for (const t of extractHeadingTexts(child)) {
+      const childHeadings = extractWrapperOrRegionHeadingTexts(child);
+      if (childHeadings.length > 0) {
+        for (const t of childHeadings) {
           if (t && !out.includes(t)) out.push(t);
         }
         continue;
       }
       const tag = child.tagName;
-      if (!containsGridOrShowLink(child)) {
-        if (tag === 'HEADER' && !isDisallowedLandmarkNode(child)) {
-          for (const lbl of extractElementAccessibleLabels(child)) {
-            if (lbl && !out.includes(lbl)) out.push(lbl);
-          }
-        }
-        for (const t of findRegionHeadingsInsideHeaderWrapper(child)) {
-          if (t && !out.includes(t)) out.push(t);
-        }
-      }
       if (tag === 'SECTION' || tag === 'ARTICLE' || containsGridOrShowLink(child)) {
         break;
       }
@@ -1940,24 +1968,37 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     return chain;
   };
 
-  const hasDisconnectedContainerContextInvalidated = (cand) => {
-    const liveMain = document.querySelector('main');
-    if (!liveMain) return true;
+  const hasDisconnectedContainerContextInvalidated = (cand, activeMain, liveAcceptedCount) => {
+    if (!activeMain || activeMain !== pinnedCollectionMain || isSpotifyElementHiddenOrInert(activeMain)) {
+      return true;
+    }
     const chain = ancestorsByContainer.get(cand) || [];
+    const nonMainAncestors = chain.filter((a) => a && a.tagName !== 'MAIN');
+    let connectedIntermediateCount = 0;
     for (const anc of chain) {
-      const ancConnected = Boolean(
-        document.documentElement && document.documentElement.contains(anc)
-      );
+      const ancConnected = Boolean(activeMain.contains(anc) || anc === activeMain);
       if (!ancConnected) continue;
+      if (anc !== activeMain) {
+        connectedIntermediateCount += 1;
+      }
+      if (isSpotifyElementHiddenOrInert(anc)) return true;
       if (isDisallowedLandmarkNode(anc)) return true;
       const ancTid = ((anc.getAttribute && anc.getAttribute('data-testid')) || '').trim();
       if (isNegativeTestId(ancTid)) return true;
       if (extractElementAccessibleLabels(anc).some(isNonLibraryLabel)) return true;
-      if (anc.tagName !== 'MAIN') {
+      if (anc !== activeMain) {
         if (findLeadingDirectHeadingTexts(anc).some(isNonLibraryLabel)) return true;
         const gov = spNodeGovMap.get(anc);
         if (gov && gov.headings.some(isNonLibraryLabel)) return true;
       }
+    }
+    // Distinguish ordinary virtualized-grid unmounting inside a surviving collection viewport/section
+    // from wholesale replacement of the collection view inside <main> (P1-10/11-C)!
+    if (nonMainAncestors.length > 0 && connectedIntermediateCount === 0) {
+      return true;
+    }
+    if (nonMainAncestors.length === 0 && liveAcceptedCount === 0) {
+      return true;
     }
     return false;
   };
@@ -1991,12 +2032,15 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
   const collectNow = () => {
     const surfaceCheck = verifySpotifySurfaceState();
-    if (!surfaceCheck.ok) {
-      abortedBySurfaceDrift = surfaceCheck;
+    const abortCollection = (signedOut) => {
+      abortedBySurfaceDrift = { ok: false, signedOut: Boolean(signedOut) };
       contributionsByContainer.clear();
       containerOverflowIdsByContainer.clear();
       validAnchorsByContainer.clear();
       unrevokedContainers.clear();
+    };
+    if (!surfaceCheck.ok) {
+      abortCollection(surfaceCheck.signedOut);
       return;
     }
     spNodeGovMap = new WeakMap();
@@ -2004,27 +2048,33 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
     spAccessibleLabelsCache = new WeakMap();
     spHeadingTextsCache = new WeakMap();
     spHeadingMetaCache = new WeakMap();
+    spLabelInfoCache = new Map();
     spLeadingHeadingsCache = new WeakMap();
     spSingleCardCache = new WeakMap();
     spContainsGridOrShowCache = new WeakMap();
     spExcludedSubRegionByRootCache = new WeakMap();
-    const curMain = document.querySelector('main');
-    if (curMain) {
-      populateSpotifyScope(curMain);
+
+    const curMain = surfaceCheck.activeMain;
+    if (extractElementAccessibleLabels(curMain).some(isNonLibraryLabel)) {
+      abortCollection(false);
+      return;
     }
+    populateSpotifyScope(curMain);
+
     const liveGrids = Array.from(
-      document.querySelectorAll('main [role="grid"], main [data-testid]')
-    ).filter(isGridLikeNode);
+      curMain.querySelectorAll('[role="grid"], [data-testid]')
+    ).filter((g) => isGridLikeNode(g) && !isSpotifyElementHiddenOrInert(g));
+    const hadValidatedContainersBefore =
+      unrevokedContainers.size > 0 || contributionsByContainer.size > 0;
     for (const g of liveGrids) {
       knownContainers.add(g);
     }
 
     const acceptedNow = [];
+    const disconnectedRetainedCandidates = [];
     for (const cand of Array.from(knownContainers)) {
-      const stillConnected = Boolean(
-        document.documentElement && document.documentElement.contains(cand)
-      );
-      if (stillConnected) {
+      const stillConnectedInMain = Boolean(curMain.contains(cand));
+      if (stillConnectedInMain && !isSpotifyElementHiddenOrInert(cand)) {
         if (isGridLikeNode(cand) && isPositivelyIdentifiedSavedLibraryContainer(cand)) {
           acceptedNow.push(cand);
           unrevokedContainers.add(cand);
@@ -2036,15 +2086,30 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           validAnchorsByContainer.delete(cand);
           unrevokedContainers.delete(cand);
         }
+      } else if (stillConnectedInMain && isSpotifyElementHiddenOrInert(cand)) {
+        // Container remained in <main> while becoming hidden/inert (e.g. inactive tab/surface swap): revoke!
+        contributionsByContainer.delete(cand);
+        containerOverflowIdsByContainer.delete(cand);
+        validAnchorsByContainer.delete(cand);
+        unrevokedContainers.delete(cand);
       } else if (unrevokedContainers.has(cand)) {
-        // Disconnected during virtualized scrolling: preserve unless enclosing live context mutated to non-library
-        if (hasDisconnectedContainerContextInvalidated(cand)) {
-          contributionsByContainer.delete(cand);
-          containerOverflowIdsByContainer.delete(cand);
-          validAnchorsByContainer.delete(cand);
-          unrevokedContainers.delete(cand);
-        }
+        disconnectedRetainedCandidates.push(cand);
       }
+    }
+
+    for (const cand of disconnectedRetainedCandidates) {
+      if (hasDisconnectedContainerContextInvalidated(cand, curMain, acceptedNow.length)) {
+        contributionsByContainer.delete(cand);
+        containerOverflowIdsByContainer.delete(cand);
+        validAnchorsByContainer.delete(cand);
+        unrevokedContainers.delete(cand);
+      }
+    }
+
+    if (hadValidatedContainersBefore && acceptedNow.length === 0 && unrevokedContainers.size === 0) {
+      // Previously active saved-library collection was completely torn down or mutated into a non-library surface (P1-10/11-C)!
+      abortCollection(false);
+      return;
     }
 
     latestValidContainers = acceptedNow;
@@ -2195,22 +2260,71 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
 
 export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
 (async () => {
+  const YT_INLINE_HIDDEN_STYLE_RE = /\\b(?:display\\s*:\\s*none|visibility\\s*:\\s*hidden)\\b/i;
+  const isYtElementVisiblyActive = (el) => {
+    let cur = el;
+    while (cur && cur !== document.documentElement) {
+      if (
+        (cur.hasAttribute && (cur.hasAttribute('hidden') || cur.hasAttribute('inert'))) ||
+        (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true') ||
+        (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) ||
+        (cur.getAttribute && YT_INLINE_HIDDEN_STYLE_RE.test(cur.getAttribute('style') || ''))
+      ) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+
+  let pinnedYtMainContainer = null;
   const verifyYouTubeChannelsSurface = () => {
-    if (location.origin !== 'https://www.youtube.com' || !/^\\/feed\\/channels(?:\\/|$)/.test(location.pathname)) {
+    if (location.origin !== 'https://www.youtube.com' || !/^\\/feed\\/channels\\/?$/.test(location.pathname)) {
       return { ok: false, signedOut: false, mainContainer: null };
     }
-    if (document.querySelector('a[href*="accounts.google.com/ServiceLogin"]')) {
+    const signInAnchor = document.querySelector('a[href*="accounts.google.com/ServiceLogin"]');
+    if (signInAnchor && isYtElementVisiblyActive(signInAnchor)) {
       return { ok: false, signedOut: true, mainContainer: null };
     }
-    const hasPositiveLogin = Boolean(
-      (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('LOGGED_IN') === true) ||
-      /"LOGGED_IN"\\s*:\\s*true\\b/.test(document.documentElement ? document.documentElement.innerHTML : '')
-    );
-    if (!hasPositiveLogin) {
+    // Live ytcfg authentication state is authoritative over stale SSR bootstrap HTML (P1-10/11-C)!
+    const liveYtcfg = window && window.ytcfg;
+    let explicitLiveLoggedIn = null;
+    if (liveYtcfg && typeof liveYtcfg.get === 'function') {
+      const liveVal = liveYtcfg.get('LOGGED_IN');
+      if (typeof liveVal === 'boolean') {
+        explicitLiveLoggedIn = liveVal;
+      }
+    } else if (liveYtcfg && liveYtcfg.data_ && typeof liveYtcfg.data_ === 'object' && 'LOGGED_IN' in liveYtcfg.data_) {
+      if (typeof liveYtcfg.data_.LOGGED_IN === 'boolean') {
+        explicitLiveLoggedIn = liveYtcfg.data_.LOGGED_IN;
+      }
+    }
+    if (explicitLiveLoggedIn === false) {
       return { ok: false, signedOut: true, mainContainer: null };
     }
-    const mc = document.querySelector('ytd-browse[page-subtype="channels"], ytd-two-column-browse-results-renderer[page-subtype="channels"]');
+    if (explicitLiveLoggedIn !== true) {
+      const docHtml = document.documentElement ? document.documentElement.innerHTML : '';
+      if (/"LOGGED_IN"\\s*:\\s*false\\b/.test(docHtml) || !/"LOGGED_IN"\\s*:\\s*true\\b/.test(docHtml)) {
+        return { ok: false, signedOut: true, mainContainer: null };
+      }
+    }
+    const activeBrowseViews = Array.from(
+      document.querySelectorAll('ytd-browse[page-subtype], ytd-two-column-browse-results-renderer[page-subtype]')
+    ).filter(isYtElementVisiblyActive);
+    for (const bv of activeBrowseViews) {
+      const subType = ((bv.getAttribute && bv.getAttribute('page-subtype')) || '').trim().toLowerCase();
+      if (subType && subType !== 'channels') {
+        return { ok: false, signedOut: false, mainContainer: null };
+      }
+    }
+    const channelsCandidates = Array.from(
+      document.querySelectorAll('ytd-browse[page-subtype="channels"], ytd-two-column-browse-results-renderer[page-subtype="channels"]')
+    ).filter(isYtElementVisiblyActive);
+    const mc = channelsCandidates[0] || null;
     if (!mc) {
+      return { ok: false, signedOut: false, mainContainer: null };
+    }
+    if (pinnedYtMainContainer && mc !== pinnedYtMainContainer) {
       return { ok: false, signedOut: false, mainContainer: null };
     }
     return { ok: true, signedOut: false, mainContainer: mc };
@@ -2222,6 +2336,7 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
     }
     return { signedOut: false, invalidDocument: true, entries: [] };
   }
+  pinnedYtMainContainer = initialYtSurface.mainContainer;
   let mainContainer = initialYtSurface.mainContainer;
   let abortedYtSurface = null;
   const found = new Map();
@@ -2707,8 +2822,14 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         return unchanged;
       }
 
-      // 4. Genuine heading element (evaluated in O(1) via precomputed elMeta.hasRenderer, BEFORE ARIA/container boundary classification!)
-      if (el !== mainContainer && isYtHeadingCandidate(el) && !elMeta.hasRenderer) {
+      // 4. Genuine non-wrapper heading element (evaluated in O(1) via precomputed elMeta.hasRenderer, BEFORE ARIA/container boundary classification!)
+      if (
+        el !== mainContainer &&
+        tag !== 'header' &&
+        tag !== 'a' &&
+        isYtHeadingCandidate(el) &&
+        !elMeta.hasRenderer
+      ) {
         const hInfo = classifyYtHeadingElement(el);
         if (hInfo.count > 0) {
           const nextHeading = stream.lastWasHeading
@@ -2729,11 +2850,11 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
       }
 
       // 5. Interactive controls (<button>, <input>, <a>, etc.): never act as section boundaries or overwrite active headings,
-      //    EXCEPT when an <a> link wraps a genuine heading element (such as <a href="/explore"><h2>Recommended</h2></a>, P1-10-B)!
+      //    EXCEPT when an <a> link itself is a heading or wraps a heading element (P1-10-B)!
       if (
         el !== mainContainer &&
         isYtInteractiveControl(el) &&
-        !(tag === 'a' && !elMeta.hasRenderer && elMeta.hasHeadingCandidate)
+        !(tag === 'a' && !elMeta.hasRenderer && (isYtHeadingCandidate(el) || elMeta.hasHeadingCandidate))
       ) {
         const ch = elMeta.children;
         for (let i = 0; i < ch.length; i++) {
@@ -2742,10 +2863,50 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
         return unchanged;
       }
 
-      // 5b. Section-local <header> or heading-wrapping <a> inside mainContainer: stream headings out to the enclosing section while disallowing any renderers inside!
-      if (el !== mainContainer && (tag === 'header' || (tag === 'a' && elMeta.hasHeadingCandidate))) {
+      // 5b. Section-local <header> or heading-bearing <a> inside mainContainer: incorporate the wrapper's own
+      //     accessible/title/heading labels AND inner headings into the enclosing section while preserving negative evidence (P1-10-B)!
+      if (
+        el !== mainContainer &&
+        !elMeta.hasRenderer &&
+        (tag === 'header' || (tag === 'a' && (isYtHeadingCandidate(el) || elMeta.hasHeadingCandidate)))
+      ) {
+        let ownHdrPos = false;
+        let ownHdrNeg = false;
+        let ownHdrLabelCount = 0;
+        const considerWrapperLabel = (rawLbl) => {
+          const s = (rawLbl || '').trim();
+          if (!s) return;
+          if (!chargeYtOps(1)) return;
+          ownHdrLabelCount += 1;
+          if (POSITIVE_SUBS_HEADING_RE.test(s)) {
+            ownHdrPos = true;
+          } else {
+            ownHdrNeg = true;
+          }
+        };
+        if (el.getAttribute) {
+          considerWrapperLabel(el.getAttribute('aria-label'));
+          considerWrapperLabel(el.getAttribute('title'));
+          for (const ariaRefText of resolveYtAriaLabelledBy(el)) {
+            considerWrapperLabel(ariaRefText);
+          }
+        }
+        if (isYtHeadingCandidate(el)) {
+          considerWrapperLabel(elMeta.visibleHeadingText);
+        }
+        const ownHdrState = makeYtHeadingState(ownHdrPos, ownHdrNeg);
         let hdrStream = stream;
         let hdrSawHeading = false;
+        if (ownHdrLabelCount > 0) {
+          hdrStream = {
+            heading: hdrStream.lastWasHeading
+              ? mergeYtHeadingState(hdrStream.heading, ownHdrState)
+              : ownHdrState,
+            lastWasHeading: true,
+            crossedRenderer: false,
+          };
+          hdrSawHeading = true;
+        }
         const hdrCtx = {
           insideMain: true,
           hardDisallowed: true,
@@ -2756,6 +2917,15 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
           const subRes = walkYtElement(ch[i], hdrCtx, hdrStream);
           hdrStream = subRes.nextStream;
           hdrSawHeading = hdrSawHeading || subRes.sawHeading;
+        }
+        if (ownHdrLabelCount > 0) {
+          // Ensure a generic positive inner heading (such as <h2>Channels</h2>) never erases negative accessible labels on <header>/<a>!
+          hdrStream = {
+            heading: mergeYtHeadingState(hdrStream.heading, ownHdrState),
+            lastWasHeading: true,
+            crossedRenderer: false,
+          };
+          hdrSawHeading = true;
         }
         return {
           nextStream: hdrStream,
@@ -3074,7 +3244,9 @@ export async function syncBilibiliFollowings(
   const warnings: string[] = [];
   const seenUids = new Set<string>();
   const overflowBiliUids = new Set<string>();
-  let hitBiliCapWithMorePagesLikely = false;
+  let maxReportedBiliTotal = 0;
+  let reachedNaturalEndOfBiliList = false;
+  let terminatedByBiliPageError = false;
 
   for (let pn = 1; pn <= 10; pn++) {
     if (pn > 1) {
@@ -3095,12 +3267,14 @@ export async function syncBilibiliFollowings(
       });
 
       if (pageRes.status === 412 || pageRes.status === 429) {
+        terminatedByBiliPageError = true;
         warnings.push(
           `B 站关注列表在第 ${pn} 页触发频控 (HTTP ${pageRes.status})，已保留前 ${entries.length} 位 UP 主；其余可通过手动 UID 补充。`
         );
         break;
       }
       if (!pageRes.ok) {
+        terminatedByBiliPageError = true;
         warnings.push(`B 站关注接口第 ${pn} 页返回 HTTP ${pageRes.status}，已保留前 ${entries.length} 位关注。`);
         break;
       }
@@ -3108,12 +3282,14 @@ export async function syncBilibiliFollowings(
       const pageEnv = BiliEnvelopeSchema.parse(JSON.parse(pageRes.text));
       // Handle provider error codes BEFORE validating `data` payload (`P1-12`)
       if (pageEnv.code === -352 || pageEnv.code === -412) {
+        terminatedByBiliPageError = true;
         warnings.push(
           `B 站风控校验拦截了第 ${pn} 页分页请求 (code=${pageEnv.code})，已导入前 ${entries.length} 位关注 UP 主。`
         );
         break;
       }
       if (pageEnv.code !== 0) {
+        terminatedByBiliPageError = true;
         warnings.push(
           `B 站关注列表返回 code=${pageEnv.code} (${pageEnv.message ?? '权限或隐私限制'})。`
         );
@@ -3121,8 +3297,19 @@ export async function syncBilibiliFollowings(
       }
 
       const pageData = BiliFollowingsDataSchema.parse(pageEnv.data);
+      if (
+        typeof pageData?.total === 'number' &&
+        Number.isFinite(pageData.total) &&
+        pageData.total > 0
+      ) {
+        maxReportedBiliTotal = Math.max(
+          maxReportedBiliTotal,
+          Math.min(Math.floor(pageData.total), 1_000_000)
+        );
+      }
       const list = pageData?.list ?? [];
       if (list.length === 0) {
+        reachedNaturalEndOfBiliList = true;
         break;
       }
       for (const item of list) {
@@ -3138,23 +3325,14 @@ export async function syncBilibiliFollowings(
         }
       }
       if (entries.length >= 500) {
-        const reportedTotal =
-          typeof pageData?.total === 'number' && Number.isFinite(pageData.total)
-            ? Math.floor(pageData.total)
-            : 0;
-        if (reportedTotal > 500 && reportedTotal - 500 > overflowBiliUids.size) {
-          for (let extra = overflowBiliUids.size; extra < reportedTotal - 500; extra++) {
-            overflowBiliUids.add(`total_overflow_${extra}`);
-          }
-        } else if (list.length >= 50 && pn < 10) {
-          hitBiliCapWithMorePagesLikely = true;
-        }
         break;
       }
       if (list.length < 50) {
+        reachedNaturalEndOfBiliList = true;
         break;
       }
     } catch (pageErr) {
+      terminatedByBiliPageError = true;
       warnings.push(
         `B 站第 ${pn} 页解析中断 (${pageErr instanceof Error ? pageErr.message : String(pageErr)})，已保留前 ${entries.length} 位 UP 主。`
       );
@@ -3162,10 +3340,19 @@ export async function syncBilibiliFollowings(
     }
   }
 
-  if (overflowBiliUids.size > 0 || hitBiliCapWithMorePagesLikely) {
+  // Constant-space O(1) reconciliation of observed overflow UIDs and cross-page reported `total` (`P2-03`, `P2-04`)
+  const reportedBiliOverflow =
+    !terminatedByBiliPageError && maxReportedBiliTotal > entries.length
+      ? maxReportedBiliTotal - entries.length
+      : 0;
+  const truncatedBiliCount = Math.max(overflowBiliUids.size, reportedBiliOverflow);
+  const hitBiliPageCapWithoutTotal =
+    !terminatedByBiliPageError && !reachedNaturalEndOfBiliList && truncatedBiliCount === 0;
+
+  if (truncatedBiliCount > 0 || hitBiliPageCapWithoutTotal) {
     warnings.push(
-      overflowBiliUids.size > 0
-        ? `已按单次同步安全上限导入前 ${entries.length} 位 B 站关注 UP 主，另有 ${overflowBiliUids.size} 位关注因 500 上限跳过；其余可通过手动粘贴 UP 主空间链接或 UID 补充。`
+      truncatedBiliCount > 0
+        ? `已按单次同步安全上限导入前 ${entries.length} 位 B 站关注 UP 主，另有 ${truncatedBiliCount} 位关注因分页或 500 上限未导入；其余可通过手动粘贴 UP 主空间链接或 UID 补充。`
         : `已按单次同步安全上限导入前 ${entries.length} 位 B 站关注 UP 主；超出 500 上限的部分可通过手动粘贴 UP 主空间链接或 UID 补充。`
     );
   }
@@ -3176,7 +3363,7 @@ export async function syncBilibiliFollowings(
   });
   return {
     ...report,
-    skipped: report.skipped + overflowBiliUids.size,
+    skipped: report.skipped + truncatedBiliCount,
     warnings: [...warnings, ...report.warnings],
   };
 }
@@ -3278,7 +3465,7 @@ export async function syncYouTubeSubscriptions(
     if (!isAllowedMediaUrl(rawUrl)) return false;
     try {
       const u = new URL(rawUrl);
-      return u.origin === 'https://www.youtube.com' && /^\/feed\/channels(?:\/|$)/.test(u.pathname);
+      return u.origin === 'https://www.youtube.com' && /^\/feed\/channels\/?$/.test(u.pathname);
     } catch {
       return false;
     }
@@ -3343,11 +3530,17 @@ export async function syncYouTubeSubscriptions(
           domFallbackOverflowFloor = Math.floor(domRes.truncatedCount);
         }
         if (domRes?.signedOut) {
-          parsed = { ...parsed, signedOut: true, entries: [] };
+          overflowChannelIds.clear();
+          domFallbackOverflowFloor = 0;
+          parsed = { ...parsed, signedOut: true, entries: [], continuationTokens: [] };
         } else if (domRes?.invalidDocument === true) {
-          parsed = { ...parsed, invalidSurface: true, entries: [] };
+          overflowChannelIds.clear();
+          domFallbackOverflowFloor = 0;
+          parsed = { ...parsed, invalidSurface: true, entries: [], continuationTokens: [] };
         } else if (domRes?.exclusionBudgetExhausted === true) {
-          parsed = { ...parsed, exclusionBudgetExhausted: true, entries: [] };
+          overflowChannelIds.clear();
+          domFallbackOverflowFloor = 0;
+          parsed = { ...parsed, exclusionBudgetExhausted: true, entries: [], continuationTokens: [] };
         } else {
           const validated = ExtractedYouTubeEntrySchema.safeParse(domRes?.entries ?? []);
           if (validated.success) {
