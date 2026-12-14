@@ -73,6 +73,8 @@ async function loadMediaWebContentsAllowingRedirects(
   let hasCommittedCrossDocInAttempt = false;
   let committedLatestReplacement = false;
   let committedMainFrameUrl: string | null = null;
+  let committedCrossDocUrl: string | null = null;
+  let latestCrossDocTargetUrl: string | null = normalizedUrl;
   let expectedLatestMainFrameTargetUrl: string | null = normalizedUrl;
   let fatalLatestTargetError: Error | null = null;
   let notifyActiveWaitFatalError = null as ((fatalErr: Error) => void) | null;
@@ -91,13 +93,17 @@ async function loadMediaWebContentsAllowingRedirects(
       // requiring positive commit evidence strictly for the latest outstanding main-frame target (`P1-05`).
       committedLatestReplacement = false;
       committedMainFrameUrl = null;
+      committedCrossDocUrl = null;
       fatalLatestTargetError = null;
+      latestCrossDocTargetUrl = targetUrl;
       expectedLatestMainFrameTargetUrl = targetUrl;
       options.onAllowedMainFrameHop?.(targetUrl);
     } else {
       blockedMainFrameFollowUp = true;
       committedLatestReplacement = false;
       committedMainFrameUrl = null;
+      committedCrossDocUrl = null;
+      latestCrossDocTargetUrl = null;
       expectedLatestMainFrameTargetUrl = null;
     }
   };
@@ -143,13 +149,15 @@ async function loadMediaWebContentsAllowingRedirects(
     if (
       typeof navUrl === 'string' &&
       navUrl !== 'about:blank' &&
-      expectedLatestMainFrameTargetUrl !== null &&
-      navUrl === expectedLatestMainFrameTargetUrl &&
+      latestCrossDocTargetUrl !== null &&
+      navUrl === latestCrossDocTargetUrl &&
       options.isAllowedMainFrameUrl(navUrl)
     ) {
       hasCommittedCrossDocInAttempt = true;
       committedLatestReplacement = true;
+      committedCrossDocUrl = navUrl;
       committedMainFrameUrl = navUrl;
+      expectedLatestMainFrameTargetUrl = navUrl;
       fatalLatestTargetError = null;
       if (navUrl !== normalizedUrl) {
         sawAllowedFollowUpMainFrameNav = true;
@@ -157,13 +165,15 @@ async function loadMediaWebContentsAllowingRedirects(
     } else {
       // Unrelated, off-chain, or superseded earlier-hop cross-document navigation invalidates commit evidence (`P1-05`)!
       committedLatestReplacement = false;
+      committedCrossDocUrl = null;
       committedMainFrameUrl = null;
     }
   };
 
   // Same-document history/fragment events (`did-navigate-in-page`) belong to the requested navigation chain
   // ONLY AFTER a cross-document `did-navigate` has already committed during this attempt with no pending uncommitted replacement!
-  // Pre-existing documents (such as Video A emitting history/hash updates after Video B + replacement both aborted) are rejected (`P1-05`).
+  // Retain `latestCrossDocTargetUrl` and `committedCrossDocUrl` separately so subsequent `did-fail-load` events
+  // referencing the underlying cross-document navigation URL are never misclassified as stale (`P2-03`)!
   const onDidNavigateInPage = (_ev: unknown, navUrl: string, isMainFrameArg?: boolean) => {
     if (isMainFrameArg === false) return;
     if (!hasCommittedCrossDocInAttempt || !committedLatestReplacement) {
@@ -175,12 +185,15 @@ async function loadMediaWebContentsAllowingRedirects(
     } else {
       blockedMainFrameFollowUp = true;
       committedLatestReplacement = false;
+      committedCrossDocUrl = null;
+      latestCrossDocTargetUrl = null;
       expectedLatestMainFrameTargetUrl = null;
     }
   };
 
   // Track `did-fail-load` alongside the initial navigation listeners so failure or abort events arriving
-  // BEFORE `setImmediate` yields are correlated with the active target and never missed (`P2-03`)!
+  // BEFORE `setImmediate` yields (or after a same-document `#fragment` / `replaceState` update) are correlated
+  // with both the current URL and the underlying cross-document target (`P2-03`)!
   const onOuterDidFailLoad = (
     _ev: unknown,
     errorCode: number,
@@ -194,11 +207,14 @@ async function loadMediaWebContentsAllowingRedirects(
     const appliesToLatestTarget =
       !validatedURL ||
       validatedURL === expectedLatestMainFrameTargetUrl ||
-      validatedURL === committedMainFrameUrl;
+      validatedURL === committedMainFrameUrl ||
+      validatedURL === latestCrossDocTargetUrl ||
+      validatedURL === committedCrossDocUrl;
     if (errorCode === -3 && !blockedMainFrameFollowUp) {
       if (appliesToLatestTarget) {
         committedLatestReplacement = false;
         committedMainFrameUrl = null;
+        committedCrossDocUrl = null;
       }
       return;
     }
@@ -208,9 +224,10 @@ async function loadMediaWebContentsAllowingRedirects(
     }
     committedLatestReplacement = false;
     committedMainFrameUrl = null;
+    committedCrossDocUrl = null;
     fatalLatestTargetError = new Error(
       `${errorDescription || 'ERR_FAILED'} (${errorCode}) loading '${
-        validatedURL || expectedLatestMainFrameTargetUrl || normalizedUrl
+        validatedURL || latestCrossDocTargetUrl || expectedLatestMainFrameTargetUrl || normalizedUrl
       }'`
     );
     notifyActiveWaitFatalError?.(fatalLatestTargetError);
@@ -475,7 +492,8 @@ export class MediaViewsManager {
   private navigationSeq = 0;
   private foregroundTargetEpoch = 0;
   private lastRendererNavSeq: number | null = null;
-  private googleAuthFlowActive = false;
+  private committedGoogleAuthActive = false;
+  private pendingGoogleAuthActive = false;
   private pendingMediaMainFrameUrl: string | null = null;
   private pendingMediaMainFrameSeq = 0;
   private activeMediaLoadCancel: (() => void) | null = null;
@@ -663,8 +681,21 @@ export class MediaViewsManager {
     });
   }
 
+  private getEffectiveGoogleAuthActive(): boolean {
+    return this.pendingMediaMainFrameUrl !== null
+      ? this.pendingGoogleAuthActive
+      : this.committedGoogleAuthActive;
+  }
+
+  private reconcileCommittedGoogleAuthWithLiveUrl(): void {
+    const wc = this.mediaView.webContents;
+    const liveUrl = wc.isDestroyed() ? '' : wc.getURL();
+    this.committedGoogleAuthActive =
+      this.committedGoogleAuthActive && Boolean(liveUrl && isGoogleAuthFlowUrl(liveUrl));
+  }
+
   private checkMediaNavigationAllowed(targetUrl: string, isMainFrame = true): boolean {
-    if (isAllowedMediaUrl(targetUrl, { allowGoogleAuth: this.googleAuthFlowActive })) {
+    if (isAllowedMediaUrl(targetUrl, { allowGoogleAuth: this.getEffectiveGoogleAuthActive() })) {
       return true;
     }
     // Automatically open scoped Google auth eligibility ONLY for top-level main-frame YouTube sign-in redirects (`P1-01`)
@@ -686,7 +717,7 @@ export class MediaViewsManager {
       try {
         const curHost = new URL(effectiveOriginUrl).hostname.toLowerCase();
         if (curHost === 'youtube.com' || curHost.endsWith('.youtube.com')) {
-          this.googleAuthFlowActive = true;
+          this.pendingGoogleAuthActive = true;
           return true;
         }
       } catch {
@@ -697,19 +728,21 @@ export class MediaViewsManager {
   }
 
   private recordAcceptedMainFramePendingTarget(targetUrl: string): void {
+    const wasAuthorizedGoogle =
+      isGoogleAuthFlowUrl(targetUrl) &&
+      (this.pendingGoogleAuthActive || this.committedGoogleAuthActive);
     this.pendingMediaMainFrameUrl = targetUrl;
-    if (!isGoogleAuthFlowUrl(targetUrl)) {
-      this.googleAuthFlowActive = false;
-    }
+    this.pendingGoogleAuthActive = wasAuthorizedGoogle;
   }
 
-  private updateGoogleAuthStateAfterMediaNavigate(currentUrl: string): void {
-    if (!this.googleAuthFlowActive || !currentUrl) {
-      return;
-    }
-    if (!isGoogleAuthFlowUrl(currentUrl)) {
-      // Completed or left Google sign-in (e.g., returned to `www.youtube.com`): revoke Google auth scope immediately!
-      this.googleAuthFlowActive = false;
+  private commitGoogleAuthStateAfterMediaNavigate(committedUrl: string): void {
+    const wasAuthorizedGoogleCommit =
+      Boolean(committedUrl) &&
+      isGoogleAuthFlowUrl(committedUrl) &&
+      (this.pendingGoogleAuthActive || this.committedGoogleAuthActive);
+    this.committedGoogleAuthActive = wasAuthorizedGoogleCommit;
+    if (!committedUrl || !isGoogleAuthFlowUrl(committedUrl)) {
+      this.pendingGoogleAuthActive = false;
     }
   }
 
@@ -783,7 +816,8 @@ export class MediaViewsManager {
       }
       const normalized = normalizeMediaStageUrl(popupUrl);
       if (this.checkMediaNavigationAllowed(normalized, true)) {
-        const allowPopupAuth = this.googleAuthFlowActive || isGoogleAuthFlowUrl(normalized);
+        const allowPopupAuth =
+          this.getEffectiveGoogleAuthActive() || isGoogleAuthFlowUrl(normalized);
         const popupExpectedEpoch = this.foregroundTargetEpoch;
         setImmediate(() => {
           if (
@@ -810,7 +844,8 @@ export class MediaViewsManager {
     wc.on('did-stop-loading', () => {
       if (this.pendingMediaMainFrameSeq === 0 && !wc.isDestroyed() && !wc.isLoading()) {
         this.pendingMediaMainFrameUrl = null;
-        this.updateGoogleAuthStateAfterMediaNavigate(wc.getURL());
+        this.pendingGoogleAuthActive = false;
+        this.reconcileCommittedGoogleAuthWithLiveUrl();
       }
       this.emitSnapshot();
     });
@@ -821,16 +856,16 @@ export class MediaViewsManager {
         (!validatedURL || this.pendingMediaMainFrameUrl === validatedURL)
       ) {
         this.pendingMediaMainFrameUrl = null;
-        if (!wc.isDestroyed()) {
-          this.updateGoogleAuthStateAfterMediaNavigate(wc.getURL());
-        }
+        this.pendingGoogleAuthActive = false;
+        this.reconcileCommittedGoogleAuthWithLiveUrl();
       }
     });
     wc.on('did-navigate', (_ev, navUrl) => {
+      this.commitGoogleAuthStateAfterMediaNavigate(navUrl);
       if (this.pendingMediaMainFrameSeq === 0) {
         this.pendingMediaMainFrameUrl = null;
+        this.pendingGoogleAuthActive = false;
       }
-      this.updateGoogleAuthStateAfterMediaNavigate(navUrl);
       this.emitSnapshot();
     });
     wc.on('did-navigate-in-page', () => this.emitSnapshot());
@@ -981,7 +1016,7 @@ export class MediaViewsManager {
     const prevTarget = this.activeTarget;
     const prevDesiredTarget = this.desiredGeometryTarget;
     const prevStageMode = this.stageMode;
-    this.googleAuthFlowActive = allowAuth && isGoogleAuthFlowUrl(normalized);
+    this.pendingGoogleAuthActive = allowAuth && isGoogleAuthFlowUrl(normalized);
     this.pendingMediaMainFrameUrl = normalized;
     this.pendingMediaMainFrameSeq = seq;
     this.lastBlockedUrl = null;
@@ -991,7 +1026,10 @@ export class MediaViewsManager {
       if (!this.destroyed && this.navigationSeq === seq) {
         this.navigationSeq += 1;
         const rollbackFloorSeq = this.navigationSeq;
-        this.googleAuthFlowActive = false;
+        this.pendingMediaMainFrameUrl = null;
+        this.pendingMediaMainFrameSeq = 0;
+        this.pendingGoogleAuthActive = false;
+        this.reconcileCommittedGoogleAuthWithLiveUrl();
         if (prevTarget === 'pdf') {
           // Preserve an already-open PDF document when foreground media/login navigation fails (`P1-05`)
           this.activeTarget = 'pdf';
@@ -1036,14 +1074,16 @@ export class MediaViewsManager {
       normalized,
       {
         isAllowedMainFrameUrl: (u) =>
-          isAllowedMediaUrl(u, { allowGoogleAuth: allowAuth || this.googleAuthFlowActive }) ||
-          this.checkMediaNavigationAllowed(u, true),
+          isAllowedMediaUrl(u, {
+            allowGoogleAuth: allowAuth || this.getEffectiveGoogleAuthActive(),
+          }) || this.checkMediaNavigationAllowed(u, true),
         onAllowedMainFrameHop: (hopUrl) => {
           if (this.pendingMediaMainFrameSeq === seq) {
+            const hopIsAuthorizedGoogle =
+              isGoogleAuthFlowUrl(hopUrl) &&
+              (allowAuth || this.pendingGoogleAuthActive || this.committedGoogleAuthActive);
             this.pendingMediaMainFrameUrl = hopUrl;
-            if (!isGoogleAuthFlowUrl(hopUrl)) {
-              this.googleAuthFlowActive = false;
-            }
+            this.pendingGoogleAuthActive = hopIsAuthorizedGoogle;
           }
         },
         isSuperseded: () => this.destroyed || timedOutBySelf || this.navigationSeq !== seq,
@@ -1053,6 +1093,7 @@ export class MediaViewsManager {
         },
       }
     );
+    let loadSucceededForSeq = false;
     try {
       if (options.timeoutMs && options.timeoutMs > 0) {
         let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1078,12 +1119,27 @@ export class MediaViewsManager {
       } else {
         await loadPromise;
       }
+      loadSucceededForSeq = !this.destroyed && this.navigationSeq === seq;
+      if (loadSucceededForSeq) {
+        const finalCommittedUrl = this.mediaView.webContents.isDestroyed()
+          ? normalized
+          : this.mediaView.webContents.getURL() || normalized;
+        this.committedGoogleAuthActive =
+          isGoogleAuthFlowUrl(finalCommittedUrl) &&
+          (allowAuth || this.pendingGoogleAuthActive || this.committedGoogleAuthActive);
+      }
     } catch (err) {
       abortRedirectWait?.();
       // If `loadURL` rejected (e.g. `ERR_ABORTED`) because a newer stage transition incremented
       // `this.navigationSeq` (and called `stop()`), classify cleanly as superseded (`committed: false`)
       // rather than an actionable navigation error (`P1-06`).
       if (this.destroyed || (!timedOutBySelf && this.navigationSeq !== seq)) {
+        if (this.pendingMediaMainFrameSeq === seq) {
+          this.pendingMediaMainFrameUrl = null;
+          this.pendingMediaMainFrameSeq = 0;
+          this.pendingGoogleAuthActive = false;
+          this.reconcileCommittedGoogleAuthWithLiveUrl();
+        }
         this.recomputeAndApplyBounds();
         return { ...this.getSnapshot(), committed: false };
       }
@@ -1100,6 +1156,10 @@ export class MediaViewsManager {
       if (this.pendingMediaMainFrameSeq === seq) {
         this.pendingMediaMainFrameUrl = null;
         this.pendingMediaMainFrameSeq = 0;
+        this.pendingGoogleAuthActive = false;
+        if (!loadSucceededForSeq) {
+          this.reconcileCommittedGoogleAuthWithLiveUrl();
+        }
       }
     }
 
@@ -1136,7 +1196,8 @@ export class MediaViewsManager {
       return this.getSnapshot();
     }
 
-    this.googleAuthFlowActive = false;
+    this.committedGoogleAuthActive = false;
+    this.pendingGoogleAuthActive = false;
     this.lastBlockedUrl = null;
     this.activeTarget = 'pdf';
     this.desiredGeometryTarget = 'pdf';
@@ -1306,7 +1367,8 @@ export class MediaViewsManager {
       this.cancelInFlightMediaLoadWait();
       this.pendingMediaMainFrameUrl = null;
       this.pendingMediaMainFrameSeq = 0;
-      this.googleAuthFlowActive = false;
+      this.committedGoogleAuthActive = false;
+      this.pendingGoogleAuthActive = false;
       this.activeTarget = null;
       this.desiredGeometryTarget = null;
       if (!this.mediaView.webContents.isDestroyed() && this.mediaView.webContents.isLoading()) {
@@ -1341,7 +1403,8 @@ export class MediaViewsManager {
     this.cancelInFlightMediaLoadWait();
     this.pendingMediaMainFrameUrl = null;
     this.pendingMediaMainFrameSeq = 0;
-    this.googleAuthFlowActive = false;
+    this.committedGoogleAuthActive = false;
+    this.pendingGoogleAuthActive = false;
     this.stageMode = 'reader';
     this.activeTarget = null;
     this.desiredGeometryTarget = null;

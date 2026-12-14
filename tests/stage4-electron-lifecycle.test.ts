@@ -1821,6 +1821,151 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(manager.getSnapshot().activeTarget).toBeNull();
     mediaWc.loadHook = undefined;
 
+    // 17. Round 23 regressions (`P2-02` committed Google auth rollback on canceled non-Google departure & `P2-03` post-fragment cross-doc target failure):
+    //     (a) Committed Google auth document -> page-initiated `will-navigate` to Spotify -> canceled before commit -> Google auth continuation MUST BE ALLOWED (`P2-02`)!
+    await manager.safeLoadMediaURL('https://accounts.google.com/ServiceLogin?service=youtube', {
+      allowGoogleAuth: true,
+      timeoutMs: 2000,
+    });
+    expect(mediaWc.getURL()).toBe('https://accounts.google.com/ServiceLogin?service=youtube');
+    let departureToSpotifyPrevented = false;
+    mediaWc.emit(
+      'will-navigate',
+      {
+        preventDefault: () => {
+          departureToSpotifyPrevented = true;
+        },
+      },
+      'https://open.spotify.com/collection/podcasts'
+    );
+    expect(departureToSpotifyPrevented).toBe(false);
+    // While Spotify departure is still pending, an unauthenticated redirect to Google from Spotify MUST remain blocked!
+    let googleDuringPendingSpotifyPrevented = false;
+    mediaWc.emit(
+      'will-redirect',
+      {
+        isMainFrame: true,
+        preventDefault: () => {
+          googleDuringPendingSpotifyPrevented = true;
+        },
+      },
+      'https://accounts.google.com/v3/signin/identifier',
+      false,
+      true
+    );
+    expect(googleDuringPendingSpotifyPrevented).toBe(true);
+    // Cancel the pending Spotify departure without committing (`mediaWc.getURL()` remains on Google auth)
+    mediaWc.loading = false;
+    mediaWc.emit(
+      'did-fail-load',
+      {},
+      -3,
+      'ERR_ABORTED',
+      'https://open.spotify.com/collection/podcasts',
+      true
+    );
+    mediaWc.emit('did-stop-loading');
+    // Now continuing Google sign-in from the still-committed Google auth page MUST BE ALLOWED!
+    let googleContinuationAfterCancelPrevented = false;
+    mediaWc.emit(
+      'will-navigate',
+      {
+        preventDefault: () => {
+          googleContinuationAfterCancelPrevented = true;
+        },
+      },
+      'https://accounts.google.com/v3/signin/challenge'
+    );
+    expect(googleContinuationAfterCancelPrevented).toBe(false);
+    mediaWc.currentUrl = 'https://accounts.google.com/v3/signin/challenge';
+    mediaWc.emit('did-navigate', {}, 'https://accounts.google.com/v3/signin/challenge');
+    mediaWc.emit('did-stop-loading');
+
+    //     (b) Programmatic `safeLoadMediaURL` to Spotify that aborts before committing ALSO restores committed Google auth (`P2-02`)!
+    mediaWc.loadHook = async () => {
+      mediaWc.loading = false;
+      throw Object.assign(
+        new Error("ERR_ABORTED (-3) loading 'https://open.spotify.com/collection/podcasts'"),
+        { errno: -3, code: 'ERR_ABORTED' }
+      );
+    };
+    await expect(
+      manager.safeLoadMediaURL('https://open.spotify.com/collection/podcasts', { timeoutMs: 2000 })
+    ).rejects.toThrow(/ERR_ABORTED/);
+    mediaWc.loadHook = undefined;
+    let googleContAfterFailedProgrammaticPrevented = false;
+    mediaWc.emit(
+      'will-navigate',
+      {
+        preventDefault: () => {
+          googleContAfterFailedProgrammaticPrevented = true;
+        },
+      },
+      'https://accounts.google.com/v3/signin/pwd'
+    );
+    expect(googleContAfterFailedProgrammaticPrevented).toBe(false);
+    mediaWc.emit('did-stop-loading');
+
+    //     (c) Latest target `hopD` commits, emits `did-navigate-in-page` (`#fragment`), and then underlying cross-doc `hopD` aborts (`-3`) -> MUST REJECT (`P2-03`)!
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=FRAGFAIL001') {
+        const hopD = 'https://www.youtube.com/watch?v=FRAGFAIL001&themeRefresh=1';
+        const hopDFrag = `${hopD}#t=30s`;
+        mediaWc.emit('will-frame-navigate', {
+          url: hopD,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        setTimeout(() => {
+          mediaWc.currentUrl = hopD;
+          mediaWc.emit('did-navigate', {}, hopD);
+          mediaWc.currentUrl = hopDFrag;
+          mediaWc.emit('did-navigate-in-page', {}, hopDFrag, true);
+          // Underlying cross-document URL `hopD` (without `#t=30s`) aborts!
+          mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', hopD, true);
+          mediaWc.loading = false;
+          mediaWc.emit('did-stop-loading');
+        }, 10);
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${u}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    await expect(
+      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=FRAGFAIL001', { timeoutMs: 2000 })
+    ).rejects.toThrow(/ERR_ABORTED/);
+
+    //     (d) Latest target `hopD` commits, emits `did-navigate-in-page` (`#fragment`), and then underlying cross-doc `hopD` reports network failure (`-101`) -> MUST REJECT (`P2-03`)!
+    mediaWc.loadHook = async (u) => {
+      if (u === 'https://www.youtube.com/watch?v=FRAGFAIL002') {
+        const hopD = 'https://www.youtube.com/watch?v=FRAGFAIL002&themeRefresh=1';
+        const hopDFrag = `${hopD}#t=45s`;
+        mediaWc.emit('will-frame-navigate', {
+          url: hopD,
+          isMainFrame: true,
+          preventDefault: () => {},
+        });
+        setTimeout(() => {
+          mediaWc.currentUrl = hopD;
+          mediaWc.emit('did-navigate', {}, hopD);
+          mediaWc.currentUrl = hopDFrag;
+          mediaWc.emit('did-navigate-in-page', {}, hopDFrag, true);
+          mediaWc.emit('did-fail-load', {}, -101, 'ERR_CONNECTION_RESET', hopD, true);
+          mediaWc.loading = false;
+          mediaWc.emit('did-stop-loading');
+        }, 10);
+        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${u}'`), {
+          errno: -3,
+          code: 'ERR_ABORTED',
+        });
+      }
+    };
+    await expect(
+      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=FRAGFAIL002', { timeoutMs: 2000 })
+    ).rejects.toThrow(/ERR_CONNECTION_RESET/);
+    mediaWc.loadHook = undefined;
+
     manager.destroy();
   }, 20_000);
 

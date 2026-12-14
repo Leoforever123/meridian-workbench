@@ -8698,9 +8698,10 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(fs.readdirSync(dispPdfsDir).filter((n) => n.includes('.vg-tmp-'))).toEqual([]);
         expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nINITIAL-DISPOSABLE\n');
 
-        // (c) Late parent directory swap occurring AFTER cleanup descriptor validation closes (right before unlink)
+        // (c) Late parent directory swap occurring AFTER initial cleanup descriptor fstatSync (right before unlink, while fd stays open)
         //     MUST abort unlink and leave durable `durFixture` 100% intact!
         const cleanupProbeFds = new Set<number>();
+        const origFstatForCleanup = fs.fstatSync.bind(fs);
         const openCleanupHook = vi.spyOn(fs, 'openSync').mockImplementation(((
           p: fs.PathLike,
           flags: fs.OpenMode,
@@ -8713,15 +8714,19 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           return fd;
         }) as typeof fs.openSync);
         let swappedCleanupDirPath: string | null = null;
-        const closeCleanupHook = vi.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
-          origCloseSync(fd);
-          if (cleanupProbeFds.has(fd)) {
+        const fstatCleanupHook = vi.spyOn(fs, 'fstatSync').mockImplementation(((
+          fd: number,
+          opts?: fs.StatSyncOptions
+        ) => {
+          const res = origFstatForCleanup(fd, opts as never);
+          if (cleanupProbeFds.has(fd) && !swappedCleanupDirPath) {
             cleanupProbeFds.delete(fd);
             swappedCleanupDirPath = `${dispPdfsDir}.swapped-cleanup`;
             fs.renameSync(dispPdfsDir, swappedCleanupDirPath);
             fs.symlinkSync(durPdfsDir, dispPdfsDir);
           }
-        }) as typeof fs.closeSync);
+          return res;
+        }) as typeof fs.fstatSync);
         try {
           expect(() =>
             removeDisposableVisualGateFixtureFileSync({
@@ -8731,7 +8736,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             })
           ).toThrow(/changed identity/);
         } finally {
-          closeCleanupHook.mockRestore();
+          fstatCleanupHook.mockRestore();
           openCleanupHook.mockRestore();
           if (swappedCleanupDirPath) {
             fs.unlinkSync(dispPdfsDir);
@@ -9401,11 +9406,13 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nORIG-V1\n');
         expect(fs.readdirSync(dispPdfs).filter((n) => n.includes('.vg-tmp-'))).toEqual([]);
 
-        // (c) If the temporary filename is replaced by a DIFFERENT file before verification, the writer MUST throw AND its
-        //     cleanup MUST NOT delete the replacement file (`P1-01`)!
+        // (c) If the temporary filename is replaced by a DIFFERENT file during destination verification (even if someone force-unseals
+        //     the private staging directory), the writer MUST throw, preserve the original target, AND its cleanup MUST NOT delete the replacement file (`P1-01`)!
         const origCloseSync = fs.closeSync.bind(fs);
-        let trackedTmpFdForSwap = -1;
+        let trackedTmpBoundPath = '';
         let trackedTmpLeaf = '';
+        let destinationProbeFd = -1;
+        let sawTmpCreated = false;
         let replacementIno = -1;
         const openSwapSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
           p: fs.PathLike,
@@ -9419,19 +9426,28 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             typeof flags === 'number' &&
             (flags & fs.constants.O_CREAT) !== 0
           ) {
-            trackedTmpFdForSwap = fd;
+            sawTmpCreated = true;
+            trackedTmpBoundPath = p;
             trackedTmpLeaf = path.basename(p);
+          } else if (
+            sawTmpCreated &&
+            typeof p === 'string' &&
+            p.endsWith('/fixture-r21.pdf') &&
+            destinationProbeFd === -1
+          ) {
+            destinationProbeFd = fd;
           }
           return fd;
         }) as typeof fs.openSync);
         const closeSwapSpy = vi.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
           origCloseSync(fd);
-          if (fd === trackedTmpFdForSwap) {
-            trackedTmpFdForSwap = -1;
-            const diskTmpPath = path.join(dispPdfs, trackedTmpLeaf);
-            fs.unlinkSync(diskTmpPath);
-            fs.writeFileSync(diskTmpPath, 'INNOCENT-REPLACEMENT-FILE\n', { mode: 0o600 });
-            replacementIno = fs.lstatSync(diskTmpPath).ino;
+          if (fd === destinationProbeFd && trackedTmpBoundPath) {
+            destinationProbeFd = -1;
+            const stageDirProcPath = path.dirname(trackedTmpBoundPath);
+            fs.chmodSync(stageDirProcPath, 0o700);
+            fs.unlinkSync(trackedTmpBoundPath);
+            fs.writeFileSync(trackedTmpBoundPath, 'INNOCENT-REPLACEMENT-FILE\n', { mode: 0o600 });
+            replacementIno = fs.lstatSync(trackedTmpBoundPath).ino;
           }
         }) as typeof fs.closeSync);
         try {
@@ -9447,14 +9463,22 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           closeSwapSpy.mockRestore();
           openSwapSpy.mockRestore();
         }
-        const survivingReplacementPath = path.join(dispPdfs, trackedTmpLeaf);
+        const survivingStageDirs = fs
+          .readdirSync(dispPdfs)
+          .filter((n) => n.includes('.vg-stage-'));
+        expect(survivingStageDirs).toHaveLength(1);
+        const survivingReplacementPath = path.join(
+          dispPdfs,
+          survivingStageDirs[0]!,
+          trackedTmpLeaf
+        );
         expect(fs.existsSync(survivingReplacementPath)).toBe(true);
         expect(fs.lstatSync(survivingReplacementPath).ino).toBe(replacementIno);
         expect(fs.readFileSync(survivingReplacementPath, 'utf8')).toBe(
           'INNOCENT-REPLACEMENT-FILE\n'
         );
         expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nORIG-V1\n');
-        fs.unlinkSync(survivingReplacementPath);
+        fs.rmSync(path.join(dispPdfs, survivingStageDirs[0]!), { recursive: true, force: true });
       }
 
       // 2. P1-10-B: YouTube nested labelled wrappers & `<yt-formatted-string>` inside/outside `<header>`
@@ -9931,11 +9955,10 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             ) {
               earlySwappedFd = fd;
               earlySwappedLeaf = path.basename(p);
-              // Swap the directory entry IMMEDIATELY before any fstatSync or lstatSync runs!
-              const diskTmp = path.join(dispPdfs, earlySwappedLeaf);
-              fs.unlinkSync(diskTmp);
-              fs.writeFileSync(diskTmp, 'EARLY-REPLACEMENT-SURVIVES\n', { mode: 0o600 });
-              earlyReplacementIno = fs.lstatSync(diskTmp).ino;
+              // Swap the directory entry inside the private staging directory IMMEDIATELY before any fstatSync or lstatSync runs!
+              fs.unlinkSync(p);
+              fs.writeFileSync(p, 'EARLY-REPLACEMENT-SURVIVES\n', { mode: 0o600 });
+              earlyReplacementIno = fs.lstatSync(p).ino;
             }
             return fd;
           }) as typeof fs.openSync);
@@ -9969,12 +9992,16 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             openEarlySwapSpy.mockRestore();
           }
 
-          const survivingPath = path.join(dispPdfs, earlySwappedLeaf);
+          const earlyStageDirs = fs
+            .readdirSync(dispPdfs)
+            .filter((n) => n.includes('.vg-stage-'));
+          expect(earlyStageDirs).toHaveLength(1);
+          const survivingPath = path.join(dispPdfs, earlyStageDirs[0]!, earlySwappedLeaf);
           expect(fs.existsSync(survivingPath)).toBe(true);
           expect(fs.lstatSync(survivingPath).ino).toBe(earlyReplacementIno);
           expect(fs.readFileSync(survivingPath, 'utf8')).toBe('EARLY-REPLACEMENT-SURVIVES\n');
           expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nORIG-R22\n');
-          fs.unlinkSync(survivingPath);
+          fs.rmSync(path.join(dispPdfs, earlyStageDirs[0]!), { recursive: true, force: true });
         }
       }
 
@@ -10372,6 +10399,750 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(contraRep.skipped).toBe(0);
         expect(contraRep.warnings).toHaveLength(1);
         expect(contraRep.warnings[0]).toContain('500');
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('Round 23 regressions: sealed private-staging publication & cleanup ownership (P1-01), YouTube heading-candidate closed-section & CSS-hidden isolation (P1-10-B), Spotify mixed-content wrapper document-order & hidden-card exclusion + O(N) descendant queries (P1-11-B/P2-01), transient visible login denial + Browse replacement inside surviving viewports (P1-10/11-C), zero-range overflow scroller fallback (P2-05), and Bilibili 10-page blank-title diagnostics (P2-04)', async () => {
+    const tmpRoot = makeTempDir('meridian-r23-regressions-');
+    try {
+      const {
+        removeDisposableVisualGateFixtureFileSync,
+        writeDisposableVisualGateFixtureFileSync,
+      } = await import('../src/shared/visual-gate-policy.js');
+
+      // 1. P1-01: Sealed staging publication (`linkSync` & `renameSync`), EACCES kernel block during destination verification,
+      //    external parent-directory staging swap immunity, cleanup replacement preservation, and `removeDisposableVisualGateFixtureFileSync` open-fd replacement protection!
+      {
+        const durRoot = path.join(tmpRoot, 'durable-r23');
+        fs.mkdirSync(path.join(durRoot, 'ledger', 'pdfs'), { recursive: true });
+        const cleanDisp = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+        fs.writeFileSync(
+          path.join(cleanDisp, '.meridian-disposable-visual-gate'),
+          'disposable-visual-gate\n',
+          { mode: 0o600 }
+        );
+        const dispPdfs = path.join(cleanDisp, 'pdfs');
+        fs.mkdirSync(dispPdfs, { recursive: true });
+        const dispTarget = path.join(dispPdfs, 'fixture-r23.pdf');
+
+        // (a) Initial creation publishes cleanly from 0o500 sealed staging directory via hardlink and leaves zero `.vg-stage-*` / `.vg-tmp-*`
+        writeDisposableVisualGateFixtureFileSync({
+          targetPath: dispTarget,
+          content: Buffer.from('%PDF-1.4\nORIG-R23\n', 'utf8'),
+          disposableRootDir: cleanDisp,
+          durableRoots: [durRoot],
+        });
+        expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nORIG-R23\n');
+        expect(fs.lstatSync(dispTarget).nlink).toBe(1);
+        expect(fs.readdirSync(dispPdfs)).toEqual(['fixture-r23.pdf']);
+
+        // (b) During destination verification, staging directory is kernel-sealed `0o500` (`EACCES` on direct unlink) AND
+        //     replacing the `.vg-stage-*` directory entry in `dispPdfs` NEVER publishes the external replacement!
+        const origOpenSync = fs.openSync.bind(fs);
+        const origCloseSync = fs.closeSync.bind(fs);
+        let stageBoundTmp = '';
+        let destProbeFd = -1;
+        let sawSealedEacces = false;
+        let externalFakeStageDir = '';
+        const openSealSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+          p: fs.PathLike,
+          flags: fs.OpenMode,
+          mode?: fs.Mode
+        ) => {
+          const fd = origOpenSync(p, flags, mode);
+          if (
+            typeof p === 'string' &&
+            p.includes('.vg-tmp-') &&
+            typeof flags === 'number' &&
+            (flags & fs.constants.O_CREAT) !== 0
+          ) {
+            stageBoundTmp = p;
+          } else if (
+            stageBoundTmp &&
+            typeof p === 'string' &&
+            p.endsWith('/fixture-r23.pdf') &&
+            destProbeFd === -1
+          ) {
+            destProbeFd = fd;
+          }
+          return fd;
+        }) as typeof fs.openSync);
+        const closeSealSpy = vi.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
+          origCloseSync(fd);
+          if (fd === destProbeFd && stageBoundTmp) {
+            destProbeFd = -1;
+            // 1) Direct unlink inside sealed `stageDirFd` is blocked by the kernel with EACCES!
+            try {
+              fs.unlinkSync(stageBoundTmp);
+            } catch (e) {
+              sawSealedEacces = (e as NodeJS.ErrnoException)?.code === 'EACCES';
+            }
+            // 2) Rename `.vg-stage-*` out of `dispPdfs` and put an impostor `.vg-stage-*` directory with malicious payload in `dispPdfs`!
+            const stageNames = fs.readdirSync(dispPdfs).filter((n) => n.includes('.vg-stage-'));
+            if (stageNames.length === 1) {
+              const realStageInParent = path.join(dispPdfs, stageNames[0]!);
+              externalFakeStageDir = `${realStageInParent}.moved-aside`;
+              fs.renameSync(realStageInParent, externalFakeStageDir);
+              fs.mkdirSync(realStageInParent, { mode: 0o700 });
+              fs.writeFileSync(
+                path.join(realStageInParent, path.basename(stageBoundTmp)),
+                'IMPOSTOR-PAYLOAD-MUST-NEVER-PUBLISH\n',
+                { mode: 0o600 }
+              );
+            }
+          }
+        }) as typeof fs.closeSync);
+        try {
+          writeDisposableVisualGateFixtureFileSync({
+            targetPath: dispTarget,
+            content: Buffer.from('%PDF-1.4\nGENUINE-V2-FROM-PINNED-STAGE-FD\n', 'utf8'),
+            disposableRootDir: cleanDisp,
+            durableRoots: [durRoot],
+          });
+        } finally {
+          closeSealSpy.mockRestore();
+          openSealSpy.mockRestore();
+        }
+        expect(sawSealedEacces).toBe(true);
+        // Published file is 100% our genuine descriptor-pinned payload, AND the impostor file was neither published nor deleted!
+        expect(fs.readFileSync(dispTarget, 'utf8')).toBe(
+          '%PDF-1.4\nGENUINE-V2-FROM-PINNED-STAGE-FD\n'
+        );
+        const impostorDirs = fs
+          .readdirSync(dispPdfs)
+          .filter((n) => n.includes('.vg-stage-') && !n.endsWith('.moved-aside'));
+        expect(impostorDirs).toHaveLength(1);
+        expect(
+          fs.readFileSync(
+            path.join(dispPdfs, impostorDirs[0]!, path.basename(stageBoundTmp)),
+            'utf8'
+          )
+        ).toBe('IMPOSTOR-PAYLOAD-MUST-NEVER-PUBLISH\n');
+        fs.rmSync(path.join(dispPdfs, impostorDirs[0]!), { recursive: true, force: true });
+        if (externalFakeStageDir && fs.existsSync(externalFakeStageDir)) {
+          fs.rmSync(externalFakeStageDir, { recursive: true, force: true });
+        }
+
+        // (c) Replacement during error cleanup (when destination fails validation and someone unseals + swaps `boundTmpPath`) MUST preserve replacement!
+        let cleanupTmpBound = '';
+        let cleanupTmpLeaf = '';
+        let cleanupDestProbeFd = -1;
+        let cleanupReplacementIno = -1;
+        const openCleanupSwapSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+          p: fs.PathLike,
+          flags: fs.OpenMode,
+          mode?: fs.Mode
+        ) => {
+          const fd = origOpenSync(p, flags, mode);
+          if (
+            typeof p === 'string' &&
+            p.includes('.vg-tmp-') &&
+            typeof flags === 'number' &&
+            (flags & fs.constants.O_CREAT) !== 0
+          ) {
+            cleanupTmpBound = p;
+            cleanupTmpLeaf = path.basename(p);
+          } else if (
+            cleanupTmpBound &&
+            typeof p === 'string' &&
+            p.endsWith('/fixture-r23.pdf') &&
+            cleanupDestProbeFd === -1
+          ) {
+            cleanupDestProbeFd = fd;
+          }
+          return fd;
+        }) as typeof fs.openSync);
+        const closeCleanupSwapSpy = vi.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
+          origCloseSync(fd);
+          if (fd === cleanupDestProbeFd && cleanupTmpBound) {
+            cleanupDestProbeFd = -1;
+            const stageProc = path.dirname(cleanupTmpBound);
+            fs.chmodSync(stageProc, 0o700);
+            fs.unlinkSync(cleanupTmpBound);
+            fs.writeFileSync(cleanupTmpBound, 'CLEANUP-REPLACEMENT-SURVIVES\n', { mode: 0o600 });
+            cleanupReplacementIno = fs.lstatSync(cleanupTmpBound).ino;
+            throw new Error('simulated post-probe destination error triggering cleanup');
+          }
+        }) as typeof fs.closeSync);
+        try {
+          expect(() =>
+            writeDisposableVisualGateFixtureFileSync({
+              targetPath: dispTarget,
+              content: Buffer.from('%PDF-1.4\nABORTED-V3\n', 'utf8'),
+              disposableRootDir: cleanDisp,
+              durableRoots: [durRoot],
+            })
+          ).toThrow(/simulated post-probe destination error/);
+        } finally {
+          closeCleanupSwapSpy.mockRestore();
+          openCleanupSwapSpy.mockRestore();
+        }
+        const cleanupStages = fs.readdirSync(dispPdfs).filter((n) => n.includes('.vg-stage-'));
+        expect(cleanupStages).toHaveLength(1);
+        const preservedCleanupPath = path.join(dispPdfs, cleanupStages[0]!, cleanupTmpLeaf);
+        expect(fs.existsSync(preservedCleanupPath)).toBe(true);
+        expect(fs.lstatSync(preservedCleanupPath).ino).toBe(cleanupReplacementIno);
+        expect(fs.readFileSync(preservedCleanupPath, 'utf8')).toBe('CLEANUP-REPLACEMENT-SURVIVES\n');
+        fs.rmSync(path.join(dispPdfs, cleanupStages[0]!), { recursive: true, force: true });
+
+        // (d) `removeDisposableVisualGateFixtureFileSync`: replacing target file while `fd` is open drops `nlink` to 0 and preserves replacement!
+        const origFstat = fs.fstatSync.bind(fs);
+        let removeFd = -1;
+        let swappedDuringRemove = false;
+        const openRemSpy = vi.spyOn(fs, 'openSync').mockImplementation(((
+          p: fs.PathLike,
+          flags: fs.OpenMode,
+          mode?: fs.Mode
+        ) => {
+          const fd = origOpenSync(p, flags, mode);
+          if (typeof p === 'string' && p.endsWith('/fixture-r23.pdf')) {
+            removeFd = fd;
+          }
+          return fd;
+        }) as typeof fs.openSync);
+        const fstatRemSpy = vi.spyOn(fs, 'fstatSync').mockImplementation(((
+          fd: number,
+          opts?: fs.StatSyncOptions
+        ) => {
+          const st = origFstat(fd, opts as never);
+          if (fd === removeFd && !swappedDuringRemove) {
+            swappedDuringRemove = true;
+            fs.unlinkSync(dispTarget);
+            fs.writeFileSync(dispTarget, '%PDF-1.4\nREPLACEMENT-BEFORE-UNLINK\n', { mode: 0o600 });
+          }
+          return st;
+        }) as typeof fs.fstatSync);
+        try {
+          expect(() =>
+            removeDisposableVisualGateFixtureFileSync({
+              targetPath: dispTarget,
+              disposableRootDir: cleanDisp,
+              durableRoots: [durRoot],
+            })
+          ).toThrow(/changed identity/);
+        } finally {
+          fstatRemSpy.mockRestore();
+          openRemSpy.mockRestore();
+        }
+        expect(fs.readFileSync(dispTarget, 'utf8')).toBe('%PDF-1.4\nREPLACEMENT-BEFORE-UNLINK\n');
+      }
+
+      // 2. P1-10-B: YouTube `<header role="heading">`, `<header id="title">`, nested `<div id="title">` with closed `<section>`,
+      //    CSS-hidden negative heading (`style="display:none"` / `inert`), and CSS-hidden `<ytd-channel-renderer>`!
+      {
+        const ytR23Html = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>
+          <ytd-browse page-subtype="channels">
+            <ytd-section-list-renderer>
+              <section>
+                <header role="heading">
+                  <h2>Subscriptions</h2>
+                  <section><h2>Recommended</h2></section>
+                </header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9810000000000000000001"><span id="text">Sub Role Heading Closed Sec</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <header id="title">
+                  <h2>Subscriptions</h2>
+                  <section><h2>Recommended</h2></section>
+                </header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9810000000000000000002"><span id="text">Sub Id Title Closed Sec</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <header>
+                  <div id="title">
+                    <h2>Subscriptions</h2>
+                    <section><h2>Recommended</h2></section>
+                  </div>
+                </header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9810000000000000000003"><span id="text">Sub Nested Div Title Closed Sec</span></a>
+                </ytd-channel-renderer>
+              </section>
+              <section>
+                <header>
+                  <h2>Subscriptions</h2>
+                  <h2 style="display:none">Recommended</h2>
+                  <h2 inert>Trending</h2>
+                </header>
+                <ytd-channel-renderer>
+                  <a href="/channel/UC9810000000000000000004"><span id="text">Sub With Css Hidden Neg H2</span></a>
+                </ytd-channel-renderer>
+                <div style="display:none">
+                  <ytd-channel-renderer>
+                    <a href="/channel/UC9810000000000000000005"><span id="text">Css Display None Renderer</span></a>
+                  </ytd-channel-renderer>
+                </div>
+                <div inert>
+                  <ytd-channel-renderer>
+                    <a href="/channel/UC9810000000000000000006"><span id="text">Inert Renderer</span></a>
+                  </ytd-channel-renderer>
+                </div>
+              </section>
+            </ytd-section-list-renderer>
+          </ytd-browse>
+        </body></html>`;
+        let forwardedR23Yt: string[] = [];
+        const ytR23Rep = await syncYouTubeSubscriptions(
+          {
+            mediaSession: {
+              fetch: async () => new Response(ytR23Html, { status: 200 }),
+            } as never,
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://www.youtube.com/feed/channels',
+                executeJavaScript: async (script: string) => {
+                  const parsed = parseHTML(ytR23Html);
+                  const r = new Function(
+                    'location',
+                    'document',
+                    'window',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://www.youtube.com', pathname: '/feed/channels' },
+                    parsed.document,
+                    { ytcfg: { get: (k: string) => (k === 'LOGGED_IN' ? true : undefined) } }
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              forwardedR23Yt = (
+                (payload as { entries: Array<{ channelId: string }> })?.entries ?? []
+              ).map((e) => e.channelId);
+              return {
+                platform: 'youtube',
+                authenticated: true,
+                imported: forwardedR23Yt.length,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(ytR23Rep.warnings).toEqual([]);
+        expect(forwardedR23Yt).toEqual([
+          'UC9810000000000000000001',
+          'UC9810000000000000000002',
+          'UC9810000000000000000003',
+          'UC9810000000000000000004',
+        ]);
+      }
+
+      // 3. P1-11-B & P2-01: Spotify mixed-content neutral wrappers (`Saved -> Recommended -> Promo` and `Saved -> Recommended -> Promo -> Your Podcasts -> Saved`),
+      //    `<div title="Recommended"><h2>Podcasts</h2><a href="/show/...">Featured</a></div>` before `<div role="grid">`,
+      //    hidden `<article hidden>` / `style="display:none"` / `inert` cards, AND 320-deep `data-testid="ornament"` linear O(N) descendant query count!
+      {
+        const spR23MixedHtml = `<!doctype html><html><body>
+          <main>
+            <div data-testid="showsGrid">
+              <div>
+                <article><a href="/show/showR23MIXEDSAV1">Mixed Wrapper Saved 1</a></article>
+                <h2>Recommended</h2>
+                <article><a href="/show/showR23MIXEDPRM1">Mixed Wrapper Promo 1</a></article>
+              </div>
+              <article><a href="/show/showR23CTRLSAV02">Control Saved 2</a></article>
+            </div>
+            <div data-testid="showsGrid">
+              <div>
+                <article><a href="/show/showR23SANDWSAV3">Sandwich Saved 3</a></article>
+                <h2>Recommended</h2>
+                <article><a href="/show/showR23SANDWPRM2">Sandwich Promo 2</a></article>
+                <h2>Your Podcasts</h2>
+                <article><a href="/show/showR23SANDWSAV4">Sandwich Saved 4</a></article>
+              </div>
+              <article hidden><a href="/show/showR23HIDCARD01">Hidden Card Must Exclude</a></article>
+              <article style="display: none"><a href="/show/showR23CSSHID002">Css Hidden Card Must Exclude</a></article>
+              <article inert><a href="/show/showR23INERTCRD3">Inert Card Must Exclude</a></article>
+            </div>
+            <section>
+              <div title="Recommended">
+                <h2>Podcasts</h2>
+                <a href="/show/showR23FEATLINK4">Featured Link Inside Title Rec</a>
+              </div>
+              <div role="grid">
+                <article><a href="/show/showR23GRIDPROM5">Promo Grid After Title Rec</a></article>
+              </div>
+            </section>
+          </main>
+        </body></html>`;
+        let forwardedSpMixed: string[] = [];
+        const spMixedRep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const parsed = parseHTML(spR23MixedHtml);
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    parsed.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              forwardedSpMixed = (
+                (payload as { entries: Array<{ title: string }> })?.entries ?? []
+              ).map((e) => e.title);
+              return {
+                platform: 'spotify',
+                authenticated: true,
+                imported: forwardedSpMixed.length,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(spMixedRep.warnings).toEqual([]);
+        expect(forwardedSpMixed).toEqual([
+          'Mixed Wrapper Saved 1',
+          'Control Saved 2',
+          'Sandwich Saved 3',
+          'Sandwich Saved 4',
+        ]);
+
+        // P2-01: 320-level nested `<div><span data-testid="ornament">decorative</span>` wrappers -> linear `inert` AND zero quadratic `querySelectorAll` matches!
+        const spRunner = new Function(
+          'location',
+          'document',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+        );
+        const openOrn320 = '<div><span data-testid="ornament">decorative</span>'.repeat(320);
+        const closeOrn320 = '</div>'.repeat(320);
+        const spDeep320Dom = parseHTML(`<!doctype html><html><body>
+          <main>
+            ${openOrn320}<span data-testid="ornament">leaf</span>${closeOrn320}
+            <div data-testid="showsGrid">
+              <article><a href="/show/showR23DEEP320OK">Deep 320 Saved</a></article>
+            </div>
+          </main>
+        </body></html>`);
+        const sampleEl320 = spDeep320Dom.document.querySelector('div')!;
+        let hasAttrProto320: object | null = Object.getPrototypeOf(sampleEl320);
+        let origHasAttr320: ((name: string) => boolean) | null = null;
+        while (hasAttrProto320) {
+          const d = Object.getOwnPropertyDescriptor(hasAttrProto320, 'hasAttribute');
+          if (typeof d?.value === 'function') {
+            origHasAttr320 = d.value as (name: string) => boolean;
+            break;
+          }
+          hasAttrProto320 = Object.getPrototypeOf(hasAttrProto320);
+        }
+        let qsaProto320: object | null = Object.getPrototypeOf(sampleEl320);
+        let origQsa320: ((sel: string) => NodeListOf<Element>) | null = null;
+        while (qsaProto320) {
+          const d = Object.getOwnPropertyDescriptor(qsaProto320, 'querySelectorAll');
+          if (typeof d?.value === 'function') {
+            origQsa320 = d.value as (sel: string) => NodeListOf<Element>;
+            break;
+          }
+          qsaProto320 = Object.getPrototypeOf(qsaProto320);
+        }
+        expect(Boolean(hasAttrProto320 && origHasAttr320 && qsaProto320 && origQsa320)).toBe(true);
+        let inertChecks320 = 0;
+        let cumulativeElementQsaMatches320 = 0;
+        const hasAttrSpy320 = vi
+          .spyOn(hasAttrProto320 as { hasAttribute(name: string): boolean }, 'hasAttribute')
+          .mockImplementation(function (this: Element, name: string) {
+            if (name === 'inert') {
+              inertChecks320 += 1;
+            }
+            return origHasAttr320!.call(this, name);
+          });
+        const qsaSpy320 = vi
+          .spyOn(
+            qsaProto320 as { querySelectorAll(sel: string): NodeListOf<Element> },
+            'querySelectorAll'
+          )
+          .mockImplementation(function (this: Element, sel: string) {
+            const list = origQsa320!.call(this, sel);
+            cumulativeElementQsaMatches320 += list.length;
+            return list;
+          });
+        try {
+          const deep320Res = (await spRunner(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            spDeep320Dom.document
+          )) as { entries: Array<{ title: string }> };
+          expect(deep320Res.entries.map((e) => e.title)).toEqual(['Deep 320 Saved']);
+        } finally {
+          qsaSpy320.mockRestore();
+          hasAttrSpy320.mockRestore();
+        }
+        expect(inertChecks320).toBeLessThan(1_500);
+        expect(cumulativeElementQsaMatches320).toBeLessThan(50);
+      }
+
+      // 4. P1-10/11-C & P2-05: Transient 1-harvest visible Spotify login button, Browse replacement inside surviving viewports & combined hosts,
+      //    and zero-range overflow wrappers (`overflow-y: auto`, `overflow: scroll`, `overflow: hidden auto`) inside scrollable outer viewport!
+      {
+        // (a) Hidden login button becomes visible on Harvest 1 and would be removed on Harvest 2 -> MUST deny authentication immediately (`0` forwarded)!
+        const spTransientLoginDom = parseHTML(`<!doctype html><html><body>
+          <header><button id="sp-r23-login-btn" data-testid="login-button" hidden>Log in</button></header>
+          <main>
+            <div id="sp-r23-auth-vp" data-overlayscrollbars-viewport="true">
+              <div id="sp-r23-auth-grid" data-testid="showsGrid">
+                <article><a href="/show/showR23AUTHINIT1">Initial Saved Before Login Denial</a></article>
+              </div>
+            </div>
+          </main>
+        </body></html>`);
+        let authScrollStep = 0;
+        let authVpTop = 0;
+        Object.defineProperty(spTransientLoginDom.document.getElementById('sp-r23-auth-vp')!, 'scrollTop', {
+          configurable: true,
+          get: () => authVpTop,
+          set: (v: number) => {
+            authVpTop = v;
+            authScrollStep += 1;
+            const btn = spTransientLoginDom.document.getElementById('sp-r23-login-btn');
+            const grid = spTransientLoginDom.document.getElementById('sp-r23-auth-grid')!;
+            if (authScrollStep === 1 && btn) {
+              btn.removeAttribute('hidden');
+              grid.innerHTML =
+                '<article><a href="/show/showR23AUTHDENY2">Collected During Visible Login Denial</a></article>';
+            } else if (authScrollStep === 2 && btn) {
+              btn.remove();
+              grid.innerHTML =
+                '<article><a href="/show/showR23AUTHPOST3">Post Login Removal Show</a></article>';
+            }
+          },
+        });
+        let transientAuthLedgerCalled = false;
+        const transientAuthRep = await syncSpotifySavedPodcasts(
+          {
+            mediaView: { webContents: {} } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+            withBackgroundMediaDocument: async (_url, fn) =>
+              fn({
+                getURL: () => 'https://open.spotify.com/collection/podcasts',
+                executeJavaScript: async (script: string) => {
+                  const r = new Function(
+                    'location',
+                    'document',
+                    `return (${script.trim().replace(/;$/, '')});`
+                  );
+                  return r(
+                    { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                    spTransientLoginDom.document
+                  );
+                },
+              } as never),
+          },
+          {
+            call: async () => {
+              transientAuthLedgerCalled = true;
+              return {} as never;
+            },
+          }
+        );
+        expect(transientAuthLedgerCalled).toBe(false);
+        expect(transientAuthRep.authenticated).toBe(false);
+        expect(transientAuthRep.imported).toBe(0);
+        expect(transientAuthRep.warnings.length).toBeGreaterThanOrEqual(1);
+
+        // (b) Three surviving-host Browse replacement transitions MUST ALL fail closed (`0` forwarded, warning >= 1)!
+        for (const browseCase of [
+          'surviving_inner_viewport_browse',
+          'combined_viewport_library_loses_pos_label',
+          'outer_viewport_and_neutral_wrapper_survive_browse',
+        ] as const) {
+          const html =
+            browseCase === 'surviving_inner_viewport_browse'
+              ? `<!doctype html><html><body><main><div id="vp" data-overlayscrollbars-viewport="true"><div data-testid="showsGrid"><article><a href="/show/showR23BRWCASE01">Saved 1</a></article></div></div></main></body></html>`
+              : browseCase === 'combined_viewport_library_loses_pos_label'
+                ? `<!doctype html><html><body><main><section id="vp" aria-label="Your podcasts" style="overflow-y: auto"><div role="grid"><article><a href="/show/showR23BRWCASE02">Saved 2</a></article></div></section></main></body></html>`
+                : `<!doctype html><html><body><div id="vp" data-overlayscrollbars-viewport="true"><main><div id="neutral-wrap"><div data-testid="showsGrid"><article><a href="/show/showR23BRWCASE03">Saved 3</a></article></div></div></main></div></body></html>`;
+          const dom = parseHTML(html);
+          let st = 0;
+          Object.defineProperty(dom.document.getElementById('vp')!, 'scrollTop', {
+            configurable: true,
+            get: () => st,
+            set: (v: number) => {
+              st = v;
+              if (browseCase === 'surviving_inner_viewport_browse') {
+                dom.document.getElementById('vp')!.innerHTML =
+                  '<section aria-label="Browse"><div role="grid"><article><a href="/show/showR23BRWPROMO1">Browse 1</a></article></div></section>';
+              } else if (browseCase === 'combined_viewport_library_loses_pos_label') {
+                const sec = dom.document.getElementById('vp')!;
+                sec.removeAttribute('aria-label');
+                sec.innerHTML =
+                  '<h2>Featured</h2><div role="grid"><article><a href="/show/showR23BRWPROMO2">Browse 2</a></article></div>';
+              } else {
+                dom.document.getElementById('neutral-wrap')!.innerHTML =
+                  '<section aria-label="Browse"><div role="grid"><article><a href="/show/showR23BRWPROMO3">Browse 3</a></article></div></section>';
+              }
+            },
+          });
+          let ledgerCalled = false;
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({}) as never,
+              withBackgroundMediaDocument: async (_url, fn) =>
+                fn({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (script: string) => {
+                    const r = new Function(
+                      'location',
+                      'document',
+                      `return (${script.trim().replace(/;$/, '')});`
+                    );
+                    return r(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      dom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async () => {
+                ledgerCalled = true;
+                return {} as never;
+              },
+            }
+          );
+          expect(ledgerCalled, browseCase).toBe(false);
+          expect(rep.imported, browseCase).toBe(0);
+          expect(rep.warnings.length, browseCase).toBeGreaterThanOrEqual(1);
+        }
+
+        // (c) P2-05: Zero-range inner overflow wrappers (`overflow-y: auto`, `overflow: scroll`, `overflow: hidden auto`) inside a scrollable outer viewport (with stylesheet `getComputedStyle`!) -> BOTH shows collected!
+        for (const innerStyle of [
+          'overflow-y: auto',
+          'overflow: scroll',
+          'overflow: hidden auto',
+        ]) {
+          const zrDom = parseHTML(`<!doctype html><html><body>
+            <div id="outer-sheet-vp" class="sheet-scroller">
+              <main>
+                <div id="inner-zero-range" style="${innerStyle}">
+                  <div id="zr-grid" data-testid="showsGrid">
+                    <article><a href="/show/showR23ZRRANGE01">Zero Range Show 1</a></article>
+                  </div>
+                </div>
+              </main>
+            </div>
+          </body></html>`);
+          const outerVp = zrDom.document.getElementById('outer-sheet-vp')!;
+          const innerWrap = zrDom.document.getElementById('inner-zero-range')!;
+          Object.defineProperties(innerWrap, {
+            scrollHeight: { configurable: true, get: () => 400 },
+            clientHeight: { configurable: true, get: () => 400 },
+            scrollTop: {
+              configurable: true,
+              get: () => 0,
+              set: () => {
+                // Zero vertical scroll range: scrollTop stays clamped at 0!
+              },
+            },
+          });
+          let outerTop = 0;
+          Object.defineProperties(outerVp, {
+            scrollHeight: { configurable: true, get: () => 1600 },
+            clientHeight: { configurable: true, get: () => 600 },
+            scrollTop: {
+              configurable: true,
+              get: () => outerTop,
+              set: (v: number) => {
+                if (outerTop === 0) {
+                  outerTop = v;
+                  const card2 = zrDom.document.createElement('article');
+                  card2.innerHTML = '<a href="/show/showR23ZRRANGE02">Zero Range Show 2</a>';
+                  zrDom.document.getElementById('zr-grid')!.appendChild(card2);
+                }
+              },
+            },
+          });
+          const runnerWithWindow = new Function(
+            'location',
+            'document',
+            'window',
+            `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
+          );
+          const zrRes = (await runnerWithWindow(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            zrDom.document,
+            {
+              getComputedStyle: (el: Element) =>
+                el.id === 'outer-sheet-vp' ? { overflowY: 'auto', overflow: '' } : { overflowY: '', overflow: '' },
+            }
+          )) as { invalidDocument: boolean; entries: Array<{ title: string }> };
+          expect(zrRes.invalidDocument, innerStyle).toBe(false);
+          expect(zrRes.entries.map((e) => e.title), innerStyle).toEqual([
+            'Zero Range Show 1',
+            'Zero Range Show 2',
+          ]);
+        }
+      }
+
+      // 5. P2-04: Bilibili 10 full pages of 50 records with distinct numeric IDs, blank names, and NO reported `total` -> `forwarded: 0`, `skipped: 500`, `warnings: 1`!
+      {
+        let blankForwarded = -1;
+        const blankRep = await syncBilibiliFollowings(
+          {
+            mediaSession: {
+              fetch: async (reqUrl: string) => {
+                if (reqUrl.includes('/nav')) {
+                  return new Response(
+                    JSON.stringify({ code: 0, data: { isLogin: true, mid: 777777 } }),
+                    { status: 200 }
+                  );
+                }
+                const pn = Number(reqUrl.match(/[?&]pn=(\d+)/)?.[1] ?? '1');
+                const list = Array.from({ length: 50 }, (_, idx) => ({
+                  mid: pn * 1000 + idx,
+                  uname: '   ',
+                }));
+                return new Response(JSON.stringify({ code: 0, data: { list } }), { status: 200 });
+              },
+            } as never,
+            safeLoadMediaURL: async () => ({}) as never,
+          },
+          {
+            call: async (_m: string, payload: unknown) => {
+              blankForwarded = ((payload as { entries: unknown[] })?.entries ?? []).length;
+              return {
+                platform: 'bilibili',
+                authenticated: true,
+                imported: 0,
+                updated: 0,
+                skipped: 0,
+                ambiguous: [],
+                warnings: [],
+              } as never;
+            },
+          }
+        );
+        expect(blankForwarded).toBe(0);
+        expect(blankRep.imported).toBe(0);
+        expect(blankRep.skipped).toBe(500);
+        expect(blankRep.warnings).toHaveLength(1);
+        expect(blankRep.warnings[0]).toContain('500');
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
