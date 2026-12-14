@@ -3248,10 +3248,10 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   };
 
   const isDocIntervalCoveredByInspectedRanges = (ranges, y0, y1) => {
-    if (y1 <= y0 + 1) return true;
+    if (y1 <= y0 + 1e-6) return true;
     if (!ranges || ranges.length === 0) return false;
     for (let i = 0; i < ranges.length; i++) {
-      if (ranges[i][0] <= y0 + 1 && y1 - 1 <= ranges[i][1]) {
+      if (ranges[i][0] <= y0 + 1e-6 && y1 - 1e-6 <= ranges[i][1]) {
         return true;
       }
     }
@@ -3461,6 +3461,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             // ignore synthetic scroller rect failure
           }
         }
+        const scrollerClientTop =
+          typeof sc.clientTop === 'number' && Number.isFinite(sc.clientTop) ? sc.clientTop : 0;
+        const scrollerContentOriginTop = scrollerRectTop + scrollerClientTop;
 
         let minSpan = 0;
         let maxSpan = 0;
@@ -3530,11 +3533,11 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             winDocEnd = -Infinity;
             for (let gi = 0; gi < rowGroups.length; gi++) {
               const grp = rowGroups[gi];
-              const ds = st + (grp.top - scrollerRectTop);
+              const ds = st + (grp.top - scrollerContentOriginTop);
               const de = ds + grp.h;
               if (ds < winDocStart) winDocStart = ds;
               if (de > winDocEnd) winDocEnd = de;
-              const gk = grp.sids.slice().sort().join('|');
+              const gk = grp.sids.join('|');
               const prevEnd = minEndMap.get(gk) || 0;
               const bestEnd = Math.max(prevEnd, de);
               minEndMap.set(gk, bestEnd);
@@ -3555,7 +3558,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             for (let gi = 0; gi < rowGroups.length; gi++) {
               const grp = rowGroups[gi];
               exactSum += grp.h;
-              const gk = grp.sids.slice().sort().join('|');
+              const gk = grp.sids.join('|');
               const isBrandNew = grp.sids.every((s) => !seenBefore.has(s));
               const prevEnd = minEndMap.get(gk) || 0;
               const baseStart =
@@ -3616,7 +3619,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
           for (let ri = 0; ri < recordedRuns.length; ri++) {
             const r = recordedRuns[ri];
             const rMinH = Math.max(1, Math.ceil(r.count / effMaxCols)) * r.h;
-            const rk = r.sids.slice().sort().join('|');
+            const rk = r.sids.join('|');
             const isBrandNew = r.sids.every((s) => !seenBefore.has(s));
             const prevEnd = minEndMap.get(rk) || 0;
             const baseStart =
@@ -3656,8 +3659,9 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
                 unverifiedCoverageScrollers.add(sc);
               }
             } else {
-              const prevUpper = prevWin.top + prevWin.maxSpan;
-              if (prevUpper > 0 && st > prevUpper + 1) {
+              // On coordinate-free grids, require proven minimum physical span prevWin.minSpan (never unproven maxSpan)!
+              const prevProvenUpper = prevWin.top + prevWin.minSpan;
+              if (prevProvenUpper <= 0 || st > prevProvenUpper + 1e-6) {
                 unverifiedCoverageScrollers.add(sc);
               }
             }

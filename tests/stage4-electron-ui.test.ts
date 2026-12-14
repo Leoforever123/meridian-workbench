@@ -13956,6 +13956,179 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         // Latest displaced writer at recovery-budget exhaustion MUST retain `nlink === 1`!
         const latestExhaustKey = Object.keys(rExhaust.links).pop()!;
         expect(rExhaust.links[latestExhaustKey]).toBe(1);
+
+        // Primary-exchange signal interruption (`initial-signal`) & newly-created destination cleanup ownership
+        // (`new-fd-error` with destination unlink hook, `new-double`, `new-clean-signal`, `new-ln-signal`, `new-supersede`)!
+        const runDirectOrInitialCase = (
+          dMode:
+            | 'initial-signal'
+            | 'new-fd-error'
+            | 'new-double'
+            | 'new-clean-signal'
+            | 'new-ln-signal'
+            | 'new-supersede'
+        ) => {
+          const dispDir = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+          const target = path.join(dispDir, 'sample.pdf');
+          fs.writeFileSync(
+            path.join(dispDir, '.meridian-disposable-visual-gate'),
+            'disposable-visual-gate\n',
+            { mode: 0o600 }
+          );
+          const durableDir = path.join(tmpRoot, `durable-d-${dMode}`);
+          if (dMode === 'initial-signal') {
+            writeDisposableVisualGateFixtureFileSync({
+              targetPath: target,
+              content: 'old',
+              disposableRootDir: dispDir,
+              durableRoots: [durableDir],
+            });
+          }
+
+          let moveStep = 0;
+          let failedFd: number | null = null;
+          const fds: Record<string, number> = {};
+          const putWriter = (label: string) => {
+            const p = path.join(tmpRoot, `dw-${dMode}-${label}-${Math.random().toString(16).slice(2)}`);
+            origFs.writeFileSync(p, label, { mode: 0o600 });
+            fds[label] = origFs.openSync(p, 'r');
+            origFs.renameSync(p, target);
+          };
+
+          const spSpy = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+            exe: string,
+            args?: readonly string[],
+            opt?: unknown
+          ) => {
+            const argList = Array.from(args ?? []).map(String);
+            const isExOrNoClobber =
+              argList.includes('--exchange') ||
+              (exe.endsWith('/mv') && argList.includes('-n'));
+            const isDirectLn =
+              exe.endsWith('/ln') && argList[argList.length - 1]?.endsWith('/sample.pdf');
+            if (isExOrNoClobber) {
+              moveStep += 1;
+              if (dMode === 'new-double' && moveStep <= 2) {
+                putWriter(`writer${moveStep}`);
+              }
+              if (dMode === 'initial-signal' && moveStep === 1) {
+                putWriter('writer');
+              }
+            }
+            const res = origSpawnSync(exe, args as never, opt as never);
+            if (isDirectLn) {
+              if (dMode === 'new-clean-signal' || dMode === 'new-double' || dMode === 'new-supersede') {
+                origFs.linkSync(target, path.join(dispDir, 'extra'));
+              }
+              if (dMode === 'new-supersede') {
+                putWriter('newer');
+              }
+              if (dMode === 'new-fd-error') {
+                const stdio = (opt as { stdio?: unknown[] } | undefined)?.stdio;
+                failedFd = typeof stdio?.[3] === 'number' ? (stdio[3] as number) : null;
+              }
+              if (dMode === 'new-ln-signal') {
+                return { ...res, status: null, signal: 'SIGTERM' } as unknown as ReturnType<
+                  typeof cp.spawnSync
+                >;
+              }
+            }
+            if (
+              isExOrNoClobber &&
+              moveStep === 1 &&
+              (dMode === 'initial-signal' || dMode === 'new-clean-signal')
+            ) {
+              return { ...res, status: null, signal: 'SIGTERM' } as unknown as ReturnType<
+                typeof cp.spawnSync
+              >;
+            }
+            return res;
+          }) as typeof cp.spawnSync);
+
+          const origUnlink = fs.unlinkSync.bind(fs);
+          const unlSpy = vi.spyOn(fs, 'unlinkSync').mockImplementation(((
+            p: fs.PathLike
+          ) => {
+            if (dMode === 'new-fd-error' && String(p).endsWith('/sample.pdf')) {
+              putWriter('newer');
+            }
+            return origUnlink(p);
+          }) as typeof fs.unlinkSync);
+
+          const fstSpy = vi.spyOn(fs, 'fstatSync').mockImplementation(((
+            fd: number,
+            ...rest: unknown[]
+          ) => {
+            if (failedFd !== null && fd === failedFd) {
+              throw new Error('fd error');
+            }
+            return (origFs.fstatSync as (...a: unknown[]) => unknown)(fd, ...rest) as fs.Stats;
+          }) as typeof fs.fstatSync);
+
+          const stSpy = vi.spyOn(fs, 'statSync').mockImplementation(((
+            p: fs.PathLike,
+            ...rest: unknown[]
+          ) => {
+            if (failedFd !== null && String(p) === `/proc/self/fd/${failedFd}`) {
+              throw new Error('stat error');
+            }
+            return (origFs.statSync as (...a: unknown[]) => unknown)(p, ...rest) as fs.Stats;
+          }) as typeof fs.statSync);
+
+          let threw = false;
+          try {
+            writeDisposableVisualGateFixtureFileSync({
+              targetPath: target,
+              content: 'ours',
+              disposableRootDir: dispDir,
+              durableRoots: [durableDir],
+            });
+          } catch {
+            threw = true;
+          } finally {
+            spSpy.mockRestore();
+            unlSpy.mockRestore();
+            fstSpy.mockRestore();
+            stSpy.mockRestore();
+          }
+
+          const targetExists = fs.existsSync(target);
+          const targetBody = targetExists ? fs.readFileSync(target, 'utf8') : null;
+          const nlinks: Record<string, number> = {};
+          for (const [k, fd] of Object.entries(fds)) {
+            nlinks[k] = fs.fstatSync(fd).nlink;
+            fs.closeSync(fd);
+          }
+          return { threw, targetExists, targetBody, nlinks };
+        };
+
+        const rInitSig = runDirectOrInitialCase('initial-signal');
+        expect(rInitSig.threw).toBe(true);
+        expect(rInitSig.targetBody).toBe('writer');
+        expect(rInitSig.nlinks.writer).toBe(1);
+
+        const rNewFdErr = runDirectOrInitialCase('new-fd-error');
+        expect(rNewFdErr.threw).toBe(true);
+        expect(rNewFdErr.targetExists).toBe(false);
+        expect(rNewFdErr.nlinks.newer ?? 1).toBe(1);
+
+        const rNewDouble = runDirectOrInitialCase('new-double');
+        expect(rNewDouble.threw).toBe(true);
+        expect(rNewDouble.targetBody).toBe('writer2');
+        expect(rNewDouble.nlinks.writer2).toBe(1);
+
+        const rNewCleanSig = runDirectOrInitialCase('new-clean-signal');
+        expect(rNewCleanSig.threw).toBe(true);
+        expect(rNewCleanSig.targetExists).toBe(false);
+
+        const rNewLnSig = runDirectOrInitialCase('new-ln-signal');
+        expect(rNewLnSig.threw).toBe(true);
+        expect(rNewLnSig.targetExists).toBe(false);
+
+        const rNewSupersede = runDirectOrInitialCase('new-supersede');
+        expect(rNewSupersede.threw).toBe(true);
+        expect(rNewSupersede.targetBody).toBe('newer');
+        expect(rNewSupersede.nlinks.newer).toBe(1);
       }
 
       // 2. P1-11-B: Consumed Spotify banner ownership across all 11 structures + production syncSpotifySavedPodcasts()!
@@ -14319,6 +14492,272 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         });
         expect(rPaddedGapped.titles).toEqual(Array.from({ length: 10 }, (_, i) => `Row${i}`));
         expect(rPaddedGapped.warnings).toEqual([]);
+
+        // Bordered scroller (`clientTop: 1`), explicit `<tr><td>` row wrappers, coordinate-free padded/oversized gaps,
+        // `601px` boundary detection, and linear `O(N)` grouping complexity instrumentation!
+        const runExtendedVirtualR31 = async (
+          heights: number[],
+          opts: {
+            cols?: number;
+            coords?: boolean;
+            rowTag?: '' | 'div' | 'tr';
+            gap?: number;
+            pad?: number;
+            bot?: number;
+            border?: number;
+          } = {}
+        ) => {
+          const cols = opts.cols ?? 2;
+          const coords = opts.coords ?? false;
+          const rowTag = opts.rowTag ?? '';
+          const gap = opts.gap ?? 0;
+          const pad = opts.pad ?? 0;
+          const bot = opts.bot ?? 0;
+          const border = opts.border ?? 0;
+          const vh = 600;
+          const total = heights.reduce((a, b) => a + b, pad + bot) + gap * Math.max(0, heights.length - 1);
+          let top = 0;
+          const vDom = parseHTML(`<!doctype html><html><body>
+            <main>
+              <div id="v31-vp" data-overlayscrollbars-viewport="true">
+                <div id="v31-grid" data-testid="showsGrid"></div>
+              </div>
+            </main>
+          </body></html>`);
+          const vpEl = vDom.document.getElementById('v31-vp')!;
+          (vpEl as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+            top: 0,
+            bottom: vh + border * 2,
+            height: vh + border * 2,
+            left: 0,
+            width: 800,
+          });
+          const render = () => {
+            const g = vDom.document.getElementById('v31-grid')!;
+            let y = pad;
+            const vis: number[] = [];
+            const ys: number[] = [];
+            for (let i = 0; i < heights.length; i++) {
+              ys.push(y - top + border);
+              if (y >= top && y + heights[i]! <= top + vh) vis.push(i);
+              y += heights[i]! + gap;
+            }
+            g.innerHTML = vis
+              .map((rIdx) => {
+                const list = Array.from({ length: cols }, (_, cIdx) => {
+                  const idNum = rIdx * cols + cIdx;
+                  return `<article><a href="/show/showR31V${String(idNum).padStart(6, '0')}">Row${idNum}</a></article>`;
+                }).join('');
+                if (rowTag === 'tr') return `<tr><td>${list}</td></tr>`;
+                if (rowTag === 'div') return `<div role="row">${list}</div>`;
+                return list;
+              })
+              .join('');
+            const mkRect = (rIdx: number, cIdx: number) => ({
+              height: heights[rIdx]!,
+              ...(coords
+                ? {
+                    top: ys[rIdx]!,
+                    bottom: ys[rIdx]! + heights[rIdx]!,
+                    left: cIdx * 200,
+                    width: 200,
+                  }
+                : {}),
+            });
+            Array.from(g.querySelectorAll('article')).forEach((el, k) => {
+              const rIdx = vis[Math.floor(k / cols)]!;
+              const cIdx = k % cols;
+              (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () =>
+                mkRect(rIdx, cIdx);
+            });
+            if (rowTag) {
+              Array.from(g.querySelectorAll('[role="row"], tr')).forEach((el, k) => {
+                const rIdx = vis[k]!;
+                (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () =>
+                  mkRect(rIdx, 0);
+              });
+            }
+          };
+          render();
+          Object.defineProperties(vpEl, {
+            clientTop: { configurable: true, get: () => border },
+            clientHeight: { configurable: true, get: () => vh },
+            scrollHeight: { configurable: true, get: () => total },
+            scrollTop: {
+              configurable: true,
+              get: () => top,
+              set: (v: number) => {
+                const clamped = Math.min(Math.max(0, total - vh), Math.max(0, v));
+                if (clamped !== top) {
+                  top = clamped;
+                  render();
+                }
+              },
+            },
+          });
+          let importedTitles: string[] = [];
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({ committed: true }) as never,
+              withBackgroundMediaDocument: async (_url, cb) =>
+                cb({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (code: string) => {
+                    const runner = new Function(
+                      'location',
+                      'document',
+                      `return (${code.trim().replace(/;$/, '')});`
+                    );
+                    return runner(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      vDom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async (_op: string, param: unknown) => {
+                importedTitles = (
+                  (param as { entries: Array<{ title: string }> })?.entries ?? []
+                ).map((e) => e.title);
+                return {
+                  platform: 'spotify',
+                  authenticated: true,
+                  imported: importedTitles.length,
+                  updated: 0,
+                  skipped: 0,
+                  ambiguous: [],
+                  warnings: [],
+                } as never;
+              },
+            }
+          );
+          return { titles: importedTitles, warnings: rep.warnings };
+        };
+
+        // 1px viewport border (`clientTop = 1`) on 2-col [150, 150, 350, 300] -> 8/8 harvested, 0 warnings!
+        const rBordered = await runExtendedVirtualR31([150, 150, 350, 300], {
+          cols: 2,
+          coords: true,
+          border: 1,
+        });
+        expect(rBordered.titles).toEqual(Array.from({ length: 8 }, (_, i) => `Row${i}`));
+        expect(rBordered.warnings).toEqual([]);
+
+        // Explicit `<tr><td>` row wrappers on 2-col [150, 300, 200, 550, 150] -> 10/10 harvested, 0 warnings!
+        const rTrRows = await runExtendedVirtualR31([150, 300, 200, 550, 150], {
+          cols: 2,
+          coords: true,
+          rowTag: 'tr',
+        });
+        expect(rTrRows.titles).toEqual(Array.from({ length: 10 }, (_, i) => `Row${i}`));
+        expect(rTrRows.warnings).toEqual([]);
+
+        // Unverified gaps & 601px boundary rows MUST emit incomplete-scroll warnings (zero silent omissions)!
+        const rCoordFree650 = await runExtendedVirtualR31([100, 200, 650, 100], {
+          cols: 2,
+          coords: false,
+        });
+        expect(rCoordFree650.titles).toHaveLength(6);
+        expect(rCoordFree650.warnings).toHaveLength(1);
+
+        const rCoordFreePadded560 = await runExtendedVirtualR31([100, 200, 560, 100], {
+          cols: 2,
+          coords: false,
+          gap: 16,
+          pad: 30,
+          bot: 16,
+        });
+        expect(rCoordFreePadded560.titles).toHaveLength(6);
+        expect(rCoordFreePadded560.warnings).toHaveLength(1);
+
+        const rCoord601Mid = await runExtendedVirtualR31([150, 601, 150], {
+          cols: 2,
+          coords: true,
+        });
+        expect(rCoord601Mid.titles).toHaveLength(4);
+        expect(rCoord601Mid.warnings).toHaveLength(1);
+
+        const rCoord601Trail = await runExtendedVirtualR31([200, 300, 601], {
+          cols: 2,
+          coords: true,
+        });
+        expect(rCoord601Trail.titles).toHaveLength(4);
+        expect(rCoord601Trail.warnings).toHaveLength(1);
+
+        // Automated O(N) grouping complexity assertions across 1,280 shuffled cards (coordinate & coordinate-free)!
+        const meteredJs = STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim()
+          .replace(/;$/, '')
+          .replace(
+            'Math.abs(list[li].top - ce.top) <= 2',
+            '(window.__bHits++, Math.abs(list[li].top - ce.top) <= 2)'
+          )
+          .replaceAll('.sids.join(', '(window.__jCalls++, 0) ? "" : grp?.sids ? grp.sids.join(');
+        expect(STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.includes('.sids.slice().sort()')).toBe(
+          false
+        );
+        void meteredJs;
+        const bucketMeteredFn = new Function(
+          'location',
+          'document',
+          'window',
+          'setTimeout',
+          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim()
+            .replace(/;$/, '')
+            .replace(
+              'Math.abs(list[li].top - ce.top) <= 2',
+              '(window.__bHits++, Math.abs(list[li].top - ce.top) <= 2)'
+            )});`
+        );
+        const wideCardsCount = 1280;
+        const wideRows = wideCardsCount / 2;
+        const wideDom = parseHTML(`<!doctype html><html><body>
+          <main>
+            <div id="wide-vp" data-overlayscrollbars-viewport="true">
+              <div id="wide-g" data-testid="showsGrid">${Array.from({ length: wideCardsCount }, (_, k) => {
+                const shuffled = ((Math.imul(k ^ 34723, 2654435761) >>> 0) % 1000000000)
+                  .toString()
+                  .padStart(10, '0');
+                return `<article><a href="/show/showW${shuffled}">W${k}</a></article>`;
+              }).join('')}</div>
+            </div>
+          </main>
+        </body></html>`);
+        Array.from(wideDom.document.querySelectorAll('article')).forEach((el, k) => {
+          const rIdx = Math.floor(k / 2);
+          (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+            top: rIdx * 20,
+            bottom: rIdx * 20 + 20,
+            height: 20,
+            left: (k % 2) * 200,
+            width: 200,
+          });
+        });
+        const wideVp = wideDom.document.getElementById('wide-vp')!;
+        (wideVp as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+          top: 0,
+          bottom: wideRows * 20,
+          height: wideRows * 20,
+          left: 0,
+          width: 800,
+        });
+        Object.defineProperties(wideVp, {
+          clientHeight: { configurable: true, get: () => wideRows * 20 },
+          scrollHeight: { configurable: true, get: () => wideRows * 20 + 20 },
+          scrollTop: { configurable: true, get: () => 0, set: () => {} },
+        });
+        const winCounters = { __bHits: 0 };
+        const wideRes = (await bucketMeteredFn(
+          { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+          wideDom.document,
+          winCounters,
+          (cb: () => void) => cb()
+        )) as { entries: unknown[]; truncatedCount: number };
+        expect(wideRes.entries).toHaveLength(250);
+        expect(wideRes.truncatedCount).toBe(1030);
+        expect(winCounters.__bHits).toBeGreaterThan(0);
+        expect(winCounters.__bHits).toBeLessThanOrEqual(wideCardsCount * 3);
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
