@@ -14110,11 +14110,13 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         const rNewFdErr = runDirectOrInitialCase('new-fd-error');
         expect(rNewFdErr.threw).toBe(true);
         expect(rNewFdErr.targetExists).toBe(false);
-        expect(rNewFdErr.nlinks.newer ?? 1).toBe(1);
+        // Proves fs.unlinkSync was NEVER called on destination `/sample.pdf`!
+        expect(Object.keys(rNewFdErr.nlinks)).toEqual([]);
 
         const rNewDouble = runDirectOrInitialCase('new-double');
         expect(rNewDouble.threw).toBe(true);
         expect(rNewDouble.targetBody).toBe('writer2');
+        expect(rNewDouble.nlinks.writer1).toBe(0);
         expect(rNewDouble.nlinks.writer2).toBe(1);
 
         const rNewCleanSig = runDirectOrInitialCase('new-clean-signal');
@@ -14129,6 +14131,119 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(rNewSupersede.threw).toBe(true);
         expect(rNewSupersede.targetBody).toBe('newer');
         expect(rNewSupersede.nlinks.newer).toBe(1);
+
+        // Post-link `lstat` EIO, thrown `ln` after link creation, 244-byte long filename cleanup,
+        // and sealed `0o000` quarantine slot + interrupted `/usr/bin/unlink` reconciliation!
+        for (const extraDirectMode of [
+          'post-lstat-eio',
+          'throw-after-ln',
+          'long-244-signal',
+          'slot-seal-and-after-signal',
+        ] as const) {
+          const dispDir = fs.mkdtempSync(path.join(tmpRoot, 'meridian-visual-gate-ledger-'));
+          const fName =
+            extraDirectMode === 'long-244-signal' ? `${'x'.repeat(240)}.pdf` : 'sample.pdf';
+          const target = path.join(dispDir, fName);
+          const sentinel = '.meridian-disposable-visual-gate';
+          fs.writeFileSync(path.join(dispDir, sentinel), 'disposable-visual-gate\n', {
+            mode: 0o600,
+          });
+          let afterLn = false;
+          let threwOnce = false;
+          let sealBlockedTraversal = false;
+          let externalFd = -1;
+
+          const sp2 = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+            exe: string,
+            args?: readonly string[],
+            opt?: unknown
+          ) => {
+            if (exe.endsWith('/unlink') && extraDirectMode === 'slot-seal-and-after-signal') {
+              const airDir = fs.readdirSync(dispDir).find((n) => n.includes('.vg-newclean-'));
+              if (airDir) {
+                try {
+                  fs.readdirSync(path.join(dispDir, airDir, 'q'));
+                } catch (e) {
+                  if ((e as NodeJS.ErrnoException)?.code === 'EACCES') {
+                    sealBlockedTraversal = true;
+                  }
+                }
+              }
+              const uRes = origSpawnSync(exe, args as never, opt as never);
+              if (airDir && uRes.status === 0) {
+                const airPath = path.join(dispDir, airDir);
+                fs.chmodSync(airPath, 0o700);
+                const extTmp = path.join(tmpRoot, `ext-slot-${Math.random().toString(16).slice(2)}`);
+                origFs.writeFileSync(extTmp, 'external-slot', { mode: 0o600 });
+                externalFd = origFs.openSync(extTmp, 'r');
+                origFs.renameSync(extTmp, path.join(airPath, 'q', '.quarantine-slot'));
+                return { ...uRes, status: null, signal: 'SIGTERM' } as unknown as ReturnType<
+                  typeof cp.spawnSync
+                >;
+              }
+              return uRes;
+            }
+            const res = origSpawnSync(exe, args as never, opt as never);
+            if (exe.endsWith('/ln') && res.status === 0) {
+              afterLn = true;
+              if (extraDirectMode === 'throw-after-ln') {
+                throw new Error('spawn threw after ln');
+              }
+              if (
+                extraDirectMode === 'long-244-signal' ||
+                extraDirectMode === 'slot-seal-and-after-signal'
+              ) {
+                return { ...res, status: null, signal: 'SIGTERM' } as unknown as ReturnType<
+                  typeof cp.spawnSync
+                >;
+              }
+            }
+            return res;
+          }) as typeof cp.spawnSync);
+
+          const ls2 = vi.spyOn(fs, 'lstatSync').mockImplementation(((
+            p: fs.PathLike,
+            ...rest: unknown[]
+          ) => {
+            if (
+              afterLn &&
+              extraDirectMode === 'post-lstat-eio' &&
+              !threwOnce &&
+              String(p).endsWith(`/${fName}`)
+            ) {
+              threwOnce = true;
+              throw Object.assign(new Error('lstat EIO'), { code: 'EIO' });
+            }
+            return (origFs.lstatSync as (...a: unknown[]) => unknown)(p, ...rest) as fs.Stats;
+          }) as typeof fs.lstatSync);
+
+          let caught = false;
+          try {
+            writeDisposableVisualGateFixtureFileSync({
+              targetPath: target,
+              content: 'ours',
+              disposableRootDir: dispDir,
+              durableRoots: [path.join(tmpRoot, 'dur-extra')],
+            });
+          } catch {
+            caught = true;
+          } finally {
+            sp2.mockRestore();
+            ls2.mockRestore();
+          }
+
+          expect(caught, extraDirectMode).toBe(true);
+          expect(fs.existsSync(target), extraDirectMode).toBe(false);
+          if (extraDirectMode === 'slot-seal-and-after-signal') {
+            expect(sealBlockedTraversal).toBe(true);
+            expect(externalFd).toBeGreaterThanOrEqual(0);
+            expect(fs.fstatSync(externalFd).nlink).toBe(1);
+            fs.closeSync(externalFd);
+          } else {
+            const leftovers = fs.readdirSync(dispDir).filter((k) => k !== sentinel);
+            expect(leftovers, extraDirectMode).toEqual([]);
+          }
+        }
       }
 
       // 2. P1-11-B: Consumed Spotify banner ownership across all 11 structures + production syncSpotifySavedPodcasts()!
@@ -14686,78 +14801,233 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         expect(rCoord601Trail.titles).toHaveLength(4);
         expect(rCoord601Trail.warnings).toHaveLength(1);
 
-        // Automated O(N) grouping complexity assertions across 1,280 shuffled cards (coordinate & coordinate-free)!
-        const meteredJs = STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim()
+        // Heterogeneous unequal-height cards in coordinate-free 2-column grids (`skew = 20` on 2nd column)!
+        const runSkewedCoordFreeR32 = async (heights: number[]) => {
+          const cols = 2;
+          const skew = 20;
+          const vh = 600;
+          const total = heights.reduce((a, b) => a + b, 0);
+          let top = 0;
+          const sDom = parseHTML(`<!doctype html><html><body>
+            <main>
+              <div id="v32-vp" data-overlayscrollbars-viewport="true">
+                <div id="v32-grid" data-testid="showsGrid"></div>
+              </div>
+            </main>
+          </body></html>`);
+          const vpEl = sDom.document.getElementById('v32-vp')!;
+          const render = () => {
+            const g = sDom.document.getElementById('v32-grid')!;
+            let y = 0;
+            const vis: number[] = [];
+            for (let i = 0; i < heights.length; i++) {
+              if (y >= top && y + heights[i]! <= top + vh) vis.push(i);
+              y += heights[i]!;
+            }
+            g.innerHTML = vis
+              .map((rIdx) =>
+                Array.from({ length: cols }, (_, cIdx) => {
+                  const idNum = rIdx * cols + cIdx;
+                  return `<article><a href="/show/showR32S${String(idNum).padStart(6, '0')}">Row${idNum}</a></article>`;
+                }).join('')
+              )
+              .join('');
+            Array.from(g.querySelectorAll('article')).forEach((el, k) => {
+              const rIdx = vis[Math.floor(k / cols)]!;
+              const cIdx = k % cols;
+              const h = heights[rIdx]! - (cIdx ? skew : 0);
+              (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+                height: h,
+              });
+            });
+          };
+          render();
+          Object.defineProperties(vpEl, {
+            clientHeight: { configurable: true, get: () => vh },
+            scrollHeight: { configurable: true, get: () => total },
+            scrollTop: {
+              configurable: true,
+              get: () => top,
+              set: (v: number) => {
+                const clamped = Math.min(Math.max(0, total - vh), Math.max(0, v));
+                if (clamped !== top) {
+                  top = clamped;
+                  render();
+                }
+              },
+            },
+          });
+          let importedTitles: string[] = [];
+          const rep = await syncSpotifySavedPodcasts(
+            {
+              mediaView: { webContents: {} } as never,
+              safeLoadMediaURL: async () => ({ committed: true }) as never,
+              withBackgroundMediaDocument: async (_url, cb) =>
+                cb({
+                  getURL: () => 'https://open.spotify.com/collection/podcasts',
+                  executeJavaScript: async (code: string) => {
+                    const runner = new Function(
+                      'location',
+                      'document',
+                      `return (${code.trim().replace(/;$/, '')});`
+                    );
+                    return runner(
+                      { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+                      sDom.document
+                    );
+                  },
+                } as never),
+            },
+            {
+              call: async (_op: string, param: unknown) => {
+                importedTitles = (
+                  (param as { entries: Array<{ title: string }> })?.entries ?? []
+                ).map((e) => e.title);
+                return {
+                  platform: 'spotify',
+                  authenticated: true,
+                  imported: importedTitles.length,
+                  updated: 0,
+                  skipped: 0,
+                  ambiguous: [],
+                  warnings: [],
+                } as never;
+              },
+            }
+          );
+          return { titles: importedTitles, warnings: rep.warnings };
+        };
+
+        const rSkew150 = await runSkewedCoordFreeR32([150, 150, 350, 300]);
+        expect(rSkew150.titles).toEqual(Array.from({ length: 8 }, (_, i) => `Row${i}`));
+        expect(rSkew150.warnings).toEqual([]);
+
+        const rSkew200_410 = await runSkewedCoordFreeR32([200, 410, 100, 100]);
+        expect(rSkew200_410.titles).toEqual(Array.from({ length: 8 }, (_, i) => `Row${i}`));
+        expect(rSkew200_410.warnings).toEqual([]);
+
+        const rSkew650 = await runSkewedCoordFreeR32([100, 200, 650, 100]);
+        expect(rSkew650.titles).toHaveLength(6);
+        expect(rSkew650.warnings).toHaveLength(1);
+
+        // Automated O(N) grouping complexity assertions across 1,280 shuffled cards (BOTH coordinate-bearing AND coordinate-free mixed heights)!
+        expect(STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.includes('.sids.slice().sort()')).toBe(
+          false
+        );
+        const fullMeteredSource = STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim()
           .replace(/;$/, '')
           .replace(
             'Math.abs(list[li].top - ce.top) <= 2',
             '(window.__bHits++, Math.abs(list[li].top - ce.top) <= 2)'
           )
-          .replaceAll('.sids.join(', '(window.__jCalls++, 0) ? "" : grp?.sids ? grp.sids.join(');
-        expect(STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.includes('.sids.slice().sort()')).toBe(
-          false
-        );
-        void meteredJs;
-        const bucketMeteredFn = new Function(
+          .replace(
+            'sp += tupleMaxH;',
+            'window.__candIters++; sp += tupleMaxH;'
+          )
+          .replace(
+            'const rkAll = allSids.join(',
+            'window.__coordFreeJoins += allSids.length; const rkAll = allSids.join('
+          );
+        expect(fullMeteredSource).toContain('window.__bHits++');
+        expect(fullMeteredSource).toContain('window.__candIters++');
+        expect(fullMeteredSource).toContain('window.__coordFreeJoins +=');
+        const fullMeteredFn = new Function(
           'location',
           'document',
           'window',
           'setTimeout',
-          `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim()
-            .replace(/;$/, '')
-            .replace(
-              'Math.abs(list[li].top - ce.top) <= 2',
-              '(window.__bHits++, Math.abs(list[li].top - ce.top) <= 2)'
-            )});`
+          `return (${fullMeteredSource});`
         );
         const wideCardsCount = 1280;
         const wideRows = wideCardsCount / 2;
-        const wideDom = parseHTML(`<!doctype html><html><body>
-          <main>
-            <div id="wide-vp" data-overlayscrollbars-viewport="true">
-              <div id="wide-g" data-testid="showsGrid">${Array.from({ length: wideCardsCount }, (_, k) => {
-                const shuffled = ((Math.imul(k ^ 34723, 2654435761) >>> 0) % 1000000000)
-                  .toString()
-                  .padStart(10, '0');
-                return `<article><a href="/show/showW${shuffled}">W${k}</a></article>`;
-              }).join('')}</div>
-            </div>
-          </main>
-        </body></html>`);
-        Array.from(wideDom.document.querySelectorAll('article')).forEach((el, k) => {
-          const rIdx = Math.floor(k / 2);
-          (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
-            top: rIdx * 20,
-            bottom: rIdx * 20 + 20,
-            height: 20,
-            left: (k % 2) * 200,
-            width: 200,
+        const buildWideDom = (withCoords: boolean) => {
+          const wDom = parseHTML(`<!doctype html><html><body>
+            <main>
+              <div id="wide-vp" data-overlayscrollbars-viewport="true">
+                <div id="wide-g" data-testid="showsGrid">${Array.from({ length: wideCardsCount }, (_, k) => {
+                  const shuffled = ((Math.imul(k ^ 34723, 2654435761) >>> 0) % 1000000000)
+                    .toString()
+                    .padStart(10, '0');
+                  return `<article><a href="/show/showW${shuffled}">W${k}</a></article>`;
+                }).join('')}</div>
+              </div>
+            </main>
+          </body></html>`);
+          Array.from(wDom.document.querySelectorAll('article')).forEach((el, k) => {
+            const rIdx = Math.floor(k / 2);
+            const h = !withCoords && k >= wideCardsCount / 2 && k % 2 === 1 ? 19 : 20;
+            (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () =>
+              withCoords
+                ? {
+                    top: rIdx * 20,
+                    bottom: rIdx * 20 + 20,
+                    height: 20,
+                    left: (k % 2) * 200,
+                    width: 200,
+                  }
+                : { height: h };
           });
-        });
-        const wideVp = wideDom.document.getElementById('wide-vp')!;
-        (wideVp as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
-          top: 0,
-          bottom: wideRows * 20,
-          height: wideRows * 20,
-          left: 0,
-          width: 800,
-        });
-        Object.defineProperties(wideVp, {
-          clientHeight: { configurable: true, get: () => wideRows * 20 },
-          scrollHeight: { configurable: true, get: () => wideRows * 20 + 20 },
-          scrollTop: { configurable: true, get: () => 0, set: () => {} },
-        });
-        const winCounters = { __bHits: 0 };
-        const wideRes = (await bucketMeteredFn(
+          const wVp = wDom.document.getElementById('wide-vp')!;
+          (wVp as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+            top: 0,
+            bottom: wideRows * 20,
+            height: wideRows * 20,
+            left: 0,
+            width: 800,
+          });
+          Object.defineProperties(wVp, {
+            clientHeight: { configurable: true, get: () => wideRows * 20 },
+            scrollHeight: { configurable: true, get: () => wideRows * 20 + 20 },
+            scrollTop: { configurable: true, get: () => 0, set: () => {} },
+          });
+          return wDom;
+        };
+
+        // (a) Coordinate-bearing 1,280-card grid -> positive bucket hits bounded by O(N)!
+        const coordDom = buildWideDom(true);
+        const coordCounters = { __bHits: 0, __candIters: 0, __coordFreeJoins: 0 };
+        const wideCoordRes = (await fullMeteredFn(
           { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
-          wideDom.document,
-          winCounters,
+          coordDom.document,
+          coordCounters,
           (cb: () => void) => cb()
         )) as { entries: unknown[]; truncatedCount: number };
-        expect(wideRes.entries).toHaveLength(250);
-        expect(wideRes.truncatedCount).toBe(1030);
-        expect(winCounters.__bHits).toBeGreaterThan(0);
-        expect(winCounters.__bHits).toBeLessThanOrEqual(wideCardsCount * 3);
+        expect(wideCoordRes.entries).toHaveLength(250);
+        expect(wideCoordRes.truncatedCount).toBe(1030);
+        expect(coordCounters.__bHits).toBeGreaterThan(0);
+        expect(coordCounters.__bHits).toBeLessThanOrEqual(wideCardsCount * 3);
+
+        // (b) Coordinate-free mixed-height 1,280-card grid -> 0 identifier string sorts & O(1)-bounded candidate enumeration!
+        const cfDom = buildWideDom(false);
+        const cfCounters = { __bHits: 0, __candIters: 0, __coordFreeJoins: 0 };
+        let stringSortCalls = 0;
+        const origArraySort = Array.prototype.sort;
+        Array.prototype.sort = function (
+          this: unknown[],
+          compareFn?: (a: unknown, b: unknown) => number
+        ) {
+          if (typeof this[0] === 'string' && String(this[0]).startsWith('showW')) {
+            stringSortCalls += 1;
+          }
+          return origArraySort.call(this, compareFn as never);
+        };
+        let wideCfRes: { entries: unknown[]; truncatedCount: number };
+        try {
+          wideCfRes = (await fullMeteredFn(
+            { origin: 'https://open.spotify.com', pathname: '/collection/podcasts' },
+            cfDom.document,
+            cfCounters,
+            (cb: () => void) => cb()
+          )) as { entries: unknown[]; truncatedCount: number };
+        } finally {
+          Array.prototype.sort = origArraySort;
+        }
+        expect(wideCfRes.entries).toHaveLength(250);
+        expect(wideCfRes.truncatedCount).toBe(1030);
+        expect(stringSortCalls).toBe(0);
+        expect(cfCounters.__coordFreeJoins).toBeGreaterThan(0);
+        expect(cfCounters.__coordFreeJoins).toBeLessThanOrEqual(wideCardsCount * 3);
+        expect(cfCounters.__candIters).toBeLessThanOrEqual(256);
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

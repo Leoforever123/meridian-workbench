@@ -3229,6 +3229,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   const seenShowIdsBeforeWinByScroller = new Map();
   const minEndByGroupKeyByScroller = new Map();
   const maxKnownMinEndYByScroller = new Map();
+  const firstNonEmptyWindowByScroller = new Map();
   const lastNonEmptyWindowByScroller = new Map();
   const latestGeomByScroller = new Map();
   const inspectedRangesByScroller = new Map();
@@ -3237,6 +3238,7 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
   const unverifiedCoverageScrollers = new Set();
 
   const resetTopDownScrollerCoverageState = (scroller) => {
+    firstNonEmptyWindowByScroller.delete(scroller);
     lastNonEmptyWindowByScroller.delete(scroller);
     seenShowIdsBeforeWinByScroller.delete(scroller);
     minEndByGroupKeyByScroller.delete(scroller);
@@ -3573,74 +3575,63 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             candidateEndsSet.add(st + exactSum);
           }
         } else if (allMeasured) {
-          let sumCardH = 0;
+          // Conservative heterogeneous coordinate-free bound (P2-01 & P2-05):
+          // Without coordinates or row wrappers, m cards of equal or unequal heights could share up to m columns,
+          // so the ONLY universally proven lower bound on the mounted physical span is snap.currentMaxH!
+          minSpan = snap.currentMaxH;
+          maxSpan = snap.currentMaxH;
+          const allSids = [];
+          let isBrandNew = true;
           for (let ci = 0; ci < snap.cardEntries.length; ci++) {
-            const ce = snap.cardEntries[ci];
-            sumCardH += ce.h;
-            const lastRun = recordedRuns[recordedRuns.length - 1];
-            if (lastRun && lastRun.h === ce.h) {
-              lastRun.count += 1;
-              lastRun.sids.push(ce.sid);
-            } else {
-              recordedRuns.push({ h: ce.h, count: 1, sids: [ce.sid] });
+            const sid = snap.cardEntries[ci].sid;
+            allSids.push(sid);
+            if (seenBefore.has(sid)) {
+              isBrandNew = false;
             }
           }
-          if (ch > 0 && snap.currentMaxH < ch && sumCardH > ch) {
-            const prevMc = minColsByScroller.get(sc) || 1;
-            minColsByScroller.set(sc, Math.max(prevMc, Math.ceil(sumCardH / ch)));
+          const rkAll = allSids.join('|');
+          const baseStart = isBrandNew ? Math.max(st, maxKnownMinEndY) : st;
+          const provenEnd = Math.max(minEndMap.get(rkAll) || 0, baseStart + minSpan);
+          minEndMap.set(rkAll, provenEnd);
+          if (provenEnd > maxKnownMinEndY) {
+            maxKnownMinEndY = provenEnd;
           }
-          const atBottom = sh > ch ? st + ch >= sh - 1 : true;
-          let curGcd = colGcdByScroller.get(sc) || 0;
-          for (let ri = 0; ri < recordedRuns.length; ri++) {
-            if (!atBottom || ri < recordedRuns.length - 1) {
-              curGcd = gcdPositiveInts(curGcd, recordedRuns[ri].count);
-            }
-          }
-          if (curGcd > 0) {
-            colGcdByScroller.set(sc, curGcd);
-          }
-          recomputeLastWindowMaxSpanForScroller(sc);
+          candidateEndsSet.add(st + minSpan);
+          candidateEndsSet.add(provenEnd);
 
-          const effMin = getEffectiveMinColsForScroller(sc);
-          let maxRunCount = 1;
-          for (let ri = 0; ri < recordedRuns.length; ri++) {
-            if (recordedRuns[ri].count > maxRunCount) maxRunCount = recordedRuns[ri].count;
-          }
-          const effMaxCols =
-            curGcd > 0 && curGcd >= effMin ? curGcd : Math.max(effMin, maxRunCount);
-
-          for (let ri = 0; ri < recordedRuns.length; ri++) {
-            const r = recordedRuns[ri];
-            minSpan += Math.max(1, Math.ceil(r.count / effMaxCols)) * r.h;
-            maxSpan += Math.ceil(r.count / effMin) * r.h;
-          }
-
-          let runningEnd = st;
-          for (let ri = 0; ri < recordedRuns.length; ri++) {
-            const r = recordedRuns[ri];
-            const rMinH = Math.max(1, Math.ceil(r.count / effMaxCols)) * r.h;
-            const rk = r.sids.join('|');
-            const isBrandNew = r.sids.every((s) => !seenBefore.has(s));
-            const prevEnd = minEndMap.get(rk) || 0;
-            const baseStart =
-              ri === 0 ? (isBrandNew ? Math.max(st, maxKnownMinEndY) : st) : runningEnd;
-            runningEnd = Math.max(prevEnd, baseStart + rMinH);
-            minEndMap.set(rk, runningEnd);
-            if (runningEnd > maxKnownMinEndY) maxKnownMinEndY = runningEnd;
-            candidateEndsSet.add(runningEnd);
-          }
-
-          for (let cCand = effMin; cCand <= effMaxCols; cCand++) {
-            if (curGcd > 0 && curGcd >= effMin && curGcd % cCand !== 0) continue;
-            let sp = 0;
-            for (let ri = 0; ri < recordedRuns.length; ri++) {
-              sp += Math.ceil(recordedRuns[ri].count / cCand) * recordedRuns[ri].h;
-              candidateEndsSet.add(st + sp);
+          // Constant-bounded O(1) candidate tuple alignments for 1..4 columns (at most 4 * 64 = 256 iterations,
+          // never scaling quadratically with height-run count on 1,280+ card wide grids!):
+          if (snap.cardEntries.length <= 64) {
+            for (let cCand = 1; cCand <= 4; cCand++) {
+              let sp = 0;
+              for (let idx = 0; idx < snap.cardEntries.length; idx += cCand) {
+                let tupleMaxH = 0;
+                const lim = Math.min(snap.cardEntries.length, idx + cCand);
+                for (let j = idx; j < lim; j++) {
+                  if (snap.cardEntries[j].h > tupleMaxH) {
+                    tupleMaxH = snap.cardEntries[j].h;
+                  }
+                }
+                sp += tupleMaxH;
+                candidateEndsSet.add(st + sp);
+                if (isBrandNew) {
+                  candidateEndsSet.add(baseStart + sp);
+                }
+              }
             }
           }
         }
 
         maxKnownMinEndYByScroller.set(sc, maxKnownMinEndY);
+
+        if (allMeasured && minSpan > 0 && !firstNonEmptyWindowByScroller.has(sc)) {
+          firstNonEmptyWindowByScroller.set(sc, {
+            top: st,
+            hasExactDocBounds,
+            winDocStart,
+            minSpan,
+          });
+        }
 
         const prevWin = lastNonEmptyWindowByScroller.get(sc);
         if (prevWin && st > prevWin.top) {
@@ -3652,16 +3643,18 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
             }
           }
           if (!sharedAny) {
-            if (persistentMaxH === 0 || !allMeasured) {
+            if (persistentMaxH === 0 || !allMeasured || ch <= 0) {
               unverifiedCoverageScrollers.add(sc);
             } else if (prevWin.hasExactDocBounds && hasExactDocBounds) {
               if (!isDocIntervalCoveredByInspectedRanges(inspectedRanges, prevWin.winDocEnd, winDocStart)) {
                 unverifiedCoverageScrollers.add(sc);
               }
             } else {
-              // On coordinate-free grids, require proven minimum physical span prevWin.minSpan (never unproven maxSpan)!
-              const prevProvenUpper = prevWin.top + prevWin.minSpan;
-              if (prevProvenUpper <= 0 || st > prevProvenUpper + 1e-6) {
+              // Any hypothetical unmounted row between prevWin and curWin must lie inside
+              // [prevWin.top + prevWin.minSpan, st + ch - minSpan]; verify an observed viewport covered it!
+              const gapLo = prevWin.top + prevWin.minSpan;
+              const gapHi = st + ch - minSpan;
+              if (!isDocIntervalCoveredByInspectedRanges(inspectedRanges, gapLo, gapHi)) {
                 unverifiedCoverageScrollers.add(sc);
               }
             }
@@ -3754,19 +3747,41 @@ export const STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS = `
         return true;
       }
       const bFlags = emptyBoundaryFlagsByScroller.get(sc);
-      if (bFlags && sh > ch && sh > 0) {
-        const docBounds = exactDocBoundsByScroller.get(sc);
-        const ranges = inspectedRangesByScroller.get(sc);
-        if (bFlags.topEmpty) {
-          if (!docBounds || !isDocIntervalCoveredByInspectedRanges(ranges, 0, docBounds.minStart)) {
+      const ranges = inspectedRangesByScroller.get(sc);
+      const docBounds = exactDocBoundsByScroller.get(sc);
+      const firstWin = firstNonEmptyWindowByScroller.get(sc);
+      const lastWin = lastNonEmptyWindowByScroller.get(sc);
+      const pMaxH = maxCardHeightByScroller.get(sc) || 0;
+      if (sh > ch && sh > 0 && pMaxH > 0) {
+        if (!firstWin || !lastWin) {
+          return true;
+        }
+        if (docBounds) {
+          if (!isDocIntervalCoveredByInspectedRanges(ranges, 0, docBounds.minStart)) {
+            return true;
+          }
+          if (!isDocIntervalCoveredByInspectedRanges(ranges, docBounds.maxEnd, sh)) {
+            return true;
+          }
+        } else {
+          if (
+            ch <= 0 ||
+            !isDocIntervalCoveredByInspectedRanges(
+              ranges,
+              0,
+              firstWin.top + ch - firstWin.minSpan
+            ) ||
+            !isDocIntervalCoveredByInspectedRanges(
+              ranges,
+              lastWin.top + lastWin.minSpan,
+              sh
+            )
+          ) {
             return true;
           }
         }
-        if (bFlags.bottomEmpty) {
-          if (!docBounds || !isDocIntervalCoveredByInspectedRanges(ranges, docBounds.maxEnd, sh)) {
-            return true;
-          }
-        }
+      } else if (bFlags && sh > ch && sh > 0 && (bFlags.topEmpty || bFlags.bottomEmpty)) {
+        return true;
       }
     }
     return false;
