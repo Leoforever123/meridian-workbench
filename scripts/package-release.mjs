@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import url from 'node:url';
+import zlib from 'node:zlib';
 
 const rootDir = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
 const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
@@ -50,49 +51,171 @@ function parseArgs(argv) {
   --electron-dir <path>                 Local system Electron 40 directory (default: /usr/lib/electron40)
   --release-tag <tag>                   Release version tag (default: v0.1.0-alpha.0)
   --out-dir <dir>                       Output directory for release artifacts (default: ./release)
-  --stage-arch-pkgdir <dir>             Stage Arch Linux PKGBUILD pkgdir layout`);
+  --stage-arch-pkgdir <dir>             Stage Arch Linux PKGBUILD pkgdir layout
+  --with-arch-pkg                       Also build native Arch .pkg.tar.zst alongside --electron-zip`);
       process.exit(0);
     }
   }
   return opts;
 }
 
-function runChecked(cmd, args, options = {}) {
-  const res = spawnSync(cmd, args, {
-    stdio: 'pipe',
-    encoding: 'utf8',
-    ...options,
-  });
-  if (res.error) throw res.error;
-  if (res.status !== 0) {
-    throw new Error(`${cmd} ${args.join(' ')} exited with ${res.status}:\n${res.stderr || res.stdout}`);
-  }
-  return res;
-}
-
-function verifyBuiltArtifactsExist() {
-  const required = [
-    'dist/index.html',
-    'dist-electron/electron/main.js',
-    'dist-electron/electron/preload.cjs',
-    'dist-electron/core/ledger-worker.js',
-    'dist-electron/core/dsh-runner.js',
-    'src/dsh-plugin/zero-tool-guard.mjs',
-  ];
-  for (const rel of required) {
-    const full = path.join(rootDir, rel);
-    if (!fs.existsSync(full) || fs.statSync(full).size <= 0) {
-      throw new Error(`Missing production build artifact: ${rel} (run "npm run build" first)`);
+function resolveScratchTmpRoot() {
+  for (const cand of [process.env.MERIDIAN_TMP_DIR, process.env.TMPDIR, '/dev/shm', os.tmpdir()]) {
+    if (!cand) continue;
+    try {
+      fs.accessSync(cand, fs.constants.W_OK);
+      return cand;
+    } catch {
+      // try next
     }
   }
+  return os.tmpdir();
 }
 
-function stageProductionAppPayload(destAppDir) {
-  verifyBuiltArtifactsExist();
+function runChecked(cmd, args, options = {}) {
+  const scratchDir = fs.mkdtempSync(path.join(resolveScratchTmpRoot(), 'meridian-cmd-'));
+  const outLog = path.join(scratchDir, 'out.log');
+  const errLog = path.join(scratchDir, 'err.log');
+  const outFd = fs.openSync(outLog, 'w');
+  const errFd = fs.openSync(errLog, 'w');
+  let res;
+  try {
+    res = spawnSync(cmd, args, {
+      ...options,
+      stdio: ['ignore', outFd, errFd],
+    });
+  } finally {
+    fs.closeSync(outFd);
+    fs.closeSync(errFd);
+  }
+  const stdout = fs.existsSync(outLog) ? fs.readFileSync(outLog, 'utf8') : '';
+  const stderr = fs.existsSync(errLog) ? fs.readFileSync(errLog, 'utf8') : '';
+  fs.rmSync(scratchDir, { recursive: true, force: true });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(`${cmd} ${args.join(' ')} exited with ${res.status}:\n${stderr || stdout}`);
+  }
+  return { stdout, stderr };
+}
+
+function resolveDeterministicSourceEpoch() {
+  const rawEnv = process.env.SOURCE_DATE_EPOCH;
+  if (typeof rawEnv === 'string' && /^\d+$/.test(rawEnv.trim())) {
+    return Number(rawEnv.trim());
+  }
+  try {
+    const { stdout } = runChecked('git', ['log', '-1', '--format=%ct'], { cwd: rootDir });
+    const parsed = Number(stdout.trim());
+    if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+  } catch {
+    // Fallback for git-archive source trees without .git
+  }
+  try {
+    return Math.floor(fs.statSync(path.join(rootDir, 'package.json')).mtimeMs / 1000);
+  } catch {
+    return 1765756800;
+  }
+}
+
+function normalizeTreeTimestamps(targetPath, epochSec) {
+  const lst = fs.lstatSync(targetPath);
+  if (lst.isSymbolicLink()) {
+    if (typeof fs.lutimesSync === 'function') {
+      try {
+        fs.lutimesSync(targetPath, epochSec, epochSec);
+      } catch {
+        // ignore platform lutimes limitation
+      }
+    }
+    return;
+  }
+  if (lst.isDirectory()) {
+    for (const name of fs.readdirSync(targetPath).sort()) {
+      normalizeTreeTimestamps(path.join(targetPath, name), epochSec);
+    }
+  }
+  fs.utimesSync(targetPath, epochSec, epochSec);
+}
+
+function writeDeterministicGzipFile(rawBuffer, outGzPath) {
+  const gz = zlib.gzipSync(rawBuffer, { level: 6 });
+  // Zero RFC 1952 GZIP header MTIME (bytes 4..7) and normalize OS byte (byte 9 = 3 Unix)
+  if (gz.length >= 10 && gz[0] === 0x1f && gz[1] === 0x8b) {
+    gz.writeUInt32LE(0, 4);
+    gz[9] = 3;
+  }
+  fs.writeFileSync(outGzPath, gz);
+}
+
+function writeDeterministicTarGz(cwdDir, topEntries, outTarGzPath, epochSec, tmpBase) {
+  const tmpTar = path.join(
+    tmpBase,
+    `det-${crypto.randomBytes(6).toString('hex')}.tar`
+  );
+  fs.rmSync(outTarGzPath, { force: true });
+  runChecked(
+    'tar',
+    [
+      '--sort=name',
+      `--mtime=@${epochSec}`,
+      '--owner=0',
+      '--group=0',
+      '--numeric-owner',
+      '-cf',
+      tmpTar,
+      ...topEntries,
+    ],
+    { cwd: cwdDir }
+  );
+  // Gzip in 16 MiB streaming chunks or single buffer with zeroed GZIP header MTIME
+  const rawTar = fs.readFileSync(tmpTar);
+  fs.rmSync(tmpTar, { force: true });
+  writeDeterministicGzipFile(rawTar, outTarGzPath);
+}
+
+let bundlesVerifiedOnce = false;
+async function verifyBuiltArtifactsComplete() {
+  if (bundlesVerifiedOnce) return;
+  const startShPath = path.join(rootDir, 'start.sh');
+  const startSh = fs.readFileSync(startShPath, 'utf8');
+  const markerOpen = "<<'NODE_EOF'\n";
+  const markerClose = '\nNODE_EOF';
+  const iOpen = startSh.indexOf(markerOpen);
+  const iClose = startSh.indexOf(markerClose, iOpen);
+  if (iOpen < 0 || iClose < 0) {
+    throw new Error('Unable to locate production bundle verifier inside start.sh');
+  }
+  const rawVerifier = startSh.slice(iOpen + markerOpen.length, iClose);
+  const body = rawVerifier.slice(
+    rawVerifier.indexOf('const missing ='),
+    rawVerifier.lastIndexOf('if (missing.length > 0)')
+  );
+  const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+  const runVerifier = new AsyncFn(
+    'fs',
+    'path',
+    'fileURLToPath',
+    'pathToFileURL',
+    'rootDir',
+    `${body}\nreturn Array.from(new Set(missing));`
+  );
+  const missing = await runVerifier(fs, path, url.fileURLToPath, url.pathToFileURL, rootDir);
+  if (missing.length > 0) {
+    throw new Error(
+      `[Meridian] Incomplete production build (${missing.length} missing): ${missing.slice(0, 6).join(', ')}`
+    );
+  }
+  bundlesVerifiedOnce = true;
+}
+
+async function stageProductionAppPayload(destAppDir) {
+  await verifyBuiltArtifactsComplete();
   fs.mkdirSync(destAppDir, { recursive: true });
 
   fs.cpSync(path.join(rootDir, 'dist'), path.join(destAppDir, 'dist'), { recursive: true });
-  fs.cpSync(path.join(rootDir, 'dist-electron'), path.join(destAppDir, 'dist-electron'), { recursive: true });
+  fs.cpSync(path.join(rootDir, 'dist-electron'), path.join(destAppDir, 'dist-electron'), {
+    recursive: true,
+  });
 
   const guardDstDir = path.join(destAppDir, 'src/dsh-plugin');
   fs.mkdirSync(guardDstDir, { recursive: true });
@@ -111,10 +234,14 @@ function stageProductionAppPayload(destAppDir) {
     main: pkgJson.main,
     dependencies: pkgJson.dependencies,
   };
-  fs.writeFileSync(path.join(destAppDir, 'package.json'), `${JSON.stringify(prodManifest, null, 2)}\n`);
+  fs.writeFileSync(
+    path.join(destAppDir, 'package.json'),
+    `${JSON.stringify(prodManifest, null, 2)}\n`
+  );
 
   const lockPackages = lockJson.packages ?? {};
-  for (const [lockKey, meta] of Object.entries(lockPackages)) {
+  for (const lockKey of Object.keys(lockPackages).sort()) {
+    const meta = lockPackages[lockKey];
     if (!lockKey.startsWith('node_modules/') || meta?.dev === true) continue;
     const srcModDir = path.join(rootDir, lockKey);
     if (!fs.existsSync(srcModDir)) continue;
@@ -128,13 +255,13 @@ function stageProductionAppPayload(destAppDir) {
   }
 }
 
-function stageArchPkgDir(pkgDir) {
+async function stageArchPkgDir(pkgDir, epochSec) {
   const appLibDir = path.join(pkgDir, 'usr/lib/meridian-workbench');
   const binDir = path.join(pkgDir, 'usr/bin');
   const desktopDir = path.join(pkgDir, 'usr/share/applications');
   const iconDir = path.join(pkgDir, 'usr/share/icons/hicolor/scalable/apps');
 
-  stageProductionAppPayload(appLibDir);
+  await stageProductionAppPayload(appLibDir);
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(desktopDir, { recursive: true });
   fs.mkdirSync(iconDir, { recursive: true });
@@ -162,16 +289,17 @@ function stageArchPkgDir(pkgDir) {
     path.join(rootDir, 'packaging/linux/meridian-workbench.svg'),
     path.join(iconDir, 'meridian-workbench.svg')
   );
+  normalizeTreeTimestamps(pkgDir, epochSec);
 }
 
 function copyElectronRuntimeFromDir(srcElectronDir, dstRuntimeDir) {
   fs.mkdirSync(dstRuntimeDir, { recursive: true });
-  for (const ent of fs.readdirSync(srcElectronDir, { withFileTypes: true })) {
-    const srcPath = path.join(srcElectronDir, ent.name);
-    const dstPath = path.join(dstRuntimeDir, ent.name);
-    if (ent.name === 'resources') {
+  for (const name of fs.readdirSync(srcElectronDir).sort()) {
+    const srcPath = path.join(srcElectronDir, name);
+    const dstPath = path.join(dstRuntimeDir, name);
+    if (name === 'resources') {
       fs.mkdirSync(dstPath, { recursive: true });
-      for (const rEnt of fs.readdirSync(srcPath)) {
+      for (const rEnt of fs.readdirSync(srcPath).sort()) {
         if (rEnt === 'default_app.asar' || rEnt === 'app') continue;
         fs.cpSync(path.join(srcPath, rEnt), path.join(dstPath, rEnt), { recursive: true });
       }
@@ -180,13 +308,9 @@ function copyElectronRuntimeFromDir(srcElectronDir, dstRuntimeDir) {
     }
   }
   const sandboxPath = path.join(dstRuntimeDir, 'chrome-sandbox');
-  if (fs.existsSync(sandboxPath)) {
-    fs.chmodSync(sandboxPath, 0o755);
-  }
+  if (fs.existsSync(sandboxPath)) fs.chmodSync(sandboxPath, 0o755);
   const electronBin = path.join(dstRuntimeDir, 'electron');
-  if (fs.existsSync(electronBin)) {
-    fs.chmodSync(electronBin, 0o755);
-  }
+  if (fs.existsSync(electronBin)) fs.chmodSync(electronBin, 0o755);
 }
 
 function extractZipPreservingLinks(zipPath, dstDir) {
@@ -206,22 +330,45 @@ function extractZipPreservingLinks(zipPath, dstDir) {
   }
 }
 
-function createZipArchive(cwdDir, itemName, outZipPath) {
+function collectSortedRelativeEntries(baseDir, prefix = '') {
+  const out = [];
+  for (const name of fs.readdirSync(baseDir).sort()) {
+    const rel = prefix ? `${prefix}/${name}` : name;
+    const full = path.join(baseDir, name);
+    out.push(rel);
+    const lst = fs.lstatSync(full);
+    if (!lst.isSymbolicLink() && lst.isDirectory()) {
+      out.push(...collectSortedRelativeEntries(full, rel));
+    }
+  }
+  return out;
+}
+
+function createDeterministicZipArchive(cwdDir, itemName, outZipPath, epochSec, tmpBase) {
+  normalizeTreeTimestamps(path.join(cwdDir, itemName), epochSec);
   fs.rmSync(outZipPath, { force: true });
   if (process.platform === 'darwin') {
-    runChecked('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', itemName, outZipPath], { cwd: cwdDir });
+    runChecked('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', itemName, outZipPath], {
+      cwd: cwdDir,
+    });
   } else if (process.platform === 'win32') {
     runChecked('tar.exe', ['-a', '-cf', outZipPath, itemName], { cwd: cwdDir });
   } else {
-    runChecked('bsdtar', ['--format', 'zip', '-cf', outZipPath, itemName], { cwd: cwdDir });
+    const listFile = path.join(tmpBase, `zip-entries-${crypto.randomBytes(4).toString('hex')}.txt`);
+    const entries = [itemName, ...collectSortedRelativeEntries(path.join(cwdDir, itemName), itemName)];
+    fs.writeFileSync(listFile, `${entries.join('\n')}\n`);
+    runChecked('bsdtar', ['--format', 'zip', '--no-recursion', '-cf', outZipPath, '-T', listFile], {
+      cwd: cwdDir,
+    });
+    fs.rmSync(listFile, { force: true });
   }
 }
 
-function buildStandaloneLinuxTarball(runtimeSourceDir, arch, releaseTag, outDir, tmpBase) {
+async function buildStandaloneLinuxTarball(runtimeSourceDir, arch, releaseTag, outDir, tmpBase, epochSec) {
   const bundleName = `meridian-workbench-${releaseTag}-linux-${arch}`;
   const stageRoot = path.join(tmpBase, bundleName);
   copyElectronRuntimeFromDir(runtimeSourceDir, stageRoot);
-  stageProductionAppPayload(path.join(stageRoot, 'resources/app'));
+  await stageProductionAppPayload(path.join(stageRoot, 'resources/app'));
 
   fs.writeFileSync(
     path.join(stageRoot, 'meridian-workbench'),
@@ -245,9 +392,9 @@ function buildStandaloneLinuxTarball(runtimeSourceDir, arch, releaseTag, outDir,
     path.join(stageRoot, 'meridian-workbench.svg')
   );
 
+  normalizeTreeTimestamps(stageRoot, epochSec);
   const outTarGz = path.join(outDir, `${bundleName}.tar.gz`);
-  fs.rmSync(outTarGz, { force: true });
-  runChecked('tar', ['--owner=0', '--group=0', '-czf', outTarGz, bundleName], { cwd: tmpBase });
+  writeDeterministicTarGz(tmpBase, [bundleName], outTarGz, epochSec, tmpBase);
   return { stageRoot, outTarGz };
 }
 
@@ -266,7 +413,7 @@ function directoryInstalledSizeKiB(dirPath) {
   return Math.max(1, Math.ceil(bytes / 1024));
 }
 
-function buildDebianPackage(populatedLinuxBundleDir, arch, releaseTag, outDir, tmpBase) {
+function buildDebianPackage(populatedLinuxBundleDir, arch, releaseTag, outDir, tmpBase, epochSec) {
   const debArch = arch === 'arm64' ? 'arm64' : 'amd64';
   const cleanTagVer = releaseTag.replace(/^v/, '').replace(/-/g, '~');
   const debWork = path.join(tmpBase, `deb-${debArch}`);
@@ -278,7 +425,9 @@ function buildDebianPackage(populatedLinuxBundleDir, arch, releaseTag, outDir, t
   fs.mkdirSync(path.join(dataRoot, 'usr/share/icons/hicolor/scalable/apps'), { recursive: true });
   fs.mkdirSync(ctrlRoot, { recursive: true });
 
-  fs.cpSync(populatedLinuxBundleDir, path.join(dataRoot, 'opt/meridian-workbench'), { recursive: true });
+  fs.cpSync(populatedLinuxBundleDir, path.join(dataRoot, 'opt/meridian-workbench'), {
+    recursive: true,
+  });
   fs.writeFileSync(
     path.join(dataRoot, 'usr/bin/meridian-workbench'),
     [
@@ -317,24 +466,28 @@ function buildDebianPackage(populatedLinuxBundleDir, arch, releaseTag, outDir, t
   ].join('\n');
   fs.writeFileSync(path.join(ctrlRoot, 'control'), controlText, { mode: 0o644 });
 
+  normalizeTreeTimestamps(ctrlRoot, epochSec);
+  normalizeTreeTimestamps(dataRoot, epochSec);
+
   const debianBinary = path.join(debWork, 'debian-binary');
   const controlTarGz = path.join(debWork, 'control.tar.gz');
   const dataTarGz = path.join(debWork, 'data.tar.gz');
   fs.writeFileSync(debianBinary, '2.0\n');
-  runChecked('tar', ['--owner=0', '--group=0', '-czf', controlTarGz, '.'], { cwd: ctrlRoot });
-  runChecked('tar', ['--owner=0', '--group=0', '-czf', dataTarGz, '.'], { cwd: dataRoot });
+  fs.utimesSync(debianBinary, epochSec, epochSec);
+  writeDeterministicTarGz(ctrlRoot, ['.'], controlTarGz, epochSec, tmpBase);
+  writeDeterministicTarGz(dataRoot, ['.'], dataTarGz, epochSec, tmpBase);
 
   const outDeb = path.join(outDir, `meridian-workbench_${cleanTagVer}_${debArch}.deb`);
   fs.rmSync(outDeb, { force: true });
-  runChecked('ar', ['rcs', outDeb, debianBinary, controlTarGz, dataTarGz]);
+  runChecked('ar', ['Drcs', outDeb, debianBinary, controlTarGz, dataTarGz]);
   return outDeb;
 }
 
-function buildArchPacmanPackage(releaseTag, outDir, tmpBase) {
+async function buildArchPacmanPackage(arch, releaseTag, outDir, tmpBase, epochSec) {
   const pkgVer = releaseTag.replace(/^v/, '').replace(/-/g, '_');
-  const archName = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
-  const pkgRoot = path.join(tmpBase, 'arch-pkgroot');
-  stageArchPkgDir(pkgRoot);
+  const archName = arch === 'arm64' || arch === 'aarch64' ? 'aarch64' : 'x86_64';
+  const pkgRoot = path.join(tmpBase, `arch-pkgroot-${archName}`);
+  await stageArchPkgDir(pkgRoot, epochSec);
 
   let sizeBytes = 0;
   const sumBytes = (p) => {
@@ -355,7 +508,7 @@ function buildArchPacmanPackage(releaseTag, outDir, tmpBase) {
     `pkgver = ${pkgVer}-1`,
     'pkgdesc = Local-first sovereign personal research, media, and messaging workbench powered by Electron 40+ and DeepSeek Harness',
     'url = https://github.com/Leoforever123/meridian-workbench',
-    `builddate = ${Math.floor(Date.now() / 1000)}`,
+    `builddate = ${epochSec}`,
     'packager = Meridian Release Builder <https://github.com/Leoforever123/meridian-workbench>',
     `size = ${sizeBytes}`,
     `arch = ${archName}`,
@@ -368,15 +521,23 @@ function buildArchPacmanPackage(releaseTag, outDir, tmpBase) {
     '',
   ].join('\n');
   fs.writeFileSync(path.join(pkgRoot, '.PKGINFO'), pkgInfo, { mode: 0o644 });
+  normalizeTreeTimestamps(pkgRoot, epochSec);
+
+  const allEntries = collectSortedRelativeEntries(pkgRoot).filter((e) => e !== '.PKGINFO');
+  const listFile = path.join(tmpBase, `arch-entries-${archName}.txt`);
+  fs.writeFileSync(listFile, `${['.PKGINFO', ...allEntries].join('\n')}\n`);
 
   const outPkg = path.join(outDir, `meridian-workbench-${pkgVer}-1-${archName}.pkg.tar.zst`);
   fs.rmSync(outPkg, { force: true });
-  const entries = ['.PKGINFO', ...fs.readdirSync(pkgRoot).filter((n) => n !== '.PKGINFO').sort()];
-  runChecked('bsdtar', ['--uid', '0', '--gid', '0', '--zstd', '-cf', outPkg, ...entries], { cwd: pkgRoot });
+  runChecked(
+    'bsdtar',
+    ['--uid', '0', '--gid', '0', '--numeric-owner', '--no-recursion', '--zstd', '-cf', outPkg, '-T', listFile],
+    { cwd: pkgRoot }
+  );
   return outPkg;
 }
 
-function packageFromElectronZip(opts, tmpBase) {
+async function packageFromElectronZip(opts, tmpBase, epochSec) {
   const extractDir = path.join(tmpBase, `electron-${opts.platform}-${opts.arch}`);
   extractZipPreservingLinks(opts.electronZip, extractDir);
   const created = [];
@@ -384,15 +545,18 @@ function packageFromElectronZip(opts, tmpBase) {
   if (opts.platform === 'linux') {
     const defaultAsar = path.join(extractDir, 'resources/default_app.asar');
     if (fs.existsSync(defaultAsar)) fs.rmSync(defaultAsar, { force: true });
-    const { stageRoot, outTarGz } = buildStandaloneLinuxTarball(
+    const { stageRoot, outTarGz } = await buildStandaloneLinuxTarball(
       extractDir,
       opts.arch,
       opts.releaseTag,
       opts.outDir,
-      tmpBase
+      tmpBase,
+      epochSec
     );
     created.push(outTarGz);
-    created.push(buildDebianPackage(stageRoot, opts.arch, opts.releaseTag, opts.outDir, tmpBase));
+    created.push(
+      buildDebianPackage(stageRoot, opts.arch, opts.releaseTag, opts.outDir, tmpBase, epochSec)
+    );
     return created;
   }
 
@@ -409,27 +573,42 @@ function packageFromElectronZip(opts, tmpBase) {
     }
     const defaultAsar = path.join(dstApp, 'Contents/Resources/default_app.asar');
     if (fs.existsSync(defaultAsar)) fs.rmSync(defaultAsar, { force: true });
-    stageProductionAppPayload(path.join(dstApp, 'Contents/Resources/app'));
+    await stageProductionAppPayload(path.join(dstApp, 'Contents/Resources/app'));
 
     const plistPath = path.join(dstApp, 'Contents/Info.plist');
     if (fs.existsSync(plistPath)) {
       let plist = fs.readFileSync(plistPath, 'utf8');
       plist = plist
-        .replace(/(<key>CFBundleDisplayName<\/key>\s*<string>)[^<]*(<\/string>)/, '$1Meridian Workbench$2')
-        .replace(/(<key>CFBundleName<\/key>\s*<string>)[^<]*(<\/string>)/, '$1Meridian Workbench$2')
-        .replace(/(<key>CFBundleIdentifier<\/key>\s*<string>)[^<]*(<\/string>)/, '$1dev.meridian.workbench$2');
+        .replace(
+          /(<key>CFBundleDisplayName<\/key>\s*<string>)[^<]*(<\/string>)/,
+          '$1Meridian Workbench$2'
+        )
+        .replace(
+          /(<key>CFBundleName<\/key>\s*<string>)[^<]*(<\/string>)/,
+          '$1Meridian Workbench$2'
+        )
+        .replace(
+          /(<key>CFBundleIdentifier<\/key>\s*<string>)[^<]*(<\/string>)/,
+          '$1dev.meridian.workbench$2'
+        );
       fs.writeFileSync(plistPath, plist);
     }
     if (process.platform === 'darwin') {
       runChecked('codesign', ['--force', '--deep', '--sign', '-', dstApp]);
     }
 
-    const outZip = path.join(opts.outDir, `meridian-workbench-${opts.releaseTag}-darwin-${opts.arch}.zip`);
-    createZipArchive(macStage, dstAppName, outZip);
+    const outZip = path.join(
+      opts.outDir,
+      `meridian-workbench-${opts.releaseTag}-darwin-${opts.arch}.zip`
+    );
+    createDeterministicZipArchive(macStage, dstAppName, outZip, epochSec, tmpBase);
     created.push(outZip);
 
     if (process.platform === 'darwin') {
-      const outDmg = path.join(opts.outDir, `meridian-workbench-${opts.releaseTag}-darwin-${opts.arch}.dmg`);
+      const outDmg = path.join(
+        opts.outDir,
+        `meridian-workbench-${opts.releaseTag}-darwin-${opts.arch}.dmg`
+      );
       fs.rmSync(outDmg, { force: true });
       runChecked('hdiutil', [
         'create',
@@ -455,7 +634,7 @@ function packageFromElectronZip(opts, tmpBase) {
     fs.cpSync(extractDir, winStage, { recursive: true });
     const defaultAsar = path.join(winStage, 'resources/default_app.asar');
     if (fs.existsSync(defaultAsar)) fs.rmSync(defaultAsar, { force: true });
-    stageProductionAppPayload(path.join(winStage, 'resources/app'));
+    await stageProductionAppPayload(path.join(winStage, 'resources/app'));
 
     fs.writeFileSync(
       path.join(winStage, 'MeridianWorkbench.cmd'),
@@ -470,7 +649,7 @@ function packageFromElectronZip(opts, tmpBase) {
     );
 
     const outZip = path.join(opts.outDir, `${bundleName}.zip`);
-    createZipArchive(winStageParent, bundleName, outZip);
+    createDeterministicZipArchive(winStageParent, bundleName, outZip, epochSec, tmpBase);
     created.push(outZip);
     return created;
   }
@@ -503,37 +682,45 @@ function writeSha256Manifest(outDir) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
+const sourceEpoch = resolveDeterministicSourceEpoch();
+
 if (opts.stageArchPkgdir) {
-  stageArchPkgDir(opts.stageArchPkgdir);
+  await stageArchPkgDir(opts.stageArchPkgdir, sourceEpoch);
   console.log(`[Meridian Packager] Staged Arch pkgdir at ${opts.stageArchPkgdir}`);
   process.exit(0);
 }
 
 fs.mkdirSync(opts.outDir, { recursive: true });
-const tmpRoot = fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir();
-const tmpBase = fs.mkdtempSync(path.join(tmpRoot, 'meridian-pkg-'));
+const tmpBase = fs.mkdtempSync(path.join(resolveScratchTmpRoot(), 'meridian-pkg-'));
 
 try {
   const built = [];
   if (opts.electronZip) {
-    built.push(...packageFromElectronZip(opts, tmpBase));
+    built.push(...(await packageFromElectronZip(opts, tmpBase, sourceEpoch)));
     if (opts.withArchPkg) {
-      built.push(buildArchPacmanPackage(opts.releaseTag, opts.outDir, tmpBase));
+      built.push(
+        await buildArchPacmanPackage(opts.arch, opts.releaseTag, opts.outDir, tmpBase, sourceEpoch)
+      );
     }
   } else if (opts.target === 'linux-local') {
     if (!fs.existsSync(path.join(opts.electronDir, 'electron'))) {
       throw new Error(`System Electron 40 directory not found at ${opts.electronDir}`);
     }
-    built.push(buildArchPacmanPackage(opts.releaseTag, opts.outDir, tmpBase));
-    const { stageRoot, outTarGz } = buildStandaloneLinuxTarball(
+    built.push(
+      await buildArchPacmanPackage(opts.arch, opts.releaseTag, opts.outDir, tmpBase, sourceEpoch)
+    );
+    const { stageRoot, outTarGz } = await buildStandaloneLinuxTarball(
       opts.electronDir,
       opts.arch,
       opts.releaseTag,
       opts.outDir,
-      tmpBase
+      tmpBase,
+      sourceEpoch
     );
     built.push(outTarGz);
-    built.push(buildDebianPackage(stageRoot, opts.arch, opts.releaseTag, opts.outDir, tmpBase));
+    built.push(
+      buildDebianPackage(stageRoot, opts.arch, opts.releaseTag, opts.outDir, tmpBase, sourceEpoch)
+    );
   } else {
     throw new Error(`Unknown packaging target: ${opts.target}`);
   }

@@ -19,6 +19,9 @@ build() {
   local repo_root
   repo_root="$(cd "${startdir}/../.." && pwd)"
   cd "$repo_root"
+  if [[ ! -x "$repo_root/node_modules/.bin/vite" || ! -x "$repo_root/node_modules/.bin/tsc" ]]; then
+    npm ci --no-audit --no-fund
+  fi
   npm run build
 }
 

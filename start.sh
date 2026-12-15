@@ -71,53 +71,84 @@ const acorn=await import('acorn');
 const csstree=await import('css-tree');
 const parse5=await import('parse5');
 const jsAnalysisCache=(globalThis.__meridianJsAnalysisCache??=new Map());
-function collectPatternBoundNames(pat,outSet){
+function _colPat(pat,outSet){
 if(!pat||typeof pat!=='object')return;
 if(pat.type==='Identifier'&&typeof pat.name==='string')outSet.add(pat.name);
 else if(pat.type==='ObjectPattern'){
-for(const p of pat.properties??[])collectPatternBoundNames(p.type==='RestElement'?p.argument:p.value,outSet);
+for(const p of pat.properties??[])_colPat(p.type==='RestElement'?p.argument:p.value,outSet);
 }else if(pat.type==='ArrayPattern'){
-for(const el of pat.elements??[])if(el)collectPatternBoundNames(el,outSet);
-}else if(pat.type==='RestElement')collectPatternBoundNames(pat.argument,outSet);
-else if(pat.type==='AssignmentPattern')collectPatternBoundNames(pat.left,outSet);}
-function getModuleExportIdentOrValue(n){
+for(const el of pat.elements??[])if(el)_colPat(el,outSet);
+}else if(pat.type==='RestElement')_colPat(pat.argument,outSet);
+else if(pat.type==='AssignmentPattern')_colPat(pat.left,outSet);}
+function _getExpId(n){
 if(!n||typeof n!=='object')return null;
 if(n.type==='Identifier'&&typeof n.name==='string')return n.name;
 if(n.type==='Literal'&&typeof n.value==='string')return n.value;
 return null;}
-function extractStaticStringArg(n){
+function _extStr(n){
 if(!n||typeof n!=='object')return null;
 if(n.type==='Literal'&&typeof n.value==='string')return n.value;
 if(n.type==='TemplateLiteral'&&n.expressions.length===0&&n.quasis.length===1&&typeof n.quasis[0].value?.cooked==='string'){
 return n.quasis[0].value.cooked;}
 return null;}
-function collectHoistedVars(node,outSet){
+function stripUtf8Bom(s){return typeof s==='string'&&s.charCodeAt(0)===0xfeff?s.slice(1):s;}
+function _extStAttr(attrs){
+let importType=null,badAttr=false;
+for(const a of attrs??[]){
+const k=_getExpId(a?.key);
+const v=_extStr(a?.value);
+if(k==='type'){if(v==='json')importType='json';else badAttr=true;}
+else badAttr=true;}
+return{importType,badAttr};}
+function _extDyAttr(optNode){
+if(!optNode)return{importType:null,badAttr:false};
+if(optNode.type!=='ObjectExpression')return{importType:null,badAttr:false};
+for(const p of optNode.properties??[]){
+if(p?.type!=='Property'||p.computed)continue;
+const k=_getExpId(p.key);
+if(k==='with'&&p.value?.type==='ObjectExpression'){
+let importType=null,badAttr=false;
+for(const wp of p.value.properties??[]){
+if(wp?.type!=='Property'||wp.computed)continue;
+const wk=_getExpId(wp.key);
+const wv=_extStr(wp.value);
+if(wk==='type'){if(wv==='json')importType='json';else badAttr=true;}
+else badAttr=true;}
+return{importType,badAttr};}}
+return{importType:null,badAttr:false};}
+function collectHoistedVars(fnBodyNode,outSet,requireInit=false){
+if(!fnBodyNode||typeof fnBodyNode!=='object')return;
+for(const topStmt of fnBodyNode.body??[]){
+if(topStmt?.type==='FunctionDeclaration'&&topStmt.id?.name)outSet.add(topStmt.id.name);}
+const walkVar=(node)=>{
 if(!node||typeof node!=='object')return;
 if(node.type==='FunctionDeclaration'||node.type==='FunctionExpression'||node.type==='ArrowFunctionExpression')return;
 if(node.type==='VariableDeclaration'&&node.kind==='var'){
-for(const d of node.declarations??[])collectPatternBoundNames(d.id,outSet);}
+for(const d of node.declarations??[]){
+if(!requireInit||d.init!==null)_colPat(d.id,outSet);}}
+if((node.type==='ForInStatement'||node.type==='ForOfStatement')&&node.left?.type==='VariableDeclaration'&&node.left.kind==='var'){
+for(const d of node.left.declarations??[])_colPat(d.id,outSet);}
+if(requireInit&&node.type==='AssignmentExpression'){
+_colPat(node.left,outSet);}
 for(const k of Object.keys(node)){
 if(k==='loc'||k==='range'||k==='start'||k==='end')continue;
 const v=node[k];
-if(Array.isArray(v)){
-for(const c of v){
-if(c?.type==='FunctionDeclaration'&&c.id?.name)outSet.add(c.id.name);
-collectHoistedVars(c,outSet);}
-}else if(v&&typeof v.type==='string'){
-if(v.type==='FunctionDeclaration'&&v.id?.name)outSet.add(v.id.name);
-collectHoistedVars(v,outSet);}}}
+if(Array.isArray(v)){for(const c of v)if(c&&typeof c.type==='string')walkVar(c);}
+else if(v&&typeof v.type==='string')walkVar(v);}};
+walkVar(fnBodyNode);}
 function collectBlockLexicals(stmts,outSet){
 for(const s of stmts??[]){
 if(!s||typeof s!=='object')continue;
 if(s.type==='VariableDeclaration'&&s.kind!=='var'){
-for(const d of s.declarations??[])collectPatternBoundNames(d.id,outSet);
+for(const d of s.declarations??[])_colPat(d.id,outSet);
 }else if((s.type==='ClassDeclaration'||s.type==='FunctionDeclaration')&&s.id?.name){
 outSet.add(s.id.name);}}}
-function extractModuleMetadataFromAcornAst(ast,mode){
+function _extMeta(ast,mode){
 const isModule=mode==='module';
 const isCjs=mode==='cjs';
 const esmSpecs=[];
-const cjsSpecs=[];
+const cjsRequireSpecs=[];
+const cjsResolveSpecs=[];
 const importBindings=new Map();
 const localExportMap=new Map();
 const reExportMap=new Map();
@@ -128,39 +159,38 @@ for(const stmt of ast.body??[]){
 if(!stmt||typeof stmt!=='object')continue;
 if(stmt.type==='ImportDeclaration'&&typeof stmt.source?.value==='string'){
 const spec=stmt.source.value;
-esmSpecs.push(spec);
+const{importType,badAttr}=_extStAttr(stmt.attributes);
+esmSpecs.push({spec,importType,badAttr});
 for(const sp of stmt.specifiers??[]){
 if(sp.type==='ImportDefaultSpecifier'){
 if(sp.local?.name)importBindings.set(sp.local.name,{spec,importedName:'default'});
 requiredImports.push({spec,importedName:'default'});
 }else if(sp.type==='ImportSpecifier'){
-const impName=getModuleExportIdentOrValue(sp.imported);
+const impName=_getExpId(sp.imported);
 if(impName!==null){
 if(sp.local?.name)importBindings.set(sp.local.name,{spec,importedName:impName});
-requiredImports.push({spec,importedName:impName});}
-}else if(sp.type==='ImportNamespaceSpecifier'&&sp.local?.name){
-importBindings.set(sp.local.name,{spec,importedName:'*namespace*'});}}
+requiredImports.push({spec,importedName:impName});}}}
 }else if(stmt.type==='ExportDefaultDeclaration'){
 const d=stmt.declaration;
-if(d?.type==='Identifier'&&d.name)localExportMap.set('default',d.name);
-else if((d?.type==='FunctionDeclaration'||d?.type==='ClassDeclaration')&&d.id?.name)localExportMap.set('default',d.id.name);
+if((d?.type==='FunctionDeclaration'||d?.type==='ClassDeclaration')&&d.id?.name)localExportMap.set('default',d.id.name);
 else localExportMap.set('default','*default*');
 }else if(stmt.type==='ExportNamedDeclaration'){
 if(typeof stmt.source?.value==='string'){
 const spec=stmt.source.value;
-esmSpecs.push(spec);
+const{importType,badAttr}=_extStAttr(stmt.attributes);
+esmSpecs.push({spec,importType,badAttr});
 for(const sp of stmt.specifiers??[]){
 if(sp.type==='ExportSpecifier'){
-const impName=getModuleExportIdentOrValue(sp.local);
-const expName=getModuleExportIdentOrValue(sp.exported);
+const impName=_getExpId(sp.local);
+const expName=_getExpId(sp.exported);
 if(impName!==null&&expName!==null){
 reExportMap.set(expName,{spec,importedName:impName});
 requiredImports.push({spec,importedName:impName});}}}
 }else{
 for(const sp of stmt.specifiers??[]){
 if(sp.type==='ExportSpecifier'){
-const locName=getModuleExportIdentOrValue(sp.local);
-const expName=getModuleExportIdentOrValue(sp.exported);
+const locName=_getExpId(sp.local);
+const expName=_getExpId(sp.exported);
 if(locName!==null&&expName!==null)localExportMap.set(expName,locName);}}
 const decl=stmt.declaration;
 if(decl){
@@ -168,13 +198,14 @@ if((decl.type==='FunctionDeclaration'||decl.type==='ClassDeclaration')&&decl.id?
 localExportMap.set(decl.id.name,decl.id.name);
 }else if(decl.type==='VariableDeclaration'){
 const bound=new Set();
-for(const d of decl.declarations??[])collectPatternBoundNames(d.id,bound);
+for(const d of decl.declarations??[])_colPat(d.id,bound);
 for(const n of bound)localExportMap.set(n,n);}}}
 }else if(stmt.type==='ExportAllDeclaration'&&typeof stmt.source?.value==='string'){
 const spec=stmt.source.value;
-esmSpecs.push(spec);
+const{importType,badAttr}=_extStAttr(stmt.attributes);
+esmSpecs.push({spec,importType,badAttr});
 if(stmt.exported){
-const expName=getModuleExportIdentOrValue(stmt.exported);
+const expName=_getExpId(stmt.exported);
 if(expName!==null)localExportMap.set(expName,`*ns*:${expName}`);
 }else{
 starExports.push(spec);}}}}
@@ -185,14 +216,14 @@ let nextShadowed=reqShadowed;
 if(isCjs&&!nextShadowed){
 if(node===cjsBodyBlock){
 const names=new Set();
-collectHoistedVars(cjsBodyBlock,names);
+collectHoistedVars(cjsBodyBlock,names,true);
 collectBlockLexicals(cjsBodyBlock.body,names);
 if(names.has('require'))nextShadowed=true;
 }else if(node.type==='FunctionDeclaration'||node.type==='FunctionExpression'||node.type==='ArrowFunctionExpression'){
 const names=new Set();
 if(node.id?.name)names.add(node.id.name);
-for(const p of node.params??[])collectPatternBoundNames(p,names);
-if(node.body)collectHoistedVars(node.body,names);
+for(const p of node.params??[])_colPat(p,names);
+if(node.body)collectHoistedVars(node.body,names,false);
 if(names.has('require'))nextShadowed=true;
 }else if(node.type==='BlockStatement'&&node!==cjsBodyBlock){
 const names=new Set();
@@ -206,28 +237,25 @@ if(names.has('require'))nextShadowed=true;
 const init=node.init??node.left;
 if(init?.type==='VariableDeclaration'&&init.kind!=='var'){
 const names=new Set();
-for(const d of init.declarations??[])collectPatternBoundNames(d.id,names);
+for(const d of init.declarations??[])_colPat(d.id,names);
 if(names.has('require'))nextShadowed=true;}
 }else if(node.type==='CatchClause'&&node.param){
 const names=new Set();
-collectPatternBoundNames(node.param,names);
+_colPat(node.param,names);
 if(names.has('require'))nextShadowed=true;}}
 if(node.type==='ImportExpression'&&node.source){
-const lit=extractStaticStringArg(node.source);
-if(lit!==null)esmSpecs.push(lit);
+const lit=_extStr(node.source);
+if(lit!==null){
+const{importType,badAttr}=_extDyAttr(node.options);
+esmSpecs.push({spec:lit,importType,badAttr});}
 }else if(isCjs&&!nextShadowed&&node.type==='CallExpression'&&Array.isArray(node.arguments)&&node.arguments.length>=1){
 const callee=node.callee;
-const isReq=
-(callee?.type==='Identifier'&&callee.name==='require')||
-(callee?.type==='MemberExpression'&&
-!callee.computed&&
-callee.object?.type==='Identifier'&&
-callee.object.name==='require'&&
-callee.property?.type==='Identifier'&&
-callee.property.name==='resolve');
-if(isReq){
-const lit=extractStaticStringArg(node.arguments[0]);
-if(lit!==null)cjsSpecs.push(lit);}}
+if(callee?.type==='Identifier'&&callee.name==='require'){
+const lit=_extStr(node.arguments[0]);
+if(lit!==null)cjsRequireSpecs.push(lit);
+}else if(callee?.type==='MemberExpression'&&!callee.computed&&callee.object?.type==='Identifier'&&callee.object.name==='require'&&callee.property?.type==='Identifier'&&callee.property.name==='resolve'){
+const lit=_extStr(node.arguments[0]);
+if(lit!==null)cjsResolveSpecs.push(lit);}}
 for(const key of Object.keys(node)){
 if(key==='loc'||key==='range'||key==='start'||key==='end')continue;
 const val=node[key];
@@ -236,7 +264,7 @@ for(const c of val)if(c&&typeof c.type==='string')walkCalls(c,nextShadowed);
 }else if(val&&typeof val.type==='string'){
 walkCalls(val,nextShadowed);}}};
 walkCalls(cjsBodyBlock??ast,false);
-return{esmSpecs,cjsSpecs,importBindings,localExportMap,reExportMap,starExports,requiredImports};}
+return{esmSpecs,cjsRequireSpecs,cjsResolveSpecs,importBindings,localExportMap,reExportMap,starExports,requiredImports};}
 function analyzeJsSource(jsSource,mode){
 const cacheKey=`${mode}:${jsSource}`;
 const cached=jsAnalysisCache.get(cacheKey);
@@ -244,7 +272,8 @@ if(cached!==undefined)return cached;
 let valid=false;
 let meta={
 esmSpecs:[],
-cjsSpecs:[],
+cjsRequireSpecs:[],
+cjsResolveSpecs:[],
 importBindings:new Map(),
 localExportMap:new Map(),
 reExportMap:new Map(),
@@ -258,7 +287,7 @@ ecmaVersion:'latest',
 sourceType:'script',
 });
 vm.compileFunction(cjsBody,['exports','require','module','__filename','__dirname']);
-meta=extractModuleMetadataFromAcornAst(ast,'cjs');
+meta=_extMeta(ast,'cjs');
 }else{
 const ast=acorn.parse(jsSource,{
 ecmaVersion:'latest',
@@ -267,20 +296,22 @@ allowHashBang:true,
 });
 if(mode==='classic')new vm.Script(jsSource);
 else if(typeof vm.SourceTextModule==='function')new vm.SourceTextModule(jsSource);
-meta=extractModuleMetadataFromAcornAst(ast,mode);}
+meta=_extMeta(ast,mode);}
 valid=true;
 }catch{
 valid=false;
 const fallbackRe=/(?:^|[^.\w$])(import|from|require(?:\s*\.\s*resolve)?)\s*\(?\s*(['"])([^'"]+)\2/g;
 let m;
 while((m=fallbackRe.exec(jsSource))!==null){
-if(mode==='cjs'&&m[1].startsWith('require'))meta.cjsSpecs.push(m[3]);
-else meta.esmSpecs.push(m[3]);}}
+if(mode==='cjs'&&m[1].startsWith('require')){
+if(m[1].includes('resolve'))meta.cjsResolveSpecs.push(m[3]);
+else meta.cjsRequireSpecs.push(m[3]);
+}else meta.esmSpecs.push({spec:m[3],importType:null,badAttr:false});}}
 const res={valid,...meta};
 if(jsAnalysisCache.size>512)jsAnalysisCache.clear();
 jsAnalysisCache.set(cacheKey,res);
 return res;}
-function resolveEsmExportInGraph(moduleId,exportName,parsedModulesMap,resolveLocalSpecFn,resolveSet=new Set()){
+function _resEsmExp(moduleId,exportName,parsedModulesMap,resolveLocalSpecFn,resolveSet=new Set()){
 const visitKey=`${moduleId}::${exportName}`;
 if(resolveSet.has(visitKey))return{status:'circular'};
 resolveSet.add(visitKey);
@@ -292,23 +323,25 @@ if(modInfo.importBindings.has(localName)){
 const imp=modInfo.importBindings.get(localName);
 const target=resolveLocalSpecFn(moduleId,imp.spec);
 if(target.kind==='opaque')return{status:'opaque'};
-if(imp.importedName==='*namespace*')return{status:'found',binding:`${target.moduleId}::*namespace*`};
-return resolveEsmExportInGraph(target.moduleId,imp.importedName,parsedModulesMap,resolveLocalSpecFn,resolveSet);}
+if(target.kind==='json')return imp.importedName==='default'?{status:'found',binding:`${target.moduleId}::json::default`}:{status:'not_found'};
+return _resEsmExp(target.moduleId,imp.importedName,parsedModulesMap,resolveLocalSpecFn,resolveSet);}
 return{status:'found',binding:`${moduleId}::local::${localName}`};}
 if(modInfo.reExportMap.has(exportName)){
 const{spec,importedName}=modInfo.reExportMap.get(exportName);
 const target=resolveLocalSpecFn(moduleId,spec);
 if(target.kind==='opaque')return{status:'opaque'};
-return resolveEsmExportInGraph(target.moduleId,importedName,parsedModulesMap,resolveLocalSpecFn,resolveSet);}
+if(target.kind==='json')return importedName==='default'?{status:'found',binding:`${target.moduleId}::json::default`}:{status:'not_found'};
+return _resEsmExp(target.moduleId,importedName,parsedModulesMap,resolveLocalSpecFn,resolveSet);}
 if(exportName==='default')return{status:'not_found'};
 let starBinding=null;
 let sawOpaqueStar=false;
 for(const starSpec of modInfo.starExports){
 const target=resolveLocalSpecFn(moduleId,starSpec);
+if(target.kind==='json')continue;
 if(target.kind==='opaque'){
 sawOpaqueStar=true;
 continue;}
-const r=resolveEsmExportInGraph(target.moduleId,exportName,parsedModulesMap,resolveLocalSpecFn,new Set(resolveSet));
+const r=_resEsmExp(target.moduleId,exportName,parsedModulesMap,resolveLocalSpecFn,new Set(resolveSet));
 if(r.status==='ambiguous')return r;
 if(r.status==='opaque'){
 sawOpaqueStar=true;
@@ -319,32 +352,48 @@ starBinding=r.binding;}}
 if(starBinding!==null)return{status:'found',binding:starBinding};
 if(sawOpaqueStar)return{status:'opaque'};
 return{status:'not_found'};}
-function isNonEmptyRegularFile(absPath){
+function isFileAnySize(absPath){
+try{return fs.statSync(absPath).isFile();}catch{return false;}}
+function _isNonEmpty(absPath){
 try{
 const st=fs.statSync(absPath);
 return st.isFile()&&st.size>0;
 }catch{
 return false;}}
-function checkNonEmptyFile(relPath){
+function _chkFile(relPath){
 const full=path.resolve(rootDir,relPath);
-if(!isNonEmptyRegularFile(full)){
+if(!_isNonEmpty(full)){
 missing.push(relPath);
 return false;}
 return true;}
-function checkVerifiedJsonFile(relPath){
-if(!checkNonEmptyFile(relPath))return false;
+function _chkJson(relPath){
+if(!_chkFile(relPath))return false;
 const full=path.resolve(rootDir,relPath);
 try{
-JSON.parse(fs.readFileSync(full,'utf8'));
+JSON.parse(stripUtf8Bom(fs.readFileSync(full,'utf8')));
 return true;
 }catch{
 missing.push(`${relPath} (JSON syntax error)`);
 return false;}}
+function _pkgMode(absFilePath){
+let dir=path.dirname(absFilePath);
+const rootNorm=path.resolve(rootDir);
+while(dir===rootNorm||dir.startsWith(rootNorm+path.sep)){
+const pj=path.join(dir,'package.json');
+if(isFileAnySize(pj)){
+try{
+const parsed=JSON.parse(stripUtf8Bom(fs.readFileSync(pj,'utf8')));
+return parsed?.type==='module'?'module':'cjs';
+}catch{return'cjs';}}
+const parent=path.dirname(dir);
+if(parent===dir)break;
+dir=parent;}
+return'module';}
 const distElectronDir=path.resolve(rootDir,'dist-electron');
-const visitedBackendJsPaths=new Map();
-const parsedBackendEsmModules=new Map();
-const pendingBackendEsmLinkChecks=[];
-function resolveBackendEsmTarget(baseUrlHref,spec){
+const _visBackJs=new Map();
+const _parBackEsm=new Map();
+const _pendBackLink=[];
+function _resBackEsm(baseUrlHref,spec){
 if(!spec||!/^(?:\.\.?\/|file:)/i.test(spec))return null;
 try{
 const u=new URL(spec,baseUrlHref);
@@ -354,21 +403,10 @@ if(!absTarget.startsWith(distElectronDir+path.sep))return null;
 return{absTarget,urlHref:u.href};
 }catch{
 return null;}}
-function resolveBackendCjsTargetPath(baseAbsFile,spec){
-if(!spec||!/^(?:\.\.?\/|file:)/i.test(spec))return null;
-let targetAbs;
-try{
-const u=new URL(spec,pathToFileURL(baseAbsFile));
-if(u.protocol!=='file:')return null;
-targetAbs=path.resolve(fileURLToPath(u));
-}catch{
-return null;}
+function _resBackCjs(baseAbsFile,spec){
+if(!spec||!/^\.\.?(?:\/|$)/.test(spec))return null;
+const targetAbs=path.resolve(path.dirname(baseAbsFile),spec);
 if(!targetAbs.startsWith(distElectronDir+path.sep))return null;
-const isFileAnySize=(p)=>{
-try{
-return fs.statSync(p).isFile();
-}catch{
-return false;}};
 const tryFile=(base)=>{
 if(isFileAnySize(base))return base;
 for(const ext of['.js','.json','.node']){
@@ -383,7 +421,7 @@ const tryDir=(dir)=>{
 const pkgPath=path.join(dir,'package.json');
 if(isFileAnySize(pkgPath)){
 try{
-const pkg=JSON.parse(fs.readFileSync(pkgPath,'utf8'));
+const pkg=JSON.parse(stripUtf8Bom(fs.readFileSync(pkgPath,'utf8')));
 if(typeof pkg?.main==='string'&&pkg.main.trim()){
 const pm=path.resolve(dir,pkg.main);
 if(pm.startsWith(distElectronDir+path.sep)){
@@ -394,55 +432,75 @@ return pkgPath;}}
 return tryIndex(dir);};
 if(spec.endsWith('/'))return tryDir(targetAbs)??targetAbs;
 return tryFile(targetAbs)??tryDir(targetAbs)??targetAbs;}
-function resolveBackendEsmSpecForLink(fromModuleUrlHref,spec){
-const resolved=resolveBackendEsmTarget(fromModuleUrlHref,spec);
-if(!resolved||!/\.(?:m?js)$/i.test(resolved.absTarget))return{kind:'opaque'};
-const info=parsedBackendEsmModules.get(resolved.urlHref);
+function _resBackLink(fromModuleUrlHref,spec){
+const resolved=_resBackEsm(fromModuleUrlHref,spec);
+if(!resolved)return{kind:'opaque'};
+if(/\.json$/i.test(resolved.absTarget))return _isNonEmpty(resolved.absTarget)?{kind:'json',moduleId:resolved.urlHref}:{kind:'opaque'};
+if(!/\.(?:m?js)$/i.test(resolved.absTarget))return{kind:'opaque'};
+const info=_parBackEsm.get(resolved.urlHref);
 if(!info||!info.valid)return{kind:'opaque'};
 return{kind:'esm',moduleId:resolved.urlHref};}
-function verifyBackendTargetFile(targetAbs,targetUrlHref){
+function _verBackEsm(ownerRel,specObj,targetAbs,targetUrlHref){
 const targetRel=path.relative(rootDir,targetAbs).split(path.sep).join('/');
-if(/\.cjs$/i.test(targetAbs))checkVerifiedJsFile(targetRel,'cjs');
-else if(/\.(?:m?js)$/i.test(targetAbs))checkVerifiedJsFile(targetRel,'module',targetUrlHref);
-else if(/\.json$/i.test(targetAbs))checkVerifiedJsonFile(targetRel);
-else checkNonEmptyFile(targetRel);}
-function checkVerifiedJsFile(relPath,mode,explicitUrlHref){
-if(!checkNonEmptyFile(relPath))return false;
+if(specObj.badAttr){missing.push(`${ownerRel} (unsupported import attribute for '${specObj.spec}')`);return;}
+if(/\.json$/i.test(targetAbs)){
+if(specObj.importType!=='json'){missing.push(`${ownerRel} (missing type: "json" import attribute for '${specObj.spec}')`);return;}
+_chkJson(targetRel);
+return;}
+if(specObj.importType==='json'){missing.push(`${ownerRel} (invalid type: "json" import attribute for '${specObj.spec}')`);return;}
+if(/\.cjs$/i.test(targetAbs))_chkJs(targetRel,'cjs');
+else if(/\.mjs$/i.test(targetAbs))_chkJs(targetRel,'module',targetUrlHref);
+else if(/\.js$/i.test(targetAbs))_chkJs(targetRel,_pkgMode(targetAbs),targetUrlHref);
+else _chkFile(targetRel);}
+function _verBackCjs(targetAbs){
+const targetRel=path.relative(rootDir,targetAbs).split(path.sep).join('/');
+if(/\.json$/i.test(targetAbs))_chkJson(targetRel);
+else if(/\.node$/i.test(targetAbs))_chkFile(targetRel);
+else if(/\.mjs$/i.test(targetAbs))_chkJs(targetRel,'module');
+else if(/\.cjs$/i.test(targetAbs))_chkJs(targetRel,'cjs');
+else if(/\.js$/i.test(targetAbs))_chkJs(targetRel,_pkgMode(targetAbs));
+else _chkJs(targetRel,'cjs');}
+function _chkJs(relPath,mode,explicitUrlHref){
+if(!_chkFile(relPath))return false;
 const full=path.resolve(rootDir,relPath);
 const moduleUrlHref=explicitUrlHref??pathToFileURL(full).href;
 const visitKey=`${mode}:${moduleUrlHref}`;
-if(visitedBackendJsPaths.has(visitKey))return visitedBackendJsPaths.get(visitKey);
-visitedBackendJsPaths.set(visitKey,true);
+if(_visBackJs.has(visitKey))return _visBackJs.get(visitKey);
+_visBackJs.set(visitKey,true);
 let src;
 try{
 src=fs.readFileSync(full,'utf8');
 }catch{
 missing.push(relPath);
-visitedBackendJsPaths.set(visitKey,false);
+_visBackJs.set(visitKey,false);
 return false;}
 const analysis=analyzeJsSource(src,mode);
-const{valid,esmSpecs,cjsSpecs,requiredImports}=analysis;
+const{valid,esmSpecs,cjsRequireSpecs,cjsResolveSpecs,requiredImports}=analysis;
 if(!valid){
 missing.push(`${relPath} (JavaScript syntax error)`);
-visitedBackendJsPaths.set(visitKey,false);}
+_visBackJs.set(visitKey,false);}
 if(mode==='module'&&full.startsWith(distElectronDir+path.sep)){
-parsedBackendEsmModules.set(moduleUrlHref,analysis);}
+_parBackEsm.set(moduleUrlHref,analysis);}
 if(full.startsWith(distElectronDir+path.sep)){
-for(const spec of esmSpecs){
-const resolved=resolveBackendEsmTarget(moduleUrlHref,spec);
-if(resolved)verifyBackendTargetFile(resolved.absTarget,resolved.urlHref);}
-for(const spec of cjsSpecs){
-const targetAbs=resolveBackendCjsTargetPath(full,spec);
-if(targetAbs)verifyBackendTargetFile(targetAbs);}
+for(const specObj of esmSpecs){
+const resolved=_resBackEsm(moduleUrlHref,specObj.spec);
+if(resolved)_verBackEsm(relPath,specObj,resolved.absTarget,resolved.urlHref);}
+for(const spec of cjsRequireSpecs){
+const targetAbs=_resBackCjs(full,spec);
+if(targetAbs)_verBackCjs(targetAbs);}
+for(const spec of cjsResolveSpecs){
+const targetAbs=_resBackCjs(full,spec);
+if(targetAbs&&!isFileAnySize(targetAbs)){
+missing.push(path.relative(rootDir,targetAbs).split(path.sep).join('/'));}}
 if(mode==='module'&&valid){
-pendingBackendEsmLinkChecks.push({relPath,moduleUrlHref,requiredImports});}}
+_pendBackLink.push({relPath,moduleUrlHref,requiredImports});}}
 return valid;}
-checkNonEmptyFile('dist/index.html');
-checkVerifiedJsFile('dist-electron/electron/main.js','module');
-checkVerifiedJsFile('dist-electron/electron/preload.cjs','cjs');
-checkVerifiedJsFile('dist-electron/core/ledger-worker.js','module');
-checkVerifiedJsFile('dist-electron/core/dsh-runner.js','module');
-checkVerifiedJsFile('src/dsh-plugin/zero-tool-guard.mjs','module');
+_chkFile('dist/index.html');
+_chkJs('dist-electron/electron/main.js','module');
+_chkJs('dist-electron/electron/preload.cjs','cjs');
+_chkJs('dist-electron/core/ledger-worker.js','module');
+_chkJs('dist-electron/core/dsh-runner.js','module');
+_chkJs('src/dsh-plugin/zero-tool-guard.mjs','module');
 function walkTsSources(relDir){
 const absDir=path.resolve(rootDir,relDir);
 if(!fs.existsSync(absDir))return;
@@ -450,15 +508,17 @@ for(const ent of fs.readdirSync(absDir,{withFileTypes:true})){
 const childRel=path.posix.join(relDir,ent.name);
 if(ent.isDirectory())walkTsSources(childRel);
 else if(ent.isFile()&&!ent.name.endsWith('.d.ts')&&!ent.name.endsWith('.d.mts')&&!ent.name.endsWith('.d.cts')){
-if(ent.name.endsWith('.cts'))checkVerifiedJsFile(childRel.replace(/^src\//,'dist-electron/').replace(/\.cts$/,'.cjs'),'cjs');
-else if(ent.name.endsWith('.mts'))checkVerifiedJsFile(childRel.replace(/^src\//,'dist-electron/').replace(/\.mts$/,'.mjs'),'module');
-else if(ent.name.endsWith('.ts'))checkVerifiedJsFile(childRel.replace(/^src\//,'dist-electron/').replace(/\.ts$/,'.js'),'module');}}}
+if(ent.name.endsWith('.cts'))_chkJs(childRel.replace(/^src\//,'dist-electron/').replace(/\.cts$/,'.cjs'),'cjs');
+else if(ent.name.endsWith('.mts'))_chkJs(childRel.replace(/^src\//,'dist-electron/').replace(/\.mts$/,'.mjs'),'module');
+else if(ent.name.endsWith('.ts'))_chkJs(childRel.replace(/^src\//,'dist-electron/').replace(/\.ts$/,'.js'),'module');}}}
 for(const sub of['src/electron','src/core','src/bridges','src/shared'])walkTsSources(sub);
-for(const{relPath,moduleUrlHref,requiredImports}of pendingBackendEsmLinkChecks){
+for(const{relPath,moduleUrlHref,requiredImports}of _pendBackLink){
 for(const req of requiredImports){
-const target=resolveBackendEsmSpecForLink(moduleUrlHref,req.spec);
-if(target.kind==='esm'){
-const linkRes=resolveEsmExportInGraph(target.moduleId,req.importedName,parsedBackendEsmModules,resolveBackendEsmSpecForLink);
+const target=_resBackLink(moduleUrlHref,req.spec);
+if(target.kind==='json'&&req.importedName!=='default'){
+missing.push(`${relPath} (ESM link error: '${req.spec}' does not provide export '${req.importedName}')`);
+}else if(target.kind==='esm'){
+const linkRes=_resEsmExp(target.moduleId,req.importedName,_parBackEsm,_resBackLink);
 if(linkRes.status==='not_found'||linkRes.status==='ambiguous'||linkRes.status==='circular'){
 missing.push(`${relPath} (ESM link error: '${req.spec}' does not provide export '${req.importedName}')`);}}}}
 const HTML_NS='http://www.w3.org/1999/xhtml';
@@ -496,12 +556,12 @@ for(const child of node?.childNodes??[]){
 walkDom(child,nextParentHtmlEl,nextInHead,nextInFallback);}};
 walkDom(doc,null,false,false);
 const fallbackBaseUrl=pathToFileURL(indexHtmlPath);
-const activeCspBaseUriDirectives=[];
-const activeCspScriptDirectives=[];
+const _cspBases=[];
+const _cspScripts=[];
 let firstBaseHrefSeen=false;
 let establishedBaseUrl=fallbackBaseUrl;
-const isBaseUrlAllowedByActiveCsp=(candidateUrl)=>{
-for(const tokens of activeCspBaseUriDirectives){
+const _cspBaseOk=(candidateUrl)=>{
+for(const tokens of _cspBases){
 if(tokens.length===0||tokens.includes("'none'"))return false;
 let matched=false;
 for(const tok of tokens){
@@ -516,9 +576,9 @@ matched=true;
 break;}}
 if(!matched)return false;}
 return true;};
-const isInlineScriptAllowedByActiveCsp=(scriptEl,inlineCode)=>{
+const _cspInlineOk=(scriptEl,inlineCode)=>{
 const rawNonce=hasAttr(scriptEl,'nonce')?getAttr(scriptEl,'nonce'):'';
-for(const rawTokens of activeCspScriptDirectives){
+for(const rawTokens of _cspScripts){
 const lowerTokens=rawTokens.map((t)=>t.toLowerCase());
 if(lowerTokens.length===0||lowerTokens.includes("'none'"))return false;
 let matchedNonceOrHash=false;
@@ -546,11 +606,11 @@ if(!hasNonceOrHashOrStrictDynamic&&lowerTokens.includes("'unsafe-inline'"))conti
 return false;}
 return true;};
 const getCurrentBaseUrl=()=>establishedBaseUrl;
-const decodeCssHexCodePoint=(cp)=>
+const _decHex=(cp)=>
 cp===0||cp>0x10ffff||(cp>=0xd800&&cp<=0xdfff)
 ?'\ufffd'
 :String.fromCodePoint(cp);
-const unescapeCssIdent=(raw)=>{
+const _unescId=(raw)=>{
 const s=String(raw??'');
 if(!s.includes('\\'))return s;
 let out='';
@@ -572,7 +632,7 @@ continue;}
 const hexMatch=/^[0-9a-fA-F]{1,6}/.exec(s.slice(i+1,i+7));
 if(hexMatch){
 const cp=parseInt(hexMatch[0],16);
-out+=decodeCssHexCodePoint(cp);
+out+=_decHex(cp);
 i+=1+hexMatch[0].length;
 if(s[i]==='\r'&&s[i+1]==='\n')i+=2;
 else if(i<n&&/[\t\n\f\r ]/.test(s[i]))i+=1;
@@ -580,7 +640,7 @@ continue;}
 out+=next;
 i+=2;}
 return out;};
-const unescapeCssOutsideStrings=(raw,preservePunctEscapes=false)=>{
+const _unescCss=(raw,preservePunctEscapes=false)=>{
 const s=String(raw??'');
 let out='';
 let idx=0;
@@ -619,7 +679,7 @@ continue;}
 const hexMatch=/^[0-9a-fA-F]{1,6}/.exec(s.slice(idx+1,idx+7));
 if(hexMatch){
 const cp=parseInt(hexMatch[0],16);
-const decoded=decodeCssHexCodePoint(cp);
+const decoded=_decHex(cp);
 if(preservePunctEscapes){
 if(/^[a-zA-Z_\u0080-\u{10ffff}]$/u.test(decoded))out+=decoded;
 else if(/^[0-9-]$/.test(decoded)&&/[a-zA-Z0-9_]$/.test(out))out+=decoded;
@@ -685,8 +745,21 @@ const LENGTH_UNITS=new Set([
 'px','em','rem','ex','rex','cap','rcap','ch','rch','ic','ric','lh','rlh',
 'vw','vh','vi','vb','vmin','vmax','svw','svh','svi','svb','svmin','svmax',
 'lvw','lvh','lvi','lvb','lvmin','lvmax','dvw','dvh','dvi','dvb','dvmin','dvmax',
-'cm','mm','q','in','pt','pc',]);
+'cqw','cqh','cqi','cqb','cqmin','cqmax','cm','mm','q','in','pt','pc',]);
 const RESOLUTION_UNITS=new Set(['dpi','dpcm','dppx','x']);
+const TIME_UNITS=new Set(['s','ms']);
+const ANGLE_UNITS=new Set(['deg','grad','rad','turn']);
+const FREQ_UNITS=new Set(['hz','khz']);
+const FLEX_UNITS=new Set(['fr']);
+const dimSig=(m)=>{
+if(!m)return null;
+const parts=[];
+for(const k of['L','R','T','A','F','X']){const v=m[k]||0;if(v!==0)parts.push(`${k}:${v}`);}
+return parts.join(',');};
+const addDims=(a,b,sign)=>{
+const out={};
+for(const k of['L','R','T','A','F','X'])out[k]=(a[k]||0)+sign*(b[k]||0);
+return out;};
 const splitByCommaTokens=(tokens)=>{
 const groups=[[]];
 for(const t of tokens){
@@ -704,100 +777,111 @@ if(addTerms[addTerms.length-1].length===0)return null;
 addTerms.push([]);
 }else{
 addTerms[addTerms.length-1].push(t);}}
-let sumDim=null;
+let sumMap=null,sumSig=null;
 for(const term of addTerms){
 if(term.length===0)return null;
-let accDim=evalMathFactorDim(term[0]);
-if(!accDim)return null;
+let accMap=evalMathFactorDim(term[0]);
+if(!accMap)return null;
 for(let j=1;j<term.length;j+=2){
-const opTok=term[j];
-const rhsTok=term[j+1];
+const opTok=term[j],rhsTok=term[j+1];
 if(!opTok||!rhsTok||opTok.type!=='Operator')return null;
 const op=trimAscii(opTok.value);
-const rDim=evalMathFactorDim(rhsTok);
-if(!rDim)return null;
-if(op==='*'){
-if(accDim==='number')accDim=rDim;
-else if(rDim!=='number')return null;
-}else if(op==='/'){
-if(rDim!=='number'||(rhsTok.type==='Number'&&Number(rhsTok.value)===0))return null;
-}else{
-return null;}}
-if(sumDim===null)sumDim=accDim;
-else if(sumDim!==accDim)return null;}
-return sumDim;};
+const rMap=evalMathFactorDim(rhsTok);
+if(!rMap)return null;
+if(op==='*')accMap=addDims(accMap,rMap,1);
+else if(op==='/'){
+if(rhsTok.type==='Number'&&Number(rhsTok.value)===0)return null;
+accMap=addDims(accMap,rMap,-1);
+}else return null;}
+const sig=dimSig(accMap);
+if(sumSig===null){sumMap=accMap;sumSig=sig;}
+else if(sumSig!==sig)return null;}
+return sumMap;};
 function evalMathFactorDim(tok){
 if(!tok||typeof tok!=='object')return null;
-if(tok.type==='Number')return'number';
+if(tok.type==='Number')return{};
 if(tok.type==='Dimension'){
-const u=unescapeCssIdent(tok.unit).toLowerCase();
-if(LENGTH_UNITS.has(u))return'length';
-if(RESOLUTION_UNITS.has(u))return'resolution';
+const u=_unescId(tok.unit).toLowerCase();
+if(LENGTH_UNITS.has(u))return{L:1};
+if(RESOLUTION_UNITS.has(u))return{R:1};
+if(TIME_UNITS.has(u))return{T:1};
+if(ANGLE_UNITS.has(u))return{A:1};
+if(FREQ_UNITS.has(u))return{F:1};
+if(FLEX_UNITS.has(u))return{X:1};
 return null;}
 if(tok.type==='Parentheses')return evalMathNodesDim(tok.children);
 if(tok.type==='Function'){
-const fn=unescapeCssIdent(tok.name).toLowerCase();
+const fn=_unescId(tok.name).toLowerCase();
 if(fn==='calc')return evalMathNodesDim(tok.children);
 const args=splitByCommaTokens(tok.children??[]);
 if(args.some((a)=>a.length===0))return null;
 if(fn==='min'||fn==='max'||fn==='hypot'){
-let d=null;
+let m=null,s=null;
 for(const a of args){
-const ad=evalMathNodesDim(a);
-if(!ad||(d!==null&&d!==ad))return null;
-d=ad;}
-return d;}
+const am=evalMathNodesDim(a);
+if(!am)return null;
+const as=dimSig(am);
+if(s!==null&&s!==as)return null;
+m=am;s=as;}
+return m;}
 if(fn==='clamp'){
 if(args.length!==3)return null;
-let d=null;
+let m=null,s=null;
 for(let idx=0;idx<3;idx+=1){
 const a=args[idx];
-if((idx===0||idx===2)&&a.length===1&&a[0].type==='Identifier'&&unescapeCssIdent(a[0].name).toLowerCase()==='none')continue;
-const ad=evalMathNodesDim(a);
-if(!ad||(d!==null&&d!==ad))return null;
-d=ad;}
-return d;}
+if((idx===0||idx===2)&&a.length===1&&a[0].type==='Identifier'&&_unescId(a[0].name).toLowerCase()==='none')continue;
+const am=evalMathNodesDim(a);
+if(!am)return null;
+const as=dimSig(am);
+if(s!==null&&s!==as)return null;
+m=am;s=as;}
+return m;}
 if(fn==='abs'||fn==='sign'){
 if(args.length!==1)return null;
-const ad=evalMathNodesDim(args[0]);
-return ad?(fn==='sign'?'number':ad):null;}}
+const am=evalMathNodesDim(args[0]);
+return am?(fn==='sign'?{}:am):null;}}
 return null;}
-const evalOperandMathDimFromText=(opText)=>{
+const _mathSig=(opText)=>{
 try{
 const vAst=csstree.toPlainObject(csstree.parse(opText,{context:'value'}));
-return evalMathNodesDim(vAst?.children);
+return dimSig(evalMathNodesDim(vAst?.children));
 }catch{
 return null;}};
-const isValidFeatureOperand=(kind,valNode,querySource)=>{
+const _okFeatOp=(kind,valNode,querySource)=>{
 if(!valNode||typeof valNode!=='object')return false;
 const opText=valNode.loc?trimAscii(querySource.slice(valNode.loc.start.offset,valNode.loc.end.offset)):'';
 if(!opText)return false;
 if(kind==='length'){
 if(csstree.lexer.matchType('length',opText).error!==null)return false;
 if(valNode.type==='Number')return Number(valNode.value)===0;
-if(valNode.type==='Dimension')return LENGTH_UNITS.has(unescapeCssIdent(valNode.unit).toLowerCase());
-return evalOperandMathDimFromText(opText)==='length';}
+if(valNode.type==='Dimension')return LENGTH_UNITS.has(_unescId(valNode.unit).toLowerCase());
+return _mathSig(opText)==='L:1';}
 if(kind==='resolution'){
 if(csstree.lexer.matchType('resolution',opText).error!==null)return false;
-if(valNode.type==='Dimension')return Number(valNode.value)>=0&&RESOLUTION_UNITS.has(unescapeCssIdent(valNode.unit).toLowerCase());
-return evalOperandMathDimFromText(opText)==='resolution';}
+if(valNode.type==='Dimension')return Number(valNode.value)>=0&&RESOLUTION_UNITS.has(_unescId(valNode.unit).toLowerCase());
+return _mathSig(opText)==='R:1';}
 if(kind==='number'){
 if(csstree.lexer.matchType('number',opText).error!==null)return false;
 if(valNode.type==='Number')return Number(valNode.value)>=0;
-return evalOperandMathDimFromText(opText)==='number';}
+return _mathSig(opText)==='';}
 if(kind==='integer'){
 if(csstree.lexer.matchType('integer',opText).error!==null)return false;
 if(valNode.type==='Number')return /^[+-]?\d+$/.test(String(valNode.value))&&Number(valNode.value)>=0;
-return evalOperandMathDimFromText(opText)==='number';}
+return _mathSig(opText)==='';}
 if(kind==='ratio'){
 if(/%/.test(opText)||csstree.lexer.matchType('ratio',opText).error!==null)return false;
 return true;}
 if(kind instanceof Set){
-if(valNode.type==='Identifier')return kind.has(unescapeCssIdent(valNode.name).toLowerCase());
+if(valNode.type==='Identifier')return kind.has(_unescId(valNode.name).toLowerCase());
 if(valNode.type==='Number')return kind.has(String(valNode.value));}
 return false;};
-const evalMediaConditionKleene=(node,allowOr,querySource)=>{
-if(!node||typeof node!=='object'||node.type==='Raw')return'syntax_error';
+const kNot=(v)=>(v==='true'?'false':v==='false'?'true':'unknown');
+const kAnd=(a,b)=>(a==='false'||b==='false'?'false':a==='true'&&b==='true'?'true':'unknown');
+const kOr=(a,b)=>(a==='true'||b==='true'?'true':a==='false'&&b==='false'?'false':'unknown');
+const kNotSet=(s)=>{const o=new Set();for(const v of s)o.add(kNot(v));return o;};
+const kBinSet=(s1,s2,fn)=>{const o=new Set();for(const a of s1)for(const b of s2)o.add(fn(a,b));return o;};
+const _evalMqK=(node,allowOr,querySource)=>{
+if(!node||typeof node!=='object'||node.type==='Raw')return null;
 if(node.type==='GeneralEnclosed'){
 if(node.function===null&&Array.isArray(node.children)&&node.children.length===1&&node.children[0]?.type==='Raw'){
 const rawInner=trimAscii(node.children[0].value??'');
@@ -808,99 +892,83 @@ const synth=`(${trimAscii(eqParts[0])} <= ${trimAscii(eqParts[1])})`;
 try{
 const synthAst=csstree.toPlainObject(csstree.parse(synth,{context:'mediaQuery',positions:true}));
 const synthChild=synthAst?.condition?.children?.[0];
-if(synthChild?.type==='FeatureRange')return evalMediaConditionKleene(synthChild,false,synth);
+if(synthChild?.type==='FeatureRange')return _evalMqK(synthChild,false,synth);
 }catch{
-return'syntax_error';}}
-return'syntax_error';}
-if(/^[a-zA-Z_-][a-zA-Z0-9_-]*\s*:\s*$/.test(rawInner))return'syntax_error';
-if(/^[a-zA-Z_-][a-zA-Z0-9_-]*(?:[\t\n\f\r :]|$)/.test(rawInner)&&!/[<>]/.test(rawInner))return'unknown';
-return'syntax_error';}
-if(typeof node.function==='string'&&node.function.length>0)return'unknown';
-return'syntax_error';}
+return null;}}
+return null;}
+if(/^[a-zA-Z_-][a-zA-Z0-9_-]*\s*:\s*$/.test(rawInner))return null;
+if(/^[a-zA-Z_-][a-zA-Z0-9_-]*(?:[\t\n\f\r :]|$)/.test(rawInner)&&!/[<>]/.test(rawInner))return new Set(['unknown']);
+return null;}
+if(typeof node.function==='string'&&node.function.length>0)return new Set(['unknown']);
+return null;}
 if(node.type==='Condition'){
 const ch=node.children??[];
-if(ch.length===2&&ch[0]?.type==='Identifier'&&unescapeCssIdent(ch[0].name).toLowerCase()==='not'){
-return evalMediaConditionKleene(ch[1],true,querySource);}
-if(ch.length<1||ch.length%2!==1)return'syntax_error';
-let joinOp=null;
-const states=[];
+if(ch.length===2&&ch[0]?.type==='Identifier'&&_unescId(ch[0].name).toLowerCase()==='not'){
+const inner=_evalMqK(ch[1],true,querySource);
+return inner?kNotSet(inner):null;}
+if(ch.length<1||ch.length%2!==1)return null;
+let joinOp=null,acc=null;
 for(let idx=0;idx<ch.length;idx+=1){
 if(idx%2===0){
-const st=evalMediaConditionKleene(ch[idx],true,querySource);
-if(st==='syntax_error')return'syntax_error';
-states.push(st);
+const st=_evalMqK(ch[idx],true,querySource);
+if(!st)return null;
+acc=acc===null?st:kBinSet(acc,st,joinOp==='or'?kOr:kAnd);
 }else{
-if(ch[idx]?.type!=='Identifier')return'syntax_error';
-const op=unescapeCssIdent(ch[idx].name).toLowerCase();
-if(op!=='and'&&op!=='or')return'syntax_error';
-if(op==='or'&&!allowOr)return'syntax_error';
-if(joinOp!==null&&joinOp!==op)return'syntax_error';
+if(ch[idx]?.type!=='Identifier')return null;
+const op=_unescId(ch[idx].name).toLowerCase();
+if(op!=='and'&&op!=='or')return null;
+if(op==='or'&&!allowOr)return null;
+if(joinOp!==null&&joinOp!==op)return null;
 joinOp=op;}}
-if(joinOp==='or')return states.includes('valid')?'valid':'unknown';
-return states.every((s)=>s==='valid')?'valid':'unknown';}
+return acc;}
 if(node.type==='Feature'){
-const rawName=unescapeCssIdent(node.name).toLowerCase();
+const rawName=_unescId(node.name).toLowerCase();
 if(node.value===null){
-if(/^(?:-webkit-)?(?:min|max)-/.test(rawName))return'unknown';
-return MEDIA_FEATURE_KINDS.has(rawName)?'valid':'unknown';}
-if(node.value.type==='Raw'&&trimAscii(node.value.value??'')==='')return'syntax_error';
-let baseName=rawName;
-let hadMinMax=false;
-if(baseName.startsWith('-webkit-min-')||baseName.startsWith('-webkit-max-')){
-baseName='-webkit-'+baseName.slice(12);
-hadMinMax=true;
-}else if(baseName.startsWith('min-')||baseName.startsWith('max-')){
-baseName=baseName.slice(4);
-hadMinMax=true;}
+if(/^(?:-webkit-)?(?:min|max)-/.test(rawName))return new Set(['unknown']);
+return MEDIA_FEATURE_KINDS.has(rawName)?new Set(['true','false']):new Set(['unknown']);}
+if(node.value.type==='Raw'&&trimAscii(node.value.value??'')==='')return null;
+let baseName=rawName,hadMinMax=false;
+if(baseName.startsWith('-webkit-min-')||baseName.startsWith('-webkit-max-')){baseName='-webkit-'+baseName.slice(12);hadMinMax=true;}
+else if(baseName.startsWith('min-')||baseName.startsWith('max-')){baseName=baseName.slice(4);hadMinMax=true;}
 const kind=MEDIA_FEATURE_KINDS.get(baseName);
-if(!kind)return'unknown';
-if(hadMinMax&&kind instanceof Set)return'unknown';
-return isValidFeatureOperand(kind,node.value,querySource)?'valid':'unknown';}
+if(!kind||(hadMinMax&&kind instanceof Set))return new Set(['unknown']);
+return _okFeatOp(kind,node.value,querySource)?new Set(['true','false']):new Set(['unknown']);}
 if(node.type==='FeatureRange'){
 if(node.right===null){
-const leftIsId=node.left?.type==='Identifier';
-const midIsId=node.middle?.type==='Identifier';
-if(leftIsId===midIsId)return'syntax_error';
-const idNode=leftIsId?node.left:node.middle;
-const valNode=leftIsId?node.middle:node.left;
-const kind=MEDIA_FEATURE_KINDS.get(unescapeCssIdent(idNode.name).toLowerCase());
-if(!kind||kind instanceof Set)return'unknown';
-return isValidFeatureOperand(kind,valNode,querySource)?'valid':'unknown';}
-if(node.middle?.type!=='Identifier'||node.left?.type==='Identifier'||node.right?.type==='Identifier'){
-return'syntax_error';}
-const c1=node.leftComparison;
-const c2=node.rightComparison;
+const leftIsId=node.left?.type==='Identifier',midIsId=node.middle?.type==='Identifier';
+if(leftIsId===midIsId)return null;
+const idNode=leftIsId?node.left:node.middle,valNode=leftIsId?node.middle:node.left;
+const kind=MEDIA_FEATURE_KINDS.get(_unescId(idNode.name).toLowerCase());
+if(!kind||kind instanceof Set)return new Set(['unknown']);
+return _okFeatOp(kind,valNode,querySource)?new Set(['true','false']):new Set(['unknown']);}
+if(node.middle?.type!=='Identifier'||node.left?.type==='Identifier'||node.right?.type==='Identifier')return null;
+const c1=node.leftComparison,c2=node.rightComparison;
 const bothLess=(c1==='<'||c1==='<=')&&(c2==='<'||c2==='<=');
 const bothGreater=(c1==='>'||c1==='>=')&&(c2==='>'||c2==='>=');
-if(!bothLess&&!bothGreater)return'syntax_error';
-const kind=MEDIA_FEATURE_KINDS.get(unescapeCssIdent(node.middle.name).toLowerCase());
-if(!kind||kind instanceof Set)return'unknown';
-return isValidFeatureOperand(kind,node.left,querySource)&&isValidFeatureOperand(kind,node.right,querySource)
-?'valid'
-:'unknown';}
-return'syntax_error';};
-const classifySingleMediaQuery=(rawQ)=>{
-const q=trimAscii(unescapeCssOutsideStrings(rawQ,false));
+if(!bothLess&&!bothGreater)return null;
+const kind=MEDIA_FEATURE_KINDS.get(_unescId(node.middle.name).toLowerCase());
+if(!kind||kind instanceof Set)return new Set(['unknown']);
+return _okFeatOp(kind,node.left,querySource)&&_okFeatOp(kind,node.right,querySource)?new Set(['true','false']):new Set(['unknown']);}
+return null;};
+const _clsMq1=(rawQ)=>{
+const q=trimAscii(_unescCss(rawQ,false));
 if(q===''||csstree.lexer.matchType('media-query',q).error!==null)return'never';
 let mqAst;
-try{
-mqAst=csstree.toPlainObject(csstree.parse(q,{context:'mediaQuery',positions:true}));
-}catch{
-return'never';}
+try{mqAst=csstree.toPlainObject(csstree.parse(q,{context:'mediaQuery',positions:true}));}catch{return'never';}
 if(!mqAst||mqAst.type!=='MediaQuery')return'never';
-const modifier=mqAst.modifier?unescapeCssIdent(mqAst.modifier).toLowerCase():'';
-const mediaType=mqAst.mediaType?unescapeCssIdent(mqAst.mediaType).toLowerCase():null;
+const modifier=mqAst.modifier?_unescId(mqAst.modifier).toLowerCase():'';
+const mediaType=mqAst.mediaType?_unescId(mqAst.mediaType).toLowerCase():null;
 if(mediaType!==null&&RESERVED_MEDIA_TYPES.has(mediaType))return'never';
-const condState=mqAst.condition!==null?evalMediaConditionKleene(mqAst.condition,mediaType===null,q):'valid';
-if(condState==='syntax_error')return'never';
-if(mediaType===null)return condState==='valid'?'conditional':'never';
-if(mediaType==='all'||mediaType==='screen'){
-if(mqAst.condition!==null)return condState==='valid'?'conditional':'never';
-return modifier==='not'?'never':'always';}
-return modifier==='not'?'always':'never';};
-const classifyMediaQueryList=(rawMediaAttr)=>{
+const condSet=mqAst.condition!==null?_evalMqK(mqAst.condition,mediaType===null,q):new Set(['true']);
+if(!condSet)return'never';
+const typeSet=mediaType===null||mediaType==='all'||mediaType==='screen'?new Set(['true']):new Set(['false']);
+let combined=kBinSet(typeSet,condSet,kAnd);
+if(modifier==='not')combined=kNotSet(combined);
+if(!combined.has('true'))return'never';
+return combined.size===1?'always':'conditional';};
+const _clsMqList=(rawMediaAttr)=>{
 if(rawMediaAttr===null||rawMediaAttr===undefined)return'always';
-const cleaned=trimAscii(unescapeCssOutsideStrings(String(rawMediaAttr),false));
+const cleaned=trimAscii(_unescCss(String(rawMediaAttr),false));
 if(cleaned==='')return'always';
 const parts=[];
 let cur='';
@@ -930,11 +998,11 @@ cur+=ch;}
 parts.push(cur);
 let sawConditional=false;
 for(const p of parts){
-const cls=classifySingleMediaQuery(p);
+const cls=_clsMq1(p);
 if(cls==='always')return'always';
 if(cls==='conditional')sawConditional=true;}
 return sawConditional?'conditional':'never';};
-const SUPPORTED_CHROMIUM_PSEUDOS=new Set([
+const _PSEUDOS=new Set([
 'active','after','any-link','autofill','backdrop','before','checked','default',
 'defined','dir','disabled','empty','enabled','file-selector-button','first-child',
 'first-letter','first-line','first-of-type','focus','focus-visible','focus-within',
@@ -950,37 +1018,37 @@ const SUPPORTED_FONT_FORMATS=new Set(['woff2','woff','truetype','opentype','coll
 const SUPPORTED_FONT_TECHS=new Set([
 'color-colrv0','color-colrv1','color-sbix','color-cbdt',
 'features-opentype','features-aat','variations','palettes',]);
-const validateSupportsSelectorAst=(selNode)=>{
+const _valSupSel=(selNode)=>{
 if(!selNode||typeof selNode!=='object')return false;
 if(selNode.type==='Raw')return false;
 if(selNode.type==='PseudoClassSelector'||selNode.type==='PseudoElementSelector'){
-const pName=unescapeCssIdent(selNode.name).toLowerCase();
-if(!pName.startsWith('-webkit-')&&!SUPPORTED_CHROMIUM_PSEUDOS.has(pName)){
+const pName=_unescId(selNode.name).toLowerCase();
+if(!pName.startsWith('-webkit-')&&!_PSEUDOS.has(pName)){
 return false;}}
 for(const k of Object.keys(selNode)){
 if(k==='loc')continue;
 const v=selNode[k];
 if(Array.isArray(v)){
 for(const item of v){
-if(item&&typeof item==='object'&&!validateSupportsSelectorAst(item))return false;}
-}else if(v&&typeof v==='object'&&!validateSupportsSelectorAst(v)){
+if(item&&typeof item==='object'&&!_valSupSel(item))return false;}
+}else if(v&&typeof v==='object'&&!_valSupSel(v)){
 return false;}}
 return true;};
-const inspectVarSubstitutionInValue=(valNode)=>{
+const _inspVar=(valNode)=>{
 let sawVar=false;
 let invalidVar=false;
 const walkVal=(n)=>{
 if(!n||typeof n!=='object'||invalidVar)return;
 if(n.type==='Function'){
-const fn=unescapeCssIdent(n.name).toLowerCase();
+const fn=_unescId(n.name).toLowerCase();
 if(fn==='var'){
 sawVar=true;
 const ch=n.children??[];
 if(
 ch.length===0||
 ch[0]?.type!=='Identifier'||
-!unescapeCssIdent(ch[0].name).startsWith('--')||
-unescapeCssIdent(ch[0].name).length<3||
+!_unescId(ch[0].name).startsWith('--')||
+_unescId(ch[0].name).length<3||
 (ch.length>=2&&(ch[1]?.type!=='Operator'||ch[1]?.value!==','))
 ){
 invalidVar=true;
@@ -995,64 +1063,64 @@ if(Array.isArray(n.children)){
 for(const c of n.children)walkVal(c);}};
 walkVal(valNode);
 return{sawVar,invalidVar};};
-const evalCssSupportsAst=(node,rawCssSource)=>{
+const _evalSup=(node,rawCssSource)=>{
 if(!node||typeof node!=='object')return null;
 if(node.type==='SupportsDeclaration'){
-return evalCssSupportsAst(node.declaration,rawCssSource);}
+return _evalSup(node.declaration,rawCssSource);}
 if(node.type==='Declaration'){
-const prop=unescapeCssIdent(node.property);
+const prop=_unescId(node.property);
 if(!prop||!node.value)return false;
 if(prop.startsWith('--')&&prop.length>=3)return true;
 if(!node.value.loc)return false;
 const rawValSlice=rawCssSource.slice(node.value.loc.start.offset,node.value.loc.end.offset);
-const valText=trimAscii(unescapeCssOutsideStrings(rawValSlice,false));
+const valText=trimAscii(_unescCss(rawValSlice,false));
 if(!valText)return false;
 const propLower=prop.toLowerCase();
 if(!csstree.lexer.properties[propLower])return false;
-const varCheck=inspectVarSubstitutionInValue(node.value);
+const varCheck=_inspVar(node.value);
 if(varCheck.invalidVar)return false;
 if(varCheck.sawVar)return true;
 return csstree.lexer.matchProperty(propLower,valText).error===null;}
 if(node.type==='FeatureFunction'){
-const featName=unescapeCssIdent(node.feature).toLowerCase();
+const featName=_unescId(node.feature).toLowerCase();
 if(featName==='selector'&&node.value?.loc){
 const rawSelSlice=rawCssSource.slice(node.value.loc.start.offset,node.value.loc.end.offset);
-const selText=trimAscii(unescapeCssOutsideStrings(rawSelSlice,true));
+const selText=trimAscii(_unescCss(rawSelSlice,true));
 if(!selText||csstree.lexer.matchType('complex-real-selector-list',selText).error!==null){
 return false;}
-return validateSupportsSelectorAst(node.value);}
+return _valSupSel(node.value);}
 return false;}
 if(node.type==='Condition'){
 const ch=node.children??[];
-if(ch.length===2&&ch[0]?.type==='Identifier'&&unescapeCssIdent(ch[0].name).toLowerCase()==='not'){
-const inner=evalCssSupportsAst(ch[1],rawCssSource);
+if(ch.length===2&&ch[0]?.type==='Identifier'&&_unescId(ch[0].name).toLowerCase()==='not'){
+const inner=_evalSup(ch[1],rawCssSource);
 return inner===null?null:!inner;}
 if(ch.length<1||ch.length%2!==1)return null;
 let joinOp=null;
 const vals=[];
 for(let idx=0;idx<ch.length;idx+=1){
 if(idx%2===0){
-const v=evalCssSupportsAst(ch[idx],rawCssSource);
+const v=_evalSup(ch[idx],rawCssSource);
 if(v===null)return null;
 vals.push(v);
 }else{
 if(ch[idx]?.type!=='Identifier')return null;
-const op=unescapeCssIdent(ch[idx].name).toLowerCase();
+const op=_unescId(ch[idx].name).toLowerCase();
 if(op!=='and'&&op!=='or')return null;
 if(joinOp!==null&&joinOp!==op)return null;
 joinOp=op;}}
 return joinOp==='or'?vals.some(Boolean):vals.every(Boolean);}
 if(node.type==='GeneralEnclosed'){
 if(typeof node.function==='string'){
-const fn=unescapeCssIdent(node.function).toLowerCase();
+const fn=_unescId(node.function).toLowerCase();
 const nonWs=(node.children??[]).filter((c)=>c&&c.type!=='WhiteSpace');
 if(nonWs.length===1&&nonWs[0].type==='Identifier'){
-const identArg=unescapeCssIdent(nonWs[0].name).toLowerCase();
+const identArg=_unescId(nonWs[0].name).toLowerCase();
 if(fn==='font-format')return SUPPORTED_FONT_FORMATS.has(identArg);
 if(fn==='font-tech')return SUPPORTED_FONT_TECHS.has(identArg);}}
 return false;}
 return null;};
-const resolveDistAsset=(rawUrl,currentBaseUrl)=>{
+const _resDist=(rawUrl,currentBaseUrl)=>{
 if(typeof rawUrl!=='string')return null;
 const trimmed=trimAscii(rawUrl);
 if(!trimmed||trimmed.startsWith('#')||/^(?:https?:|data:|blob:|mailto:|javascript:|about:)/i.test(trimmed)){
@@ -1077,7 +1145,7 @@ return{
 absTarget,
 urlHref:parsedUrl.href,
 relPath:path.posix.join('dist',path.relative(distDir,absTarget).split(path.sep).join('/')),};};
-const parseSrcsetCandidates=(rawSrcset)=>{
+const _parseSrcset=(rawSrcset)=>{
 if(typeof rawSrcset!=='string')return[];
 const candidates=[];
 let i=0;
@@ -1147,24 +1215,24 @@ hasW:width!==null,
 density:width===null?(density??1.0):null,
 });}
 return candidates;};
-const selectResponsiveImageUrls=(rawSrcset,fallbackUrl)=>{
-const cands=rawSrcset!==null?parseSrcsetCandidates(rawSrcset):[];
+const _selImgUrls=(rawSrcset,fallbackUrl)=>{
+const cands=rawSrcset!==null?_parseSrcset(rawSrcset):[];
 const urls=cands.map((c)=>c.url);
 const supersedesFallback=cands.some((c)=>c.hasW||c.density===1);
 if(!supersedesFallback&&fallbackUrl!==null){
 urls.push(fallbackUrl);}
 return urls;};
-const validateAttrUrl=(rawVal,label,currentBaseUrl)=>{
-const resolved=resolveDistAsset(rawVal,currentBaseUrl);
+const _valUrl=(rawVal,label,currentBaseUrl)=>{
+const resolved=_resDist(rawVal,currentBaseUrl);
 if(!resolved)return null;
 if('invalid'in resolved){
 missing.push(`dist/index.html (invalid ${label}: ${resolved.invalid})`);
 return null;}
-checkNonEmptyFile(resolved.relPath);
+_chkFile(resolved.relPath);
 return resolved;};
 const visitedCssAbsPaths=new Set();
-const scanCssTextSubresources=(rawCssInput,cssBaseUrl,isInlineStyle=false)=>{
-const cssText=unescapeCssOutsideStrings(rawCssInput,true);
+const _scanCss=(rawCssInput,cssBaseUrl,isInlineStyle=false)=>{
+const cssText=_unescCss(rawCssInput,true);
 let plainAst;
 try{
 plainAst=csstree.toPlainObject(
@@ -1178,7 +1246,7 @@ return;}
 const walkCssNode=(node)=>{
 if(!node||typeof node!=='object')return;
 if(node.type==='Atrule'){
-const atName=unescapeCssIdent(node.name).toLowerCase();
+const atName=_unescId(node.name).toLowerCase();
 if(atName==='import'){
 if(node.block!==null||!node.prelude?.loc)return;
 const pChildren=node.prelude.children??[];
@@ -1189,7 +1257,7 @@ if((first.type==='String'||first.type==='Url')&&typeof first.value==='string'){
 importUrl=first.value;
 }else if(
 first.type==='Function'&&
-unescapeCssIdent(first.name).toLowerCase()==='url'&&
+_unescId(first.name).toLowerCase()==='url'&&
 first.children?.[0]?.type==='String'&&
 typeof first.children[0].value==='string'
 ){
@@ -1197,62 +1265,62 @@ importUrl=first.children[0].value;
 }else{
 return;}
 let idx=1;
-if(pChildren[idx]?.type==='Identifier'&&unescapeCssIdent(pChildren[idx].name).toLowerCase()==='layer'){
+if(pChildren[idx]?.type==='Identifier'&&_unescId(pChildren[idx].name).toLowerCase()==='layer'){
 idx+=1;
-}else if(pChildren[idx]?.type==='Function'&&unescapeCssIdent(pChildren[idx].name).toLowerCase()==='layer'){
+}else if(pChildren[idx]?.type==='Function'&&_unescId(pChildren[idx].name).toLowerCase()==='layer'){
 if((pChildren[idx].children??[]).length===0)return;
 idx+=1;}
-if(pChildren[idx]?.type==='Function'&&unescapeCssIdent(pChildren[idx].name).toLowerCase()==='supports'){
+if(pChildren[idx]?.type==='Function'&&_unescId(pChildren[idx].name).toLowerCase()==='supports'){
 const supChildren=pChildren[idx].children??[];
-if(supChildren.length!==1||evalCssSupportsAst(supChildren[0],cssText)!==true){
+if(supChildren.length!==1||_evalSup(supChildren[0],cssText)!==true){
 return;}
 idx+=1;}
 const lastConsumed=pChildren[idx-1];
 const rawImportMedia=lastConsumed?.loc
 ?cssText.slice(lastConsumed.loc.end.offset,node.prelude.loc.end.offset)
 :'';
-if(classifyMediaQueryList(rawImportMedia)==='never')return;
-const resolvedImp=validateAttrUrl(importUrl,'css @import',cssBaseUrl);
+if(_clsMqList(rawImportMedia)==='never')return;
+const resolvedImp=_valUrl(importUrl,'css @import',cssBaseUrl);
 if(resolvedImp&&/\.css$/i.test(resolvedImp.absTarget)){
-verifyCssFileSubresources(resolvedImp.absTarget);}
+_verCssFile(resolvedImp.absTarget);}
 return;}
 if(atName==='media'){
 if(!node.block)return;
 const rawMedia=node.prelude?.loc
 ?cssText.slice(node.prelude.loc.start.offset,node.prelude.loc.end.offset)
 :'';
-if(classifyMediaQueryList(rawMedia)!=='never'){
+if(_clsMqList(rawMedia)!=='never'){
 walkCssNode(node.block);}
 return;}
 if(atName==='supports'){
 if(!node.block||!node.prelude)return;
 const supChildren=node.prelude.children??[];
-if(supChildren.length===1&&evalCssSupportsAst(supChildren[0],cssText)===true){
+if(supChildren.length===1&&_evalSup(supChildren[0],cssText)===true){
 walkCssNode(node.block);}
 return;}
 if(node.block)walkCssNode(node.block);
 return;}
 if(node.type==='Url'){
 if(typeof node.value==='string'){
-validateAttrUrl(node.value,'css url()',cssBaseUrl);}
+_valUrl(node.value,'css url()',cssBaseUrl);}
 return;}
 if(node.type==='Function'){
-const fnName=unescapeCssIdent(node.name).toLowerCase();
+const fnName=_unescId(node.name).toLowerCase();
 if(fnName==='url'){
 const arg0=node.children?.[0];
 if(arg0?.type==='String'&&typeof arg0.value==='string'){
-validateAttrUrl(arg0.value,'css url()',cssBaseUrl);
+_valUrl(arg0.value,'css url()',cssBaseUrl);
 }else if(arg0?.loc){
 const rawArg=trimAscii(
-unescapeCssIdent(cssText.slice(arg0.loc.start.offset,node.loc?node.loc.end.offset-1:arg0.loc.end.offset)));
-if(rawArg)validateAttrUrl(rawArg,'css url()',cssBaseUrl);}
+_unescId(cssText.slice(arg0.loc.start.offset,node.loc?node.loc.end.offset-1:arg0.loc.end.offset)));
+if(rawArg)_valUrl(rawArg,'css url()',cssBaseUrl);}
 return;}
 if(fnName==='image-set'||fnName==='-webkit-image-set'){
 for(const child of node.children??[]){
 if(!child||typeof child!=='object')continue;
 if(child.type==='String'&&typeof child.value==='string'){
-validateAttrUrl(child.value,'css image-set()',cssBaseUrl);
-}else if(child.type==='Function'&&unescapeCssIdent(child.name).toLowerCase()==='type'){
+_valUrl(child.value,'css image-set()',cssBaseUrl);
+}else if(child.type==='Function'&&_unescId(child.name).toLowerCase()==='type'){
 continue;
 }else{
 walkCssNode(child);}}
@@ -1264,7 +1332,7 @@ walkCssNode(node.block);}
 if(node.value&&typeof node.value==='object'){
 walkCssNode(node.value);}};
 walkCssNode(plainAst);};
-const verifyCssFileSubresources=(cssAbsPath)=>{
+const _verCssFile=(cssAbsPath)=>{
 if(visitedCssAbsPaths.has(cssAbsPath))return;
 visitedCssAbsPaths.add(cssAbsPath);
 let cssContent;
@@ -1272,76 +1340,88 @@ try{
 cssContent=fs.readFileSync(cssAbsPath,'utf8');
 }catch{
 return;}
-scanCssTextSubresources(cssContent,pathToFileURL(cssAbsPath),false);};
-const visitedJsModuleValidity=new Map();
-const parsedDistEsmModules=new Map();
-const visitedClassicScriptValidity=new Map();
-const resolveDistEsmSpecForLink=(fromBaseUrlOrHref,spec)=>{
+_scanCss(cssContent,pathToFileURL(cssAbsPath),false);};
+const _visDistJs=new Map();
+const _parDistEsm=new Map();
+const _visClassic=new Map();
+const _resDistLink=(fromBaseUrlOrHref,spec)=>{
 if(!spec||!/^(?:\.\.?\/|\/|file:)/i.test(spec))return{kind:'opaque'};
 const baseUrl=fromBaseUrlOrHref instanceof URL?fromBaseUrlOrHref:new URL(fromBaseUrlOrHref);
-const resolved=resolveDistAsset(spec,baseUrl);
-if(!resolved||'invalid'in resolved||!/\.(?:m?js)$/i.test(resolved.absTarget))return{kind:'opaque'};
-const info=parsedDistEsmModules.get(resolved.urlHref);
+const resolved=_resDist(spec,baseUrl);
+if(!resolved||'invalid'in resolved)return{kind:'opaque'};
+if(/\.json$/i.test(resolved.absTarget))return _isNonEmpty(resolved.absTarget)?{kind:'json',moduleId:resolved.urlHref}:{kind:'opaque'};
+if(!/\.(?:m?js)$/i.test(resolved.absTarget))return{kind:'opaque'};
+const info=_parDistEsm.get(resolved.urlHref);
 if(!info||!info.valid)return{kind:'opaque'};
 return{kind:'esm',moduleId:resolved.urlHref};};
-const pendingDistEsmLinkChecks=[];
-const verifyRequiredDistEsmExports=(ownerLabel,baseUrlOrHref,requiredImports)=>{
-pendingDistEsmLinkChecks.push({ownerLabel,baseUrlOrHref,requiredImports});};
-const flushPendingDistEsmLinkChecks=()=>{
-for(const{ownerLabel,baseUrlOrHref,requiredImports}of pendingDistEsmLinkChecks){
+const _pendDistLink=[];
+const _verDistReq=(ownerLabel,baseUrlOrHref,requiredImports)=>{
+_pendDistLink.push({ownerLabel,baseUrlOrHref,requiredImports});};
+const _flushDistLink=()=>{
+for(const{ownerLabel,baseUrlOrHref,requiredImports}of _pendDistLink){
 for(const req of requiredImports){
-const target=resolveDistEsmSpecForLink(baseUrlOrHref,req.spec);
-if(target.kind==='esm'){
-const linkRes=resolveEsmExportInGraph(target.moduleId,req.importedName,parsedDistEsmModules,resolveDistEsmSpecForLink);
+const target=_resDistLink(baseUrlOrHref,req.spec);
+if(target.kind==='json'&&req.importedName!=='default'){
+missing.push(`${ownerLabel} (ESM link error: '${req.spec}' does not provide export '${req.importedName}')`);
+}else if(target.kind==='esm'){
+const linkRes=_resEsmExp(target.moduleId,req.importedName,_parDistEsm,_resDistLink);
 if(linkRes.status==='not_found'||linkRes.status==='ambiguous'||linkRes.status==='circular'){
 missing.push(`${ownerLabel} (ESM link error: '${req.spec}' does not provide export '${req.importedName}')`);}}}}};
-const verifyEsmSpecifiersAgainstBase=(specs,moduleBaseUrl)=>{
+const _verEsmSpecs=(specs,moduleBaseUrl,ownerLabel='dist/index.html')=>{
 let resolvedLocalJsCount=0;
-for(const spec of specs){
+for(const item of specs){
+const specObj=typeof item==='string'?{spec:item,importType:null,badAttr:false}:item;
+const spec=specObj?.spec;
 if(!spec||!/^(?:\.\.?\/|\/|file:)/i.test(spec))continue;
-const resolvedChunk=validateAttrUrl(spec,'esm import',moduleBaseUrl);
+const resolvedChunk=_valUrl(spec,'esm import',moduleBaseUrl);
 if(resolvedChunk){
+if(specObj.badAttr){missing.push(`${ownerLabel} (unsupported import attribute for '${spec}')`);continue;}
+if(/\.json$/i.test(resolvedChunk.absTarget)){
+if(specObj.importType!=='json')missing.push(`${ownerLabel} (missing type: "json" import attribute for '${spec}')`);
+else if(_chkJson(resolvedChunk.relPath))resolvedLocalJsCount+=1;
+}else{
+if(specObj.importType==='json'){missing.push(`${ownerLabel} (invalid type: "json" import attribute for '${spec}')`);continue;}
 if(/\.(?:m?js)$/i.test(resolvedChunk.absTarget)){
 if(verifyJsModuleGraph(resolvedChunk.absTarget,resolvedChunk.urlHref))resolvedLocalJsCount+=1;
 }else if(/\.css$/i.test(resolvedChunk.absTarget)){
-verifyCssFileSubresources(resolvedChunk.absTarget);}}}
+_verCssFile(resolvedChunk.absTarget);}}}}
 return resolvedLocalJsCount;};
 function verifyJsModuleGraph(jsAbsPath,moduleUrlHref=pathToFileURL(jsAbsPath).href){
-if(visitedJsModuleValidity.has(moduleUrlHref))return visitedJsModuleValidity.get(moduleUrlHref);
-visitedJsModuleValidity.set(moduleUrlHref,true);
+if(_visDistJs.has(moduleUrlHref))return _visDistJs.get(moduleUrlHref);
+_visDistJs.set(moduleUrlHref,true);
 const relPath=path.posix.join('dist',path.relative(distDir,jsAbsPath).split(path.sep).join('/'));
 let jsSource;
 try{
 jsSource=fs.readFileSync(jsAbsPath,'utf8');
 }catch{
 missing.push(relPath);
-visitedJsModuleValidity.set(moduleUrlHref,false);
+_visDistJs.set(moduleUrlHref,false);
 return false;}
 const analysis=analyzeJsSource(jsSource,'module');
 const{valid,esmSpecs,requiredImports}=analysis;
-parsedDistEsmModules.set(moduleUrlHref,analysis);
+_parDistEsm.set(moduleUrlHref,analysis);
 if(!valid){
 missing.push(`${relPath} (JavaScript syntax error)`);
-visitedJsModuleValidity.set(moduleUrlHref,false);}
-verifyEsmSpecifiersAgainstBase(esmSpecs,new URL(moduleUrlHref));
-if(valid)verifyRequiredDistEsmExports(relPath,moduleUrlHref,requiredImports);
+_visDistJs.set(moduleUrlHref,false);}
+_verEsmSpecs(esmSpecs,new URL(moduleUrlHref),relPath);
+if(valid)_verDistReq(relPath,moduleUrlHref,requiredImports);
 return valid;}
 function verifyClassicScriptGraph(jsAbsPath){
-if(visitedClassicScriptValidity.has(jsAbsPath))return visitedClassicScriptValidity.get(jsAbsPath);
-visitedClassicScriptValidity.set(jsAbsPath,true);
+if(_visClassic.has(jsAbsPath))return _visClassic.get(jsAbsPath);
+_visClassic.set(jsAbsPath,true);
 const relPath=path.posix.join('dist',path.relative(distDir,jsAbsPath).split(path.sep).join('/'));
 let jsSource;
 try{
 jsSource=fs.readFileSync(jsAbsPath,'utf8');
 }catch{
 missing.push(relPath);
-visitedClassicScriptValidity.set(jsAbsPath,false);
+_visClassic.set(jsAbsPath,false);
 return false;}
 const{valid,esmSpecs}=analyzeJsSource(jsSource,'classic');
 if(!valid){
 missing.push(`${relPath} (JavaScript syntax error)`);
-visitedClassicScriptValidity.set(jsAbsPath,false);}
-verifyEsmSpecifiersAgainstBase(esmSpecs,pathToFileURL(jsAbsPath));
+_visClassic.set(jsAbsPath,false);}
+_verEsmSpecs(esmSpecs,pathToFileURL(jsAbsPath),relPath);
 return valid;}
 const jsMimeEssences=new Set([
 'application/ecmascript',
@@ -1370,7 +1450,7 @@ const subresourceLinkRels=new Set([
 'apple-touch-startup-image',
 'manifest',
 'mask-icon',]);
-const supportedPictureImageMimes=new Set([
+const _picMimes=new Set([
 '',
 'image/png',
 'image/jpeg',
@@ -1387,19 +1467,19 @@ for(const el of htmlElements){
 if(el.__parentHtmlEl){
 if(!el.__parentHtmlEl.__htmlChildren)el.__parentHtmlEl.__htmlChildren=[];
 el.__parentHtmlEl.__htmlChildren.push(el);}}
-let validExecutableEntryScripts=0;
+let _validEntries=0;
 for(const el of htmlElements){
 const tag=el.tagName;
 if(!el.__inMediaFallback&&hasAttr(el,'style')){
-scanCssTextSubresources(getAttr(el,'style'),getCurrentBaseUrl(),true);}
+_scanCss(getAttr(el,'style'),getCurrentBaseUrl(),true);}
 if(tag==='style'&&!el.__inMediaFallback){
 const styleType=hasAttr(el,'type')?trimAscii(getAttr(el,'type')).toLowerCase():'';
 if(
 (styleType===''||styleType==='text/css')&&
-classifyMediaQueryList(hasAttr(el,'media')?getAttr(el,'media'):null)!=='never'
+_clsMqList(hasAttr(el,'media')?getAttr(el,'media'):null)!=='never'
 ){
 const styleText=(el.childNodes??[]).map((c)=>c.value??'').join('');
-if(styleText)scanCssTextSubresources(styleText,getCurrentBaseUrl(),false);}
+if(styleText)_scanCss(styleText,getCurrentBaseUrl(),false);}
 continue;}
 if(tag==='meta'&&el.__inHead&&!el.__inMediaFallback){
 const httpEquiv=trimAscii(getAttr(el,'http-equiv')).toLowerCase();
@@ -1417,13 +1497,13 @@ if(!directiveMap.has(dirName)){
 directiveMap.set(dirName,parts.slice(1));}
 if(!sawBaseUri&&dirName==='base-uri'){
 sawBaseUri=true;
-activeCspBaseUriDirectives.push(parts.slice(1).map((t)=>t.toLowerCase()));}}
+_cspBases.push(parts.slice(1).map((t)=>t.toLowerCase()));}}
 const effScript=
 directiveMap.get('script-src-elem')??
 directiveMap.get('script-src')??
 directiveMap.get('default-src');
 if(effScript!==undefined){
-activeCspScriptDirectives.push(effScript);}}}}
+_cspScripts.push(effScript);}}}}
 continue;}
 if(tag==='base'&&!el.__inMediaFallback){
 if(!firstBaseHrefSeen&&hasAttr(el,'href')){
@@ -1431,7 +1511,7 @@ firstBaseHrefSeen=true;
 const rawBaseHref=trimAscii(getAttr(el,'href'));
 try{
 const parsedBase=new URL(rawBaseHref,fallbackBaseUrl);
-if(isBaseUrlAllowedByActiveCsp(parsedBase)){
+if(_cspBaseOk(parsedBase)){
 establishedBaseUrl=parsedBase;}
 }catch{}}
 continue;}
@@ -1466,38 +1546,38 @@ continue;}}
 if(!hasAttr(el,'src')){
 const inlineCode=(el.childNodes??[]).map((c)=>c.value??'').join('');
 if(trimAscii(inlineCode).length===0)continue;
-if(!isInlineScriptAllowedByActiveCsp(el,inlineCode))continue;
+if(!_cspInlineOk(el,inlineCode))continue;
 if(scriptKind==='module'){
 const{valid,esmSpecs,requiredImports}=analyzeJsSource(inlineCode,'module');
 if(!valid){
 missing.push('dist/index.html (inline module script syntax error)');}
-const resolvedCount=verifyEsmSpecifiersAgainstBase(esmSpecs,curBaseUrl);
+const resolvedCount=_verEsmSpecs(esmSpecs,curBaseUrl);
 if(valid){
-verifyRequiredDistEsmExports('dist/index.html (inline module)',curBaseUrl,requiredImports);}
+_verDistReq('dist/index.html (inline module)',curBaseUrl,requiredImports);}
 if(valid&&resolvedCount>0){
-validExecutableEntryScripts+=1;}
+_validEntries+=1;}
 }else{
 const{valid,esmSpecs}=analyzeJsSource(inlineCode,'classic');
 if(!valid){
 missing.push('dist/index.html (inline classic script syntax error)');}
-const resolvedCount=verifyEsmSpecifiersAgainstBase(esmSpecs,curBaseUrl);
+const resolvedCount=_verEsmSpecs(esmSpecs,curBaseUrl);
 if(valid&&resolvedCount>0){
-validExecutableEntryScripts+=1;}}
+_validEntries+=1;}}
 continue;}
 const rawSrc=getAttr(el,'src');
 if(trimAscii(rawSrc).length===0){
 missing.push('dist/index.html (empty executable script src)');
 continue;}
-const resolved=resolveDistAsset(rawSrc,curBaseUrl);
+const resolved=_resDist(rawSrc,curBaseUrl);
 if(!resolved)continue;
 if('invalid'in resolved){
 missing.push(`dist/index.html (invalid script src: ${resolved.invalid})`);
 continue;}
-const existsOk=checkNonEmptyFile(resolved.relPath);
+const existsOk=_chkFile(resolved.relPath);
 if(!/\.(?:m?js)$/i.test(resolved.absTarget)){
 missing.push(`dist/index.html (non-JavaScript executable script src: ${resolved.relPath})`);
 }else if(existsOk){
-validExecutableEntryScripts+=1;
+_validEntries+=1;
 if(scriptKind==='module'){
 verifyJsModuleGraph(resolved.absTarget,resolved.urlHref);
 }else{
@@ -1515,21 +1595,21 @@ if(hasAttr(el,'disabled'))continue;
 if(hasAttr(el,'type')){
 const linkMime=trimAscii(getAttr(el,'type')).split(';',1)[0].trim().toLowerCase();
 if(linkMime!==''&&linkMime!=='text/css')continue;}}
-const linkMediaClass=classifyMediaQueryList(hasAttr(el,'media')?getAttr(el,'media'):null);
+const linkMediaClass=_clsMqList(hasAttr(el,'media')?getAttr(el,'media'):null);
 if(linkMediaClass==='never')continue;
 const asAttr=trimAscii(getAttr(el,'as')).toLowerCase();
 const isImagePreload=relTokens.includes('preload')&&asAttr==='image';
 if(isImagePreload){
-const urls=selectResponsiveImageUrls(
+const urls=_selImgUrls(
 hasAttr(el,'imagesrcset')?getAttr(el,'imagesrcset'):null,
 hasAttr(el,'href')?getAttr(el,'href'):null);
 for(const u of urls){
-validateAttrUrl(u,'link preload image',curBaseUrl);}
+_valUrl(u,'link preload image',curBaseUrl);}
 }else if(hasAttr(el,'href')){
-const resolvedLink=validateAttrUrl(getAttr(el,'href'),'link href',curBaseUrl);
+const resolvedLink=_valUrl(getAttr(el,'href'),'link href',curBaseUrl);
 if(resolvedLink){
 if(relTokens.includes('stylesheet')&&/\.css$/i.test(resolvedLink.absTarget)){
-verifyCssFileSubresources(resolvedLink.absTarget);}
+_verCssFile(resolvedLink.absTarget);}
 if(relTokens.includes('modulepreload')&&/\.(?:m?js)$/i.test(resolvedLink.absTarget)){
 verifyJsModuleGraph(resolvedLink.absTarget,resolvedLink.urlHref);
 }else if(
@@ -1547,56 +1627,56 @@ const parentEl=el.__parentHtmlEl;
 const parentTag=parentEl?.tagName??'';
 if(!parentEl||parentEl.__inMediaFallback)continue;
 if((parentTag==='video'||parentTag==='audio')&&!hasAttr(parentEl,'src')){
-const srcMedia=classifyMediaQueryList(hasAttr(el,'media')?getAttr(el,'media'):null);
+const srcMedia=_clsMqList(hasAttr(el,'media')?getAttr(el,'media'):null);
 if(srcMedia==='never')continue;
-if(hasAttr(el,'src'))validateAttrUrl(getAttr(el,'src'),`${parentTag} source src`,curBaseUrl);}
+if(hasAttr(el,'src'))_valUrl(getAttr(el,'src'),`${parentTag} source src`,curBaseUrl);}
 }else if(tag==='track'){
 const parentEl=el.__parentHtmlEl;
 const parentTag=parentEl?.tagName??'';
 if(!parentEl||parentEl.__inMediaFallback)continue;
 if(parentTag==='video'||parentTag==='audio'){
-if(hasAttr(el,'src'))validateAttrUrl(getAttr(el,'src'),'track src',curBaseUrl);}
+if(hasAttr(el,'src'))_valUrl(getAttr(el,'src'),'track src',curBaseUrl);}
 }else{
 if(el.__inMediaFallback)continue;
 if(tag==='img'){
 const parentEl=el.__parentHtmlEl;
-let unconditionallyMatchedPictureSource=false;
+let _picMatched=false;
 if(parentEl?.tagName==='picture'){
 for(const sib of parentEl.__htmlChildren??[]){
 if(sib===el)break;
 if(sib.tagName!=='source')continue;
 const mimeEssence=trimAscii(getAttr(sib,'type')).split(';',1)[0].trim().toLowerCase();
-if(hasAttr(sib,'type')&&!supportedPictureImageMimes.has(mimeEssence))continue;
-const mediaCls=classifyMediaQueryList(hasAttr(sib,'media')?getAttr(sib,'media'):null);
+if(hasAttr(sib,'type')&&!_picMimes.has(mimeEssence))continue;
+const mediaCls=_clsMqList(hasAttr(sib,'media')?getAttr(sib,'media'):null);
 if(mediaCls==='never')continue;
-const cands=hasAttr(sib,'srcset')?parseSrcsetCandidates(getAttr(sib,'srcset')):[];
+const cands=hasAttr(sib,'srcset')?_parseSrcset(getAttr(sib,'srcset')):[];
 if(cands.length===0)continue;
 for(const c of cands){
-validateAttrUrl(c.url,'picture source srcset',curBaseUrl);}
+_valUrl(c.url,'picture source srcset',curBaseUrl);}
 if(mediaCls==='always'){
-unconditionallyMatchedPictureSource=true;
+_picMatched=true;
 break;}}}
-if(unconditionallyMatchedPictureSource){
+if(_picMatched){
 continue;}
-const urls=selectResponsiveImageUrls(
+const urls=_selImgUrls(
 hasAttr(el,'srcset')?getAttr(el,'srcset'):null,
 hasAttr(el,'src')?getAttr(el,'src'):null);
 for(const u of urls){
-validateAttrUrl(u,'img',curBaseUrl);}
+_valUrl(u,'img',curBaseUrl);}
 }else if(tag==='video'){
-if(hasAttr(el,'src'))validateAttrUrl(getAttr(el,'src'),'video src',curBaseUrl);
-if(hasAttr(el,'poster'))validateAttrUrl(getAttr(el,'poster'),'video poster',curBaseUrl);
+if(hasAttr(el,'src'))_valUrl(getAttr(el,'src'),'video src',curBaseUrl);
+if(hasAttr(el,'poster'))_valUrl(getAttr(el,'poster'),'video poster',curBaseUrl);
 }else if(tag==='audio'||tag==='embed'){
-if(hasAttr(el,'src'))validateAttrUrl(getAttr(el,'src'),`${tag} src`,curBaseUrl);
+if(hasAttr(el,'src'))_valUrl(getAttr(el,'src'),`${tag} src`,curBaseUrl);
 }else if(tag==='iframe'){
 if(!hasAttr(el,'srcdoc')&&hasAttr(el,'src')){
-validateAttrUrl(getAttr(el,'src'),'iframe src',curBaseUrl);}
+_valUrl(getAttr(el,'src'),'iframe src',curBaseUrl);}
 }else if(tag==='object'){
-if(hasAttr(el,'data'))validateAttrUrl(getAttr(el,'data'),'object data',curBaseUrl);
+if(hasAttr(el,'data'))_valUrl(getAttr(el,'data'),'object data',curBaseUrl);
 }else if(tag==='input'&&trimAscii(getAttr(el,'type')).toLowerCase()==='image'){
-if(hasAttr(el,'src'))validateAttrUrl(getAttr(el,'src'),'input[type=image] src',curBaseUrl);}}}
-flushPendingDistEsmLinkChecks();
-if(validExecutableEntryScripts===0){
+if(hasAttr(el,'src'))_valUrl(getAttr(el,'src'),'input[type=image] src',curBaseUrl);}}}
+_flushDistLink();
+if(_validEntries===0){
 missing.push('dist/index.html (missing executable local JavaScript <script src> entry)');}}
 if (missing.length > 0) {
 const uniq = Array.from(new Set(missing));
