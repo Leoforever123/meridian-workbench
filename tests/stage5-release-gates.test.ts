@@ -928,9 +928,113 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             ].join('\n')
           )
         ).toEqual([]);
+
+        // Round 32 regressions (P1-01..P1-06 + async helper rejection, nested/conditional helper throw, destructuring source-read order):
+        expect(
+          (
+            await checkCode(
+              'r32-settlement-nested-sync-and-early-return.mjs',
+              [
+                "const s1 = await new Promise((resolve) => { Promise.resolve().then(() => resolve('./absent-r32-p1-01-then.mjs')); if (process.platform === 'linux') return; resolve('node:path'); });",
+                'await import(s1);',
+                "try { await new Promise((resolve, reject) => { Promise.resolve().then(() => reject('./absent-r32-p1-01-rej.mjs')); if (process.platform === 'linux') return; resolve('node:path'); }); } catch (e) { await import(e); }",
+                "const s3 = await new Promise(async (resolve) => { if (process.platform === 'linux') { await Promise.resolve(); resolve('./absent-r32-p1-01-await.mjs'); return; } resolve('node:path'); });",
+                'await import(s3);',
+                "const s4 = await new Promise((resolve) => { new Promise((done) => { resolve('./absent-r32-p1-02-nested-prom.mjs'); done(); }); resolve('node:path'); });",
+                'await import(s4);',
+                "function* genStep(resolve) { resolve('./absent-r32-p1-02-gen-next.mjs'); yield 1; }",
+                "const s5 = await new Promise((resolve) => { genStep(resolve).next(); resolve('node:path'); });",
+                'await import(s5);',
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r32-p1-01-then.mjs') ||
+              m.includes('absent-r32-p1-01-rej.mjs') ||
+              m.includes('absent-r32-p1-01-await.mjs') ||
+              m.includes('absent-r32-p1-02-nested-prom.mjs') ||
+              m.includes('absent-r32-p1-02-gen-next.mjs')
+          ).length
+        ).toBe(5);
+
+        expect(
+          (
+            await checkCode(
+              'r32-array-push-catch-mutations-captured-refs-and-gen17.mjs',
+              [
+                'const names1 = [];',
+                "const [_v1 = names1.push('node:path')] = process.platform === 'linux' ? [] : [1];",
+                "names1.push('./absent-r32-p1-03-branch.mjs');",
+                'await import(names1[1]);',
+                'const names2 = [];',
+                "const [_v2 = names2.push('node:path')] = globalThis.__r32UnkArr ?? [];",
+                "names2.push('./absent-r32-p1-03-dyn.mjs');",
+                'await import(names2[1]);',
+                "const cfg1 = { module: 'node:path' };",
+                "const select1 = process.platform === 'linux' ? () => { cfg1.module = './absent-r32-p1-04-throw.mjs'; throw Error(); } : () => {};",
+                'try { select1(); } catch { await import(cfg1.module); }',
+                "let key = 'other';",
+                "const plugins = { main: './absent-r32-p1-05-key.mjs' };",
+                "function fallbackKey() { key = 'main'; return 'node:path'; }",
+                '[plugins[key] = fallbackKey()] = [];',
+                'await import(plugins.main);',
+                "let targetObj = { main: 'init' };",
+                "const realObj = { main: './absent-r32-p1-05-obj.mjs' };",
+                '[targetObj.main = ((targetObj = realObj), \'node:path\')] = [];',
+                'await import(realObj.main);',
+                'function* iterGen(x) { yield x; }',
+                "for (let i = 0; i < 18; i += 1) iterGen('node:path');",
+                "iterGen('node:path'); iterGen('node:path'); iterGen('node:path'); iterGen('node:path');",
+                "iterGen('node:path'); iterGen('node:path'); iterGen('node:path'); iterGen('node:path');",
+                "iterGen('node:path'); iterGen('node:path'); iterGen('node:path'); iterGen('node:path');",
+                "iterGen('node:path'); iterGen('node:path'); iterGen('node:path'); iterGen('node:path');",
+                "iterGen('node:path');",
+                "for (const s of iterGen('./absent-r32-p1-06-gen17.mjs')) await import(s);",
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r32-p1-03-branch.mjs') ||
+              m.includes('absent-r32-p1-03-dyn.mjs') ||
+              m.includes('absent-r32-p1-04-throw.mjs') ||
+              m.includes('absent-r32-p1-05-key.mjs') ||
+              m.includes('absent-r32-p1-05-obj.mjs') ||
+              m.includes('absent-r32-p1-06-gen17.mjs')
+          ).length
+        ).toBe(6);
+
+        expect(
+          (
+            await checkCode(
+              'r32-async-rej-nested-throw-and-source-read-order.mjs',
+              [
+                "async function failAsync() { throw './absent-r32-pre-async-rej.mjs'; }",
+                'async function wrapAsync() { return await failAsync(); }',
+                'try { await wrapAsync(); } catch (e) { await import(e); }',
+                "const condLeaf = process.platform === 'linux' ? () => { throw './absent-r32-pre-nested-throw.mjs'; } : () => 'node:path';",
+                'function midThrow() { return condLeaf(); }',
+                'try { midThrow(); } catch (e) { await import(e); }',
+                "const srcArr = ['node:path'];",
+                'const dst1 = {};',
+                "[dst1[(srcArr[0] = './absent-r32-pre-arr-order.mjs', 'k')]] = srcArr;",
+                'await import(dst1.k);',
+                "const srcObj = { k: 'node:path' };",
+                'const dst2 = {};',
+                "({ k: dst2[(srcObj.k = './absent-r32-pre-obj-order.mjs', 'm')] } = srcObj);",
+                'await import(dst2.m);',
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r32-pre-async-rej.mjs') ||
+              m.includes('absent-r32-pre-nested-throw.mjs') ||
+              m.includes('absent-r32-pre-arr-order.mjs') ||
+              m.includes('absent-r32-pre-obj-order.mjs')
+          ).length
+        ).toBe(4);
       }
     },
-    60000
+    90000
   );
 
   it(
@@ -1078,6 +1182,22 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
           ].join('\n')
         );
         expect(runStage(dLazyR30Bad).status).not.toBe(0);
+        await yieldLoop();
+
+        const dLazyR32Bad = cloneBuiltWorkspace(tmp, 'lazy-handler-r32-bad');
+        fs.appendFileSync(
+          path.join(dLazyR32Bad, 'dist-electron/electron/main.js'),
+          [
+            '',
+            "const __r32Cfg = { mod: 'node:path' };",
+            'export async function __r32LazyHandler() {',
+            "  const pick = process.platform === 'linux' ? () => { __r32Cfg.mod = './absent-r32-staged-catch-mut.mjs'; throw Error(); } : () => {};",
+            '  try { pick(); } catch { await import(__r32Cfg.mod); }',
+            '}',
+            '',
+          ].join('\n')
+        );
+        expect(runStage(dLazyR32Bad).status).not.toBe(0);
         await yieldLoop();
       }
 
