@@ -61,33 +61,467 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const rootDir = process.argv[2];
 const missing = [];
 
+const { stripTypeScriptTypes } = await import('node:module');
+const vm = await import('node:vm');
+const crypto = await import('node:crypto');
+
+const jsAnalysisCache = (globalThis.__meridianJsAnalysisCache ??= new Map());
+
+function checkClassicJsSyntax(jsSource) {
+  const cacheKey = `classic:${jsSource}`;
+  const cached = jsAnalysisCache.get(cacheKey);
+  if (cached !== undefined) return cached.valid;
+  let valid = false;
+  try {
+    new vm.Script(jsSource);
+    valid = true;
+  } catch {
+    valid = false;
+  }
+  if (jsAnalysisCache.size > 512) jsAnalysisCache.clear();
+  jsAnalysisCache.set(cacheKey, { valid, specs: [] });
+  return valid;
+}
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof',
+  'in', 'of', 'new', 'yield', 'await', 'else', 'do',
+]);
+const STMT_CONDITION_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+const JS_IDENT_STICKY_RE = /[$_\p{ID_Start}][$_\u200c\u200d\p{ID_Continue}]*/uy;
+
+function decodeJsStringEscape(src, idx) {
+  const n = src.length;
+  if (idx + 1 >= n) return { ch: '', next: n };
+  const c = src[idx + 1];
+  if (c === '\r' && src[idx + 2] === '\n') return { ch: '', next: idx + 3 };
+  if (c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') return { ch: '', next: idx + 2 };
+  if (c === 'n') return { ch: '\n', next: idx + 2 };
+  if (c === 'r') return { ch: '\r', next: idx + 2 };
+  if (c === 't') return { ch: '\t', next: idx + 2 };
+  if (c === 'b') return { ch: '\b', next: idx + 2 };
+  if (c === 'f') return { ch: '\f', next: idx + 2 };
+  if (c === 'v') return { ch: '\v', next: idx + 2 };
+  if (c === '0' && !/[0-9]/.test(src[idx + 2] ?? '')) return { ch: '\0', next: idx + 2 };
+  if (c === 'x' && /^[0-9a-fA-F]{2}$/.test(src.slice(idx + 2, idx + 4))) {
+    return { ch: String.fromCharCode(parseInt(src.slice(idx + 2, idx + 4), 16)), next: idx + 4 };
+  }
+  if (c === 'u') {
+    if (src[idx + 2] === '{') {
+      const end = src.indexOf('}', idx + 3);
+      if (end > idx + 3 && /^[0-9a-fA-F]+$/.test(src.slice(idx + 3, end))) {
+        const cp = parseInt(src.slice(idx + 3, end), 16);
+        if (cp <= 0x10ffff) return { ch: String.fromCodePoint(cp), next: end + 1 };
+      }
+    } else if (/^[0-9a-fA-F]{4}$/.test(src.slice(idx + 2, idx + 6))) {
+      return { ch: String.fromCharCode(parseInt(src.slice(idx + 2, idx + 6), 16)), next: idx + 6 };
+    }
+  }
+  return { ch: c, next: idx + 2 };
+}
+
+function extractEsmSpecifiers(src) {
+  const tokens = [];
+  const parenStack = [];
+  const braceStack = [];
+  let canStartRegex = true;
+  let i = 0;
+  const n = src.length;
+  if (src.startsWith('#!')) {
+    while (i < n && src[i] !== '\n' && src[i] !== '\r') i += 1;
+  }
+
+  const scanTemplateChunk = (isInitialBacktick) => {
+    let val = '';
+    while (i < n) {
+      const ch = src[i];
+      if (ch === '\\') {
+        const dec = decodeJsStringEscape(src, i);
+        val += dec.ch;
+        i = dec.next;
+        continue;
+      }
+      if (ch === '`') {
+        i += 1;
+        tokens.push(
+          isInitialBacktick
+            ? { type: 'template_nosub', value: val }
+            : { type: 'template_tail', value: val }
+        );
+        canStartRegex = false;
+        return;
+      }
+      if (ch === '$' && src[i + 1] === '{') {
+        i += 2;
+        braceStack.push('template');
+        tokens.push({ type: 'template_head', value: val });
+        canStartRegex = true;
+        return;
+      }
+      if (ch === '\r') {
+        val += '\n';
+        i += src[i + 1] === '\n' ? 2 : 1;
+        continue;
+      }
+      val += ch;
+      i += 1;
+    }
+  };
+
+  while (i < n) {
+    const ch = src[i];
+    if (/[\t\n\f\r \u00a0\ufeff\u2028\u2029]/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < n && src[i] !== '\n' && src[i] !== '\r' && src[i] !== '\u2028' && src[i] !== '\u2029') {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      i = end >= 0 ? end + 2 : n;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      let val = '';
+      while (i < n) {
+        if (src[i] === '\\') {
+          const dec = decodeJsStringEscape(src, i);
+          val += dec.ch;
+          i = dec.next;
+          continue;
+        }
+        if (src[i] === q) {
+          i += 1;
+          break;
+        }
+        val += src[i];
+        i += 1;
+      }
+      tokens.push({ type: 'string', value: val });
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '`') {
+      i += 1;
+      scanTemplateChunk(true);
+      continue;
+    }
+    if (ch === '}' && braceStack.length > 0 && braceStack[braceStack.length - 1] === 'template') {
+      braceStack.pop();
+      i += 1;
+      scanTemplateChunk(false);
+      continue;
+    }
+    if (ch === '/' && canStartRegex) {
+      i += 1;
+      let inClass = false;
+      while (i < n) {
+        if (src[i] === '\\') {
+          i += Math.min(2, n - i);
+          continue;
+        }
+        if (src[i] === '[') inClass = true;
+        else if (src[i] === ']') inClass = false;
+        else if (src[i] === '/' && !inClass) {
+          i += 1;
+          while (i < n && /[a-zA-Z]/.test(src[i])) i += 1;
+          break;
+        } else if (src[i] === '\n' || src[i] === '\r') {
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({ type: 'regex', value: '' });
+      canStartRegex = false;
+      continue;
+    }
+    if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(src[i + 1] ?? ''))) {
+      const start = i;
+      i += 1;
+      while (i < n && /[0-9a-fA-FxXbBoOeE._n]/.test(src[i])) {
+        if ((src[i] === 'e' || src[i] === 'E') && (src[i + 1] === '+' || src[i + 1] === '-')) {
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      tokens.push({ type: 'number', value: src.slice(start, i) });
+      canStartRegex = false;
+      continue;
+    }
+    JS_IDENT_STICKY_RE.lastIndex = i;
+    const idMatch = JS_IDENT_STICKY_RE.exec(src);
+    if (idMatch) {
+      const word = idMatch[0];
+      i += word.length;
+      const prev = tokens[tokens.length - 1];
+      const afterDot = prev?.type === 'dot';
+      tokens.push({ type: 'ident', value: word });
+      canStartRegex = !afterDot && REGEX_PRECEDING_KEYWORDS.has(word);
+      continue;
+    }
+    if (ch === '?' && src[i + 1] === '.' && !/[0-9]/.test(src[i + 2] ?? '')) {
+      tokens.push({ type: 'dot', value: '?.' });
+      i += 2;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '.' && src[i + 1] === '.' && src[i + 2] === '.') {
+      tokens.push({ type: 'punct', value: '...' });
+      i += 3;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === '.') {
+      tokens.push({ type: 'dot', value: '.' });
+      i += 1;
+      canStartRegex = false;
+      continue;
+    }
+    if ((ch === '+' && src[i + 1] === '+') || (ch === '-' && src[i + 1] === '-')) {
+      tokens.push({ type: 'punct', value: ch + ch });
+      i += 2;
+      continue;
+    }
+    if (ch === '(') {
+      const prev = tokens[tokens.length - 1];
+      const prev2 = tokens[tokens.length - 2];
+      const isStmtCond =
+        prev?.type === 'ident' && STMT_CONDITION_KEYWORDS.has(prev.value) && prev2?.type !== 'dot';
+      parenStack.push(isStmtCond);
+      tokens.push({ type: 'punct', value: '(' });
+      i += 1;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === ')') {
+      const wasStmtCond = parenStack.pop() ?? false;
+      tokens.push({ type: 'punct', value: ')' });
+      i += 1;
+      canStartRegex = Boolean(wasStmtCond);
+      continue;
+    }
+    if (ch === '{') {
+      braceStack.push('block');
+      tokens.push({ type: 'punct', value: '{' });
+      i += 1;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === '}') {
+      braceStack.pop();
+      tokens.push({ type: 'punct', value: '}' });
+      i += 1;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === ']') {
+      tokens.push({ type: 'punct', value: ']' });
+      i += 1;
+      canStartRegex = false;
+      continue;
+    }
+    tokens.push({ type: 'punct', value: ch });
+    i += 1;
+    canStartRegex = true;
+  }
+
+  const specs = [];
+  for (let k = 0; k < tokens.length; k += 1) {
+    const tok = tokens[k];
+    if (tok.type !== 'ident' || tokens[k - 1]?.type === 'dot') continue;
+    if (tok.value === 'import') {
+      const next = tokens[k + 1];
+      if (!next || next.type === 'dot') continue;
+      if (next.type === 'punct' && next.value === '(') {
+        // Find end of first argument in import(arg1, opts?)
+        let pDepth = 1;
+        let bDepth = 0;
+        let sDepth = 0;
+        let argEnd = k + 2;
+        while (argEnd < tokens.length && pDepth > 0) {
+          const t = tokens[argEnd];
+          if (t.type === 'punct') {
+            if (t.value === '(') pDepth += 1;
+            else if (t.value === ')') {
+              pDepth -= 1;
+              if (pDepth === 0) break;
+            } else if (t.value === '{') bDepth += 1;
+            else if (t.value === '}' && bDepth > 0) bDepth -= 1;
+            else if (t.value === '[') sDepth += 1;
+            else if (t.value === ']' && sDepth > 0) sDepth -= 1;
+            else if (t.value === ',' && pDepth === 1 && bDepth === 0 && sDepth === 0) break;
+          }
+          argEnd += 1;
+        }
+        let aStart = k + 2;
+        let aStop = argEnd;
+        while (
+          aStop - aStart >= 2 &&
+          tokens[aStart].type === 'punct' &&
+          tokens[aStart].value === '(' &&
+          tokens[aStop - 1].type === 'punct' &&
+          tokens[aStop - 1].value === ')'
+        ) {
+          // Verify outer '(' matches outer ')'
+          let d = 0;
+          let wrapsAll = true;
+          for (let x = aStart; x < aStop; x += 1) {
+            if (tokens[x].type === 'punct' && tokens[x].value === '(') d += 1;
+            else if (tokens[x].type === 'punct' && tokens[x].value === ')') {
+              d -= 1;
+              if (d === 0 && x < aStop - 1) {
+                wrapsAll = false;
+                break;
+              }
+            }
+          }
+          if (!wrapsAll) break;
+          aStart += 1;
+          aStop -= 1;
+        }
+        if (
+          aStop - aStart === 1 &&
+          (tokens[aStart].type === 'string' || tokens[aStart].type === 'template_nosub')
+        ) {
+          specs.push(tokens[aStart].value);
+        }
+        continue;
+      }
+      if (next.type === 'string') {
+        specs.push(next.value);
+        continue;
+      }
+      let m = k + 1;
+      while (m < tokens.length) {
+        if (tokens[m].type === 'punct' && tokens[m].value === '{') {
+          let depth = 1;
+          m += 1;
+          while (m < tokens.length && depth > 0) {
+            if (tokens[m].type === 'punct' && tokens[m].value === '{') depth += 1;
+            else if (tokens[m].type === 'punct' && tokens[m].value === '}') depth -= 1;
+            m += 1;
+          }
+          continue;
+        }
+        if (tokens[m].type === 'ident' && tokens[m].value === 'from' && tokens[m + 1]?.type === 'string') {
+          specs.push(tokens[m + 1].value);
+          break;
+        }
+        if (tokens[m].type === 'punct' && (tokens[m].value === ';' || tokens[m].value === '(')) {
+          break;
+        }
+        m += 1;
+      }
+    } else if (tok.value === 'export') {
+      const next = tokens[k + 1];
+      if (!next || next.type !== 'punct') continue;
+      if (next.value === '*') {
+        if (tokens[k + 2]?.type === 'ident' && tokens[k + 2].value === 'from' && tokens[k + 3]?.type === 'string') {
+          specs.push(tokens[k + 3].value);
+        } else if (
+          tokens[k + 2]?.type === 'ident' &&
+          tokens[k + 2].value === 'as' &&
+          (tokens[k + 3]?.type === 'ident' || tokens[k + 3]?.type === 'string') &&
+          tokens[k + 4]?.type === 'ident' &&
+          tokens[k + 4].value === 'from' &&
+          tokens[k + 5]?.type === 'string'
+        ) {
+          specs.push(tokens[k + 5].value);
+        }
+      } else if (next.value === '{') {
+        let depth = 1;
+        let m = k + 2;
+        while (m < tokens.length && depth > 0) {
+          if (tokens[m].type === 'punct' && tokens[m].value === '{') depth += 1;
+          else if (tokens[m].type === 'punct' && tokens[m].value === '}') depth -= 1;
+          m += 1;
+        }
+        if (tokens[m]?.type === 'ident' && tokens[m].value === 'from' && tokens[m + 1]?.type === 'string') {
+          specs.push(tokens[m + 1].value);
+        }
+      }
+    }
+  }
+  return specs;
+}
+
+function analyzeEsmModule(jsSource) {
+  const cacheKey = `esm:${jsSource}`;
+  const cached = jsAnalysisCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let valid = false;
+  const origEmitWarning = process.emitWarning;
+  process.emitWarning = function (warning, ...rest) {
+    if (String(warning?.message ?? warning).includes('stripTypeScriptTypes')) return;
+    return origEmitWarning.call(process, warning, ...rest);
+  };
+  try {
+    const stripped = stripTypeScriptTypes(jsSource, { mode: 'strip' });
+    valid = stripped === jsSource;
+  } catch {
+    valid = false;
+  } finally {
+    process.emitWarning = origEmitWarning;
+  }
+  const specs = extractEsmSpecifiers(jsSource);
+  const res = { valid, specs };
+  if (jsAnalysisCache.size > 512) jsAnalysisCache.clear();
+  jsAnalysisCache.set(cacheKey, res);
+  return res;
+}
+
 function checkNonEmptyFile(relPath) {
-  const full = path.join(rootDir, relPath);
+  const full = path.resolve(rootDir, relPath);
   try {
     const st = fs.statSync(full);
     if (!st.isFile() || st.size <= 0) {
       missing.push(relPath);
+      return false;
     }
+    return true;
   } catch {
     missing.push(relPath);
+    return false;
   }
 }
 
-// 1. Required explicit entrypoints (Electron main, preload, worker, DSH runner & 0-tool guard)
-for (const req of [
-  'dist/index.html',
-  'dist-electron/electron/main.js',
-  'dist-electron/electron/preload.cjs',
-  'dist-electron/core/ledger-worker.js',
-  'dist-electron/core/dsh-runner.js',
-  'src/dsh-plugin/zero-tool-guard.mjs',
-]) {
-  checkNonEmptyFile(req);
+function checkVerifiedJsFile(relPath, scriptKind) {
+  if (!checkNonEmptyFile(relPath)) return false;
+  const full = path.resolve(rootDir, relPath);
+  let src;
+  try {
+    src = fs.readFileSync(full, 'utf8');
+  } catch {
+    missing.push(relPath);
+    return false;
+  }
+  const ok = scriptKind === 'classic' ? checkClassicJsSyntax(src) : analyzeEsmModule(src).valid;
+  if (!ok) {
+    missing.push(`${relPath} (JavaScript syntax error)`);
+    return false;
+  }
+  return true;
 }
 
-// 2. Every TypeScript module in src/{electron,core,bridges,shared} must have its compiled output in dist-electron/
+// 1. Required explicit entrypoints (Electron main, preload, worker, DSH runner & 0-tool guard)
+checkNonEmptyFile('dist/index.html');
+checkVerifiedJsFile('dist-electron/electron/main.js', 'module');
+checkVerifiedJsFile('dist-electron/electron/preload.cjs', 'classic');
+checkVerifiedJsFile('dist-electron/core/ledger-worker.js', 'module');
+checkVerifiedJsFile('dist-electron/core/dsh-runner.js', 'module');
+checkVerifiedJsFile('src/dsh-plugin/zero-tool-guard.mjs', 'module');
+
+// 2. Every TypeScript module in src/{electron,core,bridges,shared} must have its valid compiled JS/CJS output in dist-electron/
 function walkTsSources(relDir) {
-  const absDir = path.join(rootDir, relDir);
+  const absDir = path.resolve(rootDir, relDir);
   if (!fs.existsSync(absDir)) return;
   for (const ent of fs.readdirSync(absDir, { withFileTypes: true })) {
     const childRel = path.posix.join(relDir, ent.name);
@@ -96,10 +530,10 @@ function walkTsSources(relDir) {
     } else if (ent.isFile() && !ent.name.endsWith('.d.ts')) {
       if (ent.name.endsWith('.cts')) {
         const outRel = childRel.replace(/^src\//, 'dist-electron/').replace(/\.cts$/, '.cjs');
-        checkNonEmptyFile(outRel);
+        checkVerifiedJsFile(outRel, 'classic');
       } else if (ent.name.endsWith('.ts')) {
         const outRel = childRel.replace(/^src\//, 'dist-electron/').replace(/\.ts$/, '.js');
-        checkNonEmptyFile(outRel);
+        checkVerifiedJsFile(outRel, 'module');
       }
     }
   }
@@ -109,11 +543,9 @@ for (const sub of ['src/electron', 'src/core', 'src/bridges', 'src/shared']) {
 }
 
 // 3. Parse dist/index.html with parse5 (WHATWG HTML5 spec-compliant tokenizer/tree-builder, scriptingEnabled: true)
-//    and Electron file:// URL + CSP base-uri resolution: require >= 1 active executable local JS <script src>
-//    and verify all active local HTML5 subresources inside dist/
+//    and Electron file:// URL + CSP resolution: require >= 1 active executable local JS entry
+//    and verify all active local HTML5, CSS, and ES module subresources inside dist/
 const parse5 = await import('parse5');
-const { init: initEsmLexer, parse: parseEsmImports } = await import('es-module-lexer');
-await initEsmLexer;
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const distDir = path.resolve(rootDir, 'dist');
 const indexHtmlPath = path.join(distDir, 'index.html');
@@ -151,7 +583,6 @@ if (fs.existsSync(indexHtmlPath)) {
         nextInFallback = true;
       }
     } else if (isElement) {
-      // Foreign element (SVG / MathML): not a top-level <head> or HTML parent, but recurse to reach HTML integration points
       nextParentHtmlEl = null;
       nextInHead = false;
     }
@@ -163,6 +594,7 @@ if (fs.existsSync(indexHtmlPath)) {
 
   const fallbackBaseUrl = pathToFileURL(indexHtmlPath);
   const activeCspBaseUriDirectives = [];
+  const activeCspScriptDirectives = [];
   let firstBaseHrefSeen = false;
   let establishedBaseUrl = fallbackBaseUrl;
 
@@ -189,48 +621,214 @@ if (fs.existsSync(indexHtmlPath)) {
     return true;
   };
 
+  const isInlineScriptAllowedByActiveCsp = (scriptEl, inlineCode) => {
+    const rawNonce = hasAttr(scriptEl, 'nonce') ? getAttr(scriptEl, 'nonce') : '';
+    for (const rawTokens of activeCspScriptDirectives) {
+      const lowerTokens = rawTokens.map((t) => t.toLowerCase());
+      if (lowerTokens.length === 0 || lowerTokens.includes("'none'")) return false;
+      let matchedNonceOrHash = false;
+      let hasNonceOrHashOrStrictDynamic = false;
+      for (const tok of rawTokens) {
+        const lowerTok = tok.toLowerCase();
+        if (lowerTok === "'strict-dynamic'") {
+          hasNonceOrHashOrStrictDynamic = true;
+          continue;
+        }
+        const nonceMatch = /^'nonce-([^']+)'$/i.exec(tok);
+        if (nonceMatch) {
+          hasNonceOrHashOrStrictDynamic = true;
+          if (rawNonce && rawNonce === nonceMatch[1]) {
+            matchedNonceOrHash = true;
+          }
+          continue;
+        }
+        const hashMatch = /^'(sha256|sha384|sha512)-([^']+)'$/i.exec(tok);
+        if (hashMatch) {
+          hasNonceOrHashOrStrictDynamic = true;
+          const alg = hashMatch[1].toLowerCase();
+          const digest = crypto.createHash(alg).update(inlineCode, 'utf8').digest('base64');
+          if (digest === hashMatch[2]) {
+            matchedNonceOrHash = true;
+          }
+        }
+      }
+      if (matchedNonceOrHash) continue;
+      if (!hasNonceOrHashOrStrictDynamic && lowerTokens.includes("'unsafe-inline'")) continue;
+      return false;
+    }
+    return true;
+  };
+
   const getCurrentBaseUrl = () => establishedBaseUrl;
 
+  const stripCssCommentsToSpace = (s) => {
+    let out = '';
+    let idx = 0;
+    const len = s.length;
+    while (idx < len) {
+      const c = s[idx];
+      if (c === '"' || c === "'") {
+        const q = c;
+        out += c;
+        idx += 1;
+        while (idx < len) {
+          if (s[idx] === '\\' && idx + 1 < len) {
+            out += s[idx] + s[idx + 1];
+            idx += 2;
+            continue;
+          }
+          out += s[idx];
+          if (s[idx] === q) {
+            idx += 1;
+            break;
+          }
+          idx += 1;
+        }
+        continue;
+      }
+      if (c === '/' && s[idx + 1] === '*') {
+        const end = s.indexOf('*/', idx + 2);
+        idx = end >= 0 ? end + 2 : len;
+        out += ' ';
+        continue;
+      }
+      out += c;
+      idx += 1;
+    }
+    return out;
+  };
+
+  const consumeBalancedParens = (s, openIdx) => {
+    if (s[openIdx] !== '(') return -1;
+    let depth = 0;
+    let k = openIdx;
+    while (k < s.length) {
+      const c = s[k];
+      if (c === '"' || c === "'") {
+        const q = c;
+        k += 1;
+        while (k < s.length) {
+          if (s[k] === '\\') {
+            k += Math.min(2, s.length - k);
+            continue;
+          }
+          if (s[k] === q) {
+            k += 1;
+            break;
+          }
+          k += 1;
+        }
+        continue;
+      }
+      if (c === '\\') {
+        k += Math.min(2, s.length - k);
+        continue;
+      }
+      if (c === '(') depth += 1;
+      else if (c === ')') {
+        depth -= 1;
+        if (depth === 0) return k + 1;
+      }
+      k += 1;
+    }
+    return -1;
+  };
+
+  const isValidMediaCondition = (rawCond, allowOr) => {
+    const s = trimAscii(rawCond);
+    if (!s) return false;
+    if (/^not(?=[\t\n\f\r (])/i.test(s)) {
+      const sub = trimAscii(s.slice(3));
+      if (!sub.startsWith('(')) return false;
+      const end = consumeBalancedParens(sub, 0);
+      return end === sub.length && trimAscii(sub.slice(1, end - 1)).length > 0;
+    }
+    let pos = 0;
+    let joinOp = null;
+    while (pos < s.length) {
+      while (pos < s.length && /[\t\n\f\r ]/.test(s[pos])) pos += 1;
+      if (s[pos] !== '(') return false;
+      const end = consumeBalancedParens(s, pos);
+      if (end < 0 || trimAscii(s.slice(pos + 1, end - 1)).length === 0) return false;
+      pos = end;
+      while (pos < s.length && /[\t\n\f\r ]/.test(s[pos])) pos += 1;
+      if (pos >= s.length) return true;
+      const opMatch = /^(and|or)(?=[\t\n\f\r (])/i.exec(s.slice(pos));
+      if (!opMatch) return false;
+      const op = opMatch[1].toLowerCase();
+      if (op === 'or' && !allowOr) return false;
+      if (joinOp !== null && joinOp !== op) return false;
+      joinOp = op;
+      pos += op.length;
+      while (pos < s.length && /[\t\n\f\r ]/.test(s[pos])) pos += 1;
+      if (pos >= s.length) return false;
+    }
+    return false;
+  };
+
   // W3C Media Queries Level 4 screen classifier for Electron renderer: 'always' | 'never' | 'conditional'
+  const RESERVED_MEDIA_TYPES = new Set(['only', 'not', 'and', 'or', 'layer']);
   const classifySingleMediaQuery = (rawQ) => {
     const q = trimAscii(rawQ).toLowerCase().replace(/[\t\n\f\r ]+/g, ' ');
-    if (q === '' || q === 'all' || q === 'only all' || q === 'screen' || q === 'only screen') {
-      return 'always';
-    }
-    if (q === 'not all' || q === 'not screen') {
+    if (q === '') {
+      // Empty query item inside a non-empty comma-separated media-query-list is a syntax error -> 'not all'
       return 'never';
     }
-    if (q.startsWith('(') || q.startsWith('not (') || q.startsWith('only (')) {
-      return 'conditional';
+    if (q.startsWith('(') || /^not(?=[\t\n\f\r (])/.test(q) && trimAscii(q.slice(3)).startsWith('(')) {
+      return isValidMediaCondition(q, true) ? 'conditional' : 'never';
     }
-    const m = /^(?:(not|only) )?([a-z][a-z0-9-]*)(?: and ([\s\S]+))?$/.exec(q);
+    const m = /^(?:(not|only) )?([a-z_][a-z0-9_-]*)(?: and ([\s\S]+))?$/.exec(q);
     if (!m) {
       return 'never';
     }
     const modifier = m[1] ?? '';
     const mediaType = m[2];
-    const hasConditions = Boolean(m[3]);
-    const isScreenOrAll = mediaType === 'all' || mediaType === 'screen';
-    if (!isScreenOrAll) {
-      if (modifier === 'not') {
-        return hasConditions ? 'conditional' : 'always';
-      }
+    const condPart = m[3] ?? null;
+    if (RESERVED_MEDIA_TYPES.has(mediaType)) {
       return 'never';
     }
-    return hasConditions ? 'conditional' : (modifier === 'not' ? 'never' : 'always');
+    if (condPart !== null && !isValidMediaCondition(condPart, false)) {
+      return 'never';
+    }
+    const isScreenOrAll = mediaType === 'all' || mediaType === 'screen';
+    if (!isScreenOrAll) {
+      // On a screen device, any valid non-screen media type (e.g. print, speech) is false,
+      // so (<non-screen> and <valid-condition>) is also false, and 'not (...)' is always true.
+      return modifier === 'not' ? 'always' : 'never';
+    }
+    if (condPart !== null) {
+      return 'conditional';
+    }
+    return modifier === 'not' ? 'never' : 'always';
   };
 
   const classifyMediaQueryList = (rawMediaAttr) => {
     if (rawMediaAttr === null || rawMediaAttr === undefined) return 'always';
-    const trimmed = trimAscii(rawMediaAttr);
-    if (trimmed === '') return 'always';
+    const cleaned = trimAscii(stripCssCommentsToSpace(String(rawMediaAttr)));
+    if (cleaned === '') return 'always';
     const parts = [];
     let cur = '';
     let depth = 0;
-    for (let i = 0; i < trimmed.length; i += 1) {
-      const ch = trimmed[i];
+    for (let i = 0; i < cleaned.length; i += 1) {
+      const ch = cleaned[i];
+      if (ch === '"' || ch === "'") {
+        const q = ch;
+        cur += ch;
+        i += 1;
+        while (i < cleaned.length) {
+          if (cleaned[i] === '\\' && i + 1 < cleaned.length) {
+            cur += cleaned[i] + cleaned[i + 1];
+            i += 2;
+            continue;
+          }
+          cur += cleaned[i];
+          if (cleaned[i] === q) break;
+          i += 1;
+        }
+        continue;
+      }
       if (ch === '(') depth += 1;
-      else if (ch === ')' && depth > 0) depth -= 1;
+      else if (ch === ')') depth -= 1;
       else if (ch === ',' && depth === 0) {
         parts.push(cur);
         cur = '';
@@ -246,6 +844,23 @@ if (fs.existsSync(indexHtmlPath)) {
       if (cls === 'conditional') sawConditional = true;
     }
     return sawConditional ? 'conditional' : 'never';
+  };
+
+  const extractCssImportMediaQuery = (rawTail) => {
+    let rest = trimAscii(stripCssCommentsToSpace(rawTail));
+    if (/^layer\(/i.test(rest)) {
+      const endIdx = consumeBalancedParens(rest, 5);
+      if (endIdx < 0) return null;
+      rest = trimAscii(rest.slice(endIdx));
+    } else if (/^layer(?=$|[\t\n\f\r ])/i.test(rest)) {
+      rest = trimAscii(rest.slice(5));
+    }
+    if (/^supports\(/i.test(rest)) {
+      const endIdx = consumeBalancedParens(rest, 8);
+      if (endIdx < 0 || trimAscii(rest.slice(9, endIdx - 1)).length === 0) return null;
+      rest = trimAscii(rest.slice(endIdx));
+    }
+    return rest;
   };
 
   const resolveDistAsset = (rawUrl, currentBaseUrl) => {
@@ -389,6 +1004,7 @@ if (fs.existsSync(indexHtmlPath)) {
   };
 
   // Recursively verify CSS @import and url(...) subresources (including bundled @font-face .woff2/.woff/.ttf fonts)
+  const CSS_AT_RULE_STICKY_RE = /@([a-zA-Z-]+)/y;
   const visitedCssAbsPaths = new Set();
   const scanCssTextSubresources = (cssText, cssBaseUrl) => {
     let i = 0;
@@ -426,14 +1042,19 @@ if (fs.existsSync(indexHtmlPath)) {
       return out;
     };
     const readUrlCallArg = () => {
-      // Assumes cssText.slice(i, i + 4).toLowerCase() === 'url('
       i += 4;
       skipCommentsAndWs();
       let urlVal = '';
       if (i < n && (cssText[i] === '"' || cssText[i] === "'")) {
         urlVal = readQuotedString();
         skipCommentsAndWs();
-        while (i < n && cssText[i] !== ')') i += 1;
+        while (i < n && cssText[i] !== ')') {
+          if (cssText[i] === '\\' && i + 1 < n) {
+            i += 2;
+            continue;
+          }
+          i += 1;
+        }
         if (i < n && cssText[i] === ')') i += 1;
       } else {
         while (i < n && cssText[i] !== ')') {
@@ -455,8 +1076,34 @@ if (fs.existsSync(indexHtmlPath)) {
       }
       return urlVal;
     };
+    const readBalancedBraceBody = () => {
+      // Assumes cssText[i] === '{'
+      i += 1;
+      let braceDepth = 1;
+      const blockStart = i;
+      while (i < n && braceDepth > 0) {
+        if (cssText[i] === '/' && cssText[i + 1] === '*') {
+          const endC = cssText.indexOf('*/', i + 2);
+          i = endC >= 0 ? endC + 2 : n;
+          continue;
+        }
+        if (cssText[i] === '"' || cssText[i] === "'") {
+          readQuotedString();
+          continue;
+        }
+        if (cssText[i] === '\\') {
+          i += i + 1 < n ? 2 : 1;
+          continue;
+        }
+        if (cssText[i] === '{') braceDepth += 1;
+        else if (cssText[i] === '}') braceDepth -= 1;
+        i += 1;
+      }
+      return cssText.slice(blockStart, Math.max(blockStart, i - 1));
+    };
 
     while (i < n) {
+      const loopStartI = i;
       if (cssText[i] === '/' && cssText[i + 1] === '*') {
         const endC = cssText.indexOf('*/', i + 2);
         i = endC >= 0 ? endC + 2 : n;
@@ -466,78 +1113,195 @@ if (fs.existsSync(indexHtmlPath)) {
         readQuotedString();
         continue;
       }
+      if (cssText[i] === '\\') {
+        i += i + 1 < n ? 2 : 1;
+        continue;
+      }
       if (cssText[i] === '@') {
-        const atMatch = /^@([a-zA-Z-]+)/.exec(cssText.slice(i));
-        if (atMatch) {
-          const atName = atMatch[1].toLowerCase();
-          i += atMatch[0].length;
-          if (atName === 'import') {
-            skipCommentsAndWs();
-            let importUrl = null;
-            if (i < n && (cssText[i] === '"' || cssText[i] === "'")) {
-              importUrl = readQuotedString();
-            } else if (cssText.slice(i, i + 4).toLowerCase() === 'url(') {
-              importUrl = readUrlCallArg();
+        CSS_AT_RULE_STICKY_RE.lastIndex = i;
+        const atMatch = CSS_AT_RULE_STICKY_RE.exec(cssText);
+        if (!atMatch) {
+          i += 1;
+          continue;
+        }
+        const atName = atMatch[1].toLowerCase();
+        i += atMatch[0].length;
+        if (atName === 'import') {
+          skipCommentsAndWs();
+          let importUrl = null;
+          if (i < n && (cssText[i] === '"' || cssText[i] === "'")) {
+            importUrl = readQuotedString();
+          } else if (cssText.slice(i, i + 4).toLowerCase() === 'url(') {
+            importUrl = readUrlCallArg();
+          }
+          let tail = '';
+          let pDepth = 0;
+          let malformedBlock = false;
+          while (i < n) {
+            if (cssText[i] === '/' && cssText[i + 1] === '*') {
+              const endC = cssText.indexOf('*/', i + 2);
+              i = endC >= 0 ? endC + 2 : n;
+              tail += ' ';
+              continue;
             }
-            let rest = '';
-            while (i < n && cssText[i] !== ';' && cssText[i] !== '{') {
-              rest += cssText[i];
+            if (cssText[i] === '"' || cssText[i] === "'") {
+              const qStart = i;
+              readQuotedString();
+              tail += cssText.slice(qStart, i);
+              continue;
+            }
+            if (cssText[i] === '\\') {
+              const step = i + 1 < n ? 2 : 1;
+              tail += cssText.slice(i, i + step);
+              i += step;
+              continue;
+            }
+            if (cssText[i] === '(') {
+              pDepth += 1;
+              tail += '(';
               i += 1;
+              continue;
             }
-            if (i < n && cssText[i] === ';') i += 1;
-            const importMedia = trimAscii(rest.replace(/\blayer(?:\([^)]*\))?|\bsupports\([^)]*\)/gi, ''));
-            if (importUrl !== null && classifyMediaQueryList(importMedia) !== 'never') {
+            if (cssText[i] === ')') {
+              pDepth -= 1;
+              tail += ')';
+              i += 1;
+              continue;
+            }
+            if (pDepth <= 0 && cssText[i] === ';') {
+              i += 1;
+              break;
+            }
+            if (pDepth <= 0 && cssText[i] === '{') {
+              malformedBlock = true;
+              readBalancedBraceBody();
+              break;
+            }
+            tail += cssText[i];
+            i += 1;
+          }
+          if (!malformedBlock && pDepth === 0 && importUrl !== null) {
+            const importMedia = extractCssImportMediaQuery(tail);
+            if (importMedia !== null && classifyMediaQueryList(importMedia) !== 'never') {
               const resolvedImp = validateAttrUrl(importUrl, 'css @import', cssBaseUrl);
               if (resolvedImp && /\.css$/i.test(resolvedImp.absTarget)) {
                 verifyCssFileSubresources(resolvedImp.absTarget);
               }
             }
-            continue;
           }
-          if (atName === 'media') {
-            let mediaHeader = '';
-            while (i < n && cssText[i] !== '{' && cssText[i] !== ';') {
-              mediaHeader += cssText[i];
-              i += 1;
+          continue;
+        }
+        if (atName === 'media') {
+          let mediaHeader = '';
+          let pDepth = 0;
+          while (i < n) {
+            if (cssText[i] === '/' && cssText[i + 1] === '*') {
+              const endC = cssText.indexOf('*/', i + 2);
+              i = endC >= 0 ? endC + 2 : n;
+              mediaHeader += ' ';
+              continue;
             }
-            if (i < n && cssText[i] === '{') {
-              i += 1;
-              let braceDepth = 1;
-              const blockStart = i;
-              while (i < n && braceDepth > 0) {
-                if (cssText[i] === '/' && cssText[i + 1] === '*') {
-                  const endC = cssText.indexOf('*/', i + 2);
-                  i = endC >= 0 ? endC + 2 : n;
-                  continue;
-                }
-                if (cssText[i] === '"' || cssText[i] === "'") {
-                  readQuotedString();
-                  continue;
-                }
-                if (cssText[i] === '{') braceDepth += 1;
-                else if (cssText[i] === '}') braceDepth -= 1;
-                i += 1;
-              }
-              const blockBody = cssText.slice(blockStart, Math.max(blockStart, i - 1));
-              if (classifyMediaQueryList(mediaHeader) !== 'never') {
-                scanCssTextSubresources(blockBody, cssBaseUrl);
-              }
+            if (cssText[i] === '"' || cssText[i] === "'") {
+              const qStart = i;
+              readQuotedString();
+              mediaHeader += cssText.slice(qStart, i);
+              continue;
             }
-            continue;
+            if (cssText[i] === '\\') {
+              const step = i + 1 < n ? 2 : 1;
+              mediaHeader += cssText.slice(i, i + step);
+              i += step;
+              continue;
+            }
+            if (cssText[i] === '(') pDepth += 1;
+            else if (cssText[i] === ')') pDepth -= 1;
+            else if (pDepth <= 0 && (cssText[i] === '{' || cssText[i] === ';')) {
+              break;
+            }
+            mediaHeader += cssText[i];
+            i += 1;
           }
+          if (i < n && cssText[i] === '{') {
+            const blockBody = readBalancedBraceBody();
+            if (pDepth === 0 && classifyMediaQueryList(mediaHeader) !== 'never') {
+              scanCssTextSubresources(blockBody, cssBaseUrl);
+            }
+          } else if (i < n && cssText[i] === ';') {
+            i += 1;
+          }
+          continue;
         }
         continue;
       }
       if (
+        (cssText[i] === 'i' || cssText[i] === 'I' || cssText[i] === '-') &&
+        (i === 0 || !/[a-zA-Z0-9_\\-]/.test(cssText[i - 1]))
+      ) {
+        const imgSetMatch = /^(?:-webkit-)?image-set\(/i.exec(cssText.slice(i, i + 19));
+        if (imgSetMatch) {
+          i += imgSetMatch[0].length;
+          let pDepth = 1;
+          let inTypeFn = false;
+          while (i < n && pDepth > 0) {
+            if (cssText[i] === '/' && cssText[i + 1] === '*') {
+              const endC = cssText.indexOf('*/', i + 2);
+              i = endC >= 0 ? endC + 2 : n;
+              continue;
+            }
+            if (cssText[i] === '\\') {
+              i += i + 1 < n ? 2 : 1;
+              continue;
+            }
+            if (
+              (cssText[i] === 'u' || cssText[i] === 'U') &&
+              cssText.slice(i, i + 4).toLowerCase() === 'url(' &&
+              !/[a-zA-Z0-9_\\-]/.test(cssText[i - 1])
+            ) {
+              const uVal = readUrlCallArg();
+              validateAttrUrl(uVal, 'css image-set()', cssBaseUrl);
+              continue;
+            }
+            if (
+              (cssText[i] === 't' || cssText[i] === 'T') &&
+              cssText.slice(i, i + 5).toLowerCase() === 'type(' &&
+              !/[a-zA-Z0-9_\\-]/.test(cssText[i - 1])
+            ) {
+              i += 5;
+              pDepth += 1;
+              inTypeFn = true;
+              continue;
+            }
+            if (cssText[i] === '"' || cssText[i] === "'") {
+              const sVal = readQuotedString();
+              if (pDepth === 1 && !inTypeFn) {
+                validateAttrUrl(sVal, 'css image-set()', cssBaseUrl);
+              }
+              continue;
+            }
+            if (cssText[i] === '(') {
+              pDepth += 1;
+            } else if (cssText[i] === ')') {
+              if (inTypeFn && pDepth === 2) inTypeFn = false;
+              pDepth -= 1;
+            }
+            i += 1;
+          }
+          continue;
+        }
+      }
+      if (
         (cssText[i] === 'u' || cssText[i] === 'U') &&
         cssText.slice(i, i + 4).toLowerCase() === 'url(' &&
-        (i === 0 || !/[a-zA-Z0-9_-]/.test(cssText[i - 1]))
+        (i === 0 || !/[a-zA-Z0-9_\\-]/.test(cssText[i - 1]))
       ) {
         const uVal = readUrlCallArg();
         validateAttrUrl(uVal, 'css url()', cssBaseUrl);
         continue;
       }
       i += 1;
+      if (i <= loopStartI) {
+        i = loopStartI + 1;
+      }
     }
   };
 
@@ -553,35 +1317,50 @@ if (fs.existsSync(indexHtmlPath)) {
     scanCssTextSubresources(cssContent, pathToFileURL(cssAbsPath));
   };
 
-  // Recursively verify ES module import graph inside dist/ for executable JS entrypoints
-  const visitedJsAbsPaths = new Set();
-  const verifyJsModuleGraph = (jsAbsPath) => {
-    if (visitedJsAbsPaths.has(jsAbsPath)) return;
-    visitedJsAbsPaths.add(jsAbsPath);
+  // Recursively verify ES module syntax and import graph inside dist/ for external & inline module scripts
+  const visitedJsModuleValidity = new Map();
+  const verifyEsmSpecifiersAgainstBase = (specs, moduleBaseUrl) => {
+    let resolvedLocalJsCount = 0;
+    for (const spec of specs) {
+      if (!spec || !/^(?:\.\.?\/|\/|file:)/i.test(spec)) {
+        continue;
+      }
+      const resolvedChunk = validateAttrUrl(spec, 'esm import', moduleBaseUrl);
+      if (resolvedChunk) {
+        if (/\.(?:m?js)$/i.test(resolvedChunk.absTarget)) {
+          if (verifyJsModuleGraph(resolvedChunk.absTarget)) {
+            resolvedLocalJsCount += 1;
+          }
+        } else if (/\.css$/i.test(resolvedChunk.absTarget)) {
+          verifyCssFileSubresources(resolvedChunk.absTarget);
+        }
+      }
+    }
+    return resolvedLocalJsCount;
+  };
+
+  function verifyJsModuleGraph(jsAbsPath) {
+    if (visitedJsModuleValidity.has(jsAbsPath)) {
+      return visitedJsModuleValidity.get(jsAbsPath);
+    }
+    visitedJsModuleValidity.set(jsAbsPath, true);
+    const relPath = path.posix.join('dist', path.relative(distDir, jsAbsPath).split(path.sep).join('/'));
     let jsSource;
     try {
       jsSource = fs.readFileSync(jsAbsPath, 'utf8');
     } catch {
-      return;
+      missing.push(relPath);
+      visitedJsModuleValidity.set(jsAbsPath, false);
+      return false;
     }
-    let imports = [];
-    try {
-      [imports] = parseEsmImports(jsSource);
-    } catch {
-      return;
+    const { valid, specs } = analyzeEsmModule(jsSource);
+    if (!valid) {
+      missing.push(`${relPath} (JavaScript syntax error)`);
+      visitedJsModuleValidity.set(jsAbsPath, false);
     }
-    const jsBaseUrl = pathToFileURL(jsAbsPath);
-    for (const imp of imports) {
-      const spec = imp.n;
-      if (!spec || (!spec.startsWith('./') && !spec.startsWith('../') && !spec.startsWith('/'))) {
-        continue;
-      }
-      const resolvedChunk = validateAttrUrl(spec, 'esm import', jsBaseUrl);
-      if (resolvedChunk && /\.(?:m?js)$/i.test(resolvedChunk.absTarget)) {
-        verifyJsModuleGraph(resolvedChunk.absTarget);
-      }
-    }
-  };
+    verifyEsmSpecifiersAgainstBase(specs, pathToFileURL(jsAbsPath));
+    return valid;
+  }
 
   // Exact WHATWG MIME Sniffing §4.2 JavaScript MIME type essence set
   const jsMimeEssences = new Set([
@@ -650,7 +1429,11 @@ if (fs.existsSync(indexHtmlPath)) {
     }
 
     if (tag === 'style' && !el.__inMediaFallback) {
-      if (classifyMediaQueryList(hasAttr(el, 'media') ? getAttr(el, 'media') : null) !== 'never') {
+      const styleType = hasAttr(el, 'type') ? trimAscii(getAttr(el, 'type')).toLowerCase() : '';
+      if (
+        (styleType === '' || styleType === 'text/css') &&
+        classifyMediaQueryList(hasAttr(el, 'media') ? getAttr(el, 'media') : null) !== 'never'
+      ) {
         const styleText = (el.childNodes ?? []).map((c) => c.value ?? '').join('');
         if (styleText) scanCssTextSubresources(styleText, getCurrentBaseUrl());
       }
@@ -663,12 +1446,26 @@ if (fs.existsSync(indexHtmlPath)) {
         const content = getAttr(el, 'content');
         if (content !== null) {
           for (const policy of content.split(',')) {
+            let sawBaseUri = false;
+            const directiveMap = new Map();
             for (const rawDir of policy.split(';')) {
               const parts = trimAscii(rawDir).split(/[\t\n\f\r ]+/).filter(Boolean);
-              if (parts.length > 0 && parts[0].toLowerCase() === 'base-uri') {
-                activeCspBaseUriDirectives.push(parts.slice(1).map((t) => t.toLowerCase()));
-                break;
+              if (parts.length === 0) continue;
+              const dirName = parts[0].toLowerCase();
+              if (!directiveMap.has(dirName)) {
+                directiveMap.set(dirName, parts.slice(1));
               }
+              if (!sawBaseUri && dirName === 'base-uri') {
+                sawBaseUri = true;
+                activeCspBaseUriDirectives.push(parts.slice(1).map((t) => t.toLowerCase()));
+              }
+            }
+            const effScript =
+              directiveMap.get('script-src-elem') ??
+              directiveMap.get('script-src') ??
+              directiveMap.get('default-src');
+            if (effScript !== undefined) {
+              activeCspScriptDirectives.push(effScript);
             }
           }
         }
@@ -730,7 +1527,24 @@ if (fs.existsSync(indexHtmlPath)) {
         }
       }
 
-      if (!hasAttr(el, 'src')) continue;
+      if (!hasAttr(el, 'src')) {
+        const inlineCode = (el.childNodes ?? []).map((c) => c.value ?? '').join('');
+        if (trimAscii(inlineCode).length === 0) continue;
+        if (!isInlineScriptAllowedByActiveCsp(el, inlineCode)) continue;
+        if (scriptKind === 'module') {
+          const { valid, specs } = analyzeEsmModule(inlineCode);
+          if (!valid) {
+            missing.push('dist/index.html (inline module script syntax error)');
+          }
+          const resolvedCount = verifyEsmSpecifiersAgainstBase(specs, curBaseUrl);
+          if (valid && resolvedCount > 0) {
+            validExecutableEntryScripts += 1;
+          }
+        } else if (!checkClassicJsSyntax(inlineCode)) {
+          missing.push('dist/index.html (inline classic script syntax error)');
+        }
+        continue;
+      }
       const rawSrc = getAttr(el, 'src');
       if (trimAscii(rawSrc).length === 0) {
         missing.push('dist/index.html (empty executable script src)');
@@ -742,20 +1556,25 @@ if (fs.existsSync(indexHtmlPath)) {
         missing.push(`dist/index.html (invalid script src: ${resolved.invalid})`);
         continue;
       }
-      checkNonEmptyFile(resolved.relPath);
+      const existsOk = checkNonEmptyFile(resolved.relPath);
       if (!/\.(?:m?js)$/i.test(resolved.absTarget)) {
         missing.push(`dist/index.html (non-JavaScript executable script src: ${resolved.relPath})`);
-      } else {
-        try {
-          const st = fs.statSync(resolved.absTarget);
-          if (st.isFile() && st.size > 0) {
-            validExecutableEntryScripts += 1;
-            if (scriptKind === 'module') {
-              verifyJsModuleGraph(resolved.absTarget);
-            }
+      } else if (existsOk) {
+        validExecutableEntryScripts += 1;
+        if (scriptKind === 'module') {
+          verifyJsModuleGraph(resolved.absTarget);
+        } else {
+          let classicSrc = '';
+          let syntaxOk = false;
+          try {
+            classicSrc = fs.readFileSync(resolved.absTarget, 'utf8');
+            syntaxOk = checkClassicJsSyntax(classicSrc);
+          } catch {
+            syntaxOk = false;
           }
-        } catch {
-          // already recorded by checkNonEmptyFile
+          if (!syntaxOk) {
+            missing.push(`${resolved.relPath} (JavaScript syntax error)`);
+          }
         }
       }
       continue;
@@ -765,8 +1584,15 @@ if (fs.existsSync(indexHtmlPath)) {
       if (el.__inMediaFallback) continue;
       const relTokens = trimAscii(getAttr(el, 'rel')).toLowerCase().split(/[\t\n\f\r ]+/).filter(Boolean);
       if (!relTokens.some((t) => subresourceLinkRels.has(t))) continue;
-      if (hasAttr(el, 'disabled') && relTokens.includes('stylesheet') && relTokens.every((t) => t === 'stylesheet' || t === 'alternate')) {
-        continue;
+      const isOnlyStylesheetRel =
+        relTokens.includes('stylesheet') &&
+        relTokens.every((t) => t === 'stylesheet' || t === 'alternate');
+      if (isOnlyStylesheetRel) {
+        if (hasAttr(el, 'disabled')) continue;
+        if (hasAttr(el, 'type')) {
+          const linkMime = trimAscii(getAttr(el, 'type')).split(';', 1)[0].trim().toLowerCase();
+          if (linkMime !== '' && linkMime !== 'text/css') continue;
+        }
       }
       const linkMediaClass = classifyMediaQueryList(hasAttr(el, 'media') ? getAttr(el, 'media') : null);
       if (linkMediaClass === 'never') continue;
@@ -783,8 +1609,13 @@ if (fs.existsSync(indexHtmlPath)) {
         }
       } else if (hasAttr(el, 'href')) {
         const resolvedLink = validateAttrUrl(getAttr(el, 'href'), 'link href', curBaseUrl);
-        if (resolvedLink && relTokens.includes('stylesheet') && /\.css$/i.test(resolvedLink.absTarget)) {
-          verifyCssFileSubresources(resolvedLink.absTarget);
+        if (resolvedLink) {
+          if (relTokens.includes('stylesheet') && /\.css$/i.test(resolvedLink.absTarget)) {
+            verifyCssFileSubresources(resolvedLink.absTarget);
+          }
+          if (relTokens.includes('modulepreload') && /\.(?:m?js)$/i.test(resolvedLink.absTarget)) {
+            verifyJsModuleGraph(resolvedLink.absTarget);
+          }
         }
       }
     } else if (tag === 'source') {
