@@ -108,43 +108,120 @@ for (const sub of ['src/electron', 'src/core', 'src/bridges', 'src/shared']) {
   walkTsSources(sub);
 }
 
-// 3. Parse dist/index.html with linkedom HTML5 DOM parser and Electron file:// URL resolution:
-//    require >= 1 active executable local JS <script src> and verify all active local HTML5 subresources inside dist/
-const { parseHTML } = await import('linkedom');
+// 3. Parse dist/index.html with parse5 (WHATWG HTML5 spec-compliant tokenizer/tree-builder, scriptingEnabled: true)
+//    and Electron file:// URL + CSP base-uri resolution: require >= 1 active executable local JS <script src>
+//    and verify all active local HTML5 subresources inside dist/
+const parse5 = await import('parse5');
+const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const distDir = path.resolve(rootDir, 'dist');
 const indexHtmlPath = path.join(distDir, 'index.html');
 if (fs.existsSync(indexHtmlPath)) {
   const html = fs.readFileSync(indexHtmlPath, 'utf8');
-  const { document } = parseHTML(html);
+  const doc = parse5.parse(html, { scriptingEnabled: true });
 
-  const getAttrCI = (el, nameLower) => {
-    for (const attr of el.attributes ?? []) {
-      if (String(attr.name).toLowerCase() === nameLower) {
-        return String(attr.value);
-      }
+  const trimAscii = (s) => String(s ?? '').replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+  const getAttr = (el, nameLower) => {
+    for (const attr of el.attrs ?? []) {
+      if (!attr.prefix && attr.name === nameLower) return attr.value;
     }
     return null;
   };
-  const hasAttrCI = (el, nameLower) => getAttrCI(el, nameLower) !== null;
+  const hasAttr = (el, nameLower) => getAttr(el, nameLower) !== null;
 
-  let baseFileUrl = pathToFileURL(indexHtmlPath);
-  for (const baseEl of document.querySelectorAll('base')) {
-    if (baseEl.closest('template, noscript')) continue;
-    const rawBaseHref = getAttrCI(baseEl, 'href');
-    if (rawBaseHref !== null && rawBaseHref.trim().length > 0) {
-      try {
-        baseFileUrl = new URL(rawBaseHref.trim(), baseFileUrl);
-      } catch {
-        missing.push(`dist/index.html (invalid <base href>: ${rawBaseHref.trim()})`);
+  // Traverse active HTML-namespace document tree (parse5 keeps <template> content in node.content, not childNodes,
+  // and parses iframe/noembed/noframes/noscript/style/xmp/textarea/title/plaintext as rawtext/RCDATA text nodes)
+  const htmlElements = [];
+  const walkDom = (node, parentEl, inHead, inMediaFallback) => {
+    const isHtmlEl = Boolean(node && node.tagName && node.namespaceURI === HTML_NS);
+    let nextInHead = inHead;
+    let nextInFallback = inMediaFallback;
+    if (isHtmlEl) {
+      node.__parentHtmlEl = parentEl;
+      node.__inHead = inHead || node.tagName === 'head';
+      node.__inMediaFallback = inMediaFallback;
+      htmlElements.push(node);
+      if (node.tagName === 'head') nextInHead = true;
+      if (node.tagName === 'video' || node.tagName === 'audio' || node.tagName === 'canvas') {
+        nextInFallback = true;
       }
-      break;
+      // Do not descend into foreign namespaces; only descend into HTML elements
+      for (const child of node.childNodes ?? []) {
+        walkDom(child, node, nextInHead, nextInFallback);
+      }
+      return;
     }
+    if (node && !node.tagName) {
+      for (const child of node.childNodes ?? []) {
+        walkDom(child, parentEl, nextInHead, nextInFallback);
+      }
+    }
+  };
+  walkDom(doc, null, false, false);
+
+  // Extract active <meta http-equiv="Content-Security-Policy" content="..."> policies inside <head>
+  const cspBaseUriDirectives = [];
+  for (const el of htmlElements) {
+    if (el.tagName !== 'meta' || !el.__inHead) continue;
+    const httpEquiv = trimAscii(getAttr(el, 'http-equiv')).toLowerCase();
+    if (httpEquiv !== 'content-security-policy') continue;
+    const content = getAttr(el, 'content');
+    if (content === null) continue;
+    for (const policy of content.split(',')) {
+      for (const rawDir of policy.split(';')) {
+        const parts = trimAscii(rawDir).split(/[\t\n\f\r ]+/).filter(Boolean);
+        if (parts.length > 0 && parts[0].toLowerCase() === 'base-uri') {
+          cspBaseUriDirectives.push(parts.slice(1).map((t) => t.toLowerCase()));
+          break; // CSP3: first base-uri directive per policy wins
+        }
+      }
+    }
+  }
+
+  const isBaseUrlAllowedByCsp = (candidateUrl) => {
+    for (const tokens of cspBaseUriDirectives) {
+      if (tokens.length === 0 || tokens.includes("'none'")) return false;
+      let matched = false;
+      for (const tok of tokens) {
+        if (tok === '*') {
+          matched = true;
+          break;
+        }
+        if (tok === "'self'" && candidateUrl.protocol === 'file:') {
+          matched = true;
+          break;
+        }
+        if (/^[a-z][a-z0-9+.-]*:$/.test(tok) && candidateUrl.protocol.toLowerCase() === tok) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+    return true;
+  };
+
+  // WHATWG HTML5 §2.5.2 Document base URL: first <base href> in tree order, subject to CSP base-uri
+  const fallbackBaseUrl = pathToFileURL(indexHtmlPath);
+  let baseFileUrl = fallbackBaseUrl;
+  for (const el of htmlElements) {
+    if (el.tagName !== 'base') continue;
+    if (!hasAttr(el, 'href')) continue;
+    const rawBaseHref = trimAscii(getAttr(el, 'href'));
+    try {
+      const parsedBase = new URL(rawBaseHref, fallbackBaseUrl);
+      if (isBaseUrlAllowedByCsp(parsedBase)) {
+        baseFileUrl = parsedBase;
+      }
+    } catch {
+      // Invalid <base href> falls back to document fallbackBaseUrl per WHATWG HTML5 §2.5.2
+    }
+    break;
   }
 
   const resolveDistAsset = (rawUrl) => {
     if (typeof rawUrl !== 'string') return null;
-    const trimmed = rawUrl.trim();
-    if (!trimmed || trimmed.startsWith('#') || /^(?:https?:|data:|blob:|mailto:|javascript:)/i.test(trimmed)) {
+    const trimmed = trimAscii(rawUrl);
+    if (!trimmed || trimmed.startsWith('#') || /^(?:https?:|data:|blob:|mailto:|javascript:|about:)/i.test(trimmed)) {
       return null;
     }
     if (trimmed.startsWith('//')) {
@@ -157,7 +234,7 @@ if (fs.existsSync(indexHtmlPath)) {
       return { invalid: trimmed };
     }
     if (parsedUrl.protocol !== 'file:') {
-      return null;
+      return { invalid: trimmed };
     }
     let absTarget;
     try {
@@ -174,18 +251,17 @@ if (fs.existsSync(indexHtmlPath)) {
     };
   };
 
-  // Parse HTML5 srcset candidate strings ("./a.png 1x, ./b.png 2x" or URLs containing commas before descriptors)
   const extractSrcsetUrls = (rawSrcset) => {
     if (typeof rawSrcset !== 'string') return [];
     const urls = [];
     let i = 0;
     const n = rawSrcset.length;
     while (i < n) {
-      while (i < n && /[\s,]/.test(rawSrcset[i])) i += 1;
+      while (i < n && /[\t\n\f\r ,]/.test(rawSrcset[i])) i += 1;
       if (i >= n) break;
       const start = i;
-      while (i < n && !/\s/.test(rawSrcset[i])) {
-        if (rawSrcset[i] === ',' && (i + 1 >= n || /\s/.test(rawSrcset[i + 1]))) {
+      while (i < n && !/[\t\n\f\r ]/.test(rawSrcset[i])) {
+        if (rawSrcset[i] === ',' && (i + 1 >= n || /[\t\n\f\r ]/.test(rawSrcset[i + 1]))) {
           break;
         }
         i += 1;
@@ -217,13 +293,14 @@ if (fs.existsSync(indexHtmlPath)) {
     checkNonEmptyFile(resolved.relPath);
   };
 
-  const executableScriptTypes = new Set([
-    '',
-    'module',
-    'text/javascript',
-    'application/javascript',
-    'text/ecmascript',
+  // Exact WHATWG MIME Sniffing §4.2 JavaScript MIME type essence set
+  const jsMimeEssences = new Set([
     'application/ecmascript',
+    'application/javascript',
+    'application/x-ecmascript',
+    'application/x-javascript',
+    'text/ecmascript',
+    'text/javascript',
     'text/javascript1.0',
     'text/javascript1.1',
     'text/javascript1.2',
@@ -234,23 +311,53 @@ if (fs.existsSync(indexHtmlPath)) {
     'text/livescript',
     'text/x-ecmascript',
     'text/x-javascript',
-    'application/ecmascript',
-    'application/x-ecmascript',
-    'application/x-javascript',
   ]);
 
+  // WHATWG HTML5 §4.12.1.1 Prepare a script
   let validExecutableEntryScripts = 0;
-  for (const scriptEl of document.querySelectorAll('script')) {
-    if (scriptEl.closest('template, noscript, svg')) continue;
-    const rawType = (getAttrCI(scriptEl, 'type') ?? '').trim().toLowerCase();
-    const isLegacyEventFor = hasAttrCI(scriptEl, 'for') && hasAttrCI(scriptEl, 'event');
-    const isExecutableType =
-      executableScriptTypes.has(rawType) &&
-      !hasAttrCI(scriptEl, 'nomodule') &&
-      !isLegacyEventFor;
-    if (!isExecutableType) continue;
-    if (!hasAttrCI(scriptEl, 'src')) continue;
-    const rawSrc = getAttrCI(scriptEl, 'src');
+  for (const scriptEl of htmlElements) {
+    if (scriptEl.tagName !== 'script') continue;
+    const hasType = hasAttr(scriptEl, 'type');
+    const typeVal = getAttr(scriptEl, 'type');
+    const hasLang = hasAttr(scriptEl, 'language');
+    const langVal = getAttr(scriptEl, 'language');
+
+    let scriptBlockTypeString;
+    if ((hasType && typeVal === '') || (!hasType && hasLang && langVal === '') || (!hasType && !hasLang)) {
+      scriptBlockTypeString = 'text/javascript';
+    } else if (hasType) {
+      scriptBlockTypeString = trimAscii(typeVal);
+    } else {
+      scriptBlockTypeString = `text/${langVal}`;
+    }
+
+    const lowerType = scriptBlockTypeString.toLowerCase();
+    let scriptKind = null;
+    if (lowerType === 'module') {
+      scriptKind = 'module';
+    } else if (jsMimeEssences.has(lowerType)) {
+      scriptKind = 'classic';
+    } else {
+      continue;
+    }
+
+    if (scriptKind === 'classic' && hasAttr(scriptEl, 'nomodule')) {
+      continue;
+    }
+    if (scriptKind === 'classic' && hasAttr(scriptEl, 'event') && hasAttr(scriptEl, 'for')) {
+      const forVal = trimAscii(getAttr(scriptEl, 'for')).toLowerCase();
+      const evVal = trimAscii(getAttr(scriptEl, 'event')).toLowerCase();
+      if (forVal !== 'window' || (evVal !== 'onload' && evVal !== 'onload()')) {
+        continue;
+      }
+    }
+
+    if (!hasAttr(scriptEl, 'src')) continue;
+    const rawSrc = getAttr(scriptEl, 'src');
+    if (trimAscii(rawSrc).length === 0) {
+      missing.push('dist/index.html (empty executable script src)');
+      continue;
+    }
     const resolved = resolveDistAsset(rawSrc);
     if (!resolved) continue;
     if ('invalid' in resolved) {
@@ -276,32 +383,77 @@ if (fs.existsSync(indexHtmlPath)) {
     missing.push('dist/index.html (missing executable local JavaScript <script src> entry)');
   }
 
-  for (const el of document.querySelectorAll('*')) {
-    if (el.closest('template, noscript')) continue;
-    const tag = String(el.tagName || '').toLowerCase();
+  const subresourceLinkRels = new Set([
+    'stylesheet',
+    'modulepreload',
+    'preload',
+    'prefetch',
+    'icon',
+    'apple-touch-icon',
+    'apple-touch-startup-image',
+    'manifest',
+    'mask-icon',
+  ]);
+
+  for (const el of htmlElements) {
+    const tag = el.tagName;
     if (tag === 'link') {
-      if (hasAttrCI(el, 'href')) validateAttrUrl(getAttrCI(el, 'href'), 'link href');
-      if (hasAttrCI(el, 'imagesrcset')) {
-        for (const u of extractSrcsetUrls(getAttrCI(el, 'imagesrcset'))) {
+      const relTokens = trimAscii(getAttr(el, 'rel')).toLowerCase().split(/[\t\n\f\r ]+/).filter(Boolean);
+      if (!relTokens.some((t) => subresourceLinkRels.has(t))) continue;
+      if (hasAttr(el, 'disabled') && relTokens.includes('stylesheet') && relTokens.every((t) => t === 'stylesheet' || t === 'alternate')) {
+        continue;
+      }
+      const isImagePreloadWithSrcset =
+        relTokens.includes('preload') &&
+        trimAscii(getAttr(el, 'as')).toLowerCase() === 'image' &&
+        hasAttr(el, 'imagesrcset') &&
+        extractSrcsetUrls(getAttr(el, 'imagesrcset')).length > 0;
+      if (isImagePreloadWithSrcset) {
+        for (const u of extractSrcsetUrls(getAttr(el, 'imagesrcset'))) {
           validateAttrUrl(u, 'link imagesrcset');
         }
+      } else if (hasAttr(el, 'href')) {
+        validateAttrUrl(getAttr(el, 'href'), 'link href');
       }
-    } else if (tag === 'img' || tag === 'source') {
-      if (hasAttrCI(el, 'src')) validateAttrUrl(getAttrCI(el, 'src'), `${tag} src`);
-      if (hasAttrCI(el, 'srcset')) {
-        for (const u of extractSrcsetUrls(getAttrCI(el, 'srcset'))) {
-          validateAttrUrl(u, `${tag} srcset`);
+    } else if (tag === 'source') {
+      const parentTag = el.__parentHtmlEl?.tagName ?? '';
+      if (parentTag === 'picture') {
+        if (hasAttr(el, 'srcset')) {
+          for (const u of extractSrcsetUrls(getAttr(el, 'srcset'))) {
+            validateAttrUrl(u, 'picture source srcset');
+          }
         }
+      } else if ((parentTag === 'video' || parentTag === 'audio') && !hasAttr(el.__parentHtmlEl, 'src')) {
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), `${parentTag} source src`);
       }
-    } else if (tag === 'video') {
-      if (hasAttrCI(el, 'src')) validateAttrUrl(getAttrCI(el, 'src'), 'video src');
-      if (hasAttrCI(el, 'poster')) validateAttrUrl(getAttrCI(el, 'poster'), 'video poster');
-    } else if (tag === 'audio' || tag === 'track' || tag === 'embed' || tag === 'iframe') {
-      if (hasAttrCI(el, 'src')) validateAttrUrl(getAttrCI(el, 'src'), `${tag} src`);
-    } else if (tag === 'object') {
-      if (hasAttrCI(el, 'data')) validateAttrUrl(getAttrCI(el, 'data'), 'object data');
-    } else if (tag === 'input' && (getAttrCI(el, 'type') ?? '').trim().toLowerCase() === 'image') {
-      if (hasAttrCI(el, 'src')) validateAttrUrl(getAttrCI(el, 'src'), 'input[type=image] src');
+    } else if (tag === 'track') {
+      const parentTag = el.__parentHtmlEl?.tagName ?? '';
+      if (parentTag === 'video' || parentTag === 'audio') {
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'track src');
+      }
+    } else {
+      if (el.__inMediaFallback) continue;
+      if (tag === 'img') {
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'img src');
+        if (hasAttr(el, 'srcset')) {
+          for (const u of extractSrcsetUrls(getAttr(el, 'srcset'))) {
+            validateAttrUrl(u, 'img srcset');
+          }
+        }
+      } else if (tag === 'video') {
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'video src');
+        if (hasAttr(el, 'poster')) validateAttrUrl(getAttr(el, 'poster'), 'video poster');
+      } else if (tag === 'audio' || tag === 'embed') {
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), `${tag} src`);
+      } else if (tag === 'iframe') {
+        if (!hasAttr(el, 'srcdoc') && hasAttr(el, 'src')) {
+          validateAttrUrl(getAttr(el, 'src'), 'iframe src');
+        }
+      } else if (tag === 'object') {
+        if (hasAttr(el, 'data')) validateAttrUrl(getAttr(el, 'data'), 'object data');
+      } else if (tag === 'input' && trimAscii(getAttr(el, 'type')).toLowerCase() === 'image') {
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'input[type=image] src');
+      }
     }
   }
 }
