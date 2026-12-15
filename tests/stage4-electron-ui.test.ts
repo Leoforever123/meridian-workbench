@@ -15864,26 +15864,42 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               }
             }
 
-            // Round 38 regressions:
-            // (h) Concurrent source disappearance combined with independently occupied quarantine slot (`vanishForeign`),
-            //     `stdoutNull`, and `collisionGone`;
-            // (i) Repeated 242, 243, and 255-byte filenames (`repeat242`, `repeat243`, `repeat255`) + 12-wave `multi` / `atSeal`;
-            // (j) Initial sealing & exceptional recovery permission retries + post-exception mode reconciliation
-            //     (`sealOnce`, `sealLost`, `innerOpenOnce`, `vsubOpenOnce`, `sealRecovery`).
+            // Round 38 & Round 39 regressions:
+            // (h) Concurrent source disappearance & collision combined with ambiguous/uncaptured/lost movement results
+            //     (`vanishForeign`, `vanishForeign+stdoutNull`, `vanishForeign+lostStatus`, `vanishForeign+lostResult`,
+            //      `stdoutNull`, `stdoutNullReplacement`, `collisionGone`, `collisionGone+stdoutNull`,
+            //      `collisionGone+lostStatus`, `collisionGone+lostResult`, `writeErrorFilename`, `writeErrorFilename+lostStatus`);
+            // (i) Repeated 242, 243, and 255-byte filenames (`repeat242`, `repeat243`, `repeat255`, `repeatFFFD255` valid U+FFFD)
+            //     + 12-wave `multi` + 12-successive-seal `atSeal12` (enforcing >= 13 teardown drain rounds);
+            // (j) Descriptor-bound initial sealing & exceptional recovery permission retries + pathname-replacement
+            //     between retries (`sealOnce`, `sealLost`, `sealReplaceOutside`, `sealReplaceInside`,
+            //     `innerOpenOnce`, `vsubOpenOnce`, `sealRecovery`).
             const runR38Scenario = (
               r38Op: 'new' | 'existing' | 'remove',
               r38Sc:
                 | 'vanishForeign'
+                | 'vanishForeign+stdoutNull'
+                | 'vanishForeign+lostStatus'
+                | 'vanishForeign+lostResult'
                 | 'stdoutNull'
+                | 'stdoutNullReplacement'
                 | 'collisionGone'
+                | 'collisionGone+stdoutNull'
+                | 'collisionGone+lostStatus'
+                | 'collisionGone+lostResult'
+                | 'writeErrorFilename'
+                | 'writeErrorFilename+lostStatus'
                 | 'sealOnce'
                 | 'sealLost'
+                | 'sealReplaceOutside'
+                | 'sealReplaceInside'
                 | 'innerOpenOnce'
                 | 'vsubOpenOnce'
                 | 'sealRecovery'
                 | 'repeat242'
                 | 'repeat243'
                 | 'repeat255'
+                | 'repeatFFFD255'
                 | 'multi'
                 | 'atSeal12'
             ) => {
@@ -15894,7 +15910,10 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 'disposable-visual-gate\n',
                 { mode: 0o600 }
               );
-              const target = path.join(dir, 'sample.pdf');
+              const targetLeaf = r38Sc.startsWith('writeErrorFilename')
+                ? 'write error.pdf'
+                : 'sample.pdf';
+              const target = path.join(dir, targetLeaf);
               const durableRoots = [path.join(base, 'unused')];
               const held: number[] = [];
               const hold = (p: string, flags: fs.OpenMode = 'r'): number => {
@@ -15910,6 +15929,9 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
 
               let outer = -1;
               let inner = -1;
+              const allInners: number[] = [];
+              let replacementOuterDirFd = -1;
+              let innerSealCalls = 0;
               let old = -1;
               let injections = 0;
               let errHead = 'ok';
@@ -15954,6 +15976,17 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 injections += 1;
                 throw Object.assign(new Error('test EIO'), { code: 'EIO' });
               };
+              const replaceOuterPathnameAndFault = (outerPath: string) => {
+                const movedDest =
+                  r38Sc === 'sealReplaceInside'
+                    ? path.join(dir, 'moved-aside-airlock')
+                    : path.join(base, 'moved-aside-airlock');
+                fs.renameSync(outerPath, movedDest);
+                origMk38(outerPath, { mode: 0o750 });
+                origCh38(outerPath, 0o750);
+                replacementOuterDirFd = hold(outerPath, oPathDir);
+                fault();
+              };
 
               const mk38 = vi.spyOn(fs, 'mkdirSync').mockImplementation(((
                 p: fs.PathLike,
@@ -15961,9 +15994,14 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               ) => {
                 const pStr = String(p);
                 const z = (origMk38 as (...a: unknown[]) => unknown)(p, ...args);
-                if (/\/(q|stage)$/.test(pStr)) {
-                  outer = hold(path.dirname(pStr), oPathDir);
+                if (/\/(q(-[0-9a-f]+)?|stage)$/.test(pStr)) {
+                  const rawOuter = path.dirname(pStr);
+                  const resolvedOuter = /^\/proc\/self\/fd\/\d+$/.test(rawOuter)
+                    ? fs.readlinkSync(rawOuter)
+                    : rawOuter;
+                  outer = hold(resolvedOuter, oPathDir);
                   inner = hold(pStr, oPathDir);
+                  allInners.push(inner);
                   sample();
                 }
                 return z as string | undefined;
@@ -15984,11 +16022,17 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 }
                 if (
                   injections === 0 &&
-                  r38Sc === 'atSeal12' &&
                   m === 0 &&
-                  /\/(q|stage)$/.test(nm)
+                  (r38Sc === 'sealReplaceOutside' || r38Sc === 'sealReplaceInside') &&
+                  /\.vg-(qair|newclean)-[^/]+$/.test(nm)
                 ) {
-                  putViaOPath('entry1');
+                  replaceOuterPathnameAndFault(nm);
+                }
+                if (m === 0 && /\/(q(-[0-9a-f]+)?|stage)$/.test(nm)) {
+                  innerSealCalls += 1;
+                  if (r38Sc === 'atSeal12' && injections < 12) {
+                    putViaOPath(`seal_entry_${injections + 1}`);
+                  }
                 }
                 origFc38(fd, m);
                 sample();
@@ -16011,7 +16055,20 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 if (r38Sc === 'sealOnce' && m === 0 && nm.includes('.vg-airlock-') && injections === 0) {
                   fault();
                 }
-                if (r38Sc === 'innerOpenOnce' && m === 0o700 && /\/(q|stage)$/.test(nm) && injections === 0) {
+                if (
+                  (r38Sc === 'sealReplaceOutside' || r38Sc === 'sealReplaceInside') &&
+                  m === 0 &&
+                  nm.includes('.vg-airlock-') &&
+                  injections === 0
+                ) {
+                  replaceOuterPathnameAndFault(nm);
+                }
+                if (
+                  r38Sc === 'innerOpenOnce' &&
+                  m === 0o700 &&
+                  /\/(q(-[0-9a-f]+)?|stage)$/.test(nm) &&
+                  injections === 0
+                ) {
                   fault();
                 }
                 if (r38Sc === 'vsubOpenOnce' && m === 0o700 && nm.includes('/.vg-vsub-') && injections === 0) {
@@ -16019,7 +16076,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 }
                 if (
                   r38Sc === 'sealRecovery' &&
-                  /\/(q|stage)$/.test(nm) &&
+                  /\/(q(-[0-9a-f]+)?|stage)$/.test(nm) &&
                   ((m === 0o700 && injections < 3) || (m === 0 && injections === 3))
                 ) {
                   fault();
@@ -16031,9 +16088,22 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 }
               }) as typeof fs.chmodSync);
 
-              const repeatName = r38Sc.startsWith('repeat')
-                ? 'r'.repeat(Number(r38Sc.slice(6)))
-                : '';
+              const repeatName =
+                r38Sc === 'repeatFFFD255'
+                  ? '\uFFFD'.repeat(85)
+                  : r38Sc.startsWith('repeat')
+                    ? 'r'.repeat(Number(r38Sc.slice(6)))
+                    : '';
+
+              const isVanishForeign =
+                r38Sc.startsWith('vanishForeign') || r38Sc.startsWith('writeErrorFilename');
+              const isCollisionGone = r38Sc.startsWith('collisionGone');
+              const hasStdoutNull =
+                r38Sc === 'stdoutNull' ||
+                r38Sc === 'stdoutNullReplacement' ||
+                r38Sc.endsWith('+stdoutNull');
+              const hasLostStatus = r38Sc.endsWith('+lostStatus');
+              const hasLostResult = r38Sc.endsWith('+lostResult');
 
               const sp38 = vi.spyOn(cp, 'spawnSync').mockImplementation(((
                 bin: string,
@@ -16046,14 +16116,20 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 const mv = bin.endsWith('/mv') && argArr.includes('-n');
                 const dst = mv ? path.basename(argArr[argArr.length - 1] ?? '') : '';
                 const src = mv ? path.basename(argArr[argArr.length - 2] ?? '') : '';
-                const toQ = mv && src === 'sample.pdf';
+                const toQ = mv && src === targetLeaf;
                 const slot = mv && typeof dstFd === 'number' ? `${pd(dstFd)}/${dst}` : '';
                 let execOpts = o;
 
                 if (bin.endsWith('/unlink') && injections === 0 && (repeatName || r38Sc === 'multi')) {
                   putViaOPath(repeatName || 'entry1');
                 }
-                if (toQ && r38Sc === 'vanishForeign') {
+                if (toQ && r38Sc === 'stdoutNullReplacement' && injections === 0) {
+                  const repPath = path.join(base, 'replacement');
+                  fs.writeFileSync(repPath, 'concurrent', { mode: 0o600 });
+                  fs.renameSync(repPath, target);
+                  oth.push(hold(target));
+                }
+                if (toQ && isVanishForeign) {
                   const child = origSpawnSync(
                     '/usr/bin/python3',
                     [
@@ -16064,17 +16140,17 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     ],
                     { stdio: ['ignore', 'pipe', 'pipe', inner] } as never
                   );
-                  expect(child.status, `vanishForeign child ${r38Op}`).toBe(0);
+                  expect(child.status, `vanishForeign child ${r38Op}:${r38Sc}`).toBe(0);
                   oth.push(hold(slot));
                   injections += 1;
                 }
-                if (toQ && r38Sc === 'stdoutNull') {
+                if (toQ && hasStdoutNull) {
                   injections += 1;
                   const altStdio = [...stdio];
                   altStdio[1] = 'ignore';
                   execOpts = { ...(o as Record<string, unknown>), stdio: altStdio };
                 }
-                if (toQ && r38Sc === 'collisionGone') {
+                if (toQ && isCollisionGone) {
                   injections += 1;
                   fs.writeFileSync(slot, 'foreign', { flag: 'wx', mode: 0o600 });
                   oth.push(hold(slot));
@@ -16085,8 +16161,22 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   old = hold(target);
                   throw new Error('rejected');
                 }
-                if (toQ && r38Sc === 'collisionGone') {
+                if (toQ && isCollisionGone) {
                   fs.renameSync(target, path.join(dir, 'moved-aside'));
+                }
+                if (toQ && hasLostStatus) {
+                  injections += 1;
+                  throw Object.assign(new Error('spawn lost status'), { code: 'EIO' });
+                }
+                if (toQ && hasLostResult) {
+                  injections += 1;
+                  return {
+                    ...r,
+                    status: null,
+                    signal: 'SIGKILL',
+                    stdout: '',
+                    stderr: '',
+                  } as unknown as ReturnType<typeof cp.spawnSync>;
                 }
                 if (mv && repeatName && src === repeatName) {
                   if (Buffer.byteLength(dst, 'utf8') > 255) {
@@ -16100,7 +16190,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   mv &&
                   src === `entry${injections}` &&
                   r.status === 0 &&
-                  (r38Sc === 'multi' || r38Sc === 'atSeal12') &&
+                  r38Sc === 'multi' &&
                   injections < 12
                 ) {
                   putViaOPath(`entry${injections + 1}`);
@@ -16137,8 +16227,18 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 expect(injections, `${tag} fault fired`).toBeGreaterThan(0);
                 expect(over255, `${tag} <=255B`).toBe(0);
                 expect(events.includes('700/700'), `${tag} zero 700/700`).toBe(false);
-                expect(inner, tag).toBeGreaterThanOrEqual(0);
-                expect(nlinkOf(inner), `${tag} inner retired`).toBe(0);
+                expect(allInners.length, tag).toBeGreaterThan(0);
+                for (const infd of allInners) {
+                  expect(nlinkOf(infd), `${tag} inner retired`).toBe(0);
+                }
+
+                if (r38Sc === 'sealReplaceOutside' || r38Sc === 'sealReplaceInside') {
+                  expect(replacementOuterDirFd, tag).toBeGreaterThanOrEqual(0);
+                  expect(
+                    modeOf(replacementOuterDirFd),
+                    `${tag} foreign replacement mode preserved`
+                  ).toBe('750');
+                }
 
                 const ck = verifyCanonicalDisposableVisualGateDir({
                   candidateDir: dir,
@@ -16150,16 +16250,30 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 const origLinks = nlinkOf(old);
                 const otherLinks = oth.map(nlinkOf);
 
-                if (r38Sc === 'vanishForeign') {
+                if (isVanishForeign) {
                   expect(body, tag).toBeNull();
                   expect(origLinks, tag).toBe(0);
                   expect(otherLinks, tag).toEqual([1]);
                   expect(errHead, tag).toBe(r38Op === 'new' ? 'rejected' : 'ok');
-                } else if (r38Sc === 'collisionGone') {
+                } else if (isCollisionGone) {
                   expect(body, tag).toBeNull();
                   expect(origLinks, tag).toBe(1);
                   expect(otherLinks, tag).toEqual([1]);
                   expect(errHead, tag).toBe(r38Op === 'new' ? 'rejected' : 'ok');
+                } else if (r38Sc === 'stdoutNullReplacement') {
+                  expect(body, tag).toBe('concurrent');
+                  expect(origLinks, tag).toBe(0);
+                  expect(otherLinks, tag).toEqual([1]);
+                  expect(errHead, tag).toBe(
+                    r38Op === 'new' ? 'rejected' : 'Fixture target changed identity before unlink'
+                  );
+                } else if (
+                  (r38Sc === 'sealReplaceOutside' || r38Sc === 'sealReplaceInside') &&
+                  r38Op !== 'new'
+                ) {
+                  expect(body, tag).toBe('previous');
+                  expect(origLinks, tag).toBe(1);
+                  expect(errHead, tag).not.toBe('ok');
                 } else if (r38Sc === 'sealRecovery' && r38Op !== 'new') {
                   expect(injections, tag).toBe(4);
                   expect(errHead, tag).toBe('test EIO');
@@ -16181,8 +16295,29 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
 
                 if (r38Sc.startsWith('repeat')) {
                   expect(otherLinks, tag).toEqual([1, 1]);
+                  if (r38Sc === 'repeatFFFD255') {
+                    const allNames: string[] = [];
+                    const collectNames = (d: string) => {
+                      for (const ent of fs.readdirSync(d)) {
+                        allNames.push(ent);
+                        const fp = path.join(d, ent);
+                        if (fs.lstatSync(fp).isDirectory()) {
+                          collectNames(fp);
+                        }
+                      }
+                    };
+                    collectNames(dir);
+                    const expectedPrefix = `${'\uFFFD'.repeat(79)}.evac-`;
+                    expect(
+                      allNames.some((n) => n.startsWith(expectedPrefix)),
+                      `${tag} preserved valid U+FFFD prefix`
+                    ).toBe(true);
+                  }
                 } else if (r38Sc === 'multi' || r38Sc === 'atSeal12') {
                   expect(otherLinks, tag).toEqual(Array(12).fill(1));
+                  if (r38Sc === 'atSeal12') {
+                    expect(innerSealCalls, `${tag} >=13 seal rounds`).toBeGreaterThanOrEqual(13);
+                  }
                 }
               } finally {
                 for (const h of held) {
@@ -16195,7 +16330,20 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               }
             };
 
-            for (const sc of ['vanishForeign', 'stdoutNull', 'collisionGone'] as const) {
+            for (const sc of [
+              'vanishForeign',
+              'vanishForeign+stdoutNull',
+              'vanishForeign+lostStatus',
+              'vanishForeign+lostResult',
+              'stdoutNull',
+              'stdoutNullReplacement',
+              'collisionGone',
+              'collisionGone+stdoutNull',
+              'collisionGone+lostStatus',
+              'collisionGone+lostResult',
+              'writeErrorFilename',
+              'writeErrorFilename+lostStatus',
+            ] as const) {
               for (const op of ['new', 'remove'] as const) {
                 runR38Scenario(op, sc);
               }
@@ -16203,12 +16351,15 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             for (const sc of [
               'sealOnce',
               'sealLost',
+              'sealReplaceOutside',
+              'sealReplaceInside',
               'innerOpenOnce',
               'vsubOpenOnce',
               'sealRecovery',
               'repeat242',
               'repeat243',
               'repeat255',
+              'repeatFFFD255',
               'multi',
               'atSeal12',
             ] as const) {
@@ -17352,5 +17503,5 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       unlockTreeSync(tmpRoot);
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
-  }, 45_000);
+  }, 90_000);
 });

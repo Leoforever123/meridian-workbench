@@ -8,6 +8,10 @@ const LINUX_O_TMPFILE_FLAG =
   ((fs.constants as Record<string, number>).O_TMPFILE ?? 0o20000000) |
   ((fs.constants as Record<string, number>).O_DIRECTORY ?? 0o200000);
 
+const rawFsReadSync = fs.readSync.bind(fs);
+const rawFsWriteSync = fs.writeSync.bind(fs);
+const rawCpSpawn = cp.spawn.bind(cp);
+
 export const VISUAL_GATE_DISPOSABLE_SENTINEL = '.meridian-disposable-visual-gate';
 export const VISUAL_GATE_DIR_PREFIX = 'meridian-visual-gate-ledger-';
 
@@ -642,12 +646,28 @@ function openVerifiedFixtureParentDirectorySync(
 
 const linuxOPathFlag = 0o10000000;
 
+function truncateUtf8AtCodePointBoundary(input: string, maxBytes: number): string {
+  if (maxBytes <= 0) {
+    return '';
+  }
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) {
+    return input;
+  }
+  let usedBytes = 0;
+  let out = '';
+  for (const codePointStr of input) {
+    const cpBytes = Buffer.byteLength(codePointStr, 'utf8');
+    if (usedBytes + cpBytes > maxBytes) {
+      break;
+    }
+    out += codePointStr;
+    usedBytes += cpBytes;
+  }
+  return out;
+}
+
 function boundedAirlockPrefix(leafName: string): string {
-  const truncated = Buffer.from(leafName, 'utf8')
-    .subarray(0, 32)
-    .toString('utf8')
-    .replace(/\uFFFD/g, '')
-    .replace(/[/\\\0]/g, '_');
+  const truncated = truncateUtf8AtCodePointBoundary(leafName, 32).replace(/[/\\\0]/g, '_');
   return truncated.length > 0 ? truncated : 'fixture';
 }
 
@@ -754,17 +774,187 @@ function buildBoundedCollisionFreeLeaf(baseName: string, tag = 'alt'): string {
   const suffix = `.${tag}-${crypto.randomBytes(6).toString('hex')}`;
   const suffixBytes = Buffer.byteLength(suffix, 'utf8');
   const maxPrefixBytes = Math.max(1, 255 - suffixBytes);
-  let prefix = baseName;
-  if (Buffer.byteLength(prefix, 'utf8') > maxPrefixBytes) {
-    prefix = Buffer.from(prefix, 'utf8')
-      .subarray(0, maxPrefixBytes)
-      .toString('utf8')
-      .replace(/\uFFFD/g, '');
-    if (prefix.length === 0) {
-      prefix = 'entry';
-    }
+  let prefix = truncateUtf8AtCodePointBoundary(baseName, maxPrefixBytes);
+  if (prefix.length === 0) {
+    prefix = 'entry';
   }
   return `${prefix}${suffix}`;
+}
+
+const PY_KERNEL_INOTIFY_RENAME_WATCH = [
+  'import ctypes, os, struct, sys',
+  'libc = ctypes.CDLL(None, use_errno=True)',
+  'ifd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)',
+  'if ifd < 0:',
+  '  os.close(3)',
+  '  os.close(4)',
+  '  os.write(1, b"UNAVAIL\\n")',
+  '  sys.exit(0)',
+  'w_src = libc.inotify_add_watch(ifd, b"/proc/self/fd/3", 0x40)',
+  'w_dst = libc.inotify_add_watch(ifd, b"/proc/self/fd/4", 0x20000080)',
+  'os.close(3)',
+  'os.close(4)',
+  'if w_src < 0 or w_dst < 0:',
+  '  os.write(1, b"UNAVAIL\\n")',
+  '  sys.exit(0)',
+  'os.write(1, b"READY\\n")',
+  'os.read(0, 16)',
+  'src_name = os.fsencode(sys.argv[1])',
+  'dst_name = os.fsencode(sys.argv[2])',
+  'buf = b""',
+  'while True:',
+  '  try:',
+  '    chunk = os.read(ifd, 65536)',
+  '    if not chunk:',
+  '      break',
+  '    buf += chunk',
+  '  except BlockingIOError:',
+  '    break',
+  'from_cookies = set()',
+  'to_cookies = set()',
+  'off = 0',
+  'while off + 16 <= len(buf):',
+  '  wd, mask, cookie, length = struct.unpack_from("iIII", buf, off)',
+  '  off += 16',
+  '  raw_name = buf[off:off+length].split(b"\\x00", 1)[0]',
+  '  off += length',
+  '  if cookie != 0 and wd == w_src and (mask & 0x40) and raw_name == src_name:',
+  '    from_cookies.add(cookie)',
+  '  if cookie != 0 and wd == w_dst and (mask & 0x80) and raw_name == dst_name:',
+  '    to_cookies.add(cookie)',
+  'os.write(1, b"MOVED\\n" if (from_cookies & to_cookies) else b"NOOP\\n")',
+].join('\n');
+
+interface KernelRenameProvenanceWatch {
+  finishSync: () => 'moved' | 'noop' | null;
+  cleanupSync: () => void;
+}
+
+function readPipeLineRawSync(fd: number, maxPolls = 2000): string | null {
+  if (fd < 0) return null;
+  const buf = Buffer.alloc(64);
+  let acc = '';
+  const waitCell = new Int32Array(new SharedArrayBuffer(4));
+  for (let poll = 0; poll < maxPolls; poll++) {
+    try {
+      const n = rawFsReadSync(fd, buf, 0, buf.length, null);
+      if (n === 0) {
+        return acc.length > 0 ? acc.trim() : null;
+      }
+      acc += buf.subarray(0, n).toString('utf8');
+      const nl = acc.indexOf('\n');
+      if (nl >= 0) {
+        return acc.slice(0, nl).trim();
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EAGAIN' || code === 'EWOULDBLOCK' || code === 'EINTR') {
+        Atomics.wait(waitCell, 0, 0, 1);
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+function writePipeRawSync(fd: number, payload: string): boolean {
+  if (fd < 0) return false;
+  const buf = Buffer.from(payload, 'utf8');
+  const waitCell = new Int32Array(new SharedArrayBuffer(4));
+  let offset = 0;
+  for (let poll = 0; poll < 500 && offset < buf.length; poll++) {
+    try {
+      offset += rawFsWriteSync(fd, buf, offset, buf.length - offset, null);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EAGAIN' || code === 'EWOULDBLOCK' || code === 'EINTR') {
+        Atomics.wait(waitCell, 0, 0, 1);
+        continue;
+      }
+      return false;
+    }
+  }
+  return offset >= buf.length;
+}
+
+function startKernelRenameProvenanceWatchSync(
+  srcFd: number,
+  srcLeaf: string,
+  dstFd: number,
+  dstLeaf: string
+): KernelRenameProvenanceWatch | null {
+  let child: cp.ChildProcess | null = null;
+  try {
+    child = rawCpSpawn(
+      '/usr/bin/python3',
+      ['-c', PY_KERNEL_INOTIFY_RENAME_WATCH, srcLeaf, dstLeaf],
+      {
+        stdio: ['pipe', 'pipe', 'ignore', srcFd, dstFd],
+      }
+    );
+    child.unref();
+  } catch {
+    return null;
+  }
+  const activeChild = child;
+  const extractStreamFd = (s: unknown): number => {
+    const h = (s as { _handle?: { fd?: number } } | null | undefined)?._handle;
+    return typeof h?.fd === 'number' ? h.fd : -1;
+  };
+  const inFd = extractStreamFd(activeChild.stdin);
+  const outFd = extractStreamFd(activeChild.stdout);
+  let cleaned = false;
+  const cleanupSync = (): void => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      activeChild.stdin?.destroy();
+    } catch {
+      // ignore
+    }
+    try {
+      activeChild.stdout?.destroy();
+    } catch {
+      // ignore
+    }
+    try {
+      activeChild.kill();
+    } catch {
+      // ignore
+    }
+    try {
+      activeChild.unref();
+    } catch {
+      // ignore
+    }
+  };
+  if (inFd < 0 || outFd < 0) {
+    cleanupSync();
+    return null;
+  }
+  const banner = readPipeLineRawSync(outFd);
+  if (banner !== 'READY') {
+    cleanupSync();
+    return null;
+  }
+  return {
+    finishSync: (): 'moved' | 'noop' | null => {
+      if (cleaned) return null;
+      try {
+        if (!writePipeRawSync(inFd, 'GO\n')) {
+          return null;
+        }
+        const verdict = readPipeLineRawSync(outFd);
+        if (verdict === 'MOVED') return 'moved';
+        if (verdict === 'NOOP') return 'noop';
+        return null;
+      } finally {
+        cleanupSync();
+      }
+    },
+    cleanupSync,
+  };
 }
 
 type NoClobberMoveOutcome = 'moved' | 'collision_noop' | 'ambiguous';
@@ -773,8 +963,12 @@ function moveNoClobberBetweenDirsSync(
   srcFd: number,
   srcLeaf: string,
   dstFd: number,
-  dstLeaf: string
+  dstLeaf: string,
+  trackProvenance = false
 ): { outcome: NoClobberMoveOutcome; helperFaulted: boolean } {
+  const provWatch = trackProvenance
+    ? startKernelRenameProvenanceWatchSync(srcFd, srcLeaf, dstFd, dstLeaf)
+    : null;
   let mvThrew = false;
   let mvRes: cp.SpawnSyncReturns<string> | null = null;
   try {
@@ -791,14 +985,8 @@ function moveNoClobberBetweenDirsSync(
     mvThrew = true;
   }
 
-  if (!mvThrew && mvRes && mvRes.status === 0) {
-    if (typeof mvRes.stdout !== 'string') {
-      // `stdout` was not captured as a string (e.g. overridden to `'ignore'` in `stdoutNull`): reconcile via stat!
-      return {
-        outcome: 'ambiguous',
-        helperFaulted: false,
-      };
-    }
+  if (!mvThrew && mvRes && mvRes.status === 0 && typeof mvRes.stdout === 'string') {
+    provWatch?.cleanupSync();
     const mvVerboseRenamed = mvRes.stdout.trim().length > 0;
     return {
       outcome: mvVerboseRenamed ? 'moved' : 'collision_noop',
@@ -806,27 +994,40 @@ function moveNoClobberBetweenDirsSync(
     };
   }
 
-  // Distinguish pre-rename source/permission failure (e.g. `vanishForeign` where GNU `mv` exits `1` with
-  // `cannot stat ...: No such file or directory` and NO rename occurred!) from post-rename verbose `stdout`
-  // flush failure (`/dev/full` where GNU `mv` exits `1` with `mv: write error: ...` AFTER renaming)!
+  // Establish kernel rename provenance independently of verbose-output or exit-status availability (`P1-01-A`):
+  const kernelProvenance = provWatch ? provWatch.finishSync() : null;
   const mvExitedNonZeroCleanly =
     !mvThrew && mvRes !== null && typeof mvRes.status === 'number' && mvRes.status !== 0;
   const mvVerboseRenamedStdout =
     typeof mvRes?.stdout === 'string' && mvRes.stdout.trim().length > 0;
+  // GNU coreutils `close_stdout()` emits `<prog>: write error[: <strerror>]` with NO quoted filename,
+  // whereas file diagnostics like `mv: cannot stat '.../write error.pdf': No such file or directory`
+  // begin with `cannot ...` and wrap the filename in quotes!
+  const mvPostRenameVerboseWriteError =
+    mvExitedNonZeroCleanly &&
+    typeof mvRes?.stderr === 'string' &&
+    /^(?:\/usr\/bin\/)?mv: write error(?:: [^'"\r\n]+)?\r?$/m.test(mvRes.stderr);
   const mvReportedPreRenameFailure =
     mvExitedNonZeroCleanly &&
     !mvVerboseRenamedStdout &&
+    !mvPostRenameVerboseWriteError &&
     typeof mvRes?.stderr === 'string' &&
-    mvRes.stderr.trim().length > 0 &&
-    !/write error/i.test(mvRes.stderr);
+    mvRes.stderr.trim().length > 0;
+
+  if (kernelProvenance === 'moved' || mvVerboseRenamedStdout || mvPostRenameVerboseWriteError) {
+    return {
+      outcome: 'moved',
+      helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
+    };
+  }
 
   if (inspectRollbackStatSync(`/proc/self/fd/${dstFd}/${dstLeaf}`, dstFd, dstLeaf) !== null) {
-    if (mvReportedPreRenameFailure) {
-      // `mv` positively reported a pre-rename error (such as missing source `ENOENT`), so it NEVER populated `dstLeaf`:
-      // any entry currently in `dstLeaf` is an independent occupant and MUST NOT be restored onto `srcLeaf` (`P1-01-A`)!
+    if (kernelProvenance === 'noop' || mvReportedPreRenameFailure) {
+      // Kernel `inotify` cookie watch or pre-rename diagnostic positively established that `mv` did NOT rename
+      // `srcLeaf -> dstLeaf`: any entry currently in `dstLeaf` is an independent occupant and MUST NOT be published!
       return {
         outcome: 'collision_noop',
-        helperFaulted: true,
+        helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
       };
     }
     return {
@@ -956,20 +1157,19 @@ function fchmodFdToModeWithRetryOrRethrowSync(dirFd: number, targetMode: number)
   throw lastErr ?? new Error(`Failed to set descriptor mode 0o${expected.toString(8)}`);
 }
 
-function chmodPathToModeWithRetryOrRethrowSync(
-  targetPath: string,
+function chmodProcFdToModeWithRetryOrRethrowSync(
+  targetFd: number,
   targetMode: number,
-  verifyFd?: number
+  useDirectFstat = false
 ): void {
   const expected = targetMode & 0o777;
+  const procPath = `/proc/self/fd/${targetFd}`;
   const inspectActualModeSync = (): number =>
-    typeof verifyFd === 'number' && verifyFd >= 0
-      ? fs.fstatSync(verifyFd).mode & 0o777
-      : fs.statSync(targetPath).mode & 0o777;
+    useDirectFstat ? fs.fstatSync(targetFd).mode & 0o777 : fs.statSync(procPath).mode & 0o777;
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      fs.chmodSync(targetPath, expected);
+      fs.chmodSync(procPath, expected);
       if (inspectActualModeSync() === expected) {
         return;
       }
@@ -980,11 +1180,11 @@ function chmodPathToModeWithRetryOrRethrowSync(
           return;
         }
       } catch {
-        // retry next attempt
+        // retry next attempt on descriptor-bound `/proc/self/fd/<fd>` path
       }
     }
   }
-  throw lastErr ?? new Error(`Failed to set mode 0o${expected.toString(8)} on ${targetPath}`);
+  throw lastErr ?? new Error(`Failed to set mode 0o${expected.toString(8)} on ${procPath}`);
 }
 
 interface VerifiedRescueDirInfo {
@@ -1303,13 +1503,18 @@ function teardownSealedAirlockPairSync(options: {
           }
         } else if (innerCreated && innerSealedZero) {
           if (setDirFdModeWithRetrySync(outerAirFd, 0o700)) {
+            outerLocked = false;
             try {
               fs.rmdirSync(`/proc/self/fd/${outerAirFd}/${innerName}`);
               innerCreated = false;
-            } catch {
-              // ignore
+            } catch (rmMovedErr) {
+              if ((rmMovedErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
+                innerCreated = false;
+              }
             }
-            setDirFdModeWithRetrySync(outerAirFd, 0o000);
+            if (innerCreated) {
+              outerLocked = setDirFdModeWithRetrySync(outerAirFd, 0o000);
+            }
           }
           break;
         }
@@ -1493,7 +1698,7 @@ function openSealedSubVaultSync(containerDirFd: number): SealedSubVaultHandle | 
       gateBound,
       linuxOPathFlag | directoryFlagDefault | noFollowFlagDefault
     );
-    chmodPathToModeWithRetryOrRethrowSync(`/proc/self/fd/${gatePathFd}`, 0o300);
+    chmodProcFdToModeWithRetryOrRethrowSync(gatePathFd, 0o300);
     const vsubBoundViaGate = `/proc/self/fd/${gatePathFd}/${vsubLeaf}`;
     fs.mkdirSync(vsubBoundViaGate, { mode: 0o000 });
     vsubCreated = true;
@@ -1514,9 +1719,9 @@ function openSealedSubVaultSync(containerDirFd: number): SealedSubVaultHandle | 
       linuxOPathFlag | directoryFlagDefault | noFollowFlagDefault
     );
     try {
-      chmodPathToModeWithRetryOrRethrowSync(`/proc/self/fd/${gatePathFd}`, 0o000);
+      chmodProcFdToModeWithRetryOrRethrowSync(gatePathFd, 0o000);
       vsubSealedZero = false;
-      chmodPathToModeWithRetryOrRethrowSync(`/proc/self/fd/${vsubPathFd}`, 0o700);
+      chmodProcFdToModeWithRetryOrRethrowSync(vsubPathFd, 0o700);
       vaultFd = fs.openSync(
         `/proc/self/fd/${vsubPathFd}`,
         fs.constants.O_RDONLY | directoryFlagDefault
@@ -1991,8 +2196,17 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                 try {
                   fchmodFdToModeWithRetryOrRethrowSync(cleanAirFd, 0o000);
                   cleanAirLocked = true;
+                  const verifyCleanAirAfterLock = fs.lstatSync(boundCleanAirlock);
+                  if (
+                    verifyCleanAirAfterLock.isSymbolicLink() ||
+                    !verifyCleanAirAfterLock.isDirectory() ||
+                    verifyCleanAirAfterLock.dev !== airFdSt.dev ||
+                    verifyCleanAirAfterLock.ino !== airFdSt.ino
+                  ) {
+                    throw new Error(`Cleanup airlock entry changed during lock at ${displayFinalPath}`);
+                  }
                   cleanInnerSealedZero = false;
-                  chmodPathToModeWithRetryOrRethrowSync(`/proc/self/fd/${cleanPathFd}`, 0o700);
+                  chmodProcFdToModeWithRetryOrRethrowSync(cleanPathFd, 0o700);
                   cleanDirFd = fs.openSync(
                     `/proc/self/fd/${cleanPathFd}`,
                     fs.constants.O_RDONLY | directoryFlagDefault
@@ -2102,7 +2316,8 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                       dirHandle.parentDirFd,
                       leafName,
                       cleanDirFd,
-                      slotLeaf
+                      slotLeaf,
+                      true
                     );
                     const slotSt = inspectRollbackStatSync(
                       boundSlotPath,
@@ -2114,11 +2329,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                       dirHandle.parentDirFd,
                       leafName
                     );
-                    // Represent confirmed collision (`collision_noop`) separately from ambiguous completion (`ambiguous`) (`P1-01-A`):
-                    // - On `collision_noop` (`mv -n` positively reported zero renames or `renameat2` returned `EEXIST`), `slotLeaf`
-                    //   was NOT populated by our move: retry if `boundFinalPath` still holds `(origTmpDev, origTmpIno)`, or preserve `slotLeaf`!
-                    // - On `moved` or `ambiguous` (e.g. `stdoutFail` `/dev/full`, `lostStatus`, `lostResult`), reconcile actual `postSrcSt`
-                    //   and `slotSt` identities so displaced concurrent replacements are restored and owned fixtures are retired!
+                    // Represent confirmed collision (`collision_noop`) separately from confirmed move (`moved`) and unverified (`ambiguous`) (`P1-01-A`):
                     if (mvOut.outcome === 'collision_noop') {
                       if (
                         postSrcSt &&
@@ -2157,7 +2368,12 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                       });
                       return;
                     }
-                    // `slotSt` is NOT owned by this invocation: attempt non-clobber restoration back to `boundFinalPath`,
+                    if (mvOut.outcome !== 'moved') {
+                      // Preserve unverified foreign occupants in recovery storage whenever movement provenance
+                      // from `boundFinalPath` could not be positively established (`P1-01-A`)!
+                      return;
+                    }
+                    // `slotSt` was positively moved from `boundFinalPath`: attempt non-clobber restoration back to `boundFinalPath`,
                     // and preserve `slotLeaf` intact (`st_nlink >= 1`) whenever `boundFinalPath` is already occupied by a newer writer!
                     moveNoClobberBetweenDirsSync(
                       cleanDirFd,
@@ -2188,6 +2404,20 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                 }
                 return;
               } finally {
+                let cleanOuterSameInode = false;
+                if (cleanAirFd >= 0) {
+                  try {
+                    const curCleanOuterSt = fs.lstatSync(boundCleanAirlock);
+                    const pinnedCleanOuterSt = fs.fstatSync(cleanAirFd);
+                    cleanOuterSameInode =
+                      !curCleanOuterSt.isSymbolicLink() &&
+                      curCleanOuterSt.isDirectory() &&
+                      curCleanOuterSt.dev === pinnedCleanOuterSt.dev &&
+                      curCleanOuterSt.ino === pinnedCleanOuterSt.ino;
+                  } catch {
+                    cleanOuterSameInode = false;
+                  }
+                }
                 teardownSealedAirlockPairSync({
                   parentDirFd: dirHandle.parentDirFd,
                   leafName,
@@ -2195,7 +2425,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                   boundOuterPath: boundCleanAirlock,
                   outerCreated: cleanOuterCreated,
                   outerLocked: cleanAirLocked,
-                  outerSameInode: true,
+                  outerSameInode: cleanOuterSameInode,
                   innerCreated: cleanInnerCreated,
                   innerName: innerDirName,
                   innerDirFd: cleanDirFd,
@@ -2324,10 +2554,19 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
               ) {
                 throw new Error(`Airlock staging entry changed before lock at ${displayFinalPath}`);
               }
-              chmodPathToModeWithRetryOrRethrowSync(boundAirlockDir, 0o000, stageAirFd);
+              chmodProcFdToModeWithRetryOrRethrowSync(stageAirFd, 0o000, true);
               airlockLocked = true;
+              const verifyAirAfterLock = fs.lstatSync(boundAirlockDir);
+              if (
+                verifyAirAfterLock.isSymbolicLink() ||
+                !verifyAirAfterLock.isDirectory() ||
+                verifyAirAfterLock.dev !== airEntrySt.dev ||
+                verifyAirAfterLock.ino !== airEntrySt.ino
+              ) {
+                throw new Error(`Airlock staging entry changed during lock at ${displayFinalPath}`);
+              }
               stageSealedZero = false;
-              chmodPathToModeWithRetryOrRethrowSync(`/proc/self/fd/${stagePathFd}`, 0o700);
+              chmodProcFdToModeWithRetryOrRethrowSync(stagePathFd, 0o700);
               stageDirFd = fs.openSync(
                 `/proc/self/fd/${stagePathFd}`,
                 fs.constants.O_RDONLY | directoryFlagDefault
@@ -2990,6 +3229,16 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
           boundQAirlock,
           fs.constants.O_RDONLY | directoryFlagDefault | noFollowFlagDefault
         );
+        const qOuterFdSt = fs.fstatSync(qAirFd);
+        if (
+          !qOuterFdSt.isDirectory() ||
+          qOuterFdSt.nlink !== 2 ||
+          (qOuterFdSt.mode & 0o777) !== 0o700 ||
+          qOuterFdSt.dev !== qOuterSt.dev ||
+          qOuterFdSt.ino !== qOuterSt.ino
+        ) {
+          throw new Error(`Invalid quarantine outer directory descriptor at ${displayFinalPath}`);
+        }
         // Strictly require fresh `mkdirSync(..., { mode: 0o000 })` without catching `EEXIST`!
         fs.mkdirSync(boundQuarantineDir, { mode: 0o000 });
         qCreated = true;
@@ -3010,8 +3259,17 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
         try {
           fchmodFdToModeWithRetryOrRethrowSync(qAirFd, 0o000);
           qAirLocked = true;
+          const verifyQAirAfterLock = fs.lstatSync(boundQAirlock);
+          if (
+            verifyQAirAfterLock.isSymbolicLink() ||
+            !verifyQAirAfterLock.isDirectory() ||
+            verifyQAirAfterLock.dev !== qOuterFdSt.dev ||
+            verifyQAirAfterLock.ino !== qOuterFdSt.ino
+          ) {
+            throw new Error(`Quarantine outer directory changed during lock at ${displayFinalPath}`);
+          }
           qSealedZero = false;
-          chmodPathToModeWithRetryOrRethrowSync(`/proc/self/fd/${qPathFd}`, 0o700);
+          chmodProcFdToModeWithRetryOrRethrowSync(qPathFd, 0o700);
           qDirFd = fs.openSync(
             `/proc/self/fd/${qPathFd}`,
             fs.constants.O_RDONLY | directoryFlagDefault
@@ -3101,7 +3359,8 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               dirHandle.parentDirFd,
               leafName,
               qDirFd,
-              qSlotName
+              qSlotName,
+              true
             );
             const qSt = inspectRollbackStatSync(boundQSlot, qDirFd, qSlotName);
             const postTargetSt = inspectRollbackStatSync(
@@ -3109,11 +3368,7 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               dirHandle.parentDirFd,
               leafName
             );
-            // Represent confirmed collision (`collision_noop`) separately from ambiguous completion (`ambiguous`) (`P1-01-A`):
-            // - On `collision_noop`, `qSlotName` belongs to a concurrent slot writer: retry if `boundFinalPath` still holds `(st.dev, st.ino)`,
-            //   return if `boundFinalPath` already vanished (`nlink === 0`), or reject identity change while preserving `qSlotName`!
-            // - On `moved` or `ambiguous` (`stdoutFail` `/dev/full`, `lostStatus`, `lostResult`), reconcile `postTargetSt` and `qSt`
-            //   so displaced concurrent replacements are restored + error propagated, and owned targets are retired or restored on failure!
+            // Represent confirmed collision (`collision_noop`) separately from confirmed move (`moved`) and unverified (`ambiguous`) (`P1-01-A`):
             if (mvOut.outcome === 'collision_noop') {
               if (postTargetSt && postTargetSt.dev === st.dev && postTargetSt.ino === st.ino) {
                 continue;
@@ -3173,6 +3428,16 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               }
               break;
             }
+            if (mvOut.outcome !== 'moved') {
+              // Preserve unverified foreign occupants in recovery storage whenever movement provenance
+              // from `boundFinalPath` could not be positively established (`P1-01-A`)!
+              if (!postTargetSt && fs.fstatSync(fd).nlink === 0) {
+                return;
+              }
+              throw new Error(
+                `Fixture target changed identity before unlink at ${displayFinalPath}`
+              );
+            }
             // Concurrent writer replaced `boundFinalPath` right before our move: restore it intact!
             moveNoClobberBetweenDirsSync(qDirFd, qSlotName, dirHandle.parentDirFd, leafName);
             throw new Error(
@@ -3187,6 +3452,20 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
           throw qOpErr;
         }
       } finally {
+        let qOuterSameInode = false;
+        if (qAirFd >= 0) {
+          try {
+            const curQOuterSt = fs.lstatSync(boundQAirlock);
+            const pinnedQOuterSt = fs.fstatSync(qAirFd);
+            qOuterSameInode =
+              !curQOuterSt.isSymbolicLink() &&
+              curQOuterSt.isDirectory() &&
+              curQOuterSt.dev === pinnedQOuterSt.dev &&
+              curQOuterSt.ino === pinnedQOuterSt.ino;
+          } catch {
+            qOuterSameInode = false;
+          }
+        }
         teardownSealedAirlockPairSync({
           parentDirFd: dirHandle.parentDirFd,
           leafName,
@@ -3194,7 +3473,7 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
           boundOuterPath: boundQAirlock,
           outerCreated: true,
           outerLocked: qAirLocked,
-          outerSameInode: true,
+          outerSameInode: qOuterSameInode,
           innerCreated: qCreated,
           innerName: 'q',
           innerDirFd: qDirFd,
