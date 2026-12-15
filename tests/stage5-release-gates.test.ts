@@ -1089,6 +1089,191 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
   );
 
   it(
+    'checks Round 33 lazy IPC imports against Electron, the verifier and Arch staging',
+    async () => {
+      const tmp = makeTempDir('meridian-s5-r33-');
+      cleanupDirs.push(tmp);
+      const dense = Array(128).fill('@V').join(',');
+      const params = Array.from({ length: 131 }, (_, i) => `p${i}`).join(',');
+      // Each @M becomes a distinct absent file. @V is always a valid builtin.
+      const missing = {
+        // Logical assignments and choice values
+        nullLoad: `let plugin=null; plugin??=await import(@M)`,
+        nullField: `const state={plugin:null}; state.plugin??=await import(@M)`,
+        nullIndex: `const state=[null]; state[0]??=await import(@M)`,
+        nullSpec: `let s=null; s??=@M; await import(s)`,
+        nullAssign: `let s=@V; let mod=null; mod??=(s=@M); await import(s)`,
+        fnFallback: `let plugin=process.platform==='linux'?undefined:()=>{}; plugin||=await import(@M)`,
+        fnFallback2: `let plugin=process.platform==='linux'?undefined:()=>{}; plugin??=await import(@M)`,
+        logical: `let s=process.platform==='linux'?null:false; await import((s??@M)||@V)`,
+        conditional: `let s=@V; let x=process.platform==='linux'?false:true; x||=(s=@M); await import(s)`,
+        // Abrupt completions inside finally
+        throwFin: `try { try {} finally {throw @M} } catch (e) {await import(e)}`,
+        throwCatchFin: `try { try {throw 0} catch {} finally {throw @M} } catch (e) {await import(e)}`,
+        throwAwait: `try {try {await Promise.resolve()} finally {throw @M}} catch(e){await import(e)}`,
+        finBoth: `let s=@V; async function f(){try{if(process.platform==='linux'){s=@M; throw 1}}finally{throw s}} try{await f()}catch(e){await import(e)}`,
+        finReturn: `let s=@V; function f(){try{if(process.platform==='linux'){s=@M; throw 1}}finally{return s}} await import(f())`,
+        // Deferred reads and writes
+        obj: `const o={s:@V,x:0}; const p=Promise.resolve().then(()=>{o.x=1}); o.s=@M; await p; await import(o.s)`,
+        arr: `const a=[@V,0]; const p=Promise.resolve().then(()=>{a[1]=1}); a[0]=@M; await p; await import(a[0])`,
+        asyncobj: `const o={s:@V,x:0}; async function f(){await 0; o.x=1} const p=f(); o.s=@M; await p; await import(o.s)`,
+        catchobj: `const o={s:@V,x:0}; const p=Promise.reject(1).catch(()=>{o.x=1}); o.s=@M; await p; await import(o.s)`,
+        finobj: `const o={s:@V,x:0}; const p=Promise.resolve().finally(()=>{o.x=1}); o.s=@M; await p; await import(o.s)`,
+        snoop: `let s=@M; const p=Promise.resolve().then(()=>{s=@M}); s=@V; await p; await import(s)`,
+        sread: `let s=@V; const p=Promise.resolve().then(()=>s); s=@M; await import(await p)`,
+        asyncSnoop: `let s=@M; async function f(){await 0; s=@M} const p=f(); s=@V; await p; await import(s)`,
+        readAfter: `let s=@V; async function f(){const x=await 0; return s} const p=f(); s=@M; await import(await p)`,
+        lateRej: `let s=@V; const p=Promise.reject(1).catch(()=>s); s=@M; await import(await p)`,
+        asyncRead: `let s=@V; async function f(){await 0; return s} const p=f(); s=@M; await import(await p)`,
+        asyncArr: `const a=[@V,0]; async function f(){await 0; a[1]=3} const p=f(); a[130]=@M; await p; await import(a[130])`,
+        asyncDel: `const o={s:@V}; async function f(){await 0; delete o.s} const p=f(); o.s=@V; await p; await import(o.s??@M)`,
+        asyncLen: `const a=[@V]; async function f(){await 0; a.length=1} const p=f(); a[1]=@V; await p; await import(a[1]??@M)`,
+        asyncPush: `const a=[]; async function f(){await 0; a.push(@M)} const p=f(); a.push(@V); await p; await import(a[1])`,
+        finallyReject: `let s=@V; try{await Promise.resolve().finally(async()=>{await 0; s=@M; throw 1})}catch{await import(s)}`,
+        nested: `let s=@V; const p=Promise.resolve().then(()=>Promise.resolve().then(()=>s)); s=@M; await import(await p)`,
+        all: `const a=await Promise.all([Promise.resolve().then(()=>@M)]); await import(a[0])`,
+        assignmentAwait: `let s=@V; let k; async function f(){k=await 1; return s} const p=f(); s=@M; await import(await p)`,
+        spreadAll: `const a=[]; a[130]=Promise.resolve(@M); const b=await Promise.all(a); await import(b[130])`,
+        // Synchronous exits and conditional suspension
+        asyncLocal: `let s=@V; async function later(){if(process.platform!=='linux')await 0; s=@M}later(); await import(s)`,
+        asyncBranches: `let s=@V; async function later(){if(process.platform!=='linux'){await 0; return; }s=@M}later(); await import(s)`,
+        asyncChoice: `let s=@V; async function later(){if(process.platform==='linux'){s=@M; return; } await 0}later(); await import(s)`,
+        asyncCaller: `let s=@V;  async function later(){s=@M; await 0; s=@V}later(); await import(s)`,
+        asyncFul: `let s=@V; async function f(){await 0; if(process.platform==='linux'){s=@M; return}s=@V} await f(); await import(s)`,
+        asyncThrow: `let s=@V; async function f(){if(process.platform==='linux'){s=@M; throw 1} await 0}f().catch(()=>{}); await import(s)`,
+        forAwait: `let s=@V; async function f(){if(process.platform!=='linux')for await(const x of []){}s=@M}f(); await import(s)`,
+        syncChoice: `let s=@V; function f(){if(process.platform==='linux'){s=@M; return; }s=@V}f(); await import(s)`,
+        // Reaction order and alternative settlements
+        catchPre: `let s=@V; Promise.resolve().then(()=>s=@M); await Promise.reject(1).catch(()=>import(s))`,
+        thenPending: `let s=@V; Promise.resolve().then(()=>s=@M); await Promise.resolve().then(()=>import(s))`,
+        catchPending: `let s=@V; Promise.resolve().then(()=>s=@M); await Promise.reject(0).then(null,()=>import(s))`,
+        catchPending2: `let s=@V; Promise.resolve().then(()=>s=@M); await Promise.reject(0).finally(()=>import(s))`,
+        maybeCatch: `let s=@V; Promise.resolve().then(()=>s=@M); await new Promise((r,j)=>process.platform==='linux'?j(1):r()).catch(()=>import(s))`,
+        maybeThen: `let s=@V; Promise.resolve().then(()=>s=@M); await new Promise((r,j)=>process.platform==='linux'?j(1):r()).then(null,()=>import(s))`,
+        maybeSuccess: `let s=@V; Promise.resolve().then(()=>s=@M); await new Promise((r,j)=>process.platform==='linux'?r():j(1)).then(()=>import(s))`,
+        delayed: `let s=@M; Promise.resolve().then(()=>0).then(()=>s=@V); await 0; await import(s)`,
+        conditionalJob: `let s=@M; if(process.platform!=='linux')Promise.resolve().then(()=>s=@V); await 0; await import(s)`,
+        // Generator state across suspensions and branches
+        thenGen: `function* g(){yield @V; yield @M} const it=g(); Promise.resolve().then(()=>it.next()); await 0; await import(it.next().value)`,
+        thenGen2: `function* g(){yield @V; yield @M} const it=g(); await Promise.resolve().then(()=>it.next()); await import(it.next().value)`,
+        andGen: `function* g(){yield @M; yield @V} const it=g(); if(process.platform!=='linux')it.next(); await import(it.next().value)`,
+        divergeGen: `function* g(){yield @V; const s=yield @V; yield s} const it=g(); it.next(); if(process.platform==='linux')it.next(@V); else it.next(@V); await import(it.next(@M).value)`,
+        cg: `function* g(){let s=yield @V; yield s} const it=g(); it.next(); await import(it.next(@M).value)`,
+        genFrame: `function* g(){let s=@M; yield @V; yield s} const it=g(); Promise.resolve().then(()=>it.next()); await 0; await import(it.next().value)`,
+        genReturn: `let s=@V; function* g(){try{yield 0}finally{s=@M}} const it=g(); it.next(); Promise.resolve().then(()=>it.return()); await 0; await import(s)`,
+        genSame: `let s=@V; function* g(){const x=s; yield 1; yield x} const it=g(); if(process.platform!=='linux')it.next(); else{s=@M; it.next()} await import(it.next().value)`,
+        genReturnValue: `function* g(){yield @V} const it=g(); it.next(); await import(it.return(@M).value)`,
+        // Dense, sparse and optional spreads
+        spreadArg: `function load(...args){return import(args[128])} const a=[@V]; a[128]=@M; await load(...a)`,
+        spreadDense: `function load(...args){return import(args[128])} const a=[${dense},@M]; await load(...a)`,
+        restArgs: `const a=[]; if(process.platform!=='linux')a.push(@V);  function f(...args){return import(args[0])} await f(...a,@M)`,
+        call: `const x=[]; x[130]=@M; function f(...a){return import(a[130])} await f.call(null,...x)`,
+        apply: `const x=[]; x[130]=@M; function f(...a){return import(a[130])} await f.apply(null,x)`,
+        reflect: `const x=[]; x[130]=@M; function f(...a){return import(a[130])} await Reflect.apply(f,null,x)`,
+        bind: `const x=[]; x[130]=@M; function f(...a){return import(a[130])} await f.bind(null,...x)()`,
+        position: `const x=[]; x[130]=@M; function f(${params}){return import(p130)} await f(...x)`,
+        mixedBound: `function f(a,...b){return import(b[129])} const x=[]; x[129]=@M; await f.bind(null,1,...x)()`,
+        spreadGen: `function* f(...a){yield a[130]} const x=[]; x[130]=@M; const it=f(...x); x[130]=@V; await import(it.next().value)`,
+        varCall: `function f(x){return import(x)} const a=[]; if(process.platform!=='linux')a.push(@V); await f(...a,@M)`,
+        argChoice: `const a=process.platform==='linux'?[@M]:[@V]; function f(...a){return import(a[0])} await f(...a)`,
+        spreadApply: `const a=process.platform==='linux'?[@M]:[@V]; function f(...xs){return import(xs[0])} await f.apply(null,a)`,
+        varBind: `function f(...a){return import(a[0])} const a=[]; if(process.platform!=='linux')a.push(@V); await f.bind(null,...a)(@M)`,
+      };
+      const valid = {
+        objValid: `const o={s:@M,x:0}; const p=Promise.resolve().then(()=>{o.x=1}); o.s=@V; await p; await import(o.s)`,
+        thenWithAwait: `let s=@M; await Promise.resolve().then(async()=>{await 0; s=@V}); await import(s)`,
+        catchWithAwait: `let s=@M; await Promise.reject(1).catch(async()=>{await 0; s=@V}); await import(s)`,
+        replay: `let s=@V; Promise.resolve().then(()=>{s=@M}); await 0; s=@V; await 0; await import(s)`,
+        finallyValid: `let s=@M;  try {try {throw 1} finally {s='node:path'}} catch {await import(s)}`,
+        thenValid: `let s=@M; await Promise.resolve().then(()=>s=@V); await import(s)`,
+        valid128: `const a=[${dense},'node:url']; const b=[]; b.push(...a); await import(b[128])`,
+        nullValid: `let plugin=false; plugin??=await import(@M)`,
+        asyncValid: `let s=@M; async function later(){await 0; s=@V} await later(); await import(s)`,
+        falseAnd: `let b=false; b&&=await import(@M); let c=true; c||=await import(@M); let d=null; d&&await import(@M)`,
+        returnFin: `let s=@M; async function f(){try{return 1}finally{await 0; s=@V}} await f(); await import(s)`,
+        arrValid: `const a=[@M,0]; const p=Promise.resolve().then(()=>{a[1]=1}); a[0]=@V; await p; await import(a[0])`,
+        finallyAwait: `let s=@M; await Promise.resolve().finally(async()=>{await 0; s=@V}); await import(s)`,
+        deferredReadValid: `let s=@M; const p=Promise.resolve().then(()=>import(s)); s=@V; await p`,
+        repeated: `let s=@V; const p=Promise.resolve().then(()=>s=@M); await p; s=@V; await p; await import(s)`,
+        order: `let s=@V; Promise.resolve().then(()=>s=@M); Promise.resolve().then(()=>s=@V); await 0; await import(s)`,
+        prior: `let s=@M; Promise.resolve().then(()=>s=@V); await Promise.reject(1).catch(()=>import(s))`,
+        branchRej: `let s=@M; async function f(){await 0; if(process.platform==='linux'){s=@V; return;}throw 1} await f(); await import(s)`,
+        branchFul: `let s=@M; async function f(){await 0; if(process.platform==='linux'){s=@V; throw 1}return;} try{await f()}catch{await import(s)}`,
+        varValid: `function f(...xs){return import(xs[0]??@M)} const a=[]; if(process.platform==='linux')a.push(@V); await f(...a,@V)`,
+        spreadHole: `function f(...xs){return import(xs[1]??@V)} const a=[@V]; a[128]=@M; await f(...a)`,
+        asyncReplay: `let s=@V; async function f(){await 0; s=@M} const p=f(); await 0; s=@V; await p; await import(s)`,
+      };
+
+      const exercise = async (cases: [string, string][], expectMissing: boolean) => {
+        const names = cases.map(([name]) => name);
+        const root = cloneBuiltWorkspace(tmp, names[0]);
+        const rel = 'dist-electron/electron';
+        const dir = path.join(root, rel);
+        const filename = (name: string) => `r33-${name}.mjs`;
+        const absent = (name: string) => `absent-${name}.mjs`;
+        for (const [name, body] of cases) {
+          const source = body.replaceAll('@M', JSON.stringify(`./${absent(name)}`)).replaceAll('@V', "'node:path'");
+          fs.writeFileSync(path.join(dir, filename(name)), `export async function run() { ${source} }\n`);
+          fs.appendFileSync(
+            path.join(dir, 'main.js'),
+            `\nimport { run as r33_${name} } from './${filename(name)}';\nipcMain.handle('meridian:r33-${name}', r33_${name});\n`
+          );
+        }
+        const expected = expectMissing ? names.map((name) => `${rel}/${absent(name)}`) : [];
+        expect((await verifyProductionBundles(root)).missing.sort(), names.join(', ')).toEqual(expected.sort());
+
+        const pkgdir = path.join(tmp, `stage-${names[0]}`);
+        const stage = spawnSync(process.execPath, ['scripts/package-release.mjs', '--stage-arch-pkgdir', pkgdir], {
+          cwd: root,
+          encoding: 'utf8',
+          timeout: 30000,
+        });
+        expect(stage.error).toBeUndefined();
+        expect(stage.status, stage.stderr).toBe(expectMissing ? 1 : 0);
+        for (const file of expected) expect(stage.stderr).toContain(file);
+        const stagedDir = path.join(pkgdir, 'usr/lib/meridian-workbench', rel);
+        if (!expectMissing) {
+          for (const file of ['main.js', ...names.map(filename)]) {
+            expect(fs.readFileSync(path.join(stagedDir, file))).toEqual(fs.readFileSync(path.join(dir, file)));
+          }
+        }
+
+        // Exercise valid handlers from the actual payload. For rejected builds
+        // use the source workspace, since no payload should have been produced.
+        const electron = '/usr/lib/electron40/electron';
+        if (process.platform === 'linux' && fs.existsSync(electron)) {
+          const probe = `
+            for (const name of ${JSON.stringify(names)}) {
+              const handler = await import('./r33-' + name + '.mjs');
+              try {
+                await handler.run();
+              } catch (err) {
+                if (${expectMissing} && err.code === 'ERR_MODULE_NOT_FOUND' &&
+                    err.message.includes('/absent-' + name + '.mjs')) continue;
+                throw err;
+              }
+              if (${expectMissing}) throw new Error('Unexpected success for ' + name);
+            }
+          `;
+          const run = spawnSync(electron, ['--input-type=module', '-e', probe], {
+            cwd: expectMissing ? dir : stagedDir,
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+            encoding: 'utf8',
+            timeout: 15000,
+          });
+          expect(run.status, run.stderr).toBe(0);
+        }
+      };
+
+      await exercise(Object.entries(valid), false);
+      // package-release reports at most six paths. Check every path explicitly.
+      const entries = Object.entries(missing);
+      for (let i = 0; i < entries.length; i += 6) await exercise(entries.slice(i, i + 6), true);
+    },
+    120000
+  );
+
+  it(
     'covers Round 24 runtime & archive gates: unsettled/refd probe hangs, original-fs resolve round-trip, and cross-packaged ZIP reproducibility',
     async () => {
       const tmp = makeTempDir('meridian-s5-r24-pkg-');
