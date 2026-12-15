@@ -61,417 +61,90 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const rootDir = process.argv[2];
 const missing = [];
 
-const { stripTypeScriptTypes } = await import('node:module');
 const vm = await import('node:vm');
 const crypto = await import('node:crypto');
+const acorn = await import('acorn');
+const csstree = await import('css-tree');
+const parse5 = await import('parse5');
 
 const jsAnalysisCache = (globalThis.__meridianJsAnalysisCache ??= new Map());
 
-function checkClassicJsSyntax(jsSource) {
-  const cacheKey = `classic:${jsSource}`;
-  const cached = jsAnalysisCache.get(cacheKey);
-  if (cached !== undefined) return cached.valid;
-  let valid = false;
-  try {
-    new vm.Script(jsSource);
-    valid = true;
-  } catch {
-    valid = false;
-  }
-  if (jsAnalysisCache.size > 512) jsAnalysisCache.clear();
-  jsAnalysisCache.set(cacheKey, { valid, specs: [] });
-  return valid;
-}
-
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof',
-  'in', 'of', 'new', 'yield', 'await', 'else', 'do',
-]);
-const STMT_CONDITION_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
-const JS_IDENT_STICKY_RE = /[$_\p{ID_Start}][$_\u200c\u200d\p{ID_Continue}]*/uy;
-
-function decodeJsStringEscape(src, idx) {
-  const n = src.length;
-  if (idx + 1 >= n) return { ch: '', next: n };
-  const c = src[idx + 1];
-  if (c === '\r' && src[idx + 2] === '\n') return { ch: '', next: idx + 3 };
-  if (c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') return { ch: '', next: idx + 2 };
-  if (c === 'n') return { ch: '\n', next: idx + 2 };
-  if (c === 'r') return { ch: '\r', next: idx + 2 };
-  if (c === 't') return { ch: '\t', next: idx + 2 };
-  if (c === 'b') return { ch: '\b', next: idx + 2 };
-  if (c === 'f') return { ch: '\f', next: idx + 2 };
-  if (c === 'v') return { ch: '\v', next: idx + 2 };
-  if (c === '0' && !/[0-9]/.test(src[idx + 2] ?? '')) return { ch: '\0', next: idx + 2 };
-  if (c === 'x' && /^[0-9a-fA-F]{2}$/.test(src.slice(idx + 2, idx + 4))) {
-    return { ch: String.fromCharCode(parseInt(src.slice(idx + 2, idx + 4), 16)), next: idx + 4 };
-  }
-  if (c === 'u') {
-    if (src[idx + 2] === '{') {
-      const end = src.indexOf('}', idx + 3);
-      if (end > idx + 3 && /^[0-9a-fA-F]+$/.test(src.slice(idx + 3, end))) {
-        const cp = parseInt(src.slice(idx + 3, end), 16);
-        if (cp <= 0x10ffff) return { ch: String.fromCodePoint(cp), next: end + 1 };
-      }
-    } else if (/^[0-9a-fA-F]{4}$/.test(src.slice(idx + 2, idx + 6))) {
-      return { ch: String.fromCharCode(parseInt(src.slice(idx + 2, idx + 6), 16)), next: idx + 6 };
-    }
-  }
-  return { ch: c, next: idx + 2 };
-}
-
-function extractEsmSpecifiers(src) {
-  const tokens = [];
-  const parenStack = [];
-  const braceStack = [];
-  let canStartRegex = true;
-  let i = 0;
-  const n = src.length;
-  if (src.startsWith('#!')) {
-    while (i < n && src[i] !== '\n' && src[i] !== '\r') i += 1;
-  }
-
-  const scanTemplateChunk = (isInitialBacktick) => {
-    let val = '';
-    while (i < n) {
-      const ch = src[i];
-      if (ch === '\\') {
-        const dec = decodeJsStringEscape(src, i);
-        val += dec.ch;
-        i = dec.next;
-        continue;
-      }
-      if (ch === '`') {
-        i += 1;
-        tokens.push(
-          isInitialBacktick
-            ? { type: 'template_nosub', value: val }
-            : { type: 'template_tail', value: val }
-        );
-        canStartRegex = false;
-        return;
-      }
-      if (ch === '$' && src[i + 1] === '{') {
-        i += 2;
-        braceStack.push('template');
-        tokens.push({ type: 'template_head', value: val });
-        canStartRegex = true;
-        return;
-      }
-      if (ch === '\r') {
-        val += '\n';
-        i += src[i + 1] === '\n' ? 2 : 1;
-        continue;
-      }
-      val += ch;
-      i += 1;
-    }
-  };
-
-  while (i < n) {
-    const ch = src[i];
-    if (/[\t\n\f\r \u00a0\ufeff\u2028\u2029]/.test(ch)) {
-      i += 1;
-      continue;
-    }
-    if (ch === '/' && src[i + 1] === '/') {
-      i += 2;
-      while (i < n && src[i] !== '\n' && src[i] !== '\r' && src[i] !== '\u2028' && src[i] !== '\u2029') {
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === '/' && src[i + 1] === '*') {
-      const end = src.indexOf('*/', i + 2);
-      i = end >= 0 ? end + 2 : n;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      const q = ch;
-      i += 1;
-      let val = '';
-      while (i < n) {
-        if (src[i] === '\\') {
-          const dec = decodeJsStringEscape(src, i);
-          val += dec.ch;
-          i = dec.next;
-          continue;
-        }
-        if (src[i] === q) {
-          i += 1;
-          break;
-        }
-        val += src[i];
-        i += 1;
-      }
-      tokens.push({ type: 'string', value: val });
-      canStartRegex = false;
-      continue;
-    }
-    if (ch === '`') {
-      i += 1;
-      scanTemplateChunk(true);
-      continue;
-    }
-    if (ch === '}' && braceStack.length > 0 && braceStack[braceStack.length - 1] === 'template') {
-      braceStack.pop();
-      i += 1;
-      scanTemplateChunk(false);
-      continue;
-    }
-    if (ch === '/' && canStartRegex) {
-      i += 1;
-      let inClass = false;
-      while (i < n) {
-        if (src[i] === '\\') {
-          i += Math.min(2, n - i);
-          continue;
-        }
-        if (src[i] === '[') inClass = true;
-        else if (src[i] === ']') inClass = false;
-        else if (src[i] === '/' && !inClass) {
-          i += 1;
-          while (i < n && /[a-zA-Z]/.test(src[i])) i += 1;
-          break;
-        } else if (src[i] === '\n' || src[i] === '\r') {
-          break;
-        }
-        i += 1;
-      }
-      tokens.push({ type: 'regex', value: '' });
-      canStartRegex = false;
-      continue;
-    }
-    if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(src[i + 1] ?? ''))) {
-      const start = i;
-      i += 1;
-      while (i < n && /[0-9a-fA-FxXbBoOeE._n]/.test(src[i])) {
-        if ((src[i] === 'e' || src[i] === 'E') && (src[i + 1] === '+' || src[i + 1] === '-')) {
-          i += 2;
-        } else {
-          i += 1;
-        }
-      }
-      tokens.push({ type: 'number', value: src.slice(start, i) });
-      canStartRegex = false;
-      continue;
-    }
-    JS_IDENT_STICKY_RE.lastIndex = i;
-    const idMatch = JS_IDENT_STICKY_RE.exec(src);
-    if (idMatch) {
-      const word = idMatch[0];
-      i += word.length;
-      const prev = tokens[tokens.length - 1];
-      const afterDot = prev?.type === 'dot';
-      tokens.push({ type: 'ident', value: word });
-      canStartRegex = !afterDot && REGEX_PRECEDING_KEYWORDS.has(word);
-      continue;
-    }
-    if (ch === '?' && src[i + 1] === '.' && !/[0-9]/.test(src[i + 2] ?? '')) {
-      tokens.push({ type: 'dot', value: '?.' });
-      i += 2;
-      canStartRegex = false;
-      continue;
-    }
-    if (ch === '.' && src[i + 1] === '.' && src[i + 2] === '.') {
-      tokens.push({ type: 'punct', value: '...' });
-      i += 3;
-      canStartRegex = true;
-      continue;
-    }
-    if (ch === '.') {
-      tokens.push({ type: 'dot', value: '.' });
-      i += 1;
-      canStartRegex = false;
-      continue;
-    }
-    if ((ch === '+' && src[i + 1] === '+') || (ch === '-' && src[i + 1] === '-')) {
-      tokens.push({ type: 'punct', value: ch + ch });
-      i += 2;
-      continue;
-    }
-    if (ch === '(') {
-      const prev = tokens[tokens.length - 1];
-      const prev2 = tokens[tokens.length - 2];
-      const isStmtCond =
-        prev?.type === 'ident' && STMT_CONDITION_KEYWORDS.has(prev.value) && prev2?.type !== 'dot';
-      parenStack.push(isStmtCond);
-      tokens.push({ type: 'punct', value: '(' });
-      i += 1;
-      canStartRegex = true;
-      continue;
-    }
-    if (ch === ')') {
-      const wasStmtCond = parenStack.pop() ?? false;
-      tokens.push({ type: 'punct', value: ')' });
-      i += 1;
-      canStartRegex = Boolean(wasStmtCond);
-      continue;
-    }
-    if (ch === '{') {
-      braceStack.push('block');
-      tokens.push({ type: 'punct', value: '{' });
-      i += 1;
-      canStartRegex = true;
-      continue;
-    }
-    if (ch === '}') {
-      braceStack.pop();
-      tokens.push({ type: 'punct', value: '}' });
-      i += 1;
-      canStartRegex = true;
-      continue;
-    }
-    if (ch === ']') {
-      tokens.push({ type: 'punct', value: ']' });
-      i += 1;
-      canStartRegex = false;
-      continue;
-    }
-    tokens.push({ type: 'punct', value: ch });
-    i += 1;
-    canStartRegex = true;
-  }
-
+function extractSpecifiersFromAcornAst(ast, isModule) {
   const specs = [];
-  for (let k = 0; k < tokens.length; k += 1) {
-    const tok = tokens[k];
-    if (tok.type !== 'ident' || tokens[k - 1]?.type === 'dot') continue;
-    if (tok.value === 'import') {
-      const next = tokens[k + 1];
-      if (!next || next.type === 'dot') continue;
-      if (next.type === 'punct' && next.value === '(') {
-        // Find end of first argument in import(arg1, opts?)
-        let pDepth = 1;
-        let bDepth = 0;
-        let sDepth = 0;
-        let argEnd = k + 2;
-        while (argEnd < tokens.length && pDepth > 0) {
-          const t = tokens[argEnd];
-          if (t.type === 'punct') {
-            if (t.value === '(') pDepth += 1;
-            else if (t.value === ')') {
-              pDepth -= 1;
-              if (pDepth === 0) break;
-            } else if (t.value === '{') bDepth += 1;
-            else if (t.value === '}' && bDepth > 0) bDepth -= 1;
-            else if (t.value === '[') sDepth += 1;
-            else if (t.value === ']' && sDepth > 0) sDepth -= 1;
-            else if (t.value === ',' && pDepth === 1 && bDepth === 0 && sDepth === 0) break;
-          }
-          argEnd += 1;
-        }
-        let aStart = k + 2;
-        let aStop = argEnd;
-        while (
-          aStop - aStart >= 2 &&
-          tokens[aStart].type === 'punct' &&
-          tokens[aStart].value === '(' &&
-          tokens[aStop - 1].type === 'punct' &&
-          tokens[aStop - 1].value === ')'
-        ) {
-          // Verify outer '(' matches outer ')'
-          let d = 0;
-          let wrapsAll = true;
-          for (let x = aStart; x < aStop; x += 1) {
-            if (tokens[x].type === 'punct' && tokens[x].value === '(') d += 1;
-            else if (tokens[x].type === 'punct' && tokens[x].value === ')') {
-              d -= 1;
-              if (d === 0 && x < aStop - 1) {
-                wrapsAll = false;
-                break;
-              }
-            }
-          }
-          if (!wrapsAll) break;
-          aStart += 1;
-          aStop -= 1;
-        }
-        if (
-          aStop - aStart === 1 &&
-          (tokens[aStart].type === 'string' || tokens[aStart].type === 'template_nosub')
-        ) {
-          specs.push(tokens[aStart].value);
-        }
-        continue;
+  const stack = [ast];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (
+      isModule &&
+      (node.type === 'ImportDeclaration' ||
+        node.type === 'ExportAllDeclaration' ||
+        node.type === 'ExportNamedDeclaration')
+    ) {
+      if (node.source && typeof node.source.value === 'string') {
+        specs.push(node.source.value);
       }
-      if (next.type === 'string') {
-        specs.push(next.value);
-        continue;
+    } else if (node.type === 'ImportExpression' && node.source) {
+      const s = node.source;
+      if (s.type === 'Literal' && typeof s.value === 'string') {
+        specs.push(s.value);
+      } else if (
+        s.type === 'TemplateLiteral' &&
+        s.expressions.length === 0 &&
+        s.quasis.length === 1 &&
+        typeof s.quasis[0].value?.cooked === 'string'
+      ) {
+        specs.push(s.quasis[0].value.cooked);
       }
-      let m = k + 1;
-      while (m < tokens.length) {
-        if (tokens[m].type === 'punct' && tokens[m].value === '{') {
-          let depth = 1;
-          m += 1;
-          while (m < tokens.length && depth > 0) {
-            if (tokens[m].type === 'punct' && tokens[m].value === '{') depth += 1;
-            else if (tokens[m].type === 'punct' && tokens[m].value === '}') depth -= 1;
-            m += 1;
-          }
-          continue;
+    }
+    for (const key of Object.keys(node)) {
+      if (key === 'loc' || key === 'range' || key === 'start' || key === 'end') continue;
+      const val = node[key];
+      if (Array.isArray(val)) {
+        for (let i = val.length - 1; i >= 0; i -= 1) {
+          if (val[i] && typeof val[i].type === 'string') stack.push(val[i]);
         }
-        if (tokens[m].type === 'ident' && tokens[m].value === 'from' && tokens[m + 1]?.type === 'string') {
-          specs.push(tokens[m + 1].value);
-          break;
-        }
-        if (tokens[m].type === 'punct' && (tokens[m].value === ';' || tokens[m].value === '(')) {
-          break;
-        }
-        m += 1;
-      }
-    } else if (tok.value === 'export') {
-      const next = tokens[k + 1];
-      if (!next || next.type !== 'punct') continue;
-      if (next.value === '*') {
-        if (tokens[k + 2]?.type === 'ident' && tokens[k + 2].value === 'from' && tokens[k + 3]?.type === 'string') {
-          specs.push(tokens[k + 3].value);
-        } else if (
-          tokens[k + 2]?.type === 'ident' &&
-          tokens[k + 2].value === 'as' &&
-          (tokens[k + 3]?.type === 'ident' || tokens[k + 3]?.type === 'string') &&
-          tokens[k + 4]?.type === 'ident' &&
-          tokens[k + 4].value === 'from' &&
-          tokens[k + 5]?.type === 'string'
-        ) {
-          specs.push(tokens[k + 5].value);
-        }
-      } else if (next.value === '{') {
-        let depth = 1;
-        let m = k + 2;
-        while (m < tokens.length && depth > 0) {
-          if (tokens[m].type === 'punct' && tokens[m].value === '{') depth += 1;
-          else if (tokens[m].type === 'punct' && tokens[m].value === '}') depth -= 1;
-          m += 1;
-        }
-        if (tokens[m]?.type === 'ident' && tokens[m].value === 'from' && tokens[m + 1]?.type === 'string') {
-          specs.push(tokens[m + 1].value);
-        }
+      } else if (val && typeof val.type === 'string') {
+        stack.push(val);
       }
     }
   }
   return specs;
 }
 
-function analyzeEsmModule(jsSource) {
-  const cacheKey = `esm:${jsSource}`;
+function analyzeJsSource(jsSource, mode /* 'module' | 'classic' | 'cjs' */) {
+  const cacheKey = `${mode}:${jsSource}`;
   const cached = jsAnalysisCache.get(cacheKey);
   if (cached !== undefined) return cached;
+
   let valid = false;
-  const origEmitWarning = process.emitWarning;
-  process.emitWarning = function (warning, ...rest) {
-    if (String(warning?.message ?? warning).includes('stripTypeScriptTypes')) return;
-    return origEmitWarning.call(process, warning, ...rest);
-  };
+  let specs = [];
   try {
-    const stripped = stripTypeScriptTypes(jsSource, { mode: 'strip' });
-    valid = stripped === jsSource;
+    const ast = acorn.parse(jsSource, {
+      ecmaVersion: 'latest',
+      sourceType: mode === 'module' ? 'module' : 'script',
+      allowHashBang: true,
+      allowReturnOutsideFunction: mode === 'cjs',
+    });
+    if (mode === 'classic') {
+      new vm.Script(jsSource);
+    } else if (mode === 'cjs') {
+      vm.compileFunction(jsSource, ['exports', 'require', 'module', '__filename', '__dirname']);
+    } else if (typeof vm.SourceTextModule === 'function') {
+      new vm.SourceTextModule(jsSource);
+    }
+    specs = extractSpecifiersFromAcornAst(ast, mode === 'module');
+    valid = true;
   } catch {
     valid = false;
-  } finally {
-    process.emitWarning = origEmitWarning;
+    // Best-effort scan for any literal imports preceding a syntax error
+    const fallbackRe = /(?:^|[^.\w$])(?:import|from)\s*\(?\s*(['"])([^'"]+)\1/g;
+    let m;
+    while ((m = fallbackRe.exec(jsSource)) !== null) {
+      specs.push(m[2]);
+    }
   }
-  const specs = extractEsmSpecifiers(jsSource);
+
   const res = { valid, specs };
   if (jsAnalysisCache.size > 512) jsAnalysisCache.clear();
   jsAnalysisCache.set(cacheKey, res);
@@ -493,9 +166,15 @@ function checkNonEmptyFile(relPath) {
   }
 }
 
-function checkVerifiedJsFile(relPath, scriptKind) {
+const distElectronDir = path.resolve(rootDir, 'dist-electron');
+const visitedBackendJsPaths = new Set();
+
+function checkVerifiedJsFile(relPath, mode /* 'module' | 'classic' | 'cjs' */) {
   if (!checkNonEmptyFile(relPath)) return false;
   const full = path.resolve(rootDir, relPath);
+  if (visitedBackendJsPaths.has(`${mode}:${full}`)) return true;
+  visitedBackendJsPaths.add(`${mode}:${full}`);
+
   let src;
   try {
     src = fs.readFileSync(full, 'utf8');
@@ -503,23 +182,46 @@ function checkVerifiedJsFile(relPath, scriptKind) {
     missing.push(relPath);
     return false;
   }
-  const ok = scriptKind === 'classic' ? checkClassicJsSyntax(src) : analyzeEsmModule(src).valid;
-  if (!ok) {
+  const { valid, specs } = analyzeJsSource(src, mode);
+  if (!valid) {
     missing.push(`${relPath} (JavaScript syntax error)`);
-    return false;
   }
-  return true;
+  // Follow local relative/file imports inside dist-electron/ so any required sibling .js/.mjs/.cjs is verified too
+  if (full.startsWith(distElectronDir + path.sep)) {
+    const baseUrl = pathToFileURL(full);
+    for (const spec of specs) {
+      if (!spec || !/^(?:\.\.?\/|file:)/i.test(spec)) continue;
+      let targetAbs;
+      try {
+        const u = new URL(spec, baseUrl);
+        if (u.protocol !== 'file:') continue;
+        targetAbs = path.resolve(fileURLToPath(u));
+      } catch {
+        continue;
+      }
+      if (!targetAbs.startsWith(distElectronDir + path.sep)) continue;
+      const targetRel = path.relative(rootDir, targetAbs).split(path.sep).join('/');
+      if (/\.cjs$/i.test(targetAbs)) {
+        checkVerifiedJsFile(targetRel, 'cjs');
+      } else if (/\.(?:m?js)$/i.test(targetAbs)) {
+        checkVerifiedJsFile(targetRel, 'module');
+      } else {
+        checkNonEmptyFile(targetRel);
+      }
+    }
+  }
+  return valid;
 }
 
 // 1. Required explicit entrypoints (Electron main, preload, worker, DSH runner & 0-tool guard)
 checkNonEmptyFile('dist/index.html');
 checkVerifiedJsFile('dist-electron/electron/main.js', 'module');
-checkVerifiedJsFile('dist-electron/electron/preload.cjs', 'classic');
+checkVerifiedJsFile('dist-electron/electron/preload.cjs', 'cjs');
 checkVerifiedJsFile('dist-electron/core/ledger-worker.js', 'module');
 checkVerifiedJsFile('dist-electron/core/dsh-runner.js', 'module');
 checkVerifiedJsFile('src/dsh-plugin/zero-tool-guard.mjs', 'module');
 
-// 2. Every TypeScript module in src/{electron,core,bridges,shared} must have its valid compiled JS/CJS output in dist-electron/
+// 2. Every TypeScript module in src/{electron,core,bridges,shared} must have its valid compiled JS/MJS/CJS output in dist-electron/
 function walkTsSources(relDir) {
   const absDir = path.resolve(rootDir, relDir);
   if (!fs.existsSync(absDir)) return;
@@ -527,10 +229,18 @@ function walkTsSources(relDir) {
     const childRel = path.posix.join(relDir, ent.name);
     if (ent.isDirectory()) {
       walkTsSources(childRel);
-    } else if (ent.isFile() && !ent.name.endsWith('.d.ts')) {
+    } else if (
+      ent.isFile() &&
+      !ent.name.endsWith('.d.ts') &&
+      !ent.name.endsWith('.d.mts') &&
+      !ent.name.endsWith('.d.cts')
+    ) {
       if (ent.name.endsWith('.cts')) {
         const outRel = childRel.replace(/^src\//, 'dist-electron/').replace(/\.cts$/, '.cjs');
-        checkVerifiedJsFile(outRel, 'classic');
+        checkVerifiedJsFile(outRel, 'cjs');
+      } else if (ent.name.endsWith('.mts')) {
+        const outRel = childRel.replace(/^src\//, 'dist-electron/').replace(/\.mts$/, '.mjs');
+        checkVerifiedJsFile(outRel, 'module');
       } else if (ent.name.endsWith('.ts')) {
         const outRel = childRel.replace(/^src\//, 'dist-electron/').replace(/\.ts$/, '.js');
         checkVerifiedJsFile(outRel, 'module');
@@ -544,8 +254,7 @@ for (const sub of ['src/electron', 'src/core', 'src/bridges', 'src/shared']) {
 
 // 3. Parse dist/index.html with parse5 (WHATWG HTML5 spec-compliant tokenizer/tree-builder, scriptingEnabled: true)
 //    and Electron file:// URL + CSP resolution: require >= 1 active executable local JS entry
-//    and verify all active local HTML5, CSS, and ES module subresources inside dist/
-const parse5 = await import('parse5');
+//    and verify all active local HTML5, CSS, classic script, and ES module subresources inside dist/
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const distDir = path.resolve(rootDir, 'dist');
 const indexHtmlPath = path.join(distDir, 'index.html');
@@ -562,9 +271,6 @@ if (fs.existsSync(indexHtmlPath)) {
   };
   const hasAttr = (el, nameLower) => getAttr(el, nameLower) !== null;
 
-  // Traverse document tree in exact tree order (parse5 keeps <template> content in node.content, not childNodes,
-  // parses iframe/noembed/noframes/noscript/style/xmp/textarea/title/plaintext as rawtext/RCDATA text nodes,
-  // and assigns HTML_NS to HTML descendants inside SVG <foreignObject> and MathML <annotation-xml> integration points).
   const htmlElements = [];
   const walkDom = (node, parentHtmlEl, inHead, inMediaFallback) => {
     const isElement = Boolean(node && node.tagName);
@@ -698,108 +404,192 @@ if (fs.existsSync(indexHtmlPath)) {
     return out;
   };
 
-  const consumeBalancedParens = (s, openIdx) => {
-    if (s[openIdx] !== '(') return -1;
-    let depth = 0;
-    let k = openIdx;
-    while (k < s.length) {
-      const c = s[k];
-      if (c === '"' || c === "'") {
-        const q = c;
-        k += 1;
-        while (k < s.length) {
-          if (s[k] === '\\') {
-            k += Math.min(2, s.length - k);
-            continue;
-          }
-          if (s[k] === q) {
-            k += 1;
-            break;
-          }
-          k += 1;
-        }
-        continue;
-      }
-      if (c === '\\') {
-        k += Math.min(2, s.length - k);
-        continue;
-      }
-      if (c === '(') depth += 1;
-      else if (c === ')') {
-        depth -= 1;
-        if (depth === 0) return k + 1;
-      }
-      k += 1;
-    }
-    return -1;
-  };
+  // W3C Media Queries Level 4 + Chromium 144 media feature & condition validator
+  const RESERVED_MEDIA_TYPES = new Set(['only', 'not', 'and', 'or', 'layer']);
+  const LENGTH_UNITS = new Set([
+    'px', 'em', 'rem', 'ex', 'rex', 'ch', 'rch', 'ic', 'ric', 'cap', 'rcap', 'lh', 'rlh',
+    'vw', 'vh', 'vi', 'vb', 'vmin', 'vmax',
+    'svw', 'svh', 'svi', 'svb', 'svmin', 'svmax',
+    'lvw', 'lvh', 'lvi', 'lvb', 'lvmin', 'lvmax',
+    'dvw', 'dvh', 'dvi', 'dvb', 'dvmin', 'dvmax',
+    'cm', 'mm', 'q', 'in', 'pt', 'pc',
+  ]);
+  const RESOLUTION_UNITS = new Set(['dpi', 'dpcm', 'dppx', 'x']);
+  const MEDIA_FEATURE_KINDS = new Map([
+    ['width', 'length'],
+    ['height', 'length'],
+    ['device-width', 'length'],
+    ['device-height', 'length'],
+    ['aspect-ratio', 'ratio'],
+    ['device-aspect-ratio', 'ratio'],
+    ['resolution', 'resolution'],
+    ['device-pixel-ratio', 'number'],
+    ['-webkit-device-pixel-ratio', 'number'],
+    ['color', 'integer'],
+    ['color-index', 'integer'],
+    ['monochrome', 'integer'],
+    ['horizontal-viewport-segments', 'integer'],
+    ['vertical-viewport-segments', 'integer'],
+    ['grid', new Set(['0', '1'])],
+    ['-webkit-transform-3d', new Set(['0', '1'])],
+    ['transform-3d', new Set(['0', '1'])],
+    ['orientation', new Set(['portrait', 'landscape'])],
+    ['scan', new Set(['interlace', 'progressive'])],
+    ['update', new Set(['none', 'slow', 'fast'])],
+    ['overflow-block', new Set(['none', 'scroll', 'optional-paged', 'paged'])],
+    ['overflow-inline', new Set(['none', 'scroll'])],
+    ['color-gamut', new Set(['srgb', 'p3', 'rec2020'])],
+    ['dynamic-range', new Set(['standard', 'high'])],
+    ['video-dynamic-range', new Set(['standard', 'high'])],
+    ['pointer', new Set(['none', 'coarse', 'fine'])],
+    ['any-pointer', new Set(['none', 'coarse', 'fine'])],
+    ['hover', new Set(['none', 'hover'])],
+    ['any-hover', new Set(['none', 'hover'])],
+    ['prefers-color-scheme', new Set(['light', 'dark'])],
+    ['prefers-contrast', new Set(['no-preference', 'more', 'less', 'custom'])],
+    ['prefers-reduced-motion', new Set(['no-preference', 'reduce'])],
+    ['prefers-reduced-transparency', new Set(['no-preference', 'reduce'])],
+    ['prefers-reduced-data', new Set(['no-preference', 'reduce'])],
+    ['forced-colors', new Set(['none', 'active'])],
+    ['inverted-colors', new Set(['none', 'inverted'])],
+    ['scripting', new Set(['none', 'initial-only', 'enabled'])],
+    ['display-mode', new Set(['fullscreen', 'standalone', 'minimal-ui', 'browser', 'window-controls-overlay', 'picture-in-picture'])],
+    ['nav-controls', new Set(['none', 'back'])],
+  ]);
 
-  const isValidMediaCondition = (rawCond, allowOr) => {
-    const s = trimAscii(rawCond);
-    if (!s) return false;
-    if (/^not(?=[\t\n\f\r (])/i.test(s)) {
-      const sub = trimAscii(s.slice(3));
-      if (!sub.startsWith('(')) return false;
-      const end = consumeBalancedParens(sub, 0);
-      return end === sub.length && trimAscii(sub.slice(1, end - 1)).length > 0;
+  const isValidFeatureOperand = (kind, valNode) => {
+    if (!valNode || typeof valNode !== 'object') return false;
+    if (kind === 'length') {
+      if (valNode.type === 'Dimension') {
+        return Number.isFinite(Number(valNode.value)) && LENGTH_UNITS.has(String(valNode.unit ?? '').toLowerCase());
+      }
+      if (valNode.type === 'Number') {
+        return Number(valNode.value) === 0;
+      }
+      return false;
     }
-    let pos = 0;
-    let joinOp = null;
-    while (pos < s.length) {
-      while (pos < s.length && /[\t\n\f\r ]/.test(s[pos])) pos += 1;
-      if (s[pos] !== '(') return false;
-      const end = consumeBalancedParens(s, pos);
-      if (end < 0 || trimAscii(s.slice(pos + 1, end - 1)).length === 0) return false;
-      pos = end;
-      while (pos < s.length && /[\t\n\f\r ]/.test(s[pos])) pos += 1;
-      if (pos >= s.length) return true;
-      const opMatch = /^(and|or)(?=[\t\n\f\r (])/i.exec(s.slice(pos));
-      if (!opMatch) return false;
-      const op = opMatch[1].toLowerCase();
-      if (op === 'or' && !allowOr) return false;
-      if (joinOp !== null && joinOp !== op) return false;
-      joinOp = op;
-      pos += op.length;
-      while (pos < s.length && /[\t\n\f\r ]/.test(s[pos])) pos += 1;
-      if (pos >= s.length) return false;
+    if (kind === 'resolution') {
+      return (
+        valNode.type === 'Dimension' &&
+        Number(valNode.value) > 0 &&
+        RESOLUTION_UNITS.has(String(valNode.unit ?? '').toLowerCase())
+      );
+    }
+    if (kind === 'number') {
+      return valNode.type === 'Number' && Number.isFinite(Number(valNode.value)) && Number(valNode.value) >= 0;
+    }
+    if (kind === 'integer') {
+      return valNode.type === 'Number' && /^-?\d+$/.test(String(valNode.value)) && Number(valNode.value) >= 0;
+    }
+    if (kind === 'ratio') {
+      if (valNode.type === 'Ratio') {
+        return Number(valNode.left?.value ?? valNode.left) > 0 && Number(valNode.right?.value ?? valNode.right) > 0;
+      }
+      if (valNode.type === 'Number') {
+        return Number(valNode.value) > 0;
+      }
+      return false;
+    }
+    if (kind instanceof Set) {
+      if (valNode.type === 'Identifier') return kind.has(String(valNode.name ?? '').toLowerCase());
+      if (valNode.type === 'Number') return kind.has(String(valNode.value));
     }
     return false;
   };
 
-  // W3C Media Queries Level 4 screen classifier for Electron renderer: 'always' | 'never' | 'conditional'
-  const RESERVED_MEDIA_TYPES = new Set(['only', 'not', 'and', 'or', 'layer']);
+  const validateMediaConditionAst = (node, allowOr) => {
+    if (!node || typeof node !== 'object') return false;
+    if (node.type === 'GeneralEnclosed' || node.type === 'Raw') return false;
+    if (node.type === 'Condition') {
+      const ch = node.children ?? [];
+      if (ch.length === 2 && ch[0]?.type === 'Identifier' && ch[0].name.toLowerCase() === 'not') {
+        return validateMediaConditionAst(ch[1], true);
+      }
+      if (ch.length < 1 || ch.length % 2 !== 1) return false;
+      let joinOp = null;
+      for (let idx = 0; idx < ch.length; idx += 1) {
+        if (idx % 2 === 0) {
+          if (!validateMediaConditionAst(ch[idx], true)) return false;
+        } else {
+          if (ch[idx]?.type !== 'Identifier') return false;
+          const op = ch[idx].name.toLowerCase();
+          if (op !== 'and' && op !== 'or') return false;
+          if (op === 'or' && !allowOr) return false;
+          if (joinOp !== null && joinOp !== op) return false;
+          joinOp = op;
+        }
+      }
+      return true;
+    }
+    if (node.type === 'Feature') {
+      const rawName = String(node.name ?? '').toLowerCase();
+      if (node.value === null) {
+        // W3C MQ4 §4.2: min-/max- prefixed features are invalid in boolean context
+        if (/^(?:-webkit-)?(?:min|max)-/.test(rawName)) return false;
+        return MEDIA_FEATURE_KINDS.has(rawName);
+      }
+      let baseName = rawName;
+      let hadMinMax = false;
+      if (baseName.startsWith('-webkit-min-') || baseName.startsWith('-webkit-max-')) {
+        baseName = '-webkit-' + baseName.slice(12);
+        hadMinMax = true;
+      } else if (baseName.startsWith('min-') || baseName.startsWith('max-')) {
+        baseName = baseName.slice(4);
+        hadMinMax = true;
+      }
+      const kind = MEDIA_FEATURE_KINDS.get(baseName);
+      if (!kind) return false;
+      if (hadMinMax && kind instanceof Set) return false; // discrete keyword features cannot take min-/max-
+      return isValidFeatureOperand(kind, node.value);
+    }
+    if (node.type === 'FeatureRange') {
+      const identNodes = [node.left, node.middle, node.right].filter((x) => x && x.type === 'Identifier');
+      if (identNodes.length !== 1) return false;
+      const featName = String(identNodes[0].name ?? '').toLowerCase();
+      const kind = MEDIA_FEATURE_KINDS.get(featName);
+      if (!kind || kind instanceof Set) return false;
+      for (const operand of [node.left, node.middle, node.right]) {
+        if (!operand || operand === identNodes[0]) continue;
+        if (!isValidFeatureOperand(kind, operand)) return false;
+      }
+      return true;
+    }
+    return false;
+  };
+
   const classifySingleMediaQuery = (rawQ) => {
-    const q = trimAscii(rawQ).toLowerCase().replace(/[\t\n\f\r ]+/g, ' ');
+    const q = trimAscii(rawQ);
     if (q === '') {
-      // Empty query item inside a non-empty comma-separated media-query-list is a syntax error -> 'not all'
+      // Empty item inside a comma-separated media-query-list is a syntax error -> 'not all'
       return 'never';
     }
-    if (q.startsWith('(') || /^not(?=[\t\n\f\r (])/.test(q) && trimAscii(q.slice(3)).startsWith('(')) {
-      return isValidMediaCondition(q, true) ? 'conditional' : 'never';
-    }
-    const m = /^(?:(not|only) )?([a-z_][a-z0-9_-]*)(?: and ([\s\S]+))?$/.exec(q);
-    if (!m) {
+    if (csstree.lexer.matchType('media-query', q).error !== null) {
       return 'never';
     }
-    const modifier = m[1] ?? '';
-    const mediaType = m[2];
-    const condPart = m[3] ?? null;
-    if (RESERVED_MEDIA_TYPES.has(mediaType)) {
+    let mqAst;
+    try {
+      mqAst = csstree.toPlainObject(csstree.parse(q, { context: 'mediaQuery' }));
+    } catch {
       return 'never';
     }
-    if (condPart !== null && !isValidMediaCondition(condPart, false)) {
+    if (!mqAst || mqAst.type !== 'MediaQuery') return 'never';
+    const modifier = mqAst.modifier ? String(mqAst.modifier).toLowerCase() : '';
+    const mediaType = mqAst.mediaType ? String(mqAst.mediaType).toLowerCase() : null;
+    if (mediaType !== null && RESERVED_MEDIA_TYPES.has(mediaType)) {
       return 'never';
     }
-    const isScreenOrAll = mediaType === 'all' || mediaType === 'screen';
-    if (!isScreenOrAll) {
-      // On a screen device, any valid non-screen media type (e.g. print, speech) is false,
-      // so (<non-screen> and <valid-condition>) is also false, and 'not (...)' is always true.
-      return modifier === 'not' ? 'always' : 'never';
+    if (mqAst.condition !== null && !validateMediaConditionAst(mqAst.condition, mediaType === null)) {
+      return 'never';
     }
-    if (condPart !== null) {
+    if (mediaType === null) {
       return 'conditional';
     }
-    return modifier === 'not' ? 'never' : 'always';
+    if (mediaType === 'all' || mediaType === 'screen') {
+      if (mqAst.condition !== null) return 'conditional';
+      return modifier === 'not' ? 'never' : 'always';
+    }
+    // Valid non-screen media type (e.g. print, speech): false on screen, so 'not (...)' is always true
+    return modifier === 'not' ? 'always' : 'never';
   };
 
   const classifyMediaQueryList = (rawMediaAttr) => {
@@ -846,21 +636,92 @@ if (fs.existsSync(indexHtmlPath)) {
     return sawConditional ? 'conditional' : 'never';
   };
 
-  const extractCssImportMediaQuery = (rawTail) => {
-    let rest = trimAscii(stripCssCommentsToSpace(rawTail));
-    if (/^layer\(/i.test(rest)) {
-      const endIdx = consumeBalancedParens(rest, 5);
-      if (endIdx < 0) return null;
-      rest = trimAscii(rest.slice(endIdx));
-    } else if (/^layer(?=$|[\t\n\f\r ])/i.test(rest)) {
-      rest = trimAscii(rest.slice(5));
+  const SUPPORTED_CHROMIUM_PSEUDOS = new Set([
+    'active', 'after', 'any-link', 'autofill', 'backdrop', 'before', 'checked', 'default',
+    'defined', 'dir', 'disabled', 'empty', 'enabled', 'file-selector-button', 'first-child',
+    'first-letter', 'first-line', 'first-of-type', 'focus', 'focus-visible', 'focus-within',
+    'fullscreen', 'future', 'grammar-error', 'has', 'host', 'host-context', 'hover', 'in-range',
+    'indeterminate', 'invalid', 'is', 'lang', 'last-child', 'last-of-type', 'link', 'marker',
+    'modal', 'not', 'nth-child', 'nth-last-child', 'nth-last-of-type', 'nth-of-type',
+    'only-child', 'only-of-type', 'open', 'optional', 'out-of-range', 'part', 'past', 'paused',
+    'picture-in-picture', 'placeholder', 'placeholder-shown', 'playing', 'popover-open',
+    'read-only', 'read-write', 'required', 'root', 'scope', 'selection', 'slotted',
+    'spelling-error', 'state', 'target', 'target-text', 'user-invalid', 'user-valid',
+    'valid', 'visited', 'where',
+  ]);
+
+  const validateSupportsSelectorAst = (selNode) => {
+    if (!selNode || typeof selNode !== 'object') return false;
+    if (selNode.type === 'Raw') return false;
+    if (selNode.type === 'PseudoClassSelector' || selNode.type === 'PseudoElementSelector') {
+      const pName = String(selNode.name ?? '').toLowerCase();
+      if (!pName.startsWith('-webkit-') && !SUPPORTED_CHROMIUM_PSEUDOS.has(pName)) {
+        return false;
+      }
     }
-    if (/^supports\(/i.test(rest)) {
-      const endIdx = consumeBalancedParens(rest, 8);
-      if (endIdx < 0 || trimAscii(rest.slice(9, endIdx - 1)).length === 0) return null;
-      rest = trimAscii(rest.slice(endIdx));
+    for (const k of Object.keys(selNode)) {
+      if (k === 'loc') continue;
+      const v = selNode[k];
+      if (Array.isArray(v)) {
+        for (const item of v) {
+          if (item && typeof item === 'object' && !validateSupportsSelectorAst(item)) return false;
+        }
+      } else if (v && typeof v === 'object' && !validateSupportsSelectorAst(v)) {
+        return false;
+      }
     }
-    return rest;
+    return true;
+  };
+
+  const evalCssSupportsAst = (node, rawCssSource) => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.type === 'SupportsDeclaration') {
+      return evalCssSupportsAst(node.declaration, rawCssSource);
+    }
+    if (node.type === 'Declaration') {
+      const prop = String(node.property ?? '');
+      if (!prop || !node.value?.loc) return false;
+      const valText = trimAscii(rawCssSource.slice(node.value.loc.start.offset, node.value.loc.end.offset));
+      if (!valText) return false;
+      if (prop.startsWith('--')) return true;
+      return csstree.lexer.matchProperty(prop.toLowerCase(), valText).error === null;
+    }
+    if (node.type === 'FeatureFunction') {
+      if (String(node.feature ?? '').toLowerCase() === 'selector' && node.value?.loc) {
+        const selText = trimAscii(rawCssSource.slice(node.value.loc.start.offset, node.value.loc.end.offset));
+        if (!selText || csstree.lexer.matchType('complex-real-selector-list', selText).error !== null) {
+          return false;
+        }
+        return validateSupportsSelectorAst(node.value);
+      }
+      return false;
+    }
+    if (node.type === 'Condition') {
+      const ch = node.children ?? [];
+      if (ch.length === 2 && ch[0]?.type === 'Identifier' && ch[0].name.toLowerCase() === 'not') {
+        const inner = evalCssSupportsAst(ch[1], rawCssSource);
+        return inner === null ? null : !inner;
+      }
+      if (ch.length < 1 || ch.length % 2 !== 1) return null;
+      let joinOp = null;
+      const vals = [];
+      for (let idx = 0; idx < ch.length; idx += 1) {
+        if (idx % 2 === 0) {
+          const v = evalCssSupportsAst(ch[idx], rawCssSource);
+          if (v === null) return null;
+          vals.push(v);
+        } else {
+          if (ch[idx]?.type !== 'Identifier') return null;
+          const op = ch[idx].name.toLowerCase();
+          if (op !== 'and' && op !== 'or') return null;
+          if (joinOp !== null && joinOp !== op) return null;
+          joinOp = op;
+        }
+      }
+      return joinOp === 'or' ? vals.some(Boolean) : vals.every(Boolean);
+    }
+    if (node.type === 'GeneralEnclosed') return false;
+    return null;
   };
 
   const resolveDistAsset = (rawUrl, currentBaseUrl) => {
@@ -1003,306 +864,118 @@ if (fs.existsSync(indexHtmlPath)) {
     return resolved;
   };
 
-  // Recursively verify CSS @import and url(...) subresources (including bundled @font-face .woff2/.woff/.ttf fonts)
-  const CSS_AT_RULE_STICKY_RE = /@([a-zA-Z-]+)/y;
+  // Recursively verify CSS @import, @media, @supports, url(...), and image-set(...) subresources via css-tree
   const visitedCssAbsPaths = new Set();
-  const scanCssTextSubresources = (cssText, cssBaseUrl) => {
-    let i = 0;
-    const n = cssText.length;
-    const skipCommentsAndWs = () => {
-      while (i < n) {
-        if (/[\t\n\f\r ]/.test(cssText[i])) {
-          i += 1;
-        } else if (cssText[i] === '/' && cssText[i + 1] === '*') {
-          const endComment = cssText.indexOf('*/', i + 2);
-          i = endComment >= 0 ? endComment + 2 : n;
-        } else {
-          break;
-        }
-      }
-    };
-    const readQuotedString = () => {
-      const quote = cssText[i];
-      i += 1;
-      let out = '';
-      while (i < n) {
-        const ch = cssText[i];
-        if (ch === '\\' && i + 1 < n) {
-          out += cssText[i + 1];
-          i += 2;
-          continue;
-        }
-        if (ch === quote) {
-          i += 1;
-          break;
-        }
-        out += ch;
-        i += 1;
-      }
-      return out;
-    };
-    const readUrlCallArg = () => {
-      i += 4;
-      skipCommentsAndWs();
-      let urlVal = '';
-      if (i < n && (cssText[i] === '"' || cssText[i] === "'")) {
-        urlVal = readQuotedString();
-        skipCommentsAndWs();
-        while (i < n && cssText[i] !== ')') {
-          if (cssText[i] === '\\' && i + 1 < n) {
-            i += 2;
-            continue;
-          }
-          i += 1;
-        }
-        if (i < n && cssText[i] === ')') i += 1;
-      } else {
-        while (i < n && cssText[i] !== ')') {
-          if (cssText[i] === '/' && cssText[i + 1] === '*') {
-            const endC = cssText.indexOf('*/', i + 2);
-            i = endC >= 0 ? endC + 2 : n;
-            continue;
-          }
-          if (cssText[i] === '\\' && i + 1 < n) {
-            urlVal += cssText[i + 1];
-            i += 2;
-            continue;
-          }
-          urlVal += cssText[i];
-          i += 1;
-        }
-        if (i < n && cssText[i] === ')') i += 1;
-        urlVal = trimAscii(urlVal);
-      }
-      return urlVal;
-    };
-    const readBalancedBraceBody = () => {
-      // Assumes cssText[i] === '{'
-      i += 1;
-      let braceDepth = 1;
-      const blockStart = i;
-      while (i < n && braceDepth > 0) {
-        if (cssText[i] === '/' && cssText[i + 1] === '*') {
-          const endC = cssText.indexOf('*/', i + 2);
-          i = endC >= 0 ? endC + 2 : n;
-          continue;
-        }
-        if (cssText[i] === '"' || cssText[i] === "'") {
-          readQuotedString();
-          continue;
-        }
-        if (cssText[i] === '\\') {
-          i += i + 1 < n ? 2 : 1;
-          continue;
-        }
-        if (cssText[i] === '{') braceDepth += 1;
-        else if (cssText[i] === '}') braceDepth -= 1;
-        i += 1;
-      }
-      return cssText.slice(blockStart, Math.max(blockStart, i - 1));
-    };
+  const scanCssTextSubresources = (cssText, cssBaseUrl, isInlineStyle = false) => {
+    let plainAst;
+    try {
+      plainAst = csstree.toPlainObject(
+        csstree.parse(cssText, {
+          context: isInlineStyle ? 'declarationList' : 'stylesheet',
+          positions: true,
+        })
+      );
+    } catch {
+      return;
+    }
 
-    while (i < n) {
-      const loopStartI = i;
-      if (cssText[i] === '/' && cssText[i + 1] === '*') {
-        const endC = cssText.indexOf('*/', i + 2);
-        i = endC >= 0 ? endC + 2 : n;
-        continue;
-      }
-      if (cssText[i] === '"' || cssText[i] === "'") {
-        readQuotedString();
-        continue;
-      }
-      if (cssText[i] === '\\') {
-        i += i + 1 < n ? 2 : 1;
-        continue;
-      }
-      if (cssText[i] === '@') {
-        CSS_AT_RULE_STICKY_RE.lastIndex = i;
-        const atMatch = CSS_AT_RULE_STICKY_RE.exec(cssText);
-        if (!atMatch) {
-          i += 1;
-          continue;
-        }
-        const atName = atMatch[1].toLowerCase();
-        i += atMatch[0].length;
+    const walkCssNode = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.type === 'Atrule') {
+        const atName = String(node.name ?? '').toLowerCase();
         if (atName === 'import') {
-          skipCommentsAndWs();
-          let importUrl = null;
-          if (i < n && (cssText[i] === '"' || cssText[i] === "'")) {
-            importUrl = readQuotedString();
-          } else if (cssText.slice(i, i + 4).toLowerCase() === 'url(') {
-            importUrl = readUrlCallArg();
+          if (node.block !== null || !node.prelude?.loc) return;
+          const pChildren = node.prelude.children ?? [];
+          if (pChildren.length === 0) return;
+          const first = pChildren[0];
+          if ((first.type !== 'String' && first.type !== 'Url') || typeof first.value !== 'string') {
+            return;
           }
-          let tail = '';
-          let pDepth = 0;
-          let malformedBlock = false;
-          while (i < n) {
-            if (cssText[i] === '/' && cssText[i + 1] === '*') {
-              const endC = cssText.indexOf('*/', i + 2);
-              i = endC >= 0 ? endC + 2 : n;
-              tail += ' ';
-              continue;
-            }
-            if (cssText[i] === '"' || cssText[i] === "'") {
-              const qStart = i;
-              readQuotedString();
-              tail += cssText.slice(qStart, i);
-              continue;
-            }
-            if (cssText[i] === '\\') {
-              const step = i + 1 < n ? 2 : 1;
-              tail += cssText.slice(i, i + step);
-              i += step;
-              continue;
-            }
-            if (cssText[i] === '(') {
-              pDepth += 1;
-              tail += '(';
-              i += 1;
-              continue;
-            }
-            if (cssText[i] === ')') {
-              pDepth -= 1;
-              tail += ')';
-              i += 1;
-              continue;
-            }
-            if (pDepth <= 0 && cssText[i] === ';') {
-              i += 1;
-              break;
-            }
-            if (pDepth <= 0 && cssText[i] === '{') {
-              malformedBlock = true;
-              readBalancedBraceBody();
-              break;
-            }
-            tail += cssText[i];
-            i += 1;
+          const importUrl = first.value;
+          let idx = 1;
+          if (pChildren[idx]?.type === 'Identifier' && pChildren[idx].name.toLowerCase() === 'layer') {
+            idx += 1;
+          } else if (pChildren[idx]?.type === 'Function' && pChildren[idx].name.toLowerCase() === 'layer') {
+            if ((pChildren[idx].children ?? []).length === 0) return;
+            idx += 1;
           }
-          if (!malformedBlock && pDepth === 0 && importUrl !== null) {
-            const importMedia = extractCssImportMediaQuery(tail);
-            if (importMedia !== null && classifyMediaQueryList(importMedia) !== 'never') {
-              const resolvedImp = validateAttrUrl(importUrl, 'css @import', cssBaseUrl);
-              if (resolvedImp && /\.css$/i.test(resolvedImp.absTarget)) {
-                verifyCssFileSubresources(resolvedImp.absTarget);
-              }
+          if (pChildren[idx]?.type === 'Function' && pChildren[idx].name.toLowerCase() === 'supports') {
+            const supChildren = pChildren[idx].children ?? [];
+            if (supChildren.length !== 1 || evalCssSupportsAst(supChildren[0], cssText) !== true) {
+              return;
             }
+            idx += 1;
           }
-          continue;
+          const lastConsumed = pChildren[idx - 1];
+          const rawImportMedia = lastConsumed?.loc
+            ? cssText.slice(lastConsumed.loc.end.offset, node.prelude.loc.end.offset)
+            : '';
+          if (classifyMediaQueryList(rawImportMedia) === 'never') return;
+          const resolvedImp = validateAttrUrl(importUrl, 'css @import', cssBaseUrl);
+          if (resolvedImp && /\.css$/i.test(resolvedImp.absTarget)) {
+            verifyCssFileSubresources(resolvedImp.absTarget);
+          }
+          return;
         }
         if (atName === 'media') {
-          let mediaHeader = '';
-          let pDepth = 0;
-          while (i < n) {
-            if (cssText[i] === '/' && cssText[i + 1] === '*') {
-              const endC = cssText.indexOf('*/', i + 2);
-              i = endC >= 0 ? endC + 2 : n;
-              mediaHeader += ' ';
-              continue;
-            }
-            if (cssText[i] === '"' || cssText[i] === "'") {
-              const qStart = i;
-              readQuotedString();
-              mediaHeader += cssText.slice(qStart, i);
-              continue;
-            }
-            if (cssText[i] === '\\') {
-              const step = i + 1 < n ? 2 : 1;
-              mediaHeader += cssText.slice(i, i + step);
-              i += step;
-              continue;
-            }
-            if (cssText[i] === '(') pDepth += 1;
-            else if (cssText[i] === ')') pDepth -= 1;
-            else if (pDepth <= 0 && (cssText[i] === '{' || cssText[i] === ';')) {
-              break;
-            }
-            mediaHeader += cssText[i];
-            i += 1;
+          if (!node.block) return;
+          const rawMedia = node.prelude?.loc
+            ? cssText.slice(node.prelude.loc.start.offset, node.prelude.loc.end.offset)
+            : '';
+          if (classifyMediaQueryList(rawMedia) !== 'never') {
+            walkCssNode(node.block);
           }
-          if (i < n && cssText[i] === '{') {
-            const blockBody = readBalancedBraceBody();
-            if (pDepth === 0 && classifyMediaQueryList(mediaHeader) !== 'never') {
-              scanCssTextSubresources(blockBody, cssBaseUrl);
-            }
-          } else if (i < n && cssText[i] === ';') {
-            i += 1;
-          }
-          continue;
+          return;
         }
-        continue;
-      }
-      if (
-        (cssText[i] === 'i' || cssText[i] === 'I' || cssText[i] === '-') &&
-        (i === 0 || !/[a-zA-Z0-9_\\-]/.test(cssText[i - 1]))
-      ) {
-        const imgSetMatch = /^(?:-webkit-)?image-set\(/i.exec(cssText.slice(i, i + 19));
-        if (imgSetMatch) {
-          i += imgSetMatch[0].length;
-          let pDepth = 1;
-          let inTypeFn = false;
-          while (i < n && pDepth > 0) {
-            if (cssText[i] === '/' && cssText[i + 1] === '*') {
-              const endC = cssText.indexOf('*/', i + 2);
-              i = endC >= 0 ? endC + 2 : n;
-              continue;
-            }
-            if (cssText[i] === '\\') {
-              i += i + 1 < n ? 2 : 1;
-              continue;
-            }
-            if (
-              (cssText[i] === 'u' || cssText[i] === 'U') &&
-              cssText.slice(i, i + 4).toLowerCase() === 'url(' &&
-              !/[a-zA-Z0-9_\\-]/.test(cssText[i - 1])
-            ) {
-              const uVal = readUrlCallArg();
-              validateAttrUrl(uVal, 'css image-set()', cssBaseUrl);
-              continue;
-            }
-            if (
-              (cssText[i] === 't' || cssText[i] === 'T') &&
-              cssText.slice(i, i + 5).toLowerCase() === 'type(' &&
-              !/[a-zA-Z0-9_\\-]/.test(cssText[i - 1])
-            ) {
-              i += 5;
-              pDepth += 1;
-              inTypeFn = true;
-              continue;
-            }
-            if (cssText[i] === '"' || cssText[i] === "'") {
-              const sVal = readQuotedString();
-              if (pDepth === 1 && !inTypeFn) {
-                validateAttrUrl(sVal, 'css image-set()', cssBaseUrl);
-              }
-              continue;
-            }
-            if (cssText[i] === '(') {
-              pDepth += 1;
-            } else if (cssText[i] === ')') {
-              if (inTypeFn && pDepth === 2) inTypeFn = false;
-              pDepth -= 1;
-            }
-            i += 1;
+        if (atName === 'supports') {
+          if (!node.block || !node.prelude) return;
+          const supChildren = node.prelude.children ?? [];
+          if (supChildren.length === 1 && evalCssSupportsAst(supChildren[0], cssText) === true) {
+            walkCssNode(node.block);
           }
-          continue;
+          return;
+        }
+        if (node.block) walkCssNode(node.block);
+        return;
+      }
+
+      if (node.type === 'Url') {
+        if (typeof node.value === 'string') {
+          validateAttrUrl(node.value, 'css url()', cssBaseUrl);
+        }
+        return;
+      }
+
+      if (node.type === 'Function') {
+        const fnName = String(node.name ?? '').toLowerCase();
+        if (fnName === 'image-set' || fnName === '-webkit-image-set') {
+          for (const child of node.children ?? []) {
+            if (!child || typeof child !== 'object') continue;
+            if (child.type === 'String' && typeof child.value === 'string') {
+              validateAttrUrl(child.value, 'css image-set()', cssBaseUrl);
+            } else if (child.type === 'Function' && String(child.name ?? '').toLowerCase() === 'type') {
+              // Skip MIME strings inside type("image/webp")
+              continue;
+            } else {
+              walkCssNode(child);
+            }
+          }
+          return;
         }
       }
-      if (
-        (cssText[i] === 'u' || cssText[i] === 'U') &&
-        cssText.slice(i, i + 4).toLowerCase() === 'url(' &&
-        (i === 0 || !/[a-zA-Z0-9_\\-]/.test(cssText[i - 1]))
-      ) {
-        const uVal = readUrlCallArg();
-        validateAttrUrl(uVal, 'css url()', cssBaseUrl);
-        continue;
+
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) walkCssNode(child);
       }
-      i += 1;
-      if (i <= loopStartI) {
-        i = loopStartI + 1;
+      if (node.block && typeof node.block === 'object') {
+        walkCssNode(node.block);
       }
-    }
+      if (node.value && typeof node.value === 'object') {
+        walkCssNode(node.value);
+      }
+    };
+
+    walkCssNode(plainAst);
   };
 
   const verifyCssFileSubresources = (cssAbsPath) => {
@@ -1314,11 +987,13 @@ if (fs.existsSync(indexHtmlPath)) {
     } catch {
       return;
     }
-    scanCssTextSubresources(cssContent, pathToFileURL(cssAbsPath));
+    scanCssTextSubresources(cssContent, pathToFileURL(cssAbsPath), false);
   };
 
-  // Recursively verify ES module syntax and import graph inside dist/ for external & inline module scripts
+  // Recursively verify ES module and classic script syntax + import graphs inside dist/
   const visitedJsModuleValidity = new Map();
+  const visitedClassicScriptValidity = new Map();
+
   const verifyEsmSpecifiersAgainstBase = (specs, moduleBaseUrl) => {
     let resolvedLocalJsCount = 0;
     for (const spec of specs) {
@@ -1353,10 +1028,33 @@ if (fs.existsSync(indexHtmlPath)) {
       visitedJsModuleValidity.set(jsAbsPath, false);
       return false;
     }
-    const { valid, specs } = analyzeEsmModule(jsSource);
+    const { valid, specs } = analyzeJsSource(jsSource, 'module');
     if (!valid) {
       missing.push(`${relPath} (JavaScript syntax error)`);
       visitedJsModuleValidity.set(jsAbsPath, false);
+    }
+    verifyEsmSpecifiersAgainstBase(specs, pathToFileURL(jsAbsPath));
+    return valid;
+  }
+
+  function verifyClassicScriptGraph(jsAbsPath) {
+    if (visitedClassicScriptValidity.has(jsAbsPath)) {
+      return visitedClassicScriptValidity.get(jsAbsPath);
+    }
+    visitedClassicScriptValidity.set(jsAbsPath, true);
+    const relPath = path.posix.join('dist', path.relative(distDir, jsAbsPath).split(path.sep).join('/'));
+    let jsSource;
+    try {
+      jsSource = fs.readFileSync(jsAbsPath, 'utf8');
+    } catch {
+      missing.push(relPath);
+      visitedClassicScriptValidity.set(jsAbsPath, false);
+      return false;
+    }
+    const { valid, specs } = analyzeJsSource(jsSource, 'classic');
+    if (!valid) {
+      missing.push(`${relPath} (JavaScript syntax error)`);
+      visitedClassicScriptValidity.set(jsAbsPath, false);
     }
     verifyEsmSpecifiersAgainstBase(specs, pathToFileURL(jsAbsPath));
     return valid;
@@ -1409,7 +1107,6 @@ if (fs.existsSync(indexHtmlPath)) {
     'image/vnd.microsoft.icon',
   ]);
 
-  // Build direct HTML child lists for <picture> elements so <img> evaluates only preceding <source> siblings
   for (const el of htmlElements) {
     if (el.__parentHtmlEl) {
       if (!el.__parentHtmlEl.__htmlChildren) el.__parentHtmlEl.__htmlChildren = [];
@@ -1419,13 +1116,11 @@ if (fs.existsSync(indexHtmlPath)) {
 
   let validExecutableEntryScripts = 0;
 
-  // Single-pass tree-order evaluation so <meta CSP> and <base href> only affect subsequent elements,
-  // and once the first <base href> is established it is retained across later <meta> tags
   for (const el of htmlElements) {
     const tag = el.tagName;
 
     if (!el.__inMediaFallback && hasAttr(el, 'style')) {
-      scanCssTextSubresources(getAttr(el, 'style'), getCurrentBaseUrl());
+      scanCssTextSubresources(getAttr(el, 'style'), getCurrentBaseUrl(), true);
     }
 
     if (tag === 'style' && !el.__inMediaFallback) {
@@ -1435,7 +1130,7 @@ if (fs.existsSync(indexHtmlPath)) {
         classifyMediaQueryList(hasAttr(el, 'media') ? getAttr(el, 'media') : null) !== 'never'
       ) {
         const styleText = (el.childNodes ?? []).map((c) => c.value ?? '').join('');
-        if (styleText) scanCssTextSubresources(styleText, getCurrentBaseUrl());
+        if (styleText) scanCssTextSubresources(styleText, getCurrentBaseUrl(), false);
       }
       continue;
     }
@@ -1532,7 +1227,7 @@ if (fs.existsSync(indexHtmlPath)) {
         if (trimAscii(inlineCode).length === 0) continue;
         if (!isInlineScriptAllowedByActiveCsp(el, inlineCode)) continue;
         if (scriptKind === 'module') {
-          const { valid, specs } = analyzeEsmModule(inlineCode);
+          const { valid, specs } = analyzeJsSource(inlineCode, 'module');
           if (!valid) {
             missing.push('dist/index.html (inline module script syntax error)');
           }
@@ -1540,8 +1235,15 @@ if (fs.existsSync(indexHtmlPath)) {
           if (valid && resolvedCount > 0) {
             validExecutableEntryScripts += 1;
           }
-        } else if (!checkClassicJsSyntax(inlineCode)) {
-          missing.push('dist/index.html (inline classic script syntax error)');
+        } else {
+          const { valid, specs } = analyzeJsSource(inlineCode, 'classic');
+          if (!valid) {
+            missing.push('dist/index.html (inline classic script syntax error)');
+          }
+          const resolvedCount = verifyEsmSpecifiersAgainstBase(specs, curBaseUrl);
+          if (valid && resolvedCount > 0) {
+            validExecutableEntryScripts += 1;
+          }
         }
         continue;
       }
@@ -1564,17 +1266,7 @@ if (fs.existsSync(indexHtmlPath)) {
         if (scriptKind === 'module') {
           verifyJsModuleGraph(resolved.absTarget);
         } else {
-          let classicSrc = '';
-          let syntaxOk = false;
-          try {
-            classicSrc = fs.readFileSync(resolved.absTarget, 'utf8');
-            syntaxOk = checkClassicJsSyntax(classicSrc);
-          } catch {
-            syntaxOk = false;
-          }
-          if (!syntaxOk) {
-            missing.push(`${resolved.relPath} (JavaScript syntax error)`);
-          }
+          verifyClassicScriptGraph(resolved.absTarget);
         }
       }
       continue;
@@ -1596,9 +1288,8 @@ if (fs.existsSync(indexHtmlPath)) {
       }
       const linkMediaClass = classifyMediaQueryList(hasAttr(el, 'media') ? getAttr(el, 'media') : null);
       if (linkMediaClass === 'never') continue;
-      const isImagePreload =
-        relTokens.includes('preload') &&
-        trimAscii(getAttr(el, 'as')).toLowerCase() === 'image';
+      const asAttr = trimAscii(getAttr(el, 'as')).toLowerCase();
+      const isImagePreload = relTokens.includes('preload') && asAttr === 'image';
       if (isImagePreload) {
         const urls = selectResponsiveImageUrls(
           hasAttr(el, 'imagesrcset') ? getAttr(el, 'imagesrcset') : null,
@@ -1615,6 +1306,17 @@ if (fs.existsSync(indexHtmlPath)) {
           }
           if (relTokens.includes('modulepreload') && /\.(?:m?js)$/i.test(resolvedLink.absTarget)) {
             verifyJsModuleGraph(resolvedLink.absTarget);
+          } else if (
+            (relTokens.includes('preload') || relTokens.includes('prefetch')) &&
+            asAttr === 'script' &&
+            /\.(?:m?js|cjs)$/i.test(resolvedLink.absTarget)
+          ) {
+            const linkType = trimAscii(getAttr(el, 'type')).toLowerCase();
+            if (linkType === 'module') {
+              verifyJsModuleGraph(resolvedLink.absTarget);
+            } else {
+              verifyClassicScriptGraph(resolvedLink.absTarget);
+            }
           }
         }
       }
