@@ -384,7 +384,7 @@ Module._resolveFilename = function (request, parent, isMain, options) {
 
   const probeScript = `
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
+import Module, { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
@@ -445,7 +445,18 @@ for (const spec of esmSet) {
 
 const linkByHref = new Map();
 for (const detail of esmDetails ?? []) {
-  if (!detail?.spec || isE40(detail.spec)) continue;
+  if (!detail?.spec) continue;
+  if (isE40(detail.spec)) {
+    if (process.versions.electron && detail.spec !== 'electron' && !detail.spec.startsWith('electron/')) {
+      const bHref = detail.spec.startsWith('node:') ? detail.spec : 'node:' + detail.spec;
+      for (const n of detail.importedNames ?? []) {
+        let s = linkByHref.get(bHref);
+        if (!s) { s = new Set(); linkByHref.set(bHref, s); }
+        s.add(n);
+      }
+    }
+    continue;
+  }
   const rHref = import.meta.resolve(detail.spec);
   if (!rHref.startsWith(nmRootUrl) || !rHref.startsWith(appRootHref)) {
     throw new Error(\`Staged ESM dependency '\${detail.spec}' escaped staged node_modules: \${rHref}\`);
@@ -522,6 +533,135 @@ await new Promise((resolve, reject) => {
   });
   w.postMessage({ id: 1, method: 'shutdown', params: {} });
 });
+
+// Sandboxed V8/Electron 40 live module-graph link & import verification of staged entrypoints
+{
+  const eNames = [
+    'BaseWindow','BrowserView','BrowserWindow','Menu','MenuItem','MessageChannelMain','Notification',
+    'ShareMenu','TouchBar','Tray','View','WebContentsView','app','autoUpdater','clipboard',
+    'contentTracing','contextBridge','crashReporter','desktopCapturer','dialog','globalShortcut',
+    'inAppPurchase','ipcMain','ipcRenderer','nativeImage','nativeTheme','net','netLog','powerMonitor',
+    'powerSaveBlocker','protocol','pushNotifications','safeStorage','screen','session','shell',
+    'systemPreferences','utilityProcess','webContents','webFrame','webFrameMain','webUtils'
+  ];
+  const makeProxy = () =>
+    new Proxy(function () { return makeProxy(); }, {
+      get(_t, prop) {
+        if (prop === 'then') return undefined;
+        if (prop === Symbol.toPrimitive) return () => '';
+        return makeProxy();
+      },
+      construct() { return makeProxy(); },
+    });
+  const appStub = new Proxy(makeProxy(), {
+    get(_t, prop) {
+      if (prop === 'isPackaged') return true;
+      if (prop === 'isReady') return () => false;
+      if (prop === 'whenReady') return () => new Promise(() => {});
+      if (prop === 'getPath') return () => (process.env.TMPDIR || '/tmp');
+      if (prop === 'getAppPath') return () => appDir;
+      if (prop === 'getVersion') return () => '0.1.0';
+      if (prop === 'getName') return () => 'meridian-workbench';
+      if (prop === 'then') return undefined;
+      return makeProxy();
+    },
+  });
+  const stubObj = Object.fromEntries(eNames.map((n) => [n, n === 'app' ? appStub : makeProxy()]));
+  globalThis.__meridianElectronStub = stubObj;
+  const electronStubCode =
+    eNames.map((n) => \`export const \${n} = globalThis.__meridianElectronStub[\${JSON.stringify(n)}];\`).join('\\n') +
+    '\\nexport default globalThis.__meridianElectronStub;\\n';
+
+  if (typeof Module.registerHooks === 'function') {
+    Module.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === 'electron' || specifier === 'electron/main' || specifier === 'electron/renderer' || specifier === 'electron/common') {
+          return { url: 'meridian-stub:electron', shortCircuit: true };
+        }
+        if (/^node:/i.test(specifier) && !isE40(specifier)) {
+          const e = new Error(\`ERR_UNKNOWN_BUILTIN_MODULE: Unsupported Electron 40 builtin '\${specifier}'\`);
+          e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
+          throw e;
+        }
+        const res = nextResolve(specifier, context);
+        if (res.url.startsWith('node:') && !isE40(res.url)) {
+          const e = new Error(\`ERR_UNKNOWN_BUILTIN_MODULE: Unsupported Electron 40 builtin '\${res.url}'\`);
+          e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
+          throw e;
+        }
+        if (res.url.startsWith('file:')) {
+          const rp = fs.realpathSync(fileURLToPath(res.url));
+          if (rp !== appDir && !rp.startsWith(appDir + path.sep)) {
+            const e = new Error(\`ERR_MODULE_NOT_FOUND: Escaped staged app root '\${specifier}' -> \${rp}\`);
+            e.code = 'ERR_MODULE_NOT_FOUND';
+            throw e;
+          }
+        }
+        return res;
+      },
+      load(url, context, nextLoad) {
+        if (url === 'meridian-stub:electron') {
+          return { format: 'module', source: electronStubCode, shortCircuit: true };
+        }
+        return nextLoad(url, context);
+      },
+    });
+  }
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === 'electron' || request === 'electron/main' || request === 'electron/renderer' || request === 'electron/common') {
+      return stubObj;
+    }
+    if (typeof request === 'string' && (/^node:/i.test(request) || !request.startsWith('.') && !path.isAbsolute(request)) && Module.isBuiltin(request) && !isE40(request)) {
+      const e = new Error(\`ERR_UNKNOWN_BUILTIN_MODULE: Unsupported Electron 40 builtin '\${request}'\`);
+      e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
+      throw e;
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  process.env.MERIDIAN_IMPORT_ONLY = '1';
+  process.argv = [process.execPath, resolvedMain];
+
+  const isModuleGraphError = (err) => {
+    if (!err) return false;
+    const code = String(err.code || '');
+    if (
+      code === 'MODULE_NOT_FOUND' ||
+      code.startsWith('ERR_MODULE_') ||
+      code.startsWith('ERR_IMPORT_') ||
+      code.startsWith('ERR_PACKAGE_') ||
+      code.startsWith('ERR_UNKNOWN_BUILTIN') ||
+      code.startsWith('ERR_UNSUPPORTED_') ||
+      code.startsWith('ERR_REQUIRE_') ||
+      code.startsWith('ERR_INVALID_PACKAGE') ||
+      code.startsWith('ERR_INVALID_FILE_URL') ||
+      code.startsWith('ERR_INVALID_URL') ||
+      code === 'ERR_INVALID_ARG_VALUE'
+    ) {
+      return true;
+    }
+    if (err instanceof SyntaxError) return true;
+    if (err instanceof TypeError && /import attribute|second argument to import|Cannot find/i.test(String(err.message))) {
+      return true;
+    }
+    return false;
+  };
+
+  const entryTargets = [resolvedMain];
+  const stdMain = path.join(appDir, 'dist-electron/electron/main.js');
+  const stdPreload = path.join(appDir, 'dist-electron/electron/preload.cjs');
+  if (fs.existsSync(stdMain) && fs.realpathSync(stdMain) !== resolvedMain) entryTargets.push(stdMain);
+  if (fs.existsSync(stdPreload) && fs.realpathSync(stdPreload) !== resolvedMain) entryTargets.push(stdPreload);
+
+  for (const targetFile of entryTargets) {
+    try {
+      await import(pathToFileURL(targetFile).href);
+    } catch (err) {
+      if (isModuleGraphError(err)) throw err;
+    }
+  }
+}
 process.exit(0);
 `;
   let probeRuntime = process.execPath;
@@ -1083,11 +1223,12 @@ function detectBinaryArch(binPath, platform) {
         const shTableBytes = eShnum * eShentsize;
         const shBuf = Buffer.alloc(shTableBytes);
         fs.readSync(fd, shBuf, 0, shTableBytes, Number(eShoff));
-        let hasExecSection = false;
+        const execShAddrRanges = [];
         for (let s = 0; s < eShnum; s += 1) {
           const sBase = s * eShentsize;
           const shType = shBuf.readUInt32LE(sBase + 4);
           const shFlags = shBuf.readBigUInt64LE(sBase + 8);
+          const shAddr = shBuf.readBigUInt64LE(sBase + 16);
           const shOffset = shBuf.readBigUInt64LE(sBase + 24);
           const shSize = shBuf.readBigUInt64LE(sBase + 32);
           // SHT_NULL = 0, SHT_NOBITS = 8 (.bss)
@@ -1095,14 +1236,18 @@ function detectBinaryArch(binPath, platform) {
             throw new Error(`Truncated ELF64 section ${s} data in '${binPath}'`);
           }
           if ((shFlags & 0x4n) !== 0n && shType !== 0 && shType !== 8 && shSize > 0n) {
-            hasExecSection = true;
+            execShAddrRanges.push([shAddr, shAddr + shSize]);
           }
         }
-        if (!hasExecSection) {
-          throw new Error(`ELF64 executable '${binPath}' lacks a non-empty SHF_EXECINSTR section`);
+        if (execShAddrRanges.length === 0 || !execShAddrRanges.some(([lo, hi]) => eEntry >= lo && eEntry < hi)) {
+          throw new Error(
+            `ELF64 executable '${binPath}' lacks a non-empty SHF_EXECINSTR section covering e_entry`
+          );
         }
       }
       const phTableBytes = ePhnum * ePhentsize;
+      const phEndOff = ePhoff + BigInt(phTableBytes);
+      const shEndOff = eShnum > 0 ? eShoff + BigInt(eShnum * eShentsize) : 0n;
       const phBuf = Buffer.alloc(phTableBytes);
       fs.readSync(fd, phBuf, 0, phTableBytes, Number(ePhoff));
       let hasExecLoadCoveringEntry = false;
@@ -1123,7 +1268,10 @@ function detectBinaryArch(binPath, platform) {
           }
           if ((pFlags & 1) !== 0 && pFilesz > 0n && eEntry >= pVaddr && eEntry < pVaddr + pFilesz) {
             const entryFileOff = pOffset + (eEntry - pVaddr);
-            if (entryFileOff >= 64n && entryFileOff < BigInt(st.size)) {
+            const inElfHdr = entryFileOff < BigInt(eEhsize);
+            const inPhdrTable = entryFileOff >= ePhoff && entryFileOff < phEndOff;
+            const inShdrTable = eShnum > 0 && entryFileOff >= eShoff && entryFileOff < shEndOff;
+            if (!inElfHdr && !inPhdrTable && !inShdrTable && entryFileOff < BigInt(st.size)) {
               hasExecLoadCoveringEntry = true;
             }
           }
@@ -1181,13 +1329,14 @@ function detectBinaryArch(binPath, platform) {
       const sizeOfImage = optAndSecBuf.readUInt32LE(56);
       const sizeOfHeaders = optAndSecBuf.readUInt32LE(60);
       if (
-        entryRva === 0 ||
+        entryRva < sizeOfHeaders ||
+        entryRva >= sizeOfImage ||
         sizeOfHeaders < secTableEnd ||
         sizeOfHeaders > st.size ||
         sizeOfImage <= sizeOfHeaders
       ) {
         throw new Error(
-          `Corrupt or truncated PE32+ optional header bounds (entryRva=0x${entryRva.toString(16)}, sizeOfHeaders=${sizeOfHeaders}, size=${st.size}) in '${binPath}'`
+          `Corrupt or out-of-image PE32+ optional header bounds (entryRva=0x${entryRva.toString(16)}, sizeOfHeaders=${sizeOfHeaders}, sizeOfImage=${sizeOfImage}, size=${st.size}) in '${binPath}'`
         );
       }
       let hasExecSectionCoveringEntry = false;
@@ -1198,6 +1347,17 @@ function detectBinaryArch(binPath, platform) {
         const sizeOfRawData = optAndSecBuf.readUInt32LE(sBase + 16);
         const ptrToRawData = optAndSecBuf.readUInt32LE(sBase + 20);
         const secChars = optAndSecBuf.readUInt32LE(sBase + 36);
+        const secVirtSpan = virtualSize > 0 ? virtualSize : sizeOfRawData;
+        if (
+          secVirtSpan > 0 &&
+          (virtualAddr < sizeOfHeaders ||
+            virtualAddr >= sizeOfImage ||
+            virtualAddr + secVirtSpan > sizeOfImage)
+        ) {
+          throw new Error(
+            `Out-of-image PE32+ section ${s} virtual bounds (rva=0x${virtualAddr.toString(16)}, span=${secVirtSpan}, sizeOfImage=${sizeOfImage}) in '${binPath}'`
+          );
+        }
         if (sizeOfRawData > 0) {
           if (ptrToRawData < secTableEnd || ptrToRawData + sizeOfRawData > st.size) {
             throw new Error(
@@ -1205,7 +1365,8 @@ function detectBinaryArch(binPath, platform) {
             );
           }
         }
-        const isExecSec = (secChars & 0x20000000) !== 0 || (secChars & 0x00000020) !== 0;
+        // Windows loader requires IMAGE_SCN_MEM_EXECUTE (0x20000000) for executable section mapping under DEP/NX
+        const isExecSec = (secChars & 0x20000000) !== 0;
         if (
           isExecSec &&
           sizeOfRawData > 0 &&
@@ -1261,6 +1422,7 @@ function detectBinaryArch(binPath, platform) {
         let execSegmentHadSections = false;
         let hasEntryCmd = false;
         let lcMainEntryOff = null;
+        let lcThreadEntryVm = null;
         let cmdCursor = 0;
         for (let c = 0; c < ncmds; c += 1) {
           if (cmdCursor + 8 > sizeofcmds) {
@@ -1282,6 +1444,7 @@ function detectBinaryArch(binPath, platform) {
               .subarray(cmdCursor + 8, cmdCursor + 24)
               .toString('latin1')
               .replace(/\0.*$/, '');
+            const vmaddr = cmdBuf.readBigUInt64LE(cmdCursor + 24);
             const vmsize = cmdBuf.readBigUInt64LE(cmdCursor + 32);
             const fileoff = cmdBuf.readBigUInt64LE(cmdCursor + 40);
             const filesize = cmdBuf.readBigUInt64LE(cmdCursor + 48);
@@ -1299,6 +1462,7 @@ function detectBinaryArch(binPath, platform) {
             }
             for (let s = 0; s < nsects; s += 1) {
               const secBase = cmdCursor + 72 + s * 80;
+              const secAddr = cmdBuf.readBigUInt64LE(secBase + 32);
               const secSize = cmdBuf.readBigUInt64LE(secBase + 40);
               const secOff = BigInt(cmdBuf.readUInt32LE(secBase + 48));
               const secFlags = cmdBuf.readUInt32LE(secBase + 64);
@@ -1315,13 +1479,18 @@ function detectBinaryArch(binPath, platform) {
                     `Truncated or out-of-bounds Mach-O section ${s} in segment '${segName}' of ${label} in '${binPath}'`
                   );
                 }
-                  if (((secFlags & 0x80000000) !== 0 || (secFlags & 0x00000400) !== 0) && (initprot & 4) !== 0) {
-                    execInstSections.push([secOff, secOff + secSize]);
-                  }
+                if (((secFlags & 0x80000000) !== 0 || (secFlags & 0x00000400) !== 0) && (initprot & 4) !== 0) {
+                  execInstSections.push({
+                    fileLo: secOff,
+                    fileHi: secOff + secSize,
+                    vmLo: secAddr,
+                    vmHi: secAddr + secSize,
+                  });
+                }
               }
             }
             if ((initprot & 4) !== 0 && filesize > 0n && fileoff + filesize > headerAndCmdBytes) {
-              execSegments.push({ fileoff, filesize });
+              execSegments.push({ vmaddr, vmsize, fileoff, filesize });
               if (nsects > 0) execSegmentHadSections = true;
             }
           } else if (cmd === 0x80000028) {
@@ -1332,9 +1501,33 @@ function detectBinaryArch(binPath, platform) {
             hasEntryCmd = true;
             lcMainEntryOff = cmdBuf.readBigUInt64LE(cmdCursor + 8);
           } else if (cmd === 0x5) {
-            // LC_UNIXTHREAD
-            if (cmdSize < 16) {
-              throw new Error(`Malformed Mach-O LC_UNIXTHREAD command in ${label} of '${binPath}'`);
+            // LC_UNIXTHREAD: cmd(4) + cmdsize(4) + flavor(4) + count(4) + state(count * 4)
+            if (cmdSize < 20) {
+              throw new Error(`Malformed Mach-O LC_UNIXTHREAD command (cmdsize=${cmdSize}) in ${label} of '${binPath}'`);
+            }
+            const flavor = cmdBuf.readUInt32LE(cmdCursor + 8);
+            const regCount = cmdBuf.readUInt32LE(cmdCursor + 12);
+            if (regCount < 1 || cmdSize !== 16 + regCount * 4) {
+              throw new Error(
+                `Malformed Mach-O LC_UNIXTHREAD register state (flavor=${flavor}, count=${regCount}, cmdsize=${cmdSize}) in ${label} of '${binPath}'`
+              );
+            }
+            if (cpu === 0x01000007) {
+              // x86_THREAD_STATE64: flavor=4, count=42 (168 bytes), rip at +16 + 16*8
+              if (flavor !== 4 || regCount !== 42) {
+                throw new Error(
+                  `Invalid x86_64 LC_UNIXTHREAD state (flavor=${flavor}, count=${regCount}) in ${label} of '${binPath}'`
+                );
+              }
+              lcThreadEntryVm = cmdBuf.readBigUInt64LE(cmdCursor + 16 + 128);
+            } else if (cpu === 0x0100000c) {
+              // ARM_THREAD_STATE64: flavor=6, count=68 (272 bytes), pc at +16 + 32*8
+              if (flavor !== 6 || regCount !== 68) {
+                throw new Error(
+                  `Invalid arm64 LC_UNIXTHREAD state (flavor=${flavor}, count=${regCount}) in ${label} of '${binPath}'`
+                );
+              }
+              lcThreadEntryVm = cmdBuf.readBigUInt64LE(cmdCursor + 16 + 256);
             }
             hasEntryCmd = true;
           }
@@ -1356,10 +1549,26 @@ function detectBinaryArch(binPath, platform) {
             lcMainEntryOff >= sliceSizeBig ||
             !execSegments.some((seg) => lcMainEntryOff >= seg.fileoff && lcMainEntryOff < seg.fileoff + seg.filesize) ||
             (execSegmentHadSections &&
-              !execInstSections.some(([lo, hi]) => lcMainEntryOff >= lo && lcMainEntryOff < hi)))
+              !execInstSections.some((sec) => lcMainEntryOff >= sec.fileLo && lcMainEntryOff < sec.fileHi)))
         ) {
           throw new Error(
             `Mach-O LC_MAIN entryoff (${lcMainEntryOff}) falls outside executable segment/section data in ${label} of '${binPath}'`
+          );
+        }
+        if (
+          lcThreadEntryVm !== null &&
+          (!execSegments.some(
+            (seg) =>
+              lcThreadEntryVm >= seg.vmaddr &&
+              lcThreadEntryVm < seg.vmaddr + seg.filesize &&
+              seg.fileoff + (lcThreadEntryVm - seg.vmaddr) >= headerAndCmdBytes &&
+              seg.fileoff + (lcThreadEntryVm - seg.vmaddr) < sliceSizeBig
+          ) ||
+            (execSegmentHadSections &&
+              !execInstSections.some((sec) => lcThreadEntryVm >= sec.vmLo && lcThreadEntryVm < sec.vmHi)))
+        ) {
+          throw new Error(
+            `Mach-O LC_UNIXTHREAD entrypoint (0x${lcThreadEntryVm.toString(16)}) falls outside executable segment/section data in ${label} of '${binPath}'`
           );
         }
         if (execSegmentHadSections && execInstSections.length === 0) {
