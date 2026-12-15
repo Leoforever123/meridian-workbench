@@ -845,6 +845,89 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             ].join('\n')
           )
         ).toEqual([]);
+
+        // Round 30 regressions:
+        // 1) Early return inside sync & async helpers must NOT unconditionally settle outer executor
+        // 2) Conditional & dynamic destructuring defaults isolate settlement state across alternatives
+        // 3) Computed destructuring keys & member targets execute in left-to-right JS order after preceding defaults
+        // 4) Direct deferred resolver callbacks (`.then(resolve)` / `.catch(resolve)`) do not settle synchronously
+        // 5) Conditional synchronous helper dispatch (`const f = cond ? () => resolve('a') : () => resolve('b'); f()`)
+        // 6) Default side effects across choice alternatives (`cond ? [] : [undefined]`) snapshot/merge without double push
+        // 7) Per-generator-instance step budgets (`plugins([...]); plugins(names)`)
+        // 8) Deferred outcomes discarded when synchronous settlement wins (`Promise.resolve().then(() => resolve('./dead.mjs')); resolve('node:path')`)
+        expect(
+          (
+            await checkCode(
+              'r30-helper-early-ret-and-cond-helper-and-direct-deferred.mjs',
+              [
+                "const s1 = await new Promise((resolve) => { function fast() { if (process.platform !== 'win32') return; resolve('node:path'); } fast(); resolve('./absent-r30-sync-helper-ret.mjs'); });",
+                'await import(s1);',
+                "const s2 = await new Promise((resolve) => { async function fastA() { if (process.platform !== 'win32') return; resolve('node:path'); } void fastA(); resolve('./absent-r30-async-helper-ret.mjs'); });",
+                'await import(s2);',
+                "const s3 = await new Promise((resolve) => { Promise.resolve('node:path').then(resolve); resolve('./absent-r30-direct-then-res.mjs'); });",
+                'await import(s3);',
+                "const s4 = await new Promise((resolve) => { Promise.reject('node:path').catch(resolve); resolve('./absent-r30-direct-catch-res.mjs'); });",
+                'await import(s4);',
+                "const s5 = await new Promise((resolve) => { const f = process.platform === 'win32' ? () => resolve('node:path') : () => resolve('./absent-r30-cond-helper.mjs'); f(); });",
+                'await import(s5);',
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r30-sync-helper-ret.mjs') ||
+              m.includes('absent-r30-async-helper-ret.mjs') ||
+              m.includes('absent-r30-direct-then-res.mjs') ||
+              m.includes('absent-r30-direct-catch-res.mjs') ||
+              m.includes('absent-r30-cond-helper.mjs')
+          ).length
+        ).toBe(5);
+
+        expect(
+          (
+            await checkCode(
+              'r30-destructuring-settle-order-and-reused-gen.mjs',
+              [
+                "const s1 = await new Promise((resolve) => { const [x = resolve('node:path')] = process.platform === 'win32' ? [] : [1]; resolve('./absent-r30-cond-def-settle.mjs'); });",
+                'await import(s1);',
+                'const ord1 = [];',
+                "const { x = ord1.push('./absent-r30-comp-order-decl.mjs'), [ord1.push('node:path')]: y } = {};",
+                'await import(ord1[0]);',
+                'const ord2 = [];',
+                'const box = {};',
+                "[box[ord2.push('./absent-r30-comp-order-assign.mjs')] = ord2.push('node:path')] = [];",
+                'await import(ord2[0]);',
+                'const altNames = [];',
+                "const [z = altNames.push('node:path')] = process.platform === 'win32' ? [] : [undefined];",
+                "altNames.push('./absent-r30-alt-def-merge.mjs');",
+                'await import(altNames[1]);',
+                'function* plugins(xs) { yield* xs; }',
+                "for (const p of plugins(['node:path', 'node:fs', 'node:url'])) await import(p);",
+                'const names9 = [];',
+                "names9[8] = './absent-r30-reused-gen9.mjs';",
+                'for (const p of plugins(names9)) { if (p) await import(p); }',
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r30-cond-def-settle.mjs') ||
+              m.includes('absent-r30-comp-order-decl.mjs') ||
+              m.includes('absent-r30-comp-order-assign.mjs') ||
+              m.includes('absent-r30-alt-def-merge.mjs') ||
+              m.includes('absent-r30-reused-gen9.mjs')
+          ).length
+        ).toBe(5);
+
+        expect(
+          await checkCode(
+            'r30-sync-settle-discards-deferred-valid.mjs',
+            [
+              "const s1 = await new Promise((resolve) => { Promise.resolve().then(() => resolve('./ignored-r30-deferred-then.mjs')); resolve('node:path'); });",
+              'await import(s1);',
+              "const s2 = await new Promise((resolve) => { (async () => { await Promise.resolve(); resolve('./ignored-r30-deferred-async.mjs'); })(); resolve('node:fs'); });",
+              'await import(s2);',
+            ].join('\n')
+          )
+        ).toEqual([]);
       }
     },
     60000
@@ -969,12 +1052,32 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             '  await import(s1);',
             "  const s2 = await new Promise((res) => { if (process.platform === 'win32') return res('node:path'); res('node:fs'); throw './absent-r29-dead.mjs'; }).catch((e) => import(e));",
             "  if (typeof s2 === 'string') await import(s2);",
+            "  const s3 = await new Promise((res) => { Promise.resolve().then(() => res('./absent-r30-deferred-loser.mjs')); res('node:url'); });",
+            '  await import(s3);',
             '}',
             '',
           ].join('\n')
         );
         const resLazyValid = runStage(dLazyValid);
         expect(resLazyValid.status, resLazyValid.stderr).toBe(0);
+        await yieldLoop();
+
+        const dLazyR30Bad = cloneBuiltWorkspace(tmp, 'lazy-handler-r30-bad');
+        fs.appendFileSync(
+          path.join(dLazyR30Bad, 'dist-electron/electron/main.js'),
+          [
+            '',
+            'export async function __r30LazyReusedGenAndOrder() {',
+            '  function* plugins(xs) { yield* xs; }',
+            "  for (const s of plugins(['node:path', 'node:fs', 'node:url'])) await import(s);",
+            '  const names = [];',
+            "  names[8] = './absent-r30-staged-reused-gen.mjs';",
+            '  for (const s of plugins(names)) { if (s) await import(s); }',
+            '}',
+            '',
+          ].join('\n')
+        );
+        expect(runStage(dLazyR30Bad).status).not.toBe(0);
         await yieldLoop();
       }
 
