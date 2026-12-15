@@ -16367,6 +16367,501 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 runR38Scenario(op, sc);
               }
             }
+
+            // Round 40 regressions:
+            // (k) Python `renameat2` fallback provenance across lost status / lost result (`fallbackReplacementSuccess`,
+            //     `fallbackReplacementLostStatus`, `fallbackReplacementLostResult`, `fallbackOwnedLostStatus`, `fallbackOwnedLostResult`,
+            //     `fallbackCollisionLostStatus`);
+            // (l) Continued identity after successful quarantine rename (`subAfterMoveInside`, `subAfterMoveOutside`,
+            //     `subAfterMoveLostStatus`, `subAfterMoveLostResult`, `subAfterMoveStdoutNull`,
+            //     `subAfterMoveReplacementInside`, `subAfterMoveReplacementOutside`, `subBeforeRestoreVault`);
+            // (m) Inner-creation via pinned outer descriptor (`replaceBeforeInnerCreate`) and final outer-removal
+            //     ownership (`replaceDuringFinalOuterUnlock`, `replaceBeforeFinalRetireMove`) across `new`, `existing`, and `remove`;
+            // (n) Subprocess event-loop continuation under Node 26 & Electron 40 when asynchronous watcher startup fails (`ENOENT`).
+            const runR40Scenario = (
+              r40Op: 'new' | 'existing' | 'remove',
+              r40Sc:
+                | 'fallbackReplacementSuccess'
+                | 'fallbackReplacementLostStatus'
+                | 'fallbackReplacementLostResult'
+                | 'fallbackOwnedLostStatus'
+                | 'fallbackOwnedLostResult'
+                | 'fallbackCollisionLostStatus'
+                | 'subAfterMoveInside'
+                | 'subAfterMoveOutside'
+                | 'subAfterMoveLostStatus'
+                | 'subAfterMoveLostResult'
+                | 'subAfterMoveStdoutNull'
+                | 'subAfterMoveReplacementInside'
+                | 'subAfterMoveReplacementOutside'
+                | 'subBeforeRestoreVault'
+                | 'replaceBeforeInnerCreate'
+                | 'replaceDuringFinalOuterUnlock'
+                | 'replaceBeforeFinalRetireMove'
+            ) => {
+              const base = fs.mkdtempSync(path.join(tmpRoot, `r40-${r40Op}-`));
+              const dir = fs.mkdtempSync(path.join(base, 'meridian-visual-gate-ledger-'));
+              fs.writeFileSync(
+                path.join(dir, '.meridian-disposable-visual-gate'),
+                'disposable-visual-gate\n',
+                { mode: 0o600 }
+              );
+              const target = path.join(dir, 'sample.pdf');
+              const durableRoots = [path.join(base, 'unused')];
+              const held: number[] = [];
+              const hold = (p: string, flags: fs.OpenMode = 'r'): number => {
+                const n = fs.openSync(p, flags);
+                held.push(n);
+                return n;
+              };
+              const oPathDir = 0o10000000 | fs.constants.O_DIRECTORY;
+              const pd = (n: number) => `/proc/self/fd/${n}`;
+              const real = (n: number) => fs.readlinkSync(pd(n));
+              const modeOf = (n: number) => (fs.fstatSync(n).mode & 0o777).toString(8);
+              const nlinkOf = (n: number) => fs.fstatSync(n).nlink;
+
+              let outer = -1;
+              let inner = -1;
+              const allInners: number[] = [];
+              let foreignOuterFd = -1;
+              let foreignOuterPath = '';
+              let old = -1;
+              let repFd = -1;
+              const indepFds: number[] = [];
+              let injections = 0;
+              let errHead = 'ok';
+              const events: string[] = [];
+
+              if (r40Op !== 'new') {
+                fs.writeFileSync(target, 'previous', { mode: 0o600 });
+                old = hold(target);
+              }
+
+              const origMk40 = fs.mkdirSync.bind(fs);
+              const origFc40 = fs.fchmodSync.bind(fs);
+              const origCh40 = fs.chmodSync.bind(fs);
+
+              const sample = () => {
+                if (inner >= 0 && outer >= 0) {
+                  events.push(`${modeOf(outer)}/${modeOf(inner)}`);
+                }
+              };
+              const swapOuterWithEmptyForeign = (outerPathname: string) => {
+                const movedAside = path.join(base, `moved-outer-${injections}`);
+                fs.renameSync(outerPathname, movedAside);
+                origMk40(outerPathname, { mode: 0o750 });
+                origCh40(outerPathname, 0o750);
+                foreignOuterPath = outerPathname;
+                foreignOuterFd = hold(outerPathname, oPathDir);
+                injections += 1;
+              };
+
+              const mk40 = vi.spyOn(fs, 'mkdirSync').mockImplementation(((
+                p: fs.PathLike,
+                ...args: unknown[]
+              ) => {
+                const pStr = String(p);
+                if (
+                  r40Sc === 'replaceBeforeInnerCreate' &&
+                  injections === 0 &&
+                  /\/(q(-[0-9a-f]+)?|stage)$/.test(pStr)
+                ) {
+                  const rawOuter = path.dirname(pStr);
+                  const outerPath = /^\/proc\/self\/fd\/\d+$/.test(rawOuter)
+                    ? fs.readlinkSync(rawOuter)
+                    : rawOuter;
+                  swapOuterWithEmptyForeign(outerPath);
+                }
+                const z = (origMk40 as (...a: unknown[]) => unknown)(p, ...args);
+                if (/\/(q(-[0-9a-f]+)?|stage)$/.test(pStr)) {
+                  const rawOuter = path.dirname(pStr);
+                  const resolvedOuter = /^\/proc\/self\/fd\/\d+$/.test(rawOuter)
+                    ? fs.readlinkSync(rawOuter)
+                    : rawOuter;
+                  outer = hold(resolvedOuter, oPathDir);
+                  inner = hold(pStr, oPathDir);
+                  allInners.push(inner);
+                  sample();
+                }
+                return z as string | undefined;
+              }) as typeof fs.mkdirSync);
+
+              const fc40 = vi.spyOn(fs, 'fchmodSync').mockImplementation(((
+                fd: number,
+                m: fs.Mode
+              ) => {
+                const nm = real(fd);
+                origFc40(fd, m);
+                sample();
+                if (
+                  r40Sc === 'replaceDuringFinalOuterUnlock' &&
+                  injections === 0 &&
+                  m === 0o700 &&
+                  /\.vg-(airlock|qair|newclean)-[^/]+$/.test(nm) &&
+                  path.dirname(nm) === dir
+                ) {
+                  swapOuterWithEmptyForeign(nm);
+                }
+              }) as typeof fs.fchmodSync);
+
+              const sp40 = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+                bin: string,
+                a?: readonly string[],
+                o?: unknown
+              ) => {
+                const argArr = Array.from(a ?? []).map(String);
+                const stdio = (o as { stdio?: unknown[] } | undefined)?.stdio ?? [];
+                const srcFd = stdio[3] as number | undefined;
+                const dstFd = stdio[4] as number | undefined;
+                const mv = bin.endsWith('/mv') && argArr.includes('-n');
+                const pyRename =
+                  bin.endsWith('/python3') &&
+                  argArr.some((x) => x.includes('libc.renameat2(3,'));
+                const dst =
+                  mv
+                    ? path.basename(argArr[argArr.length - 1] ?? '')
+                    : pyRename
+                      ? String(argArr[argArr.length - 1] ?? '')
+                      : '';
+                const src =
+                  mv
+                    ? path.basename(argArr[argArr.length - 2] ?? '')
+                    : pyRename
+                      ? String(argArr[argArr.length - 2] ?? '')
+                      : '';
+                const toQMv = mv && src === 'sample.pdf';
+                const toQPy = pyRename && src === 'sample.pdf';
+                const toRetireDirMv =
+                  mv &&
+                  dst.startsWith('.vg-dirretire-') &&
+                  /\.vg-(airlock|qair|newclean)-/.test(src);
+
+                if (
+                  toRetireDirMv &&
+                  r40Sc === 'replaceBeforeFinalRetireMove' &&
+                  injections === 0
+                ) {
+                  swapOuterWithEmptyForeign(path.join(dir, src));
+                }
+
+                if (toQMv && r40Sc.startsWith('fallback')) {
+                  if (r40Sc.includes('Replacement') && repFd < 0) {
+                    const repPath = path.join(base, 'rep');
+                    fs.writeFileSync(repPath, 'concurrent', { mode: 0o600 });
+                    fs.renameSync(repPath, target);
+                    repFd = hold(target);
+                  }
+                  if (r40Sc === 'fallbackCollisionLostStatus' && indepFds.length === 0 && typeof dstFd === 'number') {
+                    const slotP = `${pd(dstFd)}/${dst}`;
+                    fs.writeFileSync(slotP, 'independent', { flag: 'wx', mode: 0o600 });
+                    indepFds.push(hold(slotP));
+                    fs.renameSync(target, path.join(dir, 'moved-aside-src'));
+                  }
+                  injections += 1;
+                  throw Object.assign(new Error('mv ENOENT'), { code: 'ENOENT' });
+                }
+
+                if (toQPy && r40Sc.startsWith('fallback')) {
+                  const pyOut = origSpawnSync(bin, a as never, o as never);
+                  if (r40Sc.endsWith('LostStatus')) {
+                    injections += 1;
+                    throw Object.assign(new Error('py EIO'), { code: 'EIO' });
+                  }
+                  if (r40Sc.endsWith('LostResult')) {
+                    injections += 1;
+                    return {
+                      ...pyOut,
+                      status: null,
+                      signal: 'SIGKILL',
+                    } as unknown as ReturnType<typeof cp.spawnSync>;
+                  }
+                  return pyOut;
+                }
+
+                if (toQMv && r40Sc.startsWith('sub')) {
+                  if ((r40Sc.includes('Replacement') || r40Sc === 'subBeforeRestoreVault') && repFd < 0) {
+                    const repPath = path.join(base, 'rep-sub');
+                    fs.writeFileSync(repPath, 'concurrent', { mode: 0o600 });
+                    fs.renameSync(repPath, target);
+                    repFd = hold(target);
+                  }
+                  let execOpts = o;
+                  if (r40Sc === 'subAfterMoveStdoutNull') {
+                    const altStdio = [...stdio];
+                    altStdio[1] = 'ignore';
+                    execOpts = { ...(o as Record<string, unknown>), stdio: altStdio };
+                  }
+                  const mvOut = origSpawnSync(bin, a as never, execOpts as never);
+                  if (r40Sc !== 'subBeforeRestoreVault' && typeof dstFd === 'number' && indepFds.length === 0) {
+                    const moveInside =
+                      r40Sc === 'subAfterMoveInside' || r40Sc === 'subAfterMoveReplacementInside';
+                    const asideDest = moveInside
+                      ? '.moved-aside-in-q'
+                      : path.join(base, 'moved-aside-outside-q');
+                    const child = origSpawnSync(
+                      '/usr/bin/python3',
+                      [
+                        '-c',
+                        moveInside
+                          ? 'import os,sys; os.rename(sys.argv[1], sys.argv[2], src_dir_fd=3, dst_dir_fd=3); f=os.open(sys.argv[1], os.O_CREAT|os.O_EXCL|os.O_WRONLY, 0o600, dir_fd=3); os.write(f, b"independent"); os.close(f)'
+                          : 'import os,sys; os.rename(sys.argv[1], sys.argv[2], src_dir_fd=3); f=os.open(sys.argv[1], os.O_CREAT|os.O_EXCL|os.O_WRONLY, 0o600, dir_fd=3); os.write(f, b"independent"); os.close(f)',
+                        dst,
+                        asideDest,
+                      ],
+                      { stdio: ['ignore', 'pipe', 'pipe', inner] } as never
+                    );
+                    if (child.status !== 0) {
+                      throw new Error(`sub python failed: ${String(child.stderr)}`);
+                    }
+                    indepFds.push(hold(`${pd(dstFd)}/${dst}`));
+                    injections += 1;
+                  }
+                  if (r40Sc === 'subAfterMoveLostStatus') {
+                    injections += 1;
+                    throw Object.assign(new Error('mv lost status'), { code: 'EIO' });
+                  }
+                  if (r40Sc === 'subAfterMoveLostResult') {
+                    injections += 1;
+                    return {
+                      ...mvOut,
+                      status: null,
+                      signal: 'SIGKILL',
+                      stdout: '',
+                    } as unknown as ReturnType<typeof cp.spawnSync>;
+                  }
+                  return mvOut;
+                }
+
+                if (
+                  mv &&
+                  r40Sc === 'subBeforeRestoreVault' &&
+                  typeof srcFd === 'number' &&
+                  typeof dstFd === 'number' &&
+                  real(dstFd).includes('/.vg-vsub-') &&
+                  indepFds.length === 0
+                ) {
+                  // Substitute `srcFd/src` (`q/<slot>`) right before `restoreVerifiedDisplacedEntrySync` moves it into `vsub`!
+                  const slotInQ = `${pd(srcFd)}/${src}`;
+                  fs.renameSync(slotInQ, path.join(base, 'displaced-moved-out'));
+                  fs.writeFileSync(slotInQ, 'independent', { flag: 'wx', mode: 0o600 });
+                  indepFds.push(hold(slotInQ));
+                  injections += 1;
+                }
+
+                const r = origSpawnSync(bin, a as never, o as never);
+                if (bin.endsWith('/ln') && r40Op === 'new') {
+                  old = hold(target);
+                  throw new Error('rejected');
+                }
+                return r;
+              }) as typeof cp.spawnSync);
+
+              try {
+                if (r40Op === 'remove') {
+                  removeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    disposableRootDir: dir,
+                    durableRoots,
+                  });
+                } else {
+                  writeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    content: 'ours',
+                    disposableRootDir: dir,
+                    durableRoots,
+                  });
+                }
+              } catch (e) {
+                errHead = (e instanceof Error ? e.message : String(e)).split(' at ')[0]!;
+              } finally {
+                sp40.mockRestore();
+                fc40.mockRestore();
+                mk40.mockRestore();
+              }
+
+              try {
+                const tag = `${r40Op}:${r40Sc}`;
+                expect(injections, `${tag} fault fired`).toBeGreaterThan(0);
+                expect(events.includes('700/700'), `${tag} zero 700/700`).toBe(false);
+                expect(allInners.length, tag).toBeGreaterThan(0);
+                for (const infd of allInners) {
+                  expect(nlinkOf(infd), `${tag} inner retired`).toBe(0);
+                }
+
+                if (foreignOuterFd >= 0) {
+                  expect(nlinkOf(foreignOuterFd), `${tag} foreign dir intact`).toBe(2);
+                  expect(modeOf(foreignOuterFd), `${tag} foreign dir mode`).toBe('750');
+                  expect(fs.readdirSync(foreignOuterPath), `${tag} foreign dir empty`).toEqual([]);
+                }
+
+                const ck = verifyCanonicalDisposableVisualGateDir({
+                  candidateDir: dir,
+                  durableRoots,
+                });
+                expect(ck.ok, `${tag} ${ck.reason ?? ''}`).toBe(true);
+
+                const body = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null;
+                const origLinks = nlinkOf(old);
+                const indepLinks = indepFds.map(nlinkOf);
+
+                // Independent slot substitutes MUST NEVER become published at `sample.pdf`!
+                expect(body, `${tag} never publishes independent`).not.toBe('independent');
+
+                if (r40Sc.startsWith('fallbackReplacement')) {
+                  expect(body, tag).toBe('concurrent');
+                  expect(origLinks, tag).toBe(0);
+                  expect(nlinkOf(repFd), tag).toBe(1);
+                  expect(errHead, tag).toBe(
+                    r40Op === 'new' ? 'rejected' : 'Fixture target changed identity before unlink'
+                  );
+                } else if (r40Sc === 'fallbackOwnedLostStatus' || r40Sc === 'fallbackOwnedLostResult') {
+                  expect(body, tag).toBeNull();
+                  expect(origLinks, tag).toBe(0);
+                  expect(errHead, tag).toBe(r40Op === 'new' ? 'rejected' : 'ok');
+                } else if (r40Sc === 'fallbackCollisionLostStatus') {
+                  expect(body, tag).toBeNull();
+                  expect(origLinks, tag).toBe(1);
+                  expect(indepLinks, tag).toEqual([1]);
+                  expect(errHead, tag).toBe(r40Op === 'new' ? 'rejected' : 'ok');
+                } else if (r40Sc === 'subAfterMoveInside') {
+                  expect(body, tag).toBeNull();
+                  expect(origLinks, tag).toBe(0);
+                  expect(indepLinks, tag).toEqual([1]);
+                  expect(errHead, tag).toBe(r40Op === 'new' ? 'rejected' : 'ok');
+                } else if (
+                  r40Sc === 'subAfterMoveOutside' ||
+                  r40Sc === 'subAfterMoveLostStatus' ||
+                  r40Sc === 'subAfterMoveLostResult' ||
+                  r40Sc === 'subAfterMoveStdoutNull'
+                ) {
+                  expect(body, tag).toBeNull();
+                  expect(origLinks, tag).toBe(1);
+                  expect(indepLinks, tag).toEqual([1]);
+                  if (r40Op === 'new') {
+                    expect(errHead, tag).toBe('rejected');
+                  } else {
+                    expect(errHead, tag).not.toBe('ok');
+                  }
+                } else if (r40Sc === 'subAfterMoveReplacementInside') {
+                  expect(body, tag).toBe('concurrent');
+                  expect(origLinks, tag).toBe(0);
+                  expect(nlinkOf(repFd), tag).toBe(1);
+                  expect(indepLinks, tag).toEqual([1]);
+                } else if (
+                  r40Sc === 'subAfterMoveReplacementOutside' ||
+                  r40Sc === 'subBeforeRestoreVault'
+                ) {
+                  expect(body, tag).toBeNull();
+                  expect(origLinks, tag).toBe(0);
+                  expect(nlinkOf(repFd), tag).toBe(1);
+                  expect(indepLinks, tag).toEqual([1]);
+                } else if (r40Sc === 'replaceBeforeInnerCreate' && r40Op !== 'new') {
+                  expect(body, tag).toBe('previous');
+                  expect(origLinks, tag).toBe(1);
+                  expect(errHead, tag).not.toBe('ok');
+                } else {
+                  expect(origLinks, tag).toBe(0);
+                  if (r40Op === 'new') {
+                    expect(errHead, tag).toBe('rejected');
+                    expect(body, tag).toBeNull();
+                  } else if (r40Op === 'existing') {
+                    expect(errHead, tag).toBe('ok');
+                    expect(body, tag).toBe('ours');
+                  } else {
+                    expect(errHead, tag).toBe('ok');
+                    expect(body, tag).toBeNull();
+                  }
+                }
+              } finally {
+                for (const h of held) {
+                  try {
+                    fs.closeSync(h);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            };
+
+            for (const sc of [
+              'fallbackReplacementSuccess',
+              'fallbackReplacementLostStatus',
+              'fallbackReplacementLostResult',
+              'fallbackOwnedLostStatus',
+              'fallbackOwnedLostResult',
+              'fallbackCollisionLostStatus',
+              'subAfterMoveInside',
+              'subAfterMoveOutside',
+              'subAfterMoveLostStatus',
+              'subAfterMoveLostResult',
+              'subAfterMoveStdoutNull',
+              'subAfterMoveReplacementInside',
+              'subAfterMoveReplacementOutside',
+              'subBeforeRestoreVault',
+            ] as const) {
+              for (const op of ['new', 'remove'] as const) {
+                runR40Scenario(op, sc);
+              }
+            }
+
+            for (const sc of [
+              'replaceBeforeInnerCreate',
+              'replaceDuringFinalOuterUnlock',
+              'replaceBeforeFinalRetireMove',
+            ] as const) {
+              for (const op of ['new', 'existing', 'remove'] as const) {
+                runR40Scenario(op, sc);
+              }
+            }
+
+            // Subprocess event-loop continuation when watcher startup fails asynchronously (`ENOENT`)
+            // under both Node 26 and Electron 40!
+            {
+              const watcherFailScript = `
+                import cp from 'node:child_process';
+                import fs from 'node:fs';
+                import path from 'node:path';
+                const origSpawn = cp.spawn.bind(cp);
+                cp.spawn = ((cmd, args, opts) => {
+                  if (String(cmd).endsWith('/python3')) {
+                    return origSpawn('/nonexistent-meridian-python3-watcher', args, opts);
+                  }
+                  return origSpawn(cmd, args, opts);
+                });
+                const mod = await import(${JSON.stringify(
+                  path.resolve(process.cwd(), 'dist-electron/shared/visual-gate-policy.js')
+                )});
+                const root = fs.mkdtempSync(path.join(${JSON.stringify(tmpRoot)}, 'watcher-enoent-'));
+                const disp = fs.mkdtempSync(path.join(root, 'meridian-visual-gate-ledger-'));
+                fs.writeFileSync(path.join(disp, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
+                const target = path.join(disp, 'sample.pdf');
+                const dur = [path.join(root, 'unused')];
+                mod.writeDisposableVisualGateFixtureFileSync({ targetPath: target, content: 'v1', disposableRootDir: disp, durableRoots: dur });
+                mod.writeDisposableVisualGateFixtureFileSync({ targetPath: target, content: 'v2', disposableRootDir: disp, durableRoots: dur });
+                mod.removeDisposableVisualGateFixtureFileSync({ targetPath: target, disposableRootDir: disp, durableRoots: dur });
+                await new Promise((resolve) => setImmediate(resolve));
+                await new Promise((resolve) => setTimeout(resolve, 25));
+                console.log('EVENT_LOOP_SURVIVED_OK:' + fs.existsSync(target));
+              `;
+              const runtimes: Array<{ label: string; bin: string; env: NodeJS.ProcessEnv }> = [
+                { label: 'node', bin: process.execPath, env: { ...process.env } },
+              ];
+              if (fs.existsSync('/usr/lib/electron40/electron')) {
+                const elEnv: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+                delete elEnv.NODE_OPTIONS;
+                runtimes.push({ label: 'electron40', bin: '/usr/lib/electron40/electron', env: elEnv });
+              }
+              for (const rt of runtimes) {
+                const sub = origSpawnSync(rt.bin, ['--input-type=module', '-e', watcherFailScript], {
+                  encoding: 'utf8',
+                  env: rt.env,
+                });
+                expect(sub.status, `${rt.label} watcher ENOENT stderr=${sub.stderr}`).toBe(0);
+                expect(sub.stdout.trim(), `${rt.label} watcher ENOENT stdout`).toBe(
+                  'EVENT_LOOP_SURVIVED_OK:false'
+                );
+              }
+            }
           }
         }
       }
