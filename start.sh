@@ -107,37 +107,93 @@ for (const sub of ['src/electron', 'src/core', 'src/bridges', 'src/shared']) {
   walkTsSources(sub);
 }
 
-// 3. Renderer dist/index.html must contain at least one local <script ... src="..."> entry and every referenced local asset must exist
-const indexHtmlPath = path.join(rootDir, 'dist/index.html');
+// 3. Parse dist/index.html with linkedom HTML5 DOM parser: require >= 1 active executable local JS <script src>
+//    and verify every local <script src> / <link href> / media src resolves to a non-empty file inside dist/
+const { parseHTML } = await import('linkedom');
+const distDir = path.resolve(rootDir, 'dist');
+const indexHtmlPath = path.join(distDir, 'index.html');
 if (fs.existsSync(indexHtmlPath)) {
   const html = fs.readFileSync(indexHtmlPath, 'utf8');
-  const normalizeLocalRef = (ref) => {
-    if (!ref || /^(?:https?:|data:|blob:|#)/i.test(ref)) return null;
-    const clean = ref.split(/[?#]/, 1)[0].replace(/^\.\//, '').replace(/^\//, '');
-    return clean ? path.posix.join('dist', clean) : null;
+  const { document } = parseHTML(html);
+
+  const resolveDistAsset = (rawUrl) => {
+    if (typeof rawUrl !== 'string') return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || /^(?:https?:|data:|blob:|mailto:|javascript:|#|\/\/)/i.test(trimmed)) {
+      return null;
+    }
+    const withoutQueryHash = trimmed.split(/[?#]/, 1)[0].trim();
+    if (!withoutQueryHash) return null;
+    const relFromDist = withoutQueryHash.startsWith('/')
+      ? withoutQueryHash.replace(/^\/+/, '')
+      : withoutQueryHash;
+    let decoded = relFromDist;
+    try {
+      decoded = decodeURIComponent(relFromDist);
+    } catch {
+      return { invalid: trimmed };
+    }
+    const absTarget = path.resolve(distDir, decoded);
+    if (absTarget !== distDir && !absTarget.startsWith(distDir + path.sep)) {
+      return { invalid: trimmed };
+    }
+    return { absTarget, relPath: path.posix.join('dist', path.relative(distDir, absTarget).split(path.sep).join('/')) };
   };
 
-  let hasEntryScript = false;
-  const scriptTagRe = /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi;
-  let sm;
-  while ((sm = scriptTagRe.exec(html)) !== null) {
-    const scriptRel = normalizeLocalRef(sm[1]);
-    if (scriptRel) {
-      hasEntryScript = true;
-      checkNonEmptyFile(scriptRel);
+  const executableScriptTypes = new Set([
+    '',
+    'module',
+    'text/javascript',
+    'application/javascript',
+    'text/ecmascript',
+    'application/ecmascript',
+  ]);
+
+  let validExecutableEntryScripts = 0;
+  for (const scriptEl of document.querySelectorAll('script')) {
+    if (scriptEl.closest('template, noscript, svg')) continue;
+    if (!scriptEl.hasAttribute('src')) continue;
+    const rawSrc = scriptEl.getAttribute('src');
+    const resolved = resolveDistAsset(rawSrc);
+    if (!resolved) continue;
+    if ('invalid' in resolved) {
+      missing.push(`dist/index.html (invalid script src: ${resolved.invalid})`);
+      continue;
     }
-  }
-  if (!hasEntryScript) {
-    missing.push('dist/index.html (missing local <script src="..."> renderer entry)');
+    checkNonEmptyFile(resolved.relPath);
+    const rawType = (scriptEl.getAttribute('type') ?? '').trim().toLowerCase();
+    const isExecutableType = executableScriptTypes.has(rawType) && !scriptEl.hasAttribute('nomodule');
+    const isJsExtension = /\.(?:m?js)$/i.test(resolved.absTarget);
+    if (isExecutableType) {
+      if (!isJsExtension) {
+        missing.push(`dist/index.html (non-JavaScript executable script src: ${resolved.relPath})`);
+      } else {
+        try {
+          const st = fs.statSync(resolved.absTarget);
+          if (st.isFile() && st.size > 0) {
+            validExecutableEntryScripts += 1;
+          }
+        } catch {
+          // already recorded by checkNonEmptyFile
+        }
+      }
+    }
   }
 
-  const attrRe = /\b(?:src|href)=["']([^"']+)["']/gi;
-  let m;
-  while ((m = attrRe.exec(html)) !== null) {
-    const assetRel = normalizeLocalRef(m[1]);
-    if (assetRel) {
-      checkNonEmptyFile(assetRel);
+  if (validExecutableEntryScripts === 0) {
+    missing.push('dist/index.html (missing executable local JavaScript <script src> entry)');
+  }
+
+  for (const el of document.querySelectorAll('link[href], img[src], audio[src], video[src], source[src]')) {
+    if (el.closest('template')) continue;
+    const attrName = el.tagName.toLowerCase() === 'link' ? 'href' : 'src';
+    const resolved = resolveDistAsset(el.getAttribute(attrName));
+    if (!resolved) continue;
+    if ('invalid' in resolved) {
+      missing.push(`dist/index.html (invalid asset ${attrName}: ${resolved.invalid})`);
+      continue;
     }
+    checkNonEmptyFile(resolved.relPath);
   }
 }
 
