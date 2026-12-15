@@ -205,6 +205,9 @@ function runChecked(cmd, args, options = {}) {
   const stderr = fs.existsSync(errLog) ? fs.readFileSync(errLog, 'utf8') : '';
   fs.rmSync(scratchDir, { recursive: true, force: true });
   if (res.error) throw res.error;
+  if (res.signal) {
+    throw new Error(`${cmd} ${args.join(' ')} terminated by signal ${res.signal}:\n${stderr || stdout}`);
+  }
   if (res.status !== 0) {
     throw new Error(`${cmd} ${args.join(' ')} exited with ${res.status}:\n${stderr || stdout}`);
   }
@@ -411,12 +414,12 @@ const e40PrefOnly = new Set(${JSON.stringify(Array.from(ELECTRON40_PREFIX_ONLY_B
 const isE40 = (s) =>
   s === 'electron' || s === 'electron/main' || s === 'electron/renderer' || s === 'electron/common' ||
   (s.startsWith('node:') ? (e40PrefOnly.has(s) || e40Unpref.has(s.slice(5))) : e40Unpref.has(s));
-const mapOriginalFs = (req) => {
-  if (process.versions.electron || typeof req !== 'string') return req;
-  if (req === 'original-fs' || req === 'node:original-fs') return 'node:fs';
-  if (req === 'original-fs/promises' || req === 'node:original-fs/promises') return 'node:fs/promises';
-  return req;
-};
+const isOrigFsRequest = (req) =>
+  req === 'original-fs' ||
+  req === 'node:original-fs' ||
+  req === 'original-fs/promises' ||
+  req === 'node:original-fs/promises';
+const origIsBuiltin = Module.isBuiltin.bind(Module);
 globalThis.__meridianE40SyncCallbacks = globalThis.__meridianE40SyncCallbacks || [];
 const postE40Excl = ${JSON.stringify(postE40ExcludedObj)};
 if (!process.versions.electron) {
@@ -433,19 +436,50 @@ if (!process.versions.electron) {
       }
     } catch {}
   }
+  const cloneOriginalFsNamespace = (srcObj, extraProps = null) => {
+    const clone = Object.create(Object.getPrototypeOf(srcObj));
+    const descs = Object.getOwnPropertyDescriptors(srcObj);
+    for (const [k, desc] of Object.entries(descs)) {
+      if ('value' in desc && typeof desc.value === 'function') {
+        const origFn = desc.value;
+        const wrapped = function (...fnArgs) {
+          if (new.target) {
+            return Reflect.construct(origFn, fnArgs, new.target === wrapped ? origFn : new.target);
+          }
+          return Reflect.apply(origFn, this === clone ? srcObj : this, fnArgs);
+        };
+        try {
+          Object.defineProperties(wrapped, Object.getOwnPropertyDescriptors(origFn));
+        } catch {}
+        Object.defineProperty(clone, k, { ...desc, value: wrapped });
+      } else {
+        Object.defineProperty(clone, k, desc);
+      }
+    }
+    if (extraProps) {
+      for (const [ek, ev] of Object.entries(extraProps)) {
+        Object.defineProperty(clone, ek, {
+          value: ev,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+    return clone;
+  };
   const rawFs = origGetBuiltin('node:fs');
   const rawFsPromises = origGetBuiltin('node:fs/promises');
-  const origFsPromisesClone = Object.assign(
-    Object.create(Object.getPrototypeOf(rawFsPromises)),
-    rawFsPromises
-  );
-  const origFsClone = Object.assign(
-    Object.create(Object.getPrototypeOf(rawFs)),
-    rawFs,
-    { promises: origFsPromisesClone }
-  );
+  const origFsPromisesClone = cloneOriginalFsNamespace(rawFsPromises);
+  const origFsClone = cloneOriginalFsNamespace(rawFs, { promises: origFsPromisesClone });
   globalThis.__meridianOrigFs = origFsClone;
   globalThis.__meridianOrigFsPromises = origFsPromisesClone;
+  Module.isBuiltin = function (id) {
+    if (typeof id !== 'string') return false;
+    if (isOrigFsRequest(id)) return true;
+    if (!isE40(id)) return false;
+    return origIsBuiltin(id);
+  };
   if (typeof Module.syncBuiltinESMExports === 'function') {
     const origSync = Module.syncBuiltinESMExports.bind(Module);
     Module.syncBuiltinESMExports = function () {
@@ -481,14 +515,17 @@ const origResolve = Module._resolveFilename;
 Module._resolveFilename = function (request, parent, isMain, options) {
   if (
     typeof request === 'string' &&
-    (/^node:/i.test(request) || (!request.startsWith('.') && !path.isAbsolute(request) && Module.isBuiltin(request))) &&
+    (/^node:/i.test(request) || (!request.startsWith('.') && !path.isAbsolute(request) && origIsBuiltin(request))) &&
     !isE40(request)
   ) {
     const err = new Error("Cannot find module '" + request + "'");
     err.code = 'MODULE_NOT_FOUND';
     throw err;
   }
-  const resolved = origResolve.call(this, mapOriginalFs(request), parent, isMain, options);
+  if (!process.versions.electron && typeof request === 'string' && isOrigFsRequest(request)) {
+    return request;
+  }
+  const resolved = origResolve.call(this, request, parent, isMain, options);
   if (typeof resolved === 'string' && path.isAbsolute(resolved)) {
     let real = resolved;
     try { real = fs.realpathSync(resolved); } catch {}
@@ -709,6 +746,8 @@ await new Promise((resolve, reject) => {
   globalThis.__meridianElectronStub = stubObj;
   globalThis.__meridianE40Builtins = Object.create(null);
   globalThis.__meridianE40BuiltinDefaults = Object.create(null);
+  globalThis.__meridianPendingEsm = new Set();
+  const rawProbeIsBuiltin = Module.isBuiltin.bind(Module);
   const electronStubCode =
     eNames.map((n) => \`export const \${n} = globalThis.__meridianElectronStub[\${JSON.stringify(n)}];\`).join('\\n') +
     '\\nexport default globalThis.__meridianElectronStub;\\n';
@@ -733,9 +772,11 @@ await new Promise((resolve, reject) => {
           const rawClean = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
           if (isCjsResolve) {
             if (rawClean === 'original-fs' || rawClean === 'original-fs/promises') {
-              return nextResolve('node:' + mapped, context);
+              return { url: specifier, shortCircuit: true };
             }
-          } else if (rawClean === 'original-fs' || rawClean === 'original-fs/promises' || postE40Excluded[mapped]) {
+          } else if (rawClean === 'original-fs' || rawClean === 'original-fs/promises') {
+            return { url: 'node:' + rawClean, shortCircuit: true };
+          } else if (postE40Excluded[mapped]) {
             return { url: 'meridian-e40-builtin:' + rawClean, shortCircuit: true };
           }
         }
@@ -748,7 +789,10 @@ await new Promise((resolve, reject) => {
         if (!process.versions.electron && !isCjsResolve && res.url.startsWith('node:')) {
           const rawClean = res.url.slice(5);
           const mapped = cleanE40Builtin(res.url);
-          if (rawClean === 'original-fs' || rawClean === 'original-fs/promises' || postE40Excluded[mapped]) {
+          if (rawClean === 'original-fs' || rawClean === 'original-fs/promises') {
+            return { url: 'node:' + rawClean, shortCircuit: true };
+          }
+          if (postE40Excluded[mapped]) {
             return { url: 'meridian-e40-builtin:' + rawClean, shortCircuit: true };
           }
         }
@@ -766,8 +810,15 @@ await new Promise((resolve, reject) => {
         if (url === 'meridian-stub:electron') {
           return { format: 'module', source: electronStubCode, shortCircuit: true };
         }
-        if (!process.versions.electron && url.startsWith('meridian-e40-builtin:')) {
-          const keyClean = url.slice('meridian-e40-builtin:'.length);
+        if (
+          !process.versions.electron &&
+          (url === 'node:original-fs' ||
+            url === 'node:original-fs/promises' ||
+            url.startsWith('meridian-e40-builtin:'))
+        ) {
+          const keyClean = url.startsWith('meridian-e40-builtin:')
+            ? url.slice('meridian-e40-builtin:'.length)
+            : url.slice(5);
           const exclKey = cleanE40Builtin(keyClean);
           const rawMod =
             keyClean === 'original-fs'
@@ -792,23 +843,57 @@ await new Promise((resolve, reject) => {
           const src = \`\${decls}\\nglobalThis.__meridianE40SyncCallbacks.push(() => { \${syncUpdates} });\\nexport { \${exps} };\\nexport default \${bRef};\\n\`;
           return { format: 'module', source: src, shortCircuit: true };
         }
-        return nextLoad(url, context);
+        const loaded = nextLoad(url, context);
+        if (loaded && loaded.format === 'module' && url.startsWith('file:')) {
+          const rawText =
+            loaded.source != null
+              ? typeof loaded.source === 'string'
+                ? loaded.source
+                : Buffer.from(loaded.source).toString('utf8')
+              : fs.readFileSync(fileURLToPath(url), 'utf8');
+          globalThis.__meridianPendingEsm.add(url);
+          return {
+            ...loaded,
+            source: \`\${rawText}\\n;globalThis.__meridianPendingEsm.delete(\${JSON.stringify(url)});\\n\`,
+          };
+        }
+        return loaded;
       },
     });
+    if (!process.versions.electron) {
+      const postHookResolve = Module._resolveFilename;
+      Module._resolveFilename = function (request, parent, isMain, options) {
+        if (
+          typeof request === 'string' &&
+          (request === 'original-fs' ||
+            request === 'node:original-fs' ||
+            request === 'original-fs/promises' ||
+            request === 'node:original-fs/promises')
+        ) {
+          return request;
+        }
+        return postHookResolve.call(this, request, parent, isMain, options);
+      };
+    }
   }
   const origLoad = Module._load;
   Module._load = function (request, parent, isMain) {
     if (request === 'electron' || request === 'electron/main' || request === 'electron/renderer' || request === 'electron/common') {
       return stubObj;
     }
-    if (typeof request === 'string' && (/^node:/i.test(request) || !request.startsWith('.') && !path.isAbsolute(request)) && Module.isBuiltin(request) && !isE40(request)) {
-      const e = new Error(\`ERR_UNKNOWN_BUILTIN_MODULE: Unsupported Electron 40 builtin '\${request}'\`);
-      e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
-      throw e;
-    }
     if (!process.versions.electron) {
       if (request === 'original-fs' || request === 'node:original-fs') return globalThis.__meridianOrigFs;
       if (request === 'original-fs/promises' || request === 'node:original-fs/promises') return globalThis.__meridianOrigFsPromises;
+    }
+    if (
+      typeof request === 'string' &&
+      (/^node:/i.test(request) || (!request.startsWith('.') && !path.isAbsolute(request))) &&
+      !isE40(request) &&
+      (request.startsWith('node:') || rawProbeIsBuiltin('node:' + request))
+    ) {
+      const e = new Error(\`ERR_UNKNOWN_BUILTIN_MODULE: Unsupported Electron 40 builtin '\${request}'\`);
+      e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
+      throw e;
     }
     return origLoad.call(this, request, parent, isMain);
   };
@@ -827,6 +912,31 @@ await new Promise((resolve, reject) => {
     console.error(err);
     process.exit(1);
   });
+  process.on('beforeExit', () => {
+    if (globalThis.__meridianPendingEsm.size > 0) {
+      console.error(
+        new Error(
+          \`Unsettled staged ESM module evaluation: \${Array.from(globalThis.__meridianPendingEsm).join(', ')}\`
+        )
+      );
+      process.exit(1);
+    }
+  });
+  process.on('exit', (code) => {
+    if (code === 0 && globalThis.__meridianPendingEsm.size > 0) {
+      console.error(
+        new Error(
+          \`Unsettled staged ESM module evaluation at exit: \${Array.from(globalThis.__meridianPendingEsm).join(', ')}\`
+        )
+      );
+      process.exitCode = 1;
+    }
+  });
+
+  setTimeout(() => {
+    console.error(new Error('Timed out waiting for staged entrypoint module-graph probe to settle'));
+    process.exit(1);
+  }, 4000).unref();
 
   const entryTargets = [resolvedMain];
   const stdMain = path.join(appDir, 'dist-electron/electron/main.js');
@@ -837,10 +947,6 @@ await new Promise((resolve, reject) => {
   for (const targetFile of entryTargets) {
     await import(pathToFileURL(targetFile).href);
   }
-  setTimeout(() => {
-    console.error(new Error('Timed out waiting for staged entrypoint module-graph probe to settle'));
-    process.exit(1);
-  }, 4000).unref();
 }
 `;
   fs.writeFileSync(probeScriptPath, probeScript);
@@ -862,6 +968,8 @@ await new Promise((resolve, reject) => {
     {
       cwd: canonicalAppDir,
       stdinFile: probeScriptPath,
+      timeout: 8000,
+      killSignal: 'SIGKILL',
       env: {
         ...process.env,
         HOME: emptyHome,
@@ -1120,24 +1228,183 @@ function collectSortedRelativeEntries(baseDir, prefix = '') {
   return out;
 }
 
+function normalizeZipExtraFieldInPlace(buf, start, len, epochSec, isCentralDir) {
+  const clampedEpoch = Math.max(0, Math.min(0x7fffffff, Math.trunc(epochSec)));
+  // Windows FILETIME: 100-ns intervals since 1601-01-01 UTC
+  const ntfsFiletime = (BigInt(clampedEpoch) + 11644473600n) * 10000000n;
+  let pos = start;
+  const end = start + len;
+  while (pos + 4 <= end) {
+    const headerId = buf.readUInt16LE(pos);
+    const dataSize = buf.readUInt16LE(pos + 2);
+    const dataStart = pos + 4;
+    if (dataStart + dataSize > end) break;
+    if (headerId === 0x5455 && dataSize >= 1) {
+      // Info-ZIP Extended Timestamp ("UT"): flags byte + 32-bit Unix timestamps (mtime, atime, ctime)
+      let off = dataStart + 1;
+      while (off + 4 <= dataStart + dataSize) {
+        buf.writeInt32LE(clampedEpoch, off);
+        off += 4;
+      }
+    } else if (headerId === 0x5855 && dataSize >= 8) {
+      // Old Info-ZIP Unix ("UX"): AcTime (4), ModTime (4), optional UID (2), GID (2)
+      buf.writeInt32LE(clampedEpoch, dataStart);
+      buf.writeInt32LE(clampedEpoch, dataStart + 4);
+      if (!isCentralDir && dataSize >= 12) {
+        buf.writeUInt16LE(0, dataStart + 8);
+        buf.writeUInt16LE(0, dataStart + 10);
+      }
+    } else if (headerId === 0x7855 && dataSize >= 4) {
+      // Info-ZIP Unix UID/GID ("Ux"): UID (2), GID (2)
+      buf.writeUInt16LE(0, dataStart);
+      buf.writeUInt16LE(0, dataStart + 2);
+    } else if (headerId === 0x7875 && dataSize >= 3) {
+      // Info-ZIP New Unix ("ux"): Version (1), UIDSize (1), UID (UIDSize), GIDSize (1), GID (GIDSize)
+      const ver = buf[dataStart];
+      if (ver === 1) {
+        const uidSize = buf[dataStart + 1];
+        const gidLenPos = dataStart + 2 + uidSize;
+        if (gidLenPos < dataStart + dataSize) {
+          buf.fill(0, dataStart + 2, gidLenPos);
+          const gidSize = buf[gidLenPos];
+          if (gidLenPos + 1 + gidSize <= dataStart + dataSize) {
+            buf.fill(0, gidLenPos + 1, gidLenPos + 1 + gidSize);
+          }
+        }
+      }
+    } else if (headerId === 0x000a && dataSize >= 32) {
+      // NTFS Extra Field: Reserved (4), then Tag1=0x0001 Size1=24 Mtime(8) Atime(8) Ctime(8)
+      let tPos = dataStart + 4;
+      while (tPos + 4 <= dataStart + dataSize) {
+        const attrTag = buf.readUInt16LE(tPos);
+        const attrSize = buf.readUInt16LE(tPos + 2);
+        if (tPos + 4 + attrSize > dataStart + dataSize) break;
+        if (attrTag === 0x0001 && attrSize >= 24) {
+          buf.writeBigUInt64LE(ntfsFiletime, tPos + 4);
+          buf.writeBigUInt64LE(ntfsFiletime, tPos + 12);
+          buf.writeBigUInt64LE(ntfsFiletime, tPos + 20);
+        }
+        tPos += 4 + attrSize;
+      }
+    }
+    pos = dataStart + dataSize;
+  }
+}
+
+function normalizeZipArchiveDeterminism(zipPath, epochSec) {
+  const buf = fs.readFileSync(zipPath);
+  const d = new Date(Math.max(epochSec, 315532800) * 1000);
+  const dosTime =
+    ((d.getUTCHours() & 0x1f) << 11) |
+    ((d.getUTCMinutes() & 0x3f) << 5) |
+    ((d.getUTCSeconds() >> 1) & 0x1f);
+  const dosDate =
+    (((d.getUTCFullYear() - 1980) & 0x7f) << 9) |
+    (((d.getUTCMonth() + 1) & 0x0f) << 5) |
+    (d.getUTCDate() & 0x1f);
+
+  // Locate End of Central Directory (EOCD: 0x06054b50) within last 64 KiB + 22 bytes
+  const minEocd = Math.max(0, buf.length - 65557);
+  let eocdOff = -1;
+  for (let p = buf.length - 22; p >= minEocd; p -= 1) {
+    if (buf.readUInt32LE(p) === 0x06054b50) {
+      const commentLen = buf.readUInt16LE(p + 20);
+      if (p + 22 + commentLen === buf.length) {
+        eocdOff = p;
+        break;
+      }
+    }
+  }
+  if (eocdOff < 0) return;
+
+  let totalEntries = buf.readUInt16LE(eocdOff + 10);
+  let cdOffset = buf.readUInt32LE(eocdOff + 16);
+
+  // Support ZIP64 EOCD Locator (0x07064b50) right before EOCD
+  if (eocdOff >= 20 && buf.readUInt32LE(eocdOff - 20) === 0x07064b50) {
+    const z64EocdOff = Number(buf.readBigUInt64LE(eocdOff - 12));
+    if (z64EocdOff >= 0 && z64EocdOff + 56 <= buf.length && buf.readUInt32LE(z64EocdOff) === 0x06064b50) {
+      totalEntries = Number(buf.readBigUInt64LE(z64EocdOff + 32));
+      cdOffset = Number(buf.readBigUInt64LE(z64EocdOff + 48));
+    }
+  }
+
+  let pos = cdOffset;
+  for (let i = 0; i < totalEntries && pos + 46 <= buf.length; i += 1) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    buf.writeUInt16LE(dosTime, pos + 12);
+    buf.writeUInt16LE(dosDate, pos + 14);
+
+    const compSize32 = buf.readUInt32LE(pos + 20);
+    const uncompSize32 = buf.readUInt32LE(pos + 24);
+    const fnLen = buf.readUInt16LE(pos + 28);
+    const exLen = buf.readUInt16LE(pos + 30);
+    const cmLen = buf.readUInt16LE(pos + 32);
+    const disk32 = buf.readUInt16LE(pos + 34);
+    let lhOff = buf.readUInt32LE(pos + 42);
+
+    const exStart = pos + 46 + fnLen;
+    if (exStart + exLen <= buf.length) {
+      if (lhOff === 0xffffffff) {
+        let ep = exStart;
+        while (ep + 4 <= exStart + exLen) {
+          const hid = buf.readUInt16LE(ep);
+          const dsz = buf.readUInt16LE(ep + 2);
+          if (hid === 0x0001) {
+            let zOff = ep + 4;
+            if (uncompSize32 === 0xffffffff) zOff += 8;
+            if (compSize32 === 0xffffffff) zOff += 8;
+            if (zOff + 8 <= ep + 4 + dsz) {
+              lhOff = Number(buf.readBigUInt64LE(zOff));
+            }
+            void disk32;
+            break;
+          }
+          ep += 4 + dsz;
+        }
+      }
+      normalizeZipExtraFieldInPlace(buf, exStart, exLen, epochSec, true);
+    }
+
+    if (lhOff >= 0 && lhOff + 30 <= buf.length && buf.readUInt32LE(lhOff) === 0x04034b50) {
+      buf.writeUInt16LE(dosTime, lhOff + 10);
+      buf.writeUInt16LE(dosDate, lhOff + 12);
+      const lfnLen = buf.readUInt16LE(lhOff + 26);
+      const lexLen = buf.readUInt16LE(lhOff + 28);
+      const lexStart = lhOff + 30 + lfnLen;
+      if (lexStart + lexLen <= buf.length) {
+        normalizeZipExtraFieldInPlace(buf, lexStart, lexLen, epochSec, false);
+      }
+    }
+
+    pos += 46 + fnLen + exLen + cmLen;
+  }
+
+  fs.writeFileSync(zipPath, buf);
+}
+
 function createDeterministicZipArchive(cwdDir, itemName, outZipPath, epochSec, tmpBase) {
   normalizeTreeTimestamps(path.join(cwdDir, itemName), epochSec);
   fs.rmSync(outZipPath, { force: true });
+  const zipEnv = { ...process.env, TZ: 'UTC' };
   if (process.platform === 'darwin') {
     runChecked('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', itemName, outZipPath], {
       cwd: cwdDir,
+      env: zipEnv,
     });
   } else if (process.platform === 'win32') {
-    runChecked('tar.exe', ['-a', '-cf', outZipPath, itemName], { cwd: cwdDir });
+    runChecked('tar.exe', ['-a', '-cf', outZipPath, itemName], { cwd: cwdDir, env: zipEnv });
   } else {
     const listFile = path.join(tmpBase, `zip-entries-${crypto.randomBytes(4).toString('hex')}.txt`);
     const entries = [itemName, ...collectSortedRelativeEntries(path.join(cwdDir, itemName), itemName)];
     fs.writeFileSync(listFile, `${entries.join('\n')}\n`);
     runChecked('bsdtar', ['--format', 'zip', '--no-recursion', '-cf', outZipPath, '-T', listFile], {
       cwd: cwdDir,
+      env: zipEnv,
     });
     fs.rmSync(listFile, { force: true });
   }
+  normalizeZipArchiveDeterminism(outZipPath, epochSec);
 }
 
 async function buildStandaloneLinuxTarball(runtimeSourceDir, arch, releaseTag, outDir, tmpBase, epochSec) {

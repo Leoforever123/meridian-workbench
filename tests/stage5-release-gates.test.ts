@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -360,5 +361,331 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       expect(runStage(dParityBad, { MERIDIAN_ELECTRON_BIN: process.execPath }).status).not.toBe(0);
     },
     60000
+  );
+
+  it(
+    'covers Round 24 AST gates: sparse >64 arrays, expression/switch/Promise/choice flows, and ordinary for-of & double-return generators',
+    async () => {
+      const tmp = makeTempDir('meridian-s5-r24-ast-');
+      cleanupDirs.push(tmp);
+
+      // 1. Verifier AST gates: sparse >64 arrays, conditional/logical/switch expressions, Promise.resolve/local-import .then, choice require(), and generator for-of / double-return
+      {
+        const d = cloneBuiltWorkspace(tmp, 'r24-ast');
+        fs.writeFileSync(path.join(d, 'dist-electron/electron/data.json'), '{"ok":true}\n');
+        fs.writeFileSync(
+          path.join(d, 'dist-electron/core/dyn-helper.mjs'),
+          "export function runMissing(s) { return import(s); }\n"
+        );
+        const checkCode = async (filename: string, code: string) => {
+          const fp = path.join(d, 'dist-electron/electron', filename);
+          fs.writeFileSync(fp, `${code}\n`);
+          try {
+            return (await verifyProductionBundles(d)).missing;
+          } finally {
+            fs.rmSync(fp, { force: true });
+          }
+        };
+
+        // P1-2: Sparse array index 65 and length=64 + push(req)
+        expect(
+          (
+            await checkCode(
+              'sparse-65.mjs',
+              "import { createRequire } from 'node:module';\nconst loaders = [];\nloaders[65] = createRequire(import.meta.url);\nexport function load() { return loaders[65]('./absent-65.cjs'); }"
+            )
+          ).some((m: string) => m.includes('absent-65.cjs'))
+        ).toBe(true);
+
+        expect(
+          (
+            await checkCode(
+              'sparse-push-64.mjs',
+              "import { createRequire } from 'node:module';\nconst req = createRequire(import.meta.url);\nconst loaders = [];\nloaders.length = 64;\nloaders.push(req);\nexport function load() { return loaders[64]('./absent-64.cjs'); }"
+            )
+          ).some((m: string) => m.includes('absent-64.cjs'))
+        ).toBe(true);
+
+        // P1-3: Conditional, logical, switch branch merging + Promise.resolve().then(bound) + local dynamic import().then() + choice require()
+        expect(
+          (
+            await checkCode(
+              'cond-expr.mjs',
+              "import { createRequire } from 'node:module';\nconst req = createRequire(import.meta.url);\nconst loaders = process.env.EXTRA ? [req] : [req];\nexport function load() { return loaders[0]('./absent-cond.cjs'); }"
+            )
+          ).some((m: string) => m.includes('absent-cond.cjs'))
+        ).toBe(true);
+
+        expect(
+          (
+            await checkCode(
+              'logical-switch.mjs',
+              "import { createRequire } from 'node:module';\nconst req = createRequire(import.meta.url);\nlet loader;\nswitch (process.env.MODE) { case 'a': loader = req; break; default: loader = process.env.FALLBACK && req || req; break; }\nexport function load() { return loader(process.env.ALT ? './absent-sw-a.cjs' : './absent-sw-b.cjs'); }"
+            )
+          ).filter((m: string) => m.includes('absent-sw-a.cjs') || m.includes('absent-sw-b.cjs')).length
+        ).toBe(2);
+
+        expect(
+          (
+            await checkCode(
+              'prom-resolve-bound.mjs',
+              "function read(spec) { return import(spec); }\nexport function load() { return Promise.resolve().then(read.bind(null, './absent-prom.mjs')); }"
+            )
+          ).some((m: string) => m.includes('absent-prom.mjs'))
+        ).toBe(true);
+
+        expect(
+          (
+            await checkCode(
+              'prom-local-mod.mjs',
+              "export function load() { return import('../core/dyn-helper.mjs').then((m) => m.runMissing('./absent-from-local.mjs')); }"
+            )
+          ).some((m: string) => m.includes('absent-from-local.mjs'))
+        ).toBe(true);
+
+        // P2-4: Ordinary for-of body runs BEFORE generator finally cleanup; double .return() while suspended in finally aborts remaining cleanup statements
+        expect(
+          (
+            await checkCode(
+              'forof-before-finally.mjs',
+              "let opts = {};\nfunction* gen() { try { yield 1; } finally { opts = { with: { type: 'json' } }; } }\nfor (const value of gen()) { await import('./data.json', opts); }"
+            )
+          ).length
+        ).toBeGreaterThan(0);
+
+        expect(
+          await checkCode(
+            'double-return-aborts-finally-tail.mjs',
+            "let opts = { with: { type: 'json' } };\nfunction* gen() { try { yield 1; } finally { yield 2; opts = {}; } }\nconst it = gen();\nit.next();\nit.return();\nit.return();\nawait import('./data.json', opts);"
+          )
+        ).toEqual([]);
+
+        expect(
+          (
+            await checkCode(
+              'double-return-false-accept.mjs',
+              "let opts = {};\nfunction* gen() { try { yield 1; } finally { yield 2; opts = { with: { type: 'json' } }; } }\nconst it = gen();\nit.next();\nit.return();\nit.return();\nawait import('./data.json', opts);"
+            )
+          ).length
+        ).toBeGreaterThan(0);
+
+        expect(
+          await checkCode(
+            'return-then-next-finishes-finally.mjs',
+            "let opts = {};\nfunction* gen() { try { yield 1; } finally { yield 2; opts = { with: { type: 'json' } }; } }\nconst it = gen();\nit.next();\nit.return();\nit.next();\nawait import('./data.json', opts);"
+          )
+        ).toEqual([]);
+      }
+    },
+    60000
+  );
+
+  it(
+    'covers Round 24 runtime & archive gates: unsettled/refd probe hangs, original-fs resolve round-trip, and cross-packaged ZIP reproducibility',
+    async () => {
+      const tmp = makeTempDir('meridian-s5-r24-pkg-');
+      cleanupDirs.push(tmp);
+      const yieldLoop = () => new Promise((r) => setTimeout(r, 0));
+
+      // 2. Entrypoint probe: unsettled void import('./sub.mjs') (`await new Promise(() => {})`) and ref'd top-level setInterval hang MUST both fail closed fast
+      const runStage = (dir: string, extraEnv: Record<string, string> = {}) =>
+        spawnSync(
+          process.execPath,
+          [
+            path.join(dir, 'scripts/package-release.mjs'),
+            '--stage-arch-pkgdir',
+            path.join(dir, 'out-pkg'),
+          ],
+          {
+            cwd: dir,
+            encoding: 'utf8',
+            timeout: 15000,
+            env: { ...process.env, ...extraEnv },
+          }
+        );
+
+      {
+        const dUnsettled = cloneBuiltWorkspace(tmp, 'unsettled-sub');
+        fs.writeFileSync(
+          path.join(dUnsettled, 'dist-electron/electron/sub.mjs'),
+          'await new Promise(() => {});\n'
+        );
+        fs.appendFileSync(
+          path.join(dUnsettled, 'dist-electron/electron/main.js'),
+          "\nvoid import('./sub.mjs');\n"
+        );
+        expect(runStage(dUnsettled).status).not.toBe(0);
+        await yieldLoop();
+
+        const dRefInterval = cloneBuiltWorkspace(tmp, 'ref-interval-hang');
+        fs.appendFileSync(
+          path.join(dRefInterval, 'dist-electron/electron/main.js'),
+          '\nawait new Promise(() => setInterval(() => {}, 500));\n'
+        );
+        const t0 = Date.now();
+        const resHang = runStage(dRefInterval);
+        expect(resHang.status).not.toBe(0);
+        expect(Date.now() - t0).toBeLessThan(12000);
+        await yieldLoop();
+      }
+
+      // 3. Node fallback: require(require.resolve('original-fs')) === require('original-fs'), import.meta.resolve('original-fs'), distinct fn wrappers, and shared constants
+      {
+        const dOfs = cloneBuiltWorkspace(tmp, 'ofs-roundtrip');
+        fs.appendFileSync(
+          path.join(dOfs, 'dist-electron/electron/main.js'),
+          [
+            '',
+            "import __fs from 'node:fs';",
+            "import __Mod, { createRequire as __cr } from 'node:module';",
+            'const __req = __cr(import.meta.url);',
+            "if (__req.resolve('original-fs') !== 'original-fs') throw new Error('unexpected original-fs resolve: ' + __req.resolve('original-fs'));",
+            "if (__req(__req.resolve('original-fs')) !== __req('original-fs')) throw new Error('original-fs round trip mismatch');",
+            "if (import.meta.resolve('original-fs') !== 'node:original-fs') throw new Error('unexpected import.meta.resolve: ' + import.meta.resolve('original-fs'));",
+            "if (!__Mod.isBuiltin('original-fs')) throw new Error('Module.isBuiltin(original-fs) must be true');",
+            "const __ofs = __req('original-fs');",
+            "if (__ofs.readFileSync === __fs.readFileSync) throw new Error('original-fs methods must be distinct function references');",
+            "if (__ofs.constants !== __fs.constants) throw new Error('original-fs.constants should match fs.constants');",
+            '',
+          ].join('\n')
+        );
+        const resElectron = runStage(dOfs);
+        expect(resElectron.status, resElectron.stderr).toBe(0);
+        await yieldLoop();
+        const resNodeFallback = runStage(dOfs, { MERIDIAN_ELECTRON_BIN: process.execPath });
+        expect(resNodeFallback.status, resNodeFallback.stderr).toBe(0);
+        await yieldLoop();
+      }
+
+      // 4. Cross-packaged Windows x64 and macOS arm64 ZIP SHA-256 reproducibility across >1.1s wall-clock gap
+      {
+        const dPkg = cloneBuiltWorkspace(tmp, 'cross-zip-repro');
+        const makeSyntheticWinZip = (zipPath: string) => {
+          const rt = path.join(tmp, 'syn-win-rt');
+          fs.mkdirSync(path.join(rt, 'resources'), { recursive: true });
+          const pe = Buffer.alloc(1024);
+          pe.write('MZ', 0, 'ascii');
+          pe.writeUInt32LE(0x80, 0x3c);
+          pe.write('PE\0\0', 0x80, 'ascii');
+          pe.writeUInt16LE(0x8664, 0x84); // AMD64
+          pe.writeUInt16LE(1, 0x86); // 1 section
+          pe.writeUInt16LE(240, 0x94); // SizeOfOptionalHeader
+          pe.writeUInt16LE(0x0022, 0x96); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+          pe.writeUInt16LE(0x020b, 0x98); // PE32+
+          pe.writeUInt32LE(0x1000, 0x98 + 16); // AddressOfEntryPoint
+          pe.writeUInt32LE(0x2000, 0x98 + 56); // SizeOfImage
+          pe.writeUInt32LE(0x200, 0x98 + 60); // SizeOfHeaders
+          const sec = 0x80 + 24 + 240;
+          pe.write('.text', sec, 'ascii');
+          pe.writeUInt32LE(0x200, sec + 8);
+          pe.writeUInt32LE(0x1000, sec + 12);
+          pe.writeUInt32LE(0x200, sec + 16);
+          pe.writeUInt32LE(0x200, sec + 20);
+          pe.writeUInt32LE(0x60000020, sec + 36);
+          pe[0x200] = 0xc3;
+          fs.writeFileSync(path.join(rt, 'electron.exe'), pe);
+          for (const comp of ['ffmpeg.dll', 'libEGL.dll', 'libGLESv2.dll', 'resources.pak', 'icudtl.dat']) {
+            fs.writeFileSync(path.join(rt, comp), comp);
+          }
+          spawnSync('bsdtar', ['--format', 'zip', '-cf', zipPath, '.'], { cwd: rt });
+        };
+
+        const makeSyntheticMacArm64Zip = (zipPath: string) => {
+          const rt = path.join(tmp, 'syn-mac-rt');
+          const macosDir = path.join(rt, 'Electron.app/Contents/MacOS');
+          const resDir = path.join(rt, 'Electron.app/Contents/Resources');
+          const fwVerDir = path.join(
+            rt,
+            'Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/A'
+          );
+          fs.mkdirSync(macosDir, { recursive: true });
+          fs.mkdirSync(resDir, { recursive: true });
+          fs.mkdirSync(fwVerDir, { recursive: true });
+          fs.writeFileSync(path.join(fwVerDir, 'Electron Framework'), 'fw');
+          fs.symlinkSync(
+            'A',
+            path.join(rt, 'Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/Current')
+          );
+          fs.writeFileSync(
+            path.join(rt, 'Electron.app/Contents/Info.plist'),
+            '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Electron</string></dict></plist>'
+          );
+          const mo = Buffer.alloc(1024);
+          mo.writeUInt32LE(0xfeedfacf, 0); // MH_MAGIC_64
+          mo.writeUInt32LE(0x0100000c, 4); // CPU_TYPE_ARM64
+          mo.writeUInt32LE(2, 12); // MH_EXECUTE
+          mo.writeUInt32LE(2, 16); // ncmds = 2
+          mo.writeUInt32LE(152 + 24, 20); // sizeofcmds
+          // LC_SEGMENT_64 (0x19), size 152 (1 section)
+          mo.writeUInt32LE(0x19, 32);
+          mo.writeUInt32LE(152, 36);
+          mo.write('__TEXT', 40, 'ascii');
+          mo.writeBigUInt64LE(0x100000000n, 56); // vmaddr
+          mo.writeBigUInt64LE(0x1000n, 64); // vmsize
+          mo.writeBigUInt64LE(0n, 72); // fileoff
+          mo.writeBigUInt64LE(1024n, 80); // filesize
+          mo.writeInt32LE(5, 88); // maxprot R|X
+          mo.writeInt32LE(5, 92); // initprot R|X
+          mo.writeUInt32LE(1, 96); // nsects = 1
+          // section_64 at offset 32 + 72 = 104 (80 bytes)
+          mo.write('__text', 104, 'ascii');
+          mo.write('__TEXT', 120, 'ascii');
+          mo.writeBigUInt64LE(0x100000200n, 136); // addr
+          mo.writeBigUInt64LE(64n, 144); // size
+          mo.writeUInt32LE(0x200, 152); // offset
+          mo.writeUInt32LE(0x80000400, 168); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+          // LC_MAIN (0x80000028), size 24 at offset 32 + 152 = 184
+          mo.writeUInt32LE(0x80000028, 184);
+          mo.writeUInt32LE(24, 188);
+          mo.writeBigUInt64LE(0x200n, 192); // entryoff
+          mo.writeUInt32LE(0xd65f03c0, 0x200); // arm64 ret
+          fs.writeFileSync(path.join(macosDir, 'Electron'), mo, { mode: 0o755 });
+          spawnSync('bsdtar', ['--format', 'zip', '-cf', zipPath, 'Electron.app'], { cwd: rt });
+        };
+
+        const winZip = path.join(tmp, 'electron-win32-x64.zip');
+        const macZip = path.join(tmp, 'electron-darwin-arm64.zip');
+        makeSyntheticWinZip(winZip);
+        makeSyntheticMacArm64Zip(macZip);
+
+        const buildCross = (label: string, platform: string, arch: string, eZip: string) => {
+          const outDir = path.join(tmp, label);
+          const res = spawnSync(
+            process.execPath,
+            [
+              path.join(dPkg, 'scripts/package-release.mjs'),
+              '--platform',
+              platform,
+              '--arch',
+              arch,
+              '--electron-zip',
+              eZip,
+              '--release-tag',
+              'v0.1.0-alpha.0',
+              '--out-dir',
+              outDir,
+            ],
+            {
+              cwd: dPkg,
+              encoding: 'utf8',
+              env: { ...process.env, SOURCE_DATE_EPOCH: '1765756800' },
+            }
+          );
+          expect(res.status, res.stderr).toBe(0);
+          const zipFile = fs.readdirSync(outDir).find((f) => f.endsWith('.zip'))!;
+          return crypto.createHash('sha256').update(fs.readFileSync(path.join(outDir, zipFile))).digest('hex');
+        };
+
+        const winHash1 = buildCross('win-1', 'win32', 'x64', winZip);
+        const macHash1 = buildCross('mac-1', 'darwin', 'arm64', macZip);
+        await new Promise((r) => setTimeout(r, 1150));
+        const winHash2 = buildCross('win-2', 'win32', 'x64', winZip);
+        const macHash2 = buildCross('mac-2', 'darwin', 'arm64', macZip);
+
+        expect(winHash1).toBe(winHash2);
+        expect(macHash1).toBe(macHash2);
+      }
+    },
+    90000
   );
 });
