@@ -1231,8 +1231,7 @@ function moveNoClobberBetweenDirsSync(
     ? startKernelRenameProvenanceWatchSync(srcFd, srcLeaf, dstFd, dstLeaf)
     : null;
   try {
-    const skipUnguardedGnuMv =
-      trackProvenance && provWatch === null && requireSourceIdentityBeforeMove;
+    const skipUnguardedGnuMv = trackProvenance && provWatch === null;
     let kpMv: KernelRenameProvenanceResult | null = null;
     if (!skipUnguardedGnuMv) {
       let mvThrew = false;
@@ -1644,8 +1643,9 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   'def seal_and_retire_tainted_sink(entry):',
   '  sfd = entry["sink_fd"]',
   '  if sfd >= 0:',
-  '    try: os.fchmod(sfd, 0o000)',
-  '    except OSError: pass',
+  '    if entry.get("s_owned"):',
+  '      try: os.fchmod(sfd, 0o000)',
+  '      except OSError: pass',
   '    try: os.close(sfd)',
   '    except OSError: pass',
   '    entry["sink_fd"] = -1',
@@ -1672,10 +1672,13 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '      return cur_entry',
   '    sinks.pop(exp_dev, None)',
   '    seal_and_retire_tainted_sink(cur_entry)',
-  '  cands = ["/dev/shm", "/tmp"]',
+  '  cands = []',
   '  env_tmp = os.environ.get("MERIDIAN_TMP_DIR", "")',
-  '  if env_tmp and env_tmp not in cands:',
+  '  if env_tmp and not any(seg.startswith("meridian-visual-gate-ledger-") for seg in env_tmp.split("/")):',
   '    cands.append(env_tmp)',
+  '  for std_c in ("/dev/shm", "/tmp"):',
+  '    if std_c not in cands:',
+  '      cands.append(std_c)',
   '  try:',
   '    anc = os.path.dirname(os.readlink(f"/proc/self/fd/{pfd}"))',
   '    for _ in range(12):',
@@ -1696,6 +1699,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '      fd1 = -1',
   '      fd1_owned = False',
   '      pfd_s = -1',
+  '      s_owned = False',
   '      sink_fd = -1',
   '      outer_leaf = b".meridian-vgsink-" + str(os.getpid()).encode("ascii") + b"-" + os.urandom(16).hex().encode("ascii")',
   '      s_name = b".s-" + os.urandom(16).hex().encode("ascii")',
@@ -1735,29 +1739,47 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        ):',
   '          raise OSError(errno.EACCES, "unowned outer")',
   '        fd1_owned = True',
-  '        if libc.inotify_add_watch(ifd_open, f"/proc/self/fd/{fd1}".encode("ascii"), 0x20) < 0:',
+  '        if libc.inotify_add_watch(ifd_open, f"/proc/self/fd/{fd1}".encode("ascii"), 0x3e0) < 0:',
   '          raise OSError(errno.EINVAL, "no open watch")',
+  '        if read_cand_events(ifd_open) is None:',
+  '          raise OSError(errno.EINVAL, "open pre-drain failed")',
   '        os.mkdir(s_name, 0o000, dir_fd=fd1)',
   '        pfd_s = os.open(s_name, O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd1)',
+  '        pst_s = os.stat(f"/proc/self/fd/{pfd_s}")',
+  '        lst_s = os.lstat(s_name, dir_fd=fd1)',
   '        os.fchmod(fd1, 0o000)',
   '        if (os.fstat(fd1).st_mode & 0o777) != 0o000:',
   '          raise OSError(errno.EINVAL, "seal failed")',
-  '        leaked = False',
-  '        while True:',
-  '          try:',
-  '            ch = os.read(ifd_open, 4096)',
-  '            if ch: leaked = True',
-  '            else: break',
-  '          except BlockingIOError: break',
-  '          except OSError:',
-  '            leaked = True',
-  '            break',
+  '        open_evs = read_cand_events(ifd_open)',
   '        os.close(ifd_open)',
   '        ifd_open = -1',
-  '        if leaked:',
-  '          raise OSError(errno.EACCES, "outer enumerated")',
+  '        if open_evs is None:',
+  '          raise OSError(errno.EACCES, "inner watch overflow")',
+  '        s_evs = [m for (m, nm) in open_evs if nm == s_name and (m & 0x3c0)]',
+  '        other_mut = any(nm != s_name and (m & 0x3c0) for (m, nm) in open_evs)',
+  '        leaked = any(m & 0x20 for (m, _nm) in open_evs)',
+  '        if (',
+  '          leaked',
+  '          or other_mut',
+  '          or len(s_evs) != 1',
+  '          or (s_evs[0] & 0x3c0) != 0x100',
+  '          or (lst_s.st_mode & 0o170000) != 0o040000',
+  '          or lst_s.st_dev != exp_dev',
+  '          or lst_s.st_ino != pst_s.st_ino',
+  '          or (pst_s.st_mode & 0o170000) != 0o040000',
+  '          or pst_s.st_dev != exp_dev',
+  '          or pst_s.st_uid != my_uid',
+  '          or pst_s.st_nlink != 2',
+  '          or (pst_s.st_mode & 0o777) != 0o000',
+  '        ):',
+  '          raise OSError(errno.EACCES, "unowned inner")',
+  '        s_owned = True',
   '        os.chmod(f"/proc/self/fd/{pfd_s}", 0o700)',
   '        sink_fd = os.open(f"/proc/self/fd/{pfd_s}", os.O_RDONLY | os.O_DIRECTORY)',
+  '        sst = os.fstat(sink_fd)',
+  '        if (sst.st_mode & 0o170000) != 0o040000 or sst.st_dev != exp_dev or sst.st_ino != pst_s.st_ino:',
+  '          s_owned = False',
+  '          raise OSError(errno.EACCES, "inner fd mismatch")',
   '        os.close(pfd_s)',
   '        pfd_s = -1',
   '        entry = {',
@@ -1766,8 +1788,10 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '          "ifd_cand": ifd_cand,',
   '          "outer_leaf": outer_leaf,',
   '          "outer_ino": fst1.st_ino,',
+  '          "inner_ino": pst_s.st_ino,',
   '          "fd1": fd1,',
   '          "owned": True,',
+  '          "s_owned": True,',
   '          "s_name": s_name,',
   '          "sink_fd": sink_fd,',
   '          "tainted": False,',
@@ -1783,13 +1807,15 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '          try: os.close(ifd_open)',
   '          except OSError: pass',
   '        if sink_fd >= 0:',
-  '          try: os.fchmod(sink_fd, 0o000)',
-  '          except OSError: pass',
+  '          if s_owned:',
+  '            try: os.fchmod(sink_fd, 0o000)',
+  '            except OSError: pass',
   '          try: os.close(sink_fd)',
   '          except OSError: pass',
   '        if pfd_s >= 0:',
-  '          try: os.chmod(f"/proc/self/fd/{pfd_s}", 0o000)',
-  '          except OSError: pass',
+  '          if s_owned:',
+  '            try: os.chmod(f"/proc/self/fd/{pfd_s}", 0o000)',
+  '            except OSError: pass',
   '          try: os.close(pfd_s)',
   '          except OSError: pass',
   '        if fd1 >= 0:',
@@ -1924,24 +1950,31 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   'finally:',
   '  for entry in all_sinks:',
   '    seal_and_retire_tainted_sink(entry)',
-  '  try: os.write(1, b"BYE\\n")',
+  '  meta = ",".join(f"{e[\'dev\']}:{e[\'outer_ino\']}:{e[\'inner_ino\']}" for e in all_sinks)',
+  '  try: os.write(1, f"BYE {meta}\\n".encode("ascii") if meta else b"BYE\\n")',
   '  except OSError: pass',
 ].join('\n');
+
+export interface RetiredSinkRecord {
+  dev: number;
+  outerIno: number;
+  innerIno: number;
+}
 
 interface PersistentRetireDaemonHandle {
   inFd: number;
   outFd: number;
   pid: number;
-  shutdownSync: () => void;
+  shutdownSync: () => RetiredSinkRecord[];
 }
 
 let activePersistentRetireDaemon: PersistentRetireDaemonHandle | null = null;
 let retireDaemonExitHookRegistered = false;
 
-export function shutdownPersistentRetireDaemonSync(): void {
+export function shutdownPersistentRetireDaemonSync(): RetiredSinkRecord[] {
   const cur = activePersistentRetireDaemon;
   activePersistentRetireDaemon = null;
-  cur?.shutdownSync();
+  return cur ? cur.shutdownSync() : [];
 }
 
 function ensurePersistentRetireDaemonSync(): PersistentRetireDaemonHandle | null {
@@ -1989,14 +2022,34 @@ function ensurePersistentRetireDaemonSync(): PersistentRetireDaemonHandle | null
       ? (activeChild.stdout as unknown as { _handle: { fd: number } })._handle.fd
       : -1;
   let shut = false;
-  const shutdownSync = (): void => {
-    if (shut) return;
+  const retiredRecords: RetiredSinkRecord[] = [];
+  const shutdownSync = (): RetiredSinkRecord[] => {
+    if (shut) return retiredRecords;
     shut = true;
     let gotBye = false;
     if (inFd >= 0 && outFd >= 0 && typeof activeChild.pid === 'number' && activeChild.pid > 0) {
       try {
         if (writePipeRawSync(inFd, 'QUIT\n')) {
-          gotBye = readPipeLineRawSync(outFd, 400) === 'BYE';
+          const byeLine = readPipeLineRawSync(outFd, 400);
+          if (byeLine === 'BYE' || (typeof byeLine === 'string' && byeLine.startsWith('BYE '))) {
+            gotBye = true;
+            const rawMeta = byeLine.slice(4).trim();
+            if (rawMeta.length > 0) {
+              for (const tok of rawMeta.split(',')) {
+                const [dS, oS, iS] = tok.split(':');
+                const dev = Number(dS);
+                const outerIno = Number(oS);
+                const innerIno = Number(iS);
+                if (
+                  Number.isFinite(dev) &&
+                  Number.isFinite(outerIno) &&
+                  Number.isFinite(innerIno)
+                ) {
+                  retiredRecords.push({ dev, outerIno, innerIno });
+                }
+              }
+            }
+          }
         }
       } catch {
         // ignore
@@ -2035,6 +2088,7 @@ function ensurePersistentRetireDaemonSync(): PersistentRetireDaemonHandle | null
     } catch {
       // ignore
     }
+    return retiredRecords;
   };
 
   if (typeof activeChild.pid !== 'number' || activeChild.pid <= 0 || inFd < 0 || outFd < 0) {
