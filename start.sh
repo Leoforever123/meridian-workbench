@@ -112,6 +112,8 @@ for (const sub of ['src/electron', 'src/core', 'src/bridges', 'src/shared']) {
 //    and Electron file:// URL + CSP base-uri resolution: require >= 1 active executable local JS <script src>
 //    and verify all active local HTML5 subresources inside dist/
 const parse5 = await import('parse5');
+const { init: initEsmLexer, parse: parseEsmImports } = await import('es-module-lexer');
+await initEsmLexer;
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const distDir = path.resolve(rootDir, 'dist');
 const indexHtmlPath = path.join(distDir, 'index.html');
@@ -162,7 +164,7 @@ if (fs.existsSync(indexHtmlPath)) {
   const fallbackBaseUrl = pathToFileURL(indexHtmlPath);
   const activeCspBaseUriDirectives = [];
   let firstBaseHrefSeen = false;
-  let firstParsedBaseUrl = null;
+  let establishedBaseUrl = fallbackBaseUrl;
 
   const isBaseUrlAllowedByActiveCsp = (candidateUrl) => {
     for (const tokens of activeCspBaseUriDirectives) {
@@ -187,11 +189,63 @@ if (fs.existsSync(indexHtmlPath)) {
     return true;
   };
 
-  const getCurrentBaseUrl = () => {
-    if (firstParsedBaseUrl && isBaseUrlAllowedByActiveCsp(firstParsedBaseUrl)) {
-      return firstParsedBaseUrl;
+  const getCurrentBaseUrl = () => establishedBaseUrl;
+
+  // W3C Media Queries Level 4 screen classifier for Electron renderer: 'always' | 'never' | 'conditional'
+  const classifySingleMediaQuery = (rawQ) => {
+    const q = trimAscii(rawQ).toLowerCase().replace(/[\t\n\f\r ]+/g, ' ');
+    if (q === '' || q === 'all' || q === 'only all' || q === 'screen' || q === 'only screen') {
+      return 'always';
     }
-    return fallbackBaseUrl;
+    if (q === 'not all' || q === 'not screen') {
+      return 'never';
+    }
+    if (q.startsWith('(') || q.startsWith('not (') || q.startsWith('only (')) {
+      return 'conditional';
+    }
+    const m = /^(?:(not|only) )?([a-z][a-z0-9-]*)(?: and ([\s\S]+))?$/.exec(q);
+    if (!m) {
+      return 'never';
+    }
+    const modifier = m[1] ?? '';
+    const mediaType = m[2];
+    const hasConditions = Boolean(m[3]);
+    const isScreenOrAll = mediaType === 'all' || mediaType === 'screen';
+    if (!isScreenOrAll) {
+      if (modifier === 'not') {
+        return hasConditions ? 'conditional' : 'always';
+      }
+      return 'never';
+    }
+    return hasConditions ? 'conditional' : (modifier === 'not' ? 'never' : 'always');
+  };
+
+  const classifyMediaQueryList = (rawMediaAttr) => {
+    if (rawMediaAttr === null || rawMediaAttr === undefined) return 'always';
+    const trimmed = trimAscii(rawMediaAttr);
+    if (trimmed === '') return 'always';
+    const parts = [];
+    let cur = '';
+    let depth = 0;
+    for (let i = 0; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')' && depth > 0) depth -= 1;
+      else if (ch === ',' && depth === 0) {
+        parts.push(cur);
+        cur = '';
+        continue;
+      }
+      cur += ch;
+    }
+    parts.push(cur);
+    let sawConditional = false;
+    for (const p of parts) {
+      const cls = classifySingleMediaQuery(p);
+      if (cls === 'always') return 'always';
+      if (cls === 'conditional') sawConditional = true;
+    }
+    return sawConditional ? 'conditional' : 'never';
   };
 
   const resolveDistAsset = (rawUrl, currentBaseUrl) => {
@@ -240,8 +294,9 @@ if (fs.existsSync(indexHtmlPath)) {
       while (i < n && !/[\t\n\f\r ]/.test(rawSrcset[i])) i += 1;
       let urlToken = rawSrcset.slice(start, i);
       const rawDescriptors = [];
-      if (urlToken.endsWith(',')) {
-        urlToken = urlToken.slice(0, -1);
+      const strippedUrl = urlToken.replace(/,+$/, '');
+      if (strippedUrl.length !== urlToken.length) {
+        urlToken = strippedUrl;
       } else {
         let curDesc = '';
         let inParens = false;
@@ -284,7 +339,7 @@ if (fs.existsSync(indexHtmlPath)) {
           }
         } else if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?x$/.test(d)) {
           const val = Number(d.slice(0, -1));
-          if (width !== null || density !== null || height !== null || !Number.isFinite(val) || val <= 0 || d.startsWith('+')) {
+          if (width !== null || density !== null || height !== null || !Number.isFinite(val) || val < 0 || d.startsWith('+')) {
             descError = true;
           } else {
             density = val;
@@ -324,12 +379,208 @@ if (fs.existsSync(indexHtmlPath)) {
 
   const validateAttrUrl = (rawVal, label, currentBaseUrl) => {
     const resolved = resolveDistAsset(rawVal, currentBaseUrl);
-    if (!resolved) return;
+    if (!resolved) return null;
     if ('invalid' in resolved) {
       missing.push(`dist/index.html (invalid ${label}: ${resolved.invalid})`);
-      return;
+      return null;
     }
     checkNonEmptyFile(resolved.relPath);
+    return resolved;
+  };
+
+  // Recursively verify CSS @import and url(...) subresources (including bundled @font-face .woff2/.woff/.ttf fonts)
+  const visitedCssAbsPaths = new Set();
+  const scanCssTextSubresources = (cssText, cssBaseUrl) => {
+    let i = 0;
+    const n = cssText.length;
+    const skipCommentsAndWs = () => {
+      while (i < n) {
+        if (/[\t\n\f\r ]/.test(cssText[i])) {
+          i += 1;
+        } else if (cssText[i] === '/' && cssText[i + 1] === '*') {
+          const endComment = cssText.indexOf('*/', i + 2);
+          i = endComment >= 0 ? endComment + 2 : n;
+        } else {
+          break;
+        }
+      }
+    };
+    const readQuotedString = () => {
+      const quote = cssText[i];
+      i += 1;
+      let out = '';
+      while (i < n) {
+        const ch = cssText[i];
+        if (ch === '\\' && i + 1 < n) {
+          out += cssText[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === quote) {
+          i += 1;
+          break;
+        }
+        out += ch;
+        i += 1;
+      }
+      return out;
+    };
+    const readUrlCallArg = () => {
+      // Assumes cssText.slice(i, i + 4).toLowerCase() === 'url('
+      i += 4;
+      skipCommentsAndWs();
+      let urlVal = '';
+      if (i < n && (cssText[i] === '"' || cssText[i] === "'")) {
+        urlVal = readQuotedString();
+        skipCommentsAndWs();
+        while (i < n && cssText[i] !== ')') i += 1;
+        if (i < n && cssText[i] === ')') i += 1;
+      } else {
+        while (i < n && cssText[i] !== ')') {
+          if (cssText[i] === '/' && cssText[i + 1] === '*') {
+            const endC = cssText.indexOf('*/', i + 2);
+            i = endC >= 0 ? endC + 2 : n;
+            continue;
+          }
+          if (cssText[i] === '\\' && i + 1 < n) {
+            urlVal += cssText[i + 1];
+            i += 2;
+            continue;
+          }
+          urlVal += cssText[i];
+          i += 1;
+        }
+        if (i < n && cssText[i] === ')') i += 1;
+        urlVal = trimAscii(urlVal);
+      }
+      return urlVal;
+    };
+
+    while (i < n) {
+      if (cssText[i] === '/' && cssText[i + 1] === '*') {
+        const endC = cssText.indexOf('*/', i + 2);
+        i = endC >= 0 ? endC + 2 : n;
+        continue;
+      }
+      if (cssText[i] === '"' || cssText[i] === "'") {
+        readQuotedString();
+        continue;
+      }
+      if (cssText[i] === '@') {
+        const atMatch = /^@([a-zA-Z-]+)/.exec(cssText.slice(i));
+        if (atMatch) {
+          const atName = atMatch[1].toLowerCase();
+          i += atMatch[0].length;
+          if (atName === 'import') {
+            skipCommentsAndWs();
+            let importUrl = null;
+            if (i < n && (cssText[i] === '"' || cssText[i] === "'")) {
+              importUrl = readQuotedString();
+            } else if (cssText.slice(i, i + 4).toLowerCase() === 'url(') {
+              importUrl = readUrlCallArg();
+            }
+            let rest = '';
+            while (i < n && cssText[i] !== ';' && cssText[i] !== '{') {
+              rest += cssText[i];
+              i += 1;
+            }
+            if (i < n && cssText[i] === ';') i += 1;
+            const importMedia = trimAscii(rest.replace(/\blayer(?:\([^)]*\))?|\bsupports\([^)]*\)/gi, ''));
+            if (importUrl !== null && classifyMediaQueryList(importMedia) !== 'never') {
+              const resolvedImp = validateAttrUrl(importUrl, 'css @import', cssBaseUrl);
+              if (resolvedImp && /\.css$/i.test(resolvedImp.absTarget)) {
+                verifyCssFileSubresources(resolvedImp.absTarget);
+              }
+            }
+            continue;
+          }
+          if (atName === 'media') {
+            let mediaHeader = '';
+            while (i < n && cssText[i] !== '{' && cssText[i] !== ';') {
+              mediaHeader += cssText[i];
+              i += 1;
+            }
+            if (i < n && cssText[i] === '{') {
+              i += 1;
+              let braceDepth = 1;
+              const blockStart = i;
+              while (i < n && braceDepth > 0) {
+                if (cssText[i] === '/' && cssText[i + 1] === '*') {
+                  const endC = cssText.indexOf('*/', i + 2);
+                  i = endC >= 0 ? endC + 2 : n;
+                  continue;
+                }
+                if (cssText[i] === '"' || cssText[i] === "'") {
+                  readQuotedString();
+                  continue;
+                }
+                if (cssText[i] === '{') braceDepth += 1;
+                else if (cssText[i] === '}') braceDepth -= 1;
+                i += 1;
+              }
+              const blockBody = cssText.slice(blockStart, Math.max(blockStart, i - 1));
+              if (classifyMediaQueryList(mediaHeader) !== 'never') {
+                scanCssTextSubresources(blockBody, cssBaseUrl);
+              }
+            }
+            continue;
+          }
+        }
+        continue;
+      }
+      if (
+        (cssText[i] === 'u' || cssText[i] === 'U') &&
+        cssText.slice(i, i + 4).toLowerCase() === 'url(' &&
+        (i === 0 || !/[a-zA-Z0-9_-]/.test(cssText[i - 1]))
+      ) {
+        const uVal = readUrlCallArg();
+        validateAttrUrl(uVal, 'css url()', cssBaseUrl);
+        continue;
+      }
+      i += 1;
+    }
+  };
+
+  const verifyCssFileSubresources = (cssAbsPath) => {
+    if (visitedCssAbsPaths.has(cssAbsPath)) return;
+    visitedCssAbsPaths.add(cssAbsPath);
+    let cssContent;
+    try {
+      cssContent = fs.readFileSync(cssAbsPath, 'utf8');
+    } catch {
+      return;
+    }
+    scanCssTextSubresources(cssContent, pathToFileURL(cssAbsPath));
+  };
+
+  // Recursively verify ES module import graph inside dist/ for executable JS entrypoints
+  const visitedJsAbsPaths = new Set();
+  const verifyJsModuleGraph = (jsAbsPath) => {
+    if (visitedJsAbsPaths.has(jsAbsPath)) return;
+    visitedJsAbsPaths.add(jsAbsPath);
+    let jsSource;
+    try {
+      jsSource = fs.readFileSync(jsAbsPath, 'utf8');
+    } catch {
+      return;
+    }
+    let imports = [];
+    try {
+      [imports] = parseEsmImports(jsSource);
+    } catch {
+      return;
+    }
+    const jsBaseUrl = pathToFileURL(jsAbsPath);
+    for (const imp of imports) {
+      const spec = imp.n;
+      if (!spec || (!spec.startsWith('./') && !spec.startsWith('../') && !spec.startsWith('/'))) {
+        continue;
+      }
+      const resolvedChunk = validateAttrUrl(spec, 'esm import', jsBaseUrl);
+      if (resolvedChunk && /\.(?:m?js)$/i.test(resolvedChunk.absTarget)) {
+        verifyJsModuleGraph(resolvedChunk.absTarget);
+      }
+    }
   };
 
   // Exact WHATWG MIME Sniffing §4.2 JavaScript MIME type essence set
@@ -379,12 +630,32 @@ if (fs.existsSync(indexHtmlPath)) {
     'image/vnd.microsoft.icon',
   ]);
 
-  const matchedPictures = new WeakSet();
+  // Build direct HTML child lists for <picture> elements so <img> evaluates only preceding <source> siblings
+  for (const el of htmlElements) {
+    if (el.__parentHtmlEl) {
+      if (!el.__parentHtmlEl.__htmlChildren) el.__parentHtmlEl.__htmlChildren = [];
+      el.__parentHtmlEl.__htmlChildren.push(el);
+    }
+  }
+
   let validExecutableEntryScripts = 0;
 
-  // Single-pass tree-order evaluation so <meta CSP> and <base href> only affect subsequent elements
+  // Single-pass tree-order evaluation so <meta CSP> and <base href> only affect subsequent elements,
+  // and once the first <base href> is established it is retained across later <meta> tags
   for (const el of htmlElements) {
     const tag = el.tagName;
+
+    if (!el.__inMediaFallback && hasAttr(el, 'style')) {
+      scanCssTextSubresources(getAttr(el, 'style'), getCurrentBaseUrl());
+    }
+
+    if (tag === 'style' && !el.__inMediaFallback) {
+      if (classifyMediaQueryList(hasAttr(el, 'media') ? getAttr(el, 'media') : null) !== 'never') {
+        const styleText = (el.childNodes ?? []).map((c) => c.value ?? '').join('');
+        if (styleText) scanCssTextSubresources(styleText, getCurrentBaseUrl());
+      }
+      continue;
+    }
 
     if (tag === 'meta' && el.__inHead && !el.__inMediaFallback) {
       const httpEquiv = trimAscii(getAttr(el, 'http-equiv')).toLowerCase();
@@ -412,10 +683,10 @@ if (fs.existsSync(indexHtmlPath)) {
         try {
           const parsedBase = new URL(rawBaseHref, fallbackBaseUrl);
           if (isBaseUrlAllowedByActiveCsp(parsedBase)) {
-            firstParsedBaseUrl = parsedBase;
+            establishedBaseUrl = parsedBase;
           }
         } catch {
-          firstParsedBaseUrl = null;
+          // keep fallbackBaseUrl
         }
       }
       continue;
@@ -479,6 +750,9 @@ if (fs.existsSync(indexHtmlPath)) {
           const st = fs.statSync(resolved.absTarget);
           if (st.isFile() && st.size > 0) {
             validExecutableEntryScripts += 1;
+            if (scriptKind === 'module') {
+              verifyJsModuleGraph(resolved.absTarget);
+            }
           }
         } catch {
           // already recorded by checkNonEmptyFile
@@ -494,6 +768,8 @@ if (fs.existsSync(indexHtmlPath)) {
       if (hasAttr(el, 'disabled') && relTokens.includes('stylesheet') && relTokens.every((t) => t === 'stylesheet' || t === 'alternate')) {
         continue;
       }
+      const linkMediaClass = classifyMediaQueryList(hasAttr(el, 'media') ? getAttr(el, 'media') : null);
+      if (linkMediaClass === 'never') continue;
       const isImagePreload =
         relTokens.includes('preload') &&
         trimAscii(getAttr(el, 'as')).toLowerCase() === 'image';
@@ -506,26 +782,19 @@ if (fs.existsSync(indexHtmlPath)) {
           validateAttrUrl(u, 'link preload image', curBaseUrl);
         }
       } else if (hasAttr(el, 'href')) {
-        validateAttrUrl(getAttr(el, 'href'), 'link href', curBaseUrl);
+        const resolvedLink = validateAttrUrl(getAttr(el, 'href'), 'link href', curBaseUrl);
+        if (resolvedLink && relTokens.includes('stylesheet') && /\.css$/i.test(resolvedLink.absTarget)) {
+          verifyCssFileSubresources(resolvedLink.absTarget);
+        }
       }
     } else if (tag === 'source') {
       const parentEl = el.__parentHtmlEl;
       const parentTag = parentEl?.tagName ?? '';
       if (!parentEl || parentEl.__inMediaFallback) continue;
-      if (parentTag === 'picture') {
-        if (matchedPictures.has(parentEl)) continue;
-        const mimeEssence = trimAscii(getAttr(el, 'type')).split(';', 1)[0].trim().toLowerCase();
-        if (hasAttr(el, 'type') && !supportedPictureImageMimes.has(mimeEssence)) continue;
-        const cands = hasAttr(el, 'srcset') ? parseSrcsetCandidates(getAttr(el, 'srcset')) : [];
-        if (cands.length === 0) continue;
-        for (const c of cands) {
-          validateAttrUrl(c.url, 'picture source srcset', curBaseUrl);
-        }
-        const mediaAttr = trimAscii(getAttr(el, 'media')).toLowerCase();
-        if (!hasAttr(el, 'media') || mediaAttr === '' || mediaAttr === 'all') {
-          matchedPictures.add(parentEl);
-        }
-      } else if ((parentTag === 'video' || parentTag === 'audio') && !hasAttr(parentEl, 'src')) {
+      // <source> inside <picture> is evaluated exclusively by its following sibling <img> element per WHATWG HTML5 §4.8.4.3.7
+      if ((parentTag === 'video' || parentTag === 'audio') && !hasAttr(parentEl, 'src')) {
+        const srcMedia = classifyMediaQueryList(hasAttr(el, 'media') ? getAttr(el, 'media') : null);
+        if (srcMedia === 'never') continue;
         if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), `${parentTag} source src`, curBaseUrl);
       }
     } else if (tag === 'track') {
@@ -539,7 +808,27 @@ if (fs.existsSync(indexHtmlPath)) {
       if (el.__inMediaFallback) continue;
       if (tag === 'img') {
         const parentEl = el.__parentHtmlEl;
-        if (parentEl?.tagName === 'picture' && matchedPictures.has(parentEl)) {
+        let unconditionallyMatchedPictureSource = false;
+        if (parentEl?.tagName === 'picture') {
+          for (const sib of parentEl.__htmlChildren ?? []) {
+            if (sib === el) break;
+            if (sib.tagName !== 'source') continue;
+            const mimeEssence = trimAscii(getAttr(sib, 'type')).split(';', 1)[0].trim().toLowerCase();
+            if (hasAttr(sib, 'type') && !supportedPictureImageMimes.has(mimeEssence)) continue;
+            const mediaCls = classifyMediaQueryList(hasAttr(sib, 'media') ? getAttr(sib, 'media') : null);
+            if (mediaCls === 'never') continue;
+            const cands = hasAttr(sib, 'srcset') ? parseSrcsetCandidates(getAttr(sib, 'srcset')) : [];
+            if (cands.length === 0) continue;
+            for (const c of cands) {
+              validateAttrUrl(c.url, 'picture source srcset', curBaseUrl);
+            }
+            if (mediaCls === 'always') {
+              unconditionallyMatchedPictureSource = true;
+              break;
+            }
+          }
+        }
+        if (unconditionallyMatchedPictureSource) {
           continue;
         }
         const urls = selectResponsiveImageUrls(
