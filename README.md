@@ -9,7 +9,7 @@
 ### 1. Curated Subscription Stream (Pillar 1)
 - **Videos (`Bilibili` & `YouTube`)**:
   - **Dual-path media pipeline**: RSS/Atom metadata ingestion feeds AI summarization while native high-bitrate / VIP / 4K video playback runs inside a cookie-persistent Chromium `WebContentsView` (`partition: "persist:meridian-media"`).
-  - **Post-login 1-click subscription sync**: Sign into Bilibili or YouTube once inside the embedded media view, then click **同步已登录订阅** to import up to **500 Bilibili UP 主** and up to **500 YouTube channels** (`FEchannels` InnerTube continuations with linear `O(N)` W3C AccName 1.2 DOM fallback and explicit truncation/shortfall diagnostics).
+  - **Post-login 1-click subscription sync**: Sign into Bilibili or YouTube once inside the embedded media stage (`persist:meridian-media`) and click **已完成登录，立即同步订阅** (or trigger sync anytime via **同步已登录订阅** in the Videos toolbar or **同步 B 站已登录关注** / **同步 YouTube 订阅频道** in **订阅接入与同步**) to import up to **500 Bilibili UP 主** and up to **500 YouTube channels** (`FEchannels` InnerTube continuations with linear `O(N)` W3C AccName 1.2 DOM fallback and explicit truncation/shortfall diagnostics).
   - **Portable imports**: Supports OPML, YouTube Takeout CSV, and manual `@handle`, channel URL, or RSS/Atom feed imports.
 - **Podcasts (`WSJ` Seeds + `Spotify` Sync)**:
   - Pre-seeded with *The Journal.* and *WSJ What's News*, alongside a persistent `56px` bottom HTML5 audio bar that survives partition switches.
@@ -22,7 +22,7 @@
   - **1-click page-grounded PDF breakdown (`提取 PDF 并生成全文拆解`)**: Downloads the PDF locally via public-IP-pinned HTTPS, extracts 1-based page text via `/usr/bin/pdftotext -layout`, generates `[p. N]` page-grounded digests with AST-verified page citations and immutable grounding metadata (`aiProvenance`, `aiModelId`, `aiGrounding`), and renders the original PDF inside an isolated, **zero-cookie** `WebContentsView` (`meridian-pdf://` backed by RAM-verified `/dev/shm` or an in-memory ephemeral OTR partition).
 
 ### 2. Arch / CachyOS Linux Messaging Bridge (Pillar 2)
-- **Unified local SQLite `messages` inbox (`< 100 MB` RAM)**:
+- **Unified local SQLite `messages` inbox (streaming event-driven bridge)**:
   - **WeChat / Desktop IM Passive D-Bus Monitor**: Strictly **OS-only passive session D-Bus notification capture** (`dbus-monitor --session --binary` on `org.freedesktop.Notifications.Notify`) — **never** reads WeChat local SQLite databases, **never** inspects process memory, and **never** injects hooks. Includes 1-click reply draft copy (`wl-copy` / Electron clipboard), Hyprland window focus (`hyprctl dispatch focuswindow`), and an in-app live D-Bus self-test.
   - **Telegram**: Public channel web/RSS feed ingestion plus an optional Bot API connector whose token is encrypted at rest via Chromium `safeStorage`.
   - **WhatsApp**: Covered immediately by passive D-Bus notification capture, with an optional `127.0.0.1`-only loopback `whatsmeow` sidecar receiver.
@@ -68,9 +68,11 @@ npm install
 ```
 
 ### Post-Login 1-Click Subscription Sync
-1. Open the **视频平台** (Videos) or **播客电台** (Podcasts) partition, or click **+ 订阅接入与同步** in the left rail.
-2. Open **Bilibili**, **YouTube**, or **Spotify** inside the embedded persistent media stage (`persist:meridian-media`) and sign in once.
-3. Click **同步已登录订阅** — Meridian extracts your subscribed channels / saved podcast shows directly from your authenticated session and populates local RSS feeds automatically.
+1. Trigger subscription sync from either:
+   - **Left rail footer**: Click **订阅接入与同步**, then choose **同步 B 站已登录关注**, **同步 YouTube 订阅频道**, or **同步 Spotify 播客 → RSS**; or
+   - **Partition toolbar**: In **视频平台** (Videos), click **同步已登录订阅** (syncs the active video item's platform); in **播客电台** (Podcasts), click **同步 Spotify 播客**.
+2. If your persistent media session (`persist:meridian-media`) is not signed in yet, Meridian opens the embedded login stage automatically — sign in once, then click **已完成登录，立即同步订阅** in the stage toolbar (or click **返回阅读器** to cancel).
+3. Once signed in, Meridian extracts your subscribed channels / saved podcast shows directly from the authenticated session and populates local RSS feeds automatically.
 
 ---
 

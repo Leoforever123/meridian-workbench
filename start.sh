@@ -12,8 +12,8 @@ Usage:
   ./start.sh [options] [-- extra-electron-args...]
 
 Options:
-  --check     Run headless runtime, SQLite (WAL + FTS5), build, and DSH zero-tool preflight checks (no GUI)
-  --rebuild   Force a clean renderer + Electron TypeScript production build before starting
+  --check     Run headless runtime, bundle integrity, SQLite (WAL + FTS5), and DSH 0-tool preflight checks (no GUI)
+  --rebuild   Remove dist/ and dist-electron/ and run a clean production build before starting or checking
   -h, --help  Show this help message
 EOF
 }
@@ -50,6 +50,99 @@ resolve_writable_tmp_dir() {
     fi
   done
   return 1
+}
+
+verify_production_bundles() {
+  node --input-type=module - "$ROOT_DIR" <<'NODE_EOF'
+import fs from 'node:fs';
+import path from 'node:path';
+
+const rootDir = process.argv[2];
+const missing = [];
+
+function checkNonEmptyFile(relPath) {
+  const full = path.join(rootDir, relPath);
+  try {
+    const st = fs.statSync(full);
+    if (!st.isFile() || st.size <= 0) {
+      missing.push(relPath);
+    }
+  } catch {
+    missing.push(relPath);
+  }
+}
+
+// 1. Required explicit entrypoints (Electron main, preload, worker, DSH runner & 0-tool guard)
+for (const req of [
+  'dist/index.html',
+  'dist-electron/electron/main.js',
+  'dist-electron/electron/preload.cjs',
+  'dist-electron/core/ledger-worker.js',
+  'dist-electron/core/dsh-runner.js',
+  'src/dsh-plugin/zero-tool-guard.mjs',
+]) {
+  checkNonEmptyFile(req);
+}
+
+// 2. Every TypeScript module in src/{electron,core,bridges,shared} must have its compiled output in dist-electron/
+function walkTsSources(relDir) {
+  const absDir = path.join(rootDir, relDir);
+  if (!fs.existsSync(absDir)) return;
+  for (const ent of fs.readdirSync(absDir, { withFileTypes: true })) {
+    const childRel = path.posix.join(relDir, ent.name);
+    if (ent.isDirectory()) {
+      walkTsSources(childRel);
+    } else if (ent.isFile() && !ent.name.endsWith('.d.ts')) {
+      if (ent.name.endsWith('.cts')) {
+        const outRel = childRel.replace(/^src\//, 'dist-electron/').replace(/\.cts$/, '.cjs');
+        checkNonEmptyFile(outRel);
+      } else if (ent.name.endsWith('.ts')) {
+        const outRel = childRel.replace(/^src\//, 'dist-electron/').replace(/\.ts$/, '.js');
+        checkNonEmptyFile(outRel);
+      }
+    }
+  }
+}
+for (const sub of ['src/electron', 'src/core', 'src/bridges', 'src/shared']) {
+  walkTsSources(sub);
+}
+
+// 3. Renderer dist/index.html must reference at least one JS entry script and every referenced local asset must exist
+const indexHtmlPath = path.join(rootDir, 'dist/index.html');
+if (fs.existsSync(indexHtmlPath)) {
+  const html = fs.readFileSync(indexHtmlPath, 'utf8');
+  const assetRefs = [];
+  const attrRe = /\b(?:src|href)=["']([^"']+)["']/g;
+  let hasEntryScript = false;
+  let m;
+  while ((m = attrRe.exec(html)) !== null) {
+    const ref = m[1];
+    if (/^(?:https?:|data:|blob:|#)/i.test(ref)) continue;
+    const cleanRef = ref.split(/[?#]/, 1)[0].replace(/^\.\//, '').replace(/^\//, '');
+    if (!cleanRef) continue;
+    if (cleanRef.endsWith('.js')) hasEntryScript = true;
+    assetRefs.push(path.posix.join('dist', cleanRef));
+  }
+  if (!hasEntryScript) {
+    missing.push('dist/index.html (missing renderer entry script tag)');
+  }
+  for (const assetRel of assetRefs) {
+    checkNonEmptyFile(assetRel);
+  }
+}
+
+if (missing.length > 0) {
+  const uniq = Array.from(new Set(missing));
+  process.stderr.write(`[Meridian] Incomplete production build (${uniq.length} missing): ${uniq.slice(0, 6).join(', ')}\n`);
+  process.exit(1);
+}
+NODE_EOF
+}
+
+run_clean_production_build() {
+  echo "[Meridian] Cleaning dist/ and dist-electron/ and building production bundles..."
+  rm -rf "$ROOT_DIR/dist" "$ROOT_DIR/dist-electron"
+  npm run build
 }
 
 MODE="run"
@@ -93,14 +186,22 @@ if [[ -z "$ELECTRON_BIN" ]]; then
   exit 1
 fi
 
-if [[ "$FORCE_REBUILD" -eq 1 || ! -f "$ROOT_DIR/dist/index.html" || ! -f "$ROOT_DIR/dist-electron/electron/main.js" ]]; then
-  echo "[Meridian] Building production renderer and Electron bundles..."
-  npm run build
+if [[ "$FORCE_REBUILD" -eq 1 ]]; then
+  run_clean_production_build
+  verify_production_bundles
+elif ! verify_production_bundles 2>/dev/null; then
+  if [[ "$MODE" == "check" || ! -w "$ROOT_DIR" ]]; then
+    verify_production_bundles
+    exit 1
+  fi
+  run_clean_production_build
+  verify_production_bundles
 fi
 
 if [[ "$MODE" == "check" ]]; then
   echo "[Meridian] Electron binary: $ELECTRON_BIN"
   echo "[Meridian] Node.js version: $(node --version)"
+  echo "[Meridian] Production bundles: verified (renderer dist/ + Electron main/preload/worker dist-electron/)"
 
   if command -v pdftotext >/dev/null 2>&1; then
     echo "[Meridian] Optional poppler pdftotext: available ($(command -v pdftotext))"
