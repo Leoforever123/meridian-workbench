@@ -56,6 +56,7 @@ verify_production_bundles() {
   node --input-type=module - "$ROOT_DIR" <<'NODE_EOF'
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const rootDir = process.argv[2];
 const missing = [];
@@ -107,8 +108,8 @@ for (const sub of ['src/electron', 'src/core', 'src/bridges', 'src/shared']) {
   walkTsSources(sub);
 }
 
-// 3. Parse dist/index.html with linkedom HTML5 DOM parser: require >= 1 active executable local JS <script src>
-//    and verify every local <script src> / <link href> / media src resolves to a non-empty file inside dist/
+// 3. Parse dist/index.html with linkedom HTML5 DOM parser and Electron file:// URL resolution:
+//    require >= 1 active executable local JS <script src> and verify all active local HTML5 subresources inside dist/
 const { parseHTML } = await import('linkedom');
 const distDir = path.resolve(rootDir, 'dist');
 const indexHtmlPath = path.join(distDir, 'index.html');
@@ -116,28 +117,104 @@ if (fs.existsSync(indexHtmlPath)) {
   const html = fs.readFileSync(indexHtmlPath, 'utf8');
   const { document } = parseHTML(html);
 
+  const getAttrCI = (el, nameLower) => {
+    for (const attr of el.attributes ?? []) {
+      if (String(attr.name).toLowerCase() === nameLower) {
+        return String(attr.value);
+      }
+    }
+    return null;
+  };
+  const hasAttrCI = (el, nameLower) => getAttrCI(el, nameLower) !== null;
+
+  let baseFileUrl = pathToFileURL(indexHtmlPath);
+  for (const baseEl of document.querySelectorAll('base')) {
+    if (baseEl.closest('template, noscript')) continue;
+    const rawBaseHref = getAttrCI(baseEl, 'href');
+    if (rawBaseHref !== null && rawBaseHref.trim().length > 0) {
+      try {
+        baseFileUrl = new URL(rawBaseHref.trim(), baseFileUrl);
+      } catch {
+        missing.push(`dist/index.html (invalid <base href>: ${rawBaseHref.trim()})`);
+      }
+      break;
+    }
+  }
+
   const resolveDistAsset = (rawUrl) => {
     if (typeof rawUrl !== 'string') return null;
     const trimmed = rawUrl.trim();
-    if (!trimmed || /^(?:https?:|data:|blob:|mailto:|javascript:|#|\/\/)/i.test(trimmed)) {
+    if (!trimmed || trimmed.startsWith('#') || /^(?:https?:|data:|blob:|mailto:|javascript:)/i.test(trimmed)) {
       return null;
     }
-    const withoutQueryHash = trimmed.split(/[?#]/, 1)[0].trim();
-    if (!withoutQueryHash) return null;
-    const relFromDist = withoutQueryHash.startsWith('/')
-      ? withoutQueryHash.replace(/^\/+/, '')
-      : withoutQueryHash;
-    let decoded = relFromDist;
+    if (trimmed.startsWith('//')) {
+      return { invalid: trimmed };
+    }
+    let parsedUrl;
     try {
-      decoded = decodeURIComponent(relFromDist);
+      parsedUrl = new URL(trimmed, baseFileUrl);
     } catch {
       return { invalid: trimmed };
     }
-    const absTarget = path.resolve(distDir, decoded);
-    if (absTarget !== distDir && !absTarget.startsWith(distDir + path.sep)) {
+    if (parsedUrl.protocol !== 'file:') {
+      return null;
+    }
+    let absTarget;
+    try {
+      absTarget = path.resolve(fileURLToPath(parsedUrl));
+    } catch {
       return { invalid: trimmed };
     }
-    return { absTarget, relPath: path.posix.join('dist', path.relative(distDir, absTarget).split(path.sep).join('/')) };
+    if (!absTarget.startsWith(distDir + path.sep)) {
+      return { invalid: trimmed };
+    }
+    return {
+      absTarget,
+      relPath: path.posix.join('dist', path.relative(distDir, absTarget).split(path.sep).join('/')),
+    };
+  };
+
+  // Parse HTML5 srcset candidate strings ("./a.png 1x, ./b.png 2x" or URLs containing commas before descriptors)
+  const extractSrcsetUrls = (rawSrcset) => {
+    if (typeof rawSrcset !== 'string') return [];
+    const urls = [];
+    let i = 0;
+    const n = rawSrcset.length;
+    while (i < n) {
+      while (i < n && /[\s,]/.test(rawSrcset[i])) i += 1;
+      if (i >= n) break;
+      const start = i;
+      while (i < n && !/\s/.test(rawSrcset[i])) {
+        if (rawSrcset[i] === ',' && (i + 1 >= n || /\s/.test(rawSrcset[i + 1]))) {
+          break;
+        }
+        i += 1;
+      }
+      const urlToken = rawSrcset.slice(start, i).replace(/,+$/, '');
+      if (urlToken) urls.push(urlToken);
+      let parenDepth = 0;
+      while (i < n) {
+        const ch = rawSrcset[i];
+        if (ch === '(') parenDepth += 1;
+        else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
+        else if (ch === ',' && parenDepth === 0) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+    }
+    return urls;
+  };
+
+  const validateAttrUrl = (rawVal, label) => {
+    const resolved = resolveDistAsset(rawVal);
+    if (!resolved) return;
+    if ('invalid' in resolved) {
+      missing.push(`dist/index.html (invalid ${label}: ${resolved.invalid})`);
+      return;
+    }
+    checkNonEmptyFile(resolved.relPath);
   };
 
   const executableScriptTypes = new Set([
@@ -147,13 +224,33 @@ if (fs.existsSync(indexHtmlPath)) {
     'application/javascript',
     'text/ecmascript',
     'application/ecmascript',
+    'text/javascript1.0',
+    'text/javascript1.1',
+    'text/javascript1.2',
+    'text/javascript1.3',
+    'text/javascript1.4',
+    'text/javascript1.5',
+    'text/jscript',
+    'text/livescript',
+    'text/x-ecmascript',
+    'text/x-javascript',
+    'application/ecmascript',
+    'application/x-ecmascript',
+    'application/x-javascript',
   ]);
 
   let validExecutableEntryScripts = 0;
   for (const scriptEl of document.querySelectorAll('script')) {
     if (scriptEl.closest('template, noscript, svg')) continue;
-    if (!scriptEl.hasAttribute('src')) continue;
-    const rawSrc = scriptEl.getAttribute('src');
+    const rawType = (getAttrCI(scriptEl, 'type') ?? '').trim().toLowerCase();
+    const isLegacyEventFor = hasAttrCI(scriptEl, 'for') && hasAttrCI(scriptEl, 'event');
+    const isExecutableType =
+      executableScriptTypes.has(rawType) &&
+      !hasAttrCI(scriptEl, 'nomodule') &&
+      !isLegacyEventFor;
+    if (!isExecutableType) continue;
+    if (!hasAttrCI(scriptEl, 'src')) continue;
+    const rawSrc = getAttrCI(scriptEl, 'src');
     const resolved = resolveDistAsset(rawSrc);
     if (!resolved) continue;
     if ('invalid' in resolved) {
@@ -161,21 +258,16 @@ if (fs.existsSync(indexHtmlPath)) {
       continue;
     }
     checkNonEmptyFile(resolved.relPath);
-    const rawType = (scriptEl.getAttribute('type') ?? '').trim().toLowerCase();
-    const isExecutableType = executableScriptTypes.has(rawType) && !scriptEl.hasAttribute('nomodule');
-    const isJsExtension = /\.(?:m?js)$/i.test(resolved.absTarget);
-    if (isExecutableType) {
-      if (!isJsExtension) {
-        missing.push(`dist/index.html (non-JavaScript executable script src: ${resolved.relPath})`);
-      } else {
-        try {
-          const st = fs.statSync(resolved.absTarget);
-          if (st.isFile() && st.size > 0) {
-            validExecutableEntryScripts += 1;
-          }
-        } catch {
-          // already recorded by checkNonEmptyFile
+    if (!/\.(?:m?js)$/i.test(resolved.absTarget)) {
+      missing.push(`dist/index.html (non-JavaScript executable script src: ${resolved.relPath})`);
+    } else {
+      try {
+        const st = fs.statSync(resolved.absTarget);
+        if (st.isFile() && st.size > 0) {
+          validExecutableEntryScripts += 1;
         }
+      } catch {
+        // already recorded by checkNonEmptyFile
       }
     }
   }
@@ -184,16 +276,33 @@ if (fs.existsSync(indexHtmlPath)) {
     missing.push('dist/index.html (missing executable local JavaScript <script src> entry)');
   }
 
-  for (const el of document.querySelectorAll('link[href], img[src], audio[src], video[src], source[src]')) {
-    if (el.closest('template')) continue;
-    const attrName = el.tagName.toLowerCase() === 'link' ? 'href' : 'src';
-    const resolved = resolveDistAsset(el.getAttribute(attrName));
-    if (!resolved) continue;
-    if ('invalid' in resolved) {
-      missing.push(`dist/index.html (invalid asset ${attrName}: ${resolved.invalid})`);
-      continue;
+  for (const el of document.querySelectorAll('*')) {
+    if (el.closest('template, noscript')) continue;
+    const tag = String(el.tagName || '').toLowerCase();
+    if (tag === 'link') {
+      if (hasAttrCI(el, 'href')) validateAttrUrl(getAttrCI(el, 'href'), 'link href');
+      if (hasAttrCI(el, 'imagesrcset')) {
+        for (const u of extractSrcsetUrls(getAttrCI(el, 'imagesrcset'))) {
+          validateAttrUrl(u, 'link imagesrcset');
+        }
+      }
+    } else if (tag === 'img' || tag === 'source') {
+      if (hasAttrCI(el, 'src')) validateAttrUrl(getAttrCI(el, 'src'), `${tag} src`);
+      if (hasAttrCI(el, 'srcset')) {
+        for (const u of extractSrcsetUrls(getAttrCI(el, 'srcset'))) {
+          validateAttrUrl(u, `${tag} srcset`);
+        }
+      }
+    } else if (tag === 'video') {
+      if (hasAttrCI(el, 'src')) validateAttrUrl(getAttrCI(el, 'src'), 'video src');
+      if (hasAttrCI(el, 'poster')) validateAttrUrl(getAttrCI(el, 'poster'), 'video poster');
+    } else if (tag === 'audio' || tag === 'track' || tag === 'embed' || tag === 'iframe') {
+      if (hasAttrCI(el, 'src')) validateAttrUrl(getAttrCI(el, 'src'), `${tag} src`);
+    } else if (tag === 'object') {
+      if (hasAttrCI(el, 'data')) validateAttrUrl(getAttrCI(el, 'data'), 'object data');
+    } else if (tag === 'input' && (getAttrCI(el, 'type') ?? '').trim().toLowerCase() === 'image') {
+      if (hasAttrCI(el, 'src')) validateAttrUrl(getAttrCI(el, 'src'), 'input[type=image] src');
     }
-    checkNonEmptyFile(resolved.relPath);
   }
 }
 
