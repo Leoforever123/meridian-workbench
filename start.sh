@@ -107,27 +107,37 @@ for (const sub of ['src/electron', 'src/core', 'src/bridges', 'src/shared']) {
   walkTsSources(sub);
 }
 
-// 3. Renderer dist/index.html must reference at least one JS entry script and every referenced local asset must exist
+// 3. Renderer dist/index.html must contain at least one local <script ... src="..."> entry and every referenced local asset must exist
 const indexHtmlPath = path.join(rootDir, 'dist/index.html');
 if (fs.existsSync(indexHtmlPath)) {
   const html = fs.readFileSync(indexHtmlPath, 'utf8');
-  const assetRefs = [];
-  const attrRe = /\b(?:src|href)=["']([^"']+)["']/g;
+  const normalizeLocalRef = (ref) => {
+    if (!ref || /^(?:https?:|data:|blob:|#)/i.test(ref)) return null;
+    const clean = ref.split(/[?#]/, 1)[0].replace(/^\.\//, '').replace(/^\//, '');
+    return clean ? path.posix.join('dist', clean) : null;
+  };
+
   let hasEntryScript = false;
-  let m;
-  while ((m = attrRe.exec(html)) !== null) {
-    const ref = m[1];
-    if (/^(?:https?:|data:|blob:|#)/i.test(ref)) continue;
-    const cleanRef = ref.split(/[?#]/, 1)[0].replace(/^\.\//, '').replace(/^\//, '');
-    if (!cleanRef) continue;
-    if (cleanRef.endsWith('.js')) hasEntryScript = true;
-    assetRefs.push(path.posix.join('dist', cleanRef));
+  const scriptTagRe = /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi;
+  let sm;
+  while ((sm = scriptTagRe.exec(html)) !== null) {
+    const scriptRel = normalizeLocalRef(sm[1]);
+    if (scriptRel) {
+      hasEntryScript = true;
+      checkNonEmptyFile(scriptRel);
+    }
   }
   if (!hasEntryScript) {
-    missing.push('dist/index.html (missing renderer entry script tag)');
+    missing.push('dist/index.html (missing local <script src="..."> renderer entry)');
   }
-  for (const assetRel of assetRefs) {
-    checkNonEmptyFile(assetRel);
+
+  const attrRe = /\b(?:src|href)=["']([^"']+)["']/gi;
+  let m;
+  while ((m = attrRe.exec(html)) !== null) {
+    const assetRel = normalizeLocalRef(m[1]);
+    if (assetRel) {
+      checkNonEmptyFile(assetRel);
+    }
   }
 }
 

@@ -60,8 +60,10 @@ sudo pacman -S nodejs npm electron40 poppler dbus wl-clipboard
 # 1. Install dependencies
 npm install
 
-# 2. Run headless preflight check (Electron 40 node:sqlite WAL/FTS5 + build + DSH 0-tool check)
-./start.sh --check
+# 2. Build production bundles and run headless preflight check
+#    (Electron 40 node:sqlite WAL/FTS5 + bundle integrity + DSH 0-tool check;
+#     subsequent checks on an already-built tree can run `./start.sh --check`)
+./start.sh --rebuild --check
 
 # 3. Launch Meridian Workbench on Wayland / Hyprland (or X11)
 ./start.sh
