@@ -158,6 +158,9 @@ function resolveSymlinkTargetCanonicalPath(symlinkPath: string): string | null {
   return resolveCanonicalPathAllowingNonExistentLeaf(symlinkPath);
 }
 
+let lastVerifiedDurableRoots: string[] = [];
+const activeDurableRootScopes: Array<readonly string[]> = [];
+
 /**
  * Verifies canonical filesystem and SQLite database-file isolation for a disposable visual-gate ledger directory:
  * - Candidate directory must exist, not be a symlink, and have canonical basename `meridian-visual-gate-ledger-*`.
@@ -485,6 +488,10 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     }
   }
 
+  lastVerifiedDurableRoots = (options.durableRoots ?? []).filter(
+    (r): r is string =>
+      typeof r === 'string' && r.trim().length > 0 && r !== '/dev/shm' && r !== '/tmp'
+  );
   return { ok: true, canonicalDir };
 }
 
@@ -1665,16 +1672,114 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '    try: os.close(entry["cand_fd"])',
   '    except OSError: pass',
   '    entry["cand_fd"] = -1',
-  'def get_sink(exp_dev, pfd):',
+  'def resolve_nonexistent_realpath(raw_p):',
+  '  if not raw_p:',
+  '    return None',
+  '  cur = os.path.abspath(raw_p)',
+  '  tail = []',
+  '  for _ in range(32):',
+  '    if os.path.exists(cur) or os.path.islink(cur):',
+  '      rp = os.path.realpath(cur)',
+  '      for seg in reversed(tail):',
+  '        rp = os.path.join(rp, seg)',
+  '      return rp',
+  '    parent = os.path.dirname(cur)',
+  '    base = os.path.basename(cur)',
+  '    if parent == cur:',
+  '      break',
+  '    if base:',
+  '      tail.append(base)',
+  '    cur = parent',
+  '  return os.path.realpath(raw_p)',
+  'def build_forbid_sets(forbid_hex_csv):',
+  '  f_paths = set()',
+  '  f_inodes = set()',
+  '  if forbid_hex_csv and forbid_hex_csv != "-":',
+  '    for h in forbid_hex_csv.split(","):',
+  '      if not h:',
+  '        continue',
+  '      try:',
+  '        raw_s = bytes.fromhex(h).decode("utf-8", "surrogateescape")',
+  '      except ValueError:',
+  '        continue',
+  '      raw_clean = "/" if raw_s == "/" else raw_s.rstrip("/")',
+  '      if not raw_clean:',
+  '        continue',
+  '      f_paths.add(os.path.abspath(raw_clean))',
+  '      rp = resolve_nonexistent_realpath(raw_clean)',
+  '      if rp:',
+  '        f_paths.add("/" if rp == "/" else rp.rstrip("/"))',
+  '      for cand_p in (raw_clean, rp):',
+  '        if not cand_p:',
+  '          continue',
+  '        for st_fn in (os.lstat, os.stat):',
+  '          try:',
+  '            st = st_fn(cand_p)',
+  '            f_inodes.add((st.st_dev, st.st_ino))',
+  '          except OSError:',
+  '            pass',
+  '  return f_paths, f_inodes',
+  'def is_cand_allowed(cand_fd, cst, f_paths, f_inodes):',
+  '  if (cst.st_dev, cst.st_ino) in f_inodes:',
+  '    return False',
+  '  try:',
+  '    resolved = os.readlink(f"/proc/self/fd/{cand_fd}")',
+  '  except OSError:',
+  '    return False',
+  '  if not resolved.startswith("/") or resolved.endswith(" (deleted)"):',
+  '    return False',
+  '  try:',
+  '    rp = os.path.realpath(resolved)',
+  '    rst = os.stat(rp)',
+  '    if rst.st_dev != cst.st_dev or rst.st_ino != cst.st_ino:',
+  '      return False',
+  '  except OSError:',
+  '    return False',
+  '  segs = [g for g in rp.split("/") if g]',
+  '  if any(g.startswith("meridian-visual-gate-ledger-") for g in segs):',
+  '    return False',
+  '  cur = rp',
+  '  for _ in range(32):',
+  '    if os.path.lexists(os.path.join(cur, ".meridian-disposable-visual-gate")):',
+  '      return False',
+  '    try:',
+  '      ast = os.lstat(cur)',
+  '      if (ast.st_dev, ast.st_ino) in f_inodes:',
+  '        return False',
+  '    except OSError:',
+  '      return False',
+  '    if cur == "/":',
+  '      break',
+  '    nxt = os.path.dirname(cur)',
+  '    if nxt == cur:',
+  '      break',
+  '    cur = nxt',
+  '  for fp in f_paths:',
+  '    if not fp:',
+  '      continue',
+  '    fp_clean = "/" if fp == "/" else fp.rstrip("/")',
+  '    if fp_clean == "/" or rp == fp_clean or rp.startswith(fp_clean + "/"):',
+  '      return False',
+  '  return True',
+  'def get_sink(exp_dev, pfd, f_paths, f_inodes):',
   '  cur_entry = sinks.get(exp_dev)',
   '  if cur_entry is not None:',
-  '    if not drain_cand_taint(cur_entry) and cur_entry["sink_fd"] >= 0:',
-  '      return cur_entry',
-  '    sinks.pop(exp_dev, None)',
-  '    seal_and_retire_tainted_sink(cur_entry)',
+  '    if drain_cand_taint(cur_entry) or cur_entry["sink_fd"] < 0:',
+  '      sinks.pop(exp_dev, None)',
+  '      seal_and_retire_tainted_sink(cur_entry)',
+  '    else:',
+  '      try:',
+  '        cur_cst = os.fstat(cur_entry["cand_fd"])',
+  '        cand_ok = is_cand_allowed(cur_entry["cand_fd"], cur_cst, f_paths, f_inodes)',
+  '      except OSError:',
+  '        cand_ok = False',
+  '      if cand_ok:',
+  '        return cur_entry',
+  '      sinks.pop(exp_dev, None)',
+  '      seal_and_retire_tainted_sink(cur_entry)',
   '  cands = []',
   '  env_tmp = os.environ.get("MERIDIAN_TMP_DIR", "")',
-  '  if env_tmp and not any(seg.startswith("meridian-visual-gate-ledger-") for seg in env_tmp.split("/")):',
+  '  if env_tmp:',
   '    cands.append(env_tmp)',
   '  for std_c in ("/dev/shm", "/tmp"):',
   '    if std_c not in cands:',
@@ -1683,7 +1788,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '    anc = os.path.dirname(os.readlink(f"/proc/self/fd/{pfd}"))',
   '    for _ in range(12):',
   '      if not anc or anc == "/": break',
-  '      if not any(seg.startswith("meridian-visual-gate-ledger-") for seg in anc.split("/")) and anc not in cands:',
+  '      if anc not in cands:',
   '        cands.append(anc)',
   '      nxt = os.path.dirname(anc)',
   '      if nxt == anc: break',
@@ -1706,7 +1811,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '      try:',
   '        cand_fd = os.open(cand, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)',
   '        cst = os.fstat(cand_fd)',
-  '        if cst.st_dev != exp_dev:',
+  '        if cst.st_dev != exp_dev or not is_cand_allowed(cand_fd, cst, f_paths, f_inodes):',
   '          os.close(cand_fd)',
   '          cand_fd = -1',
   '          break',
@@ -1832,14 +1937,14 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '          except OSError: pass',
   '        continue',
   '  return None',
-  'def handle_retire(pfd, leaf, exp_dev, exp_ino):',
+  'def handle_retire(pfd, leaf, exp_dev, exp_ino, f_paths, f_inodes):',
   '  try:',
   '    st0 = os.lstat(leaf, dir_fd=pfd)',
   '  except OSError:',
   '    return b"SKIP\\n"',
   '  if (st0.st_mode & 0o170000) != 0o040000 or st0.st_dev != exp_dev or st0.st_ino != exp_ino:',
   '    return b"SKIP\\n"',
-  '  entry = get_sink(exp_dev, pfd)',
+  '  entry = get_sink(exp_dev, pfd, f_paths, f_inodes)',
   '  if entry is None:',
   '    return b"SKIP\\n"',
   '  sink_fd = entry["sink_fd"]',
@@ -1905,7 +2010,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        in_buf = b""',
   '        raise SystemExit(0)',
   '      parts = line_s.split(" ")',
-  '      if len(parts) != 8 or parts[0] != "RET":',
+  '      if len(parts) != 9 or parts[0] != "RET":',
   '        os.write(1, b"ERR\\n")',
   '        continue',
   '      pfd = -1',
@@ -1917,6 +2022,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        leaf_b = bytes.fromhex(parts[5])',
   '        e_dev = int(parts[6])',
   '        e_ino = int(parts[7])',
+  '        f_paths, f_inodes = build_forbid_sets(parts[8])',
   '        try:',
   '          pfd = os.open(f"/proc/{parent_pid}/fd/{pfd_num}", os.O_RDONLY | os.O_DIRECTORY)',
   '        except OSError:',
@@ -1936,7 +2042,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        if pfd < 0:',
   '          os.write(1, b"SKIP\\n")',
   '          continue',
-  '        verdict = handle_retire(pfd, leaf_b, e_dev, e_ino)',
+  '        verdict = handle_retire(pfd, leaf_b, e_dev, e_ino, f_paths, f_inodes)',
   '        os.write(1, verdict)',
   '      except Exception:',
   '        try: os.write(1, b"SKIP\\n")',
@@ -2116,11 +2222,45 @@ function ensurePersistentRetireDaemonSync(): PersistentRetireDaemonHandle | null
   return handle;
 }
 
+function buildForbiddenDurableRootsHexCsv(
+  durableRootsOrOptions?: readonly string[] | { durableRoots?: readonly string[] }
+): string {
+  const explicit = Array.isArray(durableRootsOrOptions)
+    ? durableRootsOrOptions
+    : (durableRootsOrOptions as { durableRoots?: readonly string[] } | undefined)?.durableRoots ??
+      [];
+  const scoped =
+    explicit.length > 0 || activeDurableRootScopes.length > 0
+      ? [...explicit, ...activeDurableRootScopes.flat()]
+      : [...lastVerifiedDurableRoots];
+  const home = os.homedir();
+  const defaults: string[] = [
+    path.join(home, '.config', 'meridian-workbench'),
+    path.join(home, '.config', 'Meridian Workbench'),
+  ];
+  if (process.env.XDG_CONFIG_HOME && process.env.XDG_CONFIG_HOME.trim().length > 0) {
+    defaults.push(
+      path.join(process.env.XDG_CONFIG_HOME, 'meridian-workbench'),
+      path.join(process.env.XDG_CONFIG_HOME, 'Meridian Workbench')
+    );
+  }
+  if (process.env.MERIDIAN_USER_DATA_DIR && process.env.MERIDIAN_USER_DATA_DIR.trim().length > 0) {
+    defaults.push(process.env.MERIDIAN_USER_DATA_DIR);
+  }
+  const uniqueHex = new Set<string>();
+  for (const raw of [...scoped, ...defaults]) {
+    if (typeof raw !== 'string' || raw.trim().length === 0) continue;
+    uniqueHex.add(Buffer.from(raw, 'utf8').toString('hex'));
+  }
+  return uniqueHex.size > 0 ? Array.from(uniqueHex).join(',') : '-';
+}
+
 export function retireOwnedEmptyDirectorySync(
   parentDirFd: number,
   dirLeaf: string,
   expectedDev: number,
-  expectedIno: number
+  expectedIno: number,
+  durableRootsOrOptions?: readonly string[] | { durableRoots?: readonly string[] }
 ): DirectoryRetirementOutcome {
   const boundOrig = `/proc/self/fd/${parentDirFd}/${dirLeaf}`;
   try {
@@ -2175,7 +2315,8 @@ export function retireOwnedEmptyDirectorySync(
   if (leafHex.length === 0) {
     return 'skipped';
   }
-  const req = `RET ${parentDirFd} ${parentPathHex} ${parentSt.dev} ${parentSt.ino} ${leafHex} ${expectedDev} ${expectedIno}\n`;
+  const forbidHexCsv = buildForbiddenDurableRootsHexCsv(durableRootsOrOptions);
+  const req = `RET ${parentDirFd} ${parentPathHex} ${parentSt.dev} ${parentSt.ino} ${leafHex} ${expectedDev} ${expectedIno} ${forbidHexCsv}\n`;
   if (!writePipeRawSync(daemon.inFd, req)) {
     shutdownPersistentRetireDaemonSync();
     return 'skipped';
@@ -3113,6 +3254,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
   }
 
   const dirHandle = openVerifiedFixtureParentDirectorySync(canonicalRoot, segments, 'write');
+  activeDurableRootScopes.push(options.durableRoots ?? []);
   try {
     const boundFinalPath = dirHandle.boundPath(leafName);
     const displayFinalPath = path.join(dirHandle.curDir, leafName);
@@ -4319,6 +4461,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
       }
     }
   } finally {
+    activeDurableRootScopes.pop();
     dirHandle.close();
   }
 }
@@ -4361,6 +4504,7 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
   }
 
   const dirHandle = openVerifiedFixtureParentDirectorySync(canonicalRoot, segments, 'cleanup');
+  activeDurableRootScopes.push(options.durableRoots ?? []);
   try {
     const boundFinalPath = dirHandle.boundPath(leafName);
     const displayFinalPath = path.join(dirHandle.curDir, leafName);
@@ -4955,6 +5099,7 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
       fs.closeSync(fd);
     }
   } finally {
+    activeDurableRootScopes.pop();
     dirHandle.close();
   }
 }
@@ -4985,6 +5130,7 @@ export function resolveWorkbenchLedgerDataDir(options: {
     canonicalUserDataRoot,
     durableLedgerDir,
   ];
+  lastVerifiedDurableRoots = durableRoots.filter((r) => r !== '/dev/shm' && r !== '/tmp');
   const activeVisualGateOutDir = resolveActiveVisualGateOutDir(options.visualGateOutDir);
 
   if (activeVisualGateOutDir !== null) {
