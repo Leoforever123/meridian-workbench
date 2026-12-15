@@ -134,7 +134,6 @@ function isElectron40RuntimeBuiltin(spec) {
 }
 
 function copyTreePortableSync(src, dst, filter = null) {
-  if (filter && !filter(src)) return;
   const lst = fs.lstatSync(src);
   if (lst.isSymbolicLink()) {
     const rawTarget = fs.readlinkSync(src);
@@ -143,18 +142,12 @@ function copyTreePortableSync(src, dst, filter = null) {
     fs.symlinkSync(rawTarget, dst);
     return;
   }
-  if (lst.isDirectory()) {
-    fs.mkdirSync(dst, { recursive: true, mode: lst.mode & 0o777 });
-    for (const name of fs.readdirSync(src).sort()) {
-      copyTreePortableSync(path.join(src, name), path.join(dst, name), filter);
-    }
-    return;
-  }
-  if (lst.isFile()) {
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.copyFileSync(src, dst);
-    fs.chmodSync(dst, lst.mode & 0o777);
-  }
+  fs.cpSync(src, dst, {
+    recursive: true,
+    dereference: false,
+    verbatimSymlinks: true,
+    ...(filter ? { filter } : {}),
+  });
 }
 
 function verifyPortableStagedSymlinks(appRootDir) {
@@ -308,15 +301,27 @@ async function verifyBuiltArtifactsComplete(targetDir = rootDir) {
     rawVerifier.lastIndexOf('if (missing.length > 0)')
   );
   const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+  const imResolve =
+    fs.realpathSync(normDir) === fs.realpathSync(rootDir)
+      ? (spec) => import.meta.resolve(spec)
+      : null;
   const runVerifier = new AsyncFn(
     'fs',
     'path',
     'fileURLToPath',
     'pathToFileURL',
     'rootDir',
-    `${body}\nreturn { missing: Array.from(new Set(missing)), specs: globalThis.__meridianBackendBareSpecs ?? { esm: [], cjs: [] } };`
+    'imResolve',
+    `${body}\nreturn { missing: Array.from(new Set(missing)), specs: globalThis.__meridianBackendBareSpecs ?? { esm: [], cjs: [], esmDetails: [] } };`
   );
-  const { missing, specs } = await runVerifier(fs, path, url.fileURLToPath, url.pathToFileURL, normDir);
+  const { missing, specs } = await runVerifier(
+    fs,
+    path,
+    url.fileURLToPath,
+    url.pathToFileURL,
+    normDir,
+    imResolve
+  );
   if (missing.length > 0) {
     throw new Error(
       `[Meridian] Incomplete production build (${missing.length} missing): ${missing.slice(0, 6).join(', ')}`
@@ -365,6 +370,7 @@ async function verifyStagedAppRuntimeDependencies(
   const canonicalAppDir = fs.realpathSync(isolatedAppDir);
   const esmBareSpecs = Array.from(new Set(collectedSpecs?.esm ?? [])).sort();
   const cjsBareSpecs = Array.from(new Set(collectedSpecs?.cjs ?? [])).sort();
+  const esmDetails = Array.isArray(collectedSpecs?.esmDetails) ? collectedSpecs.esmDetails : [];
 
   for (const spec of [...esmBareSpecs, ...cjsBareSpecs]) {
     if (isElectron40RuntimeBuiltin(spec)) continue;
@@ -424,7 +430,7 @@ const appDir = fs.realpathSync(process.cwd());
 const appRootHref = pathToFileURL(appDir + path.sep).href;
 const nmRootPath = path.join(appDir, 'node_modules') + path.sep;
 const nmRootUrl = pathToFileURL(nmRootPath).href;
-const { directDeps, esmBareSpecs, cjsBareSpecs, mainRelPath, guardCjsPath } = JSON.parse(process.argv[1]);
+const { directDeps, esmBareSpecs, cjsBareSpecs, esmDetails, mainRelPath, guardCjsPath } = JSON.parse(process.argv[1]);
 
 const reqFromApp = createRequire(path.join(appDir, 'package.json'));
 const resolvedMain = fs.realpathSync(reqFromApp.resolve('./'));
@@ -468,6 +474,48 @@ for (const spec of esmSet) {
   }
 }
 
+const linkByHref = new Map();
+for (const detail of esmDetails ?? []) {
+  if (!detail?.spec || isE40(detail.spec)) continue;
+  const rHref = import.meta.resolve(detail.spec);
+  if (!rHref.startsWith(nmRootUrl) || !rHref.startsWith(appRootHref)) {
+    throw new Error(\`Staged ESM dependency '\${detail.spec}' escaped staged node_modules: \${rHref}\`);
+  }
+  const rPath = fs.realpathSync(fileURLToPath(rHref));
+  if (!rPath.startsWith(nmRootPath) || !fs.statSync(rPath).isFile()) {
+    throw new Error(\`Missing staged ESM target for '\${detail.spec}': \${rPath}\`);
+  }
+  if (/\\.json$/i.test(rPath)) {
+    if (detail.importType !== 'json' && detail.importType !== 'dynamic') {
+      throw new TypeError(\`ERR_IMPORT_ATTRIBUTE_MISSING: Module '\${detail.spec}' needs import attribute type: "json"\`);
+    }
+    JSON.parse(fs.readFileSync(rPath, 'utf8'));
+    for (const imp of detail.importedNames ?? []) {
+      if (imp !== 'default') {
+        throw new SyntaxError(\`JSON module '\${detail.spec}' does not provide export '\${imp}'\`);
+      }
+    }
+  } else {
+    if (detail.importType === 'json') {
+      throw new TypeError(\`ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE: Module '\${detail.spec}' is not JSON\`);
+    }
+    for (const n of detail.importedNames ?? []) {
+      let s = linkByHref.get(rHref);
+      if (!s) { s = new Set(); linkByHref.set(rHref, s); }
+      s.add(n);
+    }
+  }
+}
+if (linkByHref.size > 0) {
+  let idx = 0;
+  const lines = [];
+  for (const [href, names] of linkByHref) {
+    const bindings = Array.from(names).map((n) => \`\${JSON.stringify(n)} as _i\${idx++}\`).join(', ');
+    lines.push(\`import { \${bindings} } from \${JSON.stringify(href)};\`);
+  }
+  await import(\`data:text/javascript,\${encodeURIComponent(lines.join('\\n'))}\`);
+}
+
 for (const spec of cjsBareSpecs) {
   if (isE40(spec)) continue;
   if (/^[a-z][a-z0-9+.-]*:/i.test(spec)) {
@@ -505,6 +553,7 @@ await new Promise((resolve, reject) => {
   });
   w.postMessage({ id: 1, method: 'shutdown', params: {} });
 });
+process.exit(0);
 `;
   let probeRuntime = process.execPath;
   if (process.platform === 'linux' && process.arch === 'x64' && fs.existsSync('/usr/lib/electron40/electron')) {
@@ -523,7 +572,14 @@ await new Promise((resolve, reject) => {
       '--input-type=module',
       '-e',
       probeScript,
-      JSON.stringify({ directDeps: expectedDeps, esmBareSpecs, cjsBareSpecs, mainRelPath, guardCjsPath }),
+      JSON.stringify({
+        directDeps: expectedDeps,
+        esmBareSpecs,
+        cjsBareSpecs,
+        esmDetails,
+        mainRelPath,
+        guardCjsPath,
+      }),
     ],
     {
       cwd: canonicalAppDir,
@@ -908,8 +964,17 @@ function buildDebianPackage(populatedLinuxBundleDir, arch, releaseTag, outDir, t
   return outDeb;
 }
 
+function toArchPkgVer(releaseTag) {
+  // Arch Wiki PKGBUILD#pkgver: pre-release alpha/beta/rc suffixes attach without '_'
+  // so pacman `vercmp '0.1.0-1' '0.1.0alpha.0-1'` > 0 allows normal stable upgrades.
+  return releaseTag
+    .replace(/^v/, '')
+    .replace(/-(?=(?:alpha|beta|rc|pre|dev)\b)/gi, '')
+    .replace(/-/g, '_');
+}
+
 async function buildArchPacmanPackage(arch, releaseTag, outDir, tmpBase, epochSec) {
-  const pkgVer = releaseTag.replace(/^v/, '').replace(/-/g, '_');
+  const pkgVer = toArchPkgVer(releaseTag);
   const archName = arch === 'arm64' || arch === 'aarch64' ? 'aarch64' : 'x86_64';
   const pkgRoot = path.join(tmpBase, `arch-pkgroot-${archName}`);
   await stageArchPkgDir(pkgRoot, epochSec);
@@ -1010,6 +1075,9 @@ function detectBinaryArch(binPath, platform) {
       const eEhsize = head.readUInt16LE(52);
       const ePhentsize = head.readUInt16LE(54);
       const ePhnum = head.readUInt16LE(56);
+      const eShentsize = head.readUInt16LE(58);
+      const eShnum = head.readUInt16LE(60);
+      const eShoff = head.readBigUInt64LE(40);
       if (
         (eType !== 2 && eType !== 3) ||
         eVersion !== 1 ||
@@ -1017,11 +1085,34 @@ function detectBinaryArch(binPath, platform) {
         eEhsize !== 64 ||
         ePhentsize !== 56 ||
         ePhnum < 1 ||
-        ePhoff < 64n
+        ePhnum > 256 ||
+        ePhoff < 64n ||
+        ePhoff + BigInt(ePhnum) * BigInt(ePhentsize) > BigInt(st.size) ||
+        (eShnum > 0 &&
+          (eShentsize !== 64 ||
+            eShoff < 64n ||
+            eShoff + BigInt(eShnum) * BigInt(eShentsize) > BigInt(st.size)))
       ) {
         throw new Error(
-          `Non-executable or malformed ELF64 program header metadata (type=${eType}, phnum=${ePhnum}) in '${binPath}'`
+          `Non-executable or truncated ELF64 header/table bounds (type=${eType}, phnum=${ePhnum}, size=${st.size}) in '${binPath}'`
         );
+      }
+      const phTableBytes = ePhnum * ePhentsize;
+      const phBuf = Buffer.alloc(phTableBytes);
+      fs.readSync(fd, phBuf, 0, phTableBytes, Number(ePhoff));
+      let hasLoadSegment = false;
+      for (let i = 0; i < ePhnum; i += 1) {
+        const pBase = i * ePhentsize;
+        const pType = phBuf.readUInt32LE(pBase);
+        const pOffset = phBuf.readBigUInt64LE(pBase + 8);
+        const pFilesz = phBuf.readBigUInt64LE(pBase + 32);
+        if (pFilesz > 0n && pOffset + pFilesz > BigInt(st.size)) {
+          throw new Error(`Truncated ELF64 program segment ${i} in '${binPath}'`);
+        }
+        if (pType === 1) hasLoadSegment = true;
+      }
+      if (!hasLoadSegment) {
+        throw new Error(`ELF64 executable '${binPath}' lacks a PT_LOAD program segment`);
       }
       if (eMachine === 62) return { format: 'elf', arch: 'x64' };
       if (eMachine === 183) return { format: 'elf', arch: 'arm64' };
@@ -1051,14 +1142,15 @@ function detectBinaryArch(binPath, platform) {
       const optMagic = peBuf.readUInt16LE(24);
       if (
         numSections < 1 ||
-        sizeOfOpt < 24 ||
-        peOff + 24 + sizeOfOpt > st.size ||
+        numSections > 96 ||
+        sizeOfOpt < 112 ||
+        peOff + 24 + sizeOfOpt + numSections * 40 > st.size ||
         (characteristics & 0x0002) === 0 ||
         (characteristics & 0x2000) !== 0 ||
         optMagic !== 0x020b
       ) {
         throw new Error(
-          `Non-executable or malformed PE32+ image header (sections=${numSections}, optSize=${sizeOfOpt}, chars=0x${characteristics.toString(16)}, magic=0x${optMagic.toString(16)}) in '${binPath}'`
+          `Non-executable or truncated PE32+ image/section table (sections=${numSections}, optSize=${sizeOfOpt}, size=${st.size}, chars=0x${characteristics.toString(16)}, magic=0x${optMagic.toString(16)}) in '${binPath}'`
         );
       }
       if (machine === 0x8664) return { format: 'pe', arch: 'x64' };
@@ -1073,7 +1165,7 @@ function detectBinaryArch(binPath, platform) {
       if (st.size < 32) {
         throw new Error(`Corrupt or truncated Mach-O executable in '${binPath}' (${st.size} bytes)`);
       }
-      const validateMachOSlice64 = (hdrBuf, sliceBytes, label) => {
+      const validateMachOSlice64 = (hdrBuf, sliceOffset, sliceBytes, label) => {
         if (hdrBuf.readUInt32LE(0) !== 0xfeedfacf) {
           throw new Error(`Invalid Mach-O 64-bit magic in ${label} of '${binPath}'`);
         }
@@ -1081,9 +1173,36 @@ function detectBinaryArch(binPath, platform) {
         const filetype = hdrBuf.readUInt32LE(12);
         const ncmds = hdrBuf.readUInt32LE(16);
         const sizeofcmds = hdrBuf.readUInt32LE(20);
-        if (filetype !== 2 || ncmds < 1 || sizeofcmds < 16 || 32 + sizeofcmds > sliceBytes) {
+        if (
+          filetype !== 2 ||
+          ncmds < 1 ||
+          ncmds > 4096 ||
+          sizeofcmds < ncmds * 8 ||
+          32 + sizeofcmds > sliceBytes
+        ) {
           throw new Error(
-            `Non-executable or malformed Mach-O header in ${label} (filetype=${filetype}, ncmds=${ncmds}, sizeofcmds=${sizeofcmds}) of '${binPath}'`
+            `Non-executable or malformed Mach-O header in ${label} (filetype=${filetype}, ncmds=${ncmds}, sizeofcmds=${sizeofcmds}, sliceBytes=${sliceBytes}) of '${binPath}'`
+          );
+        }
+        const cmdBuf = Buffer.alloc(sizeofcmds);
+        fs.readSync(fd, cmdBuf, 0, sizeofcmds, sliceOffset + 32);
+        let cmdCursor = 0;
+        for (let c = 0; c < ncmds; c += 1) {
+          if (cmdCursor + 8 > sizeofcmds) {
+            throw new Error(`Truncated Mach-O load command ${c} in ${label} of '${binPath}'`);
+          }
+          const cmd = cmdBuf.readUInt32LE(cmdCursor);
+          const cmdSize = cmdBuf.readUInt32LE(cmdCursor + 4);
+          if (cmd === 0 || cmdSize < 8 || cmdSize % 8 !== 0 || cmdCursor + cmdSize > sizeofcmds) {
+            throw new Error(
+              `Invalid Mach-O load command ${c} (cmd=0x${cmd.toString(16)}, cmdsize=${cmdSize}) in ${label} of '${binPath}'`
+            );
+          }
+          cmdCursor += cmdSize;
+        }
+        if (cmdCursor !== sizeofcmds) {
+          throw new Error(
+            `Mach-O load command size mismatch (${cmdCursor} !== ${sizeofcmds}) in ${label} of '${binPath}'`
           );
         }
         if (cpu === 0x01000007) return 'x64';
@@ -1091,7 +1210,7 @@ function detectBinaryArch(binPath, platform) {
         throw new Error(`Unsupported Mach-O CPU type (0x${cpu.toString(16)}) in ${label} of '${binPath}'`);
       };
       if (magicLE === 0xfeedfacf) {
-        const arch = validateMachOSlice64(head, st.size, 'thin binary');
+        const arch = validateMachOSlice64(head, 0, st.size, 'thin binary');
         return { format: 'macho', arch };
       }
       if (magicBE === 0xcafebabe) {
@@ -1116,7 +1235,7 @@ function detectBinaryArch(binPath, platform) {
             if (sliceHead.readUInt32LE(4) !== cpu) {
               throw new Error(`Mismatched Universal Mach-O slice ${i} CPU type at offset ${off} in '${binPath}'`);
             }
-            sliceArchs.add(validateMachOSlice64(sliceHead, sz, `fat slice ${i}`));
+            sliceArchs.add(validateMachOSlice64(sliceHead, off, sz, `fat slice ${i}`));
           }
         }
         if (sliceArchs.size === 0) {
