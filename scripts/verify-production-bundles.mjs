@@ -1326,10 +1326,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
   }
 
   function bindPattern(pat, val, evalEnv, modCtx, onBind, onDefaultExpr = null) {
-    if (!pat || typeof pat !== 'object') return;
+    if (!pat || typeof pat !== 'object') return false;
     const v = val ?? { k: 'undef' };
     if (v.k === 'choice' && pat.type !== P) {
       const accByName = new Map();
+      let allMustThrow = v.vals.length > 0;
       for (const opt of v.vals) {
         const optEnv = {
           m: new Map(),
@@ -1338,7 +1339,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
           d: evalEnv?.d ?? 0,
           __isBindPatEnv: true,
         };
-        bindPattern(
+        const branchMustThrow = bindPattern(
           pat,
           opt,
           optEnv,
@@ -1350,29 +1351,32 @@ export async function verifyProductionBundles(Mt, options = {}) {
           },
           onDefaultExpr
         );
+        if (!branchMustThrow) allMustThrow = false;
       }
       for (const [nm, mergedVal] of accByName) {
         onBind(nm, mergedVal);
       }
-      return;
+      return allMustThrow;
     }
     if (pat.type === P) {
       onBind(pat.name, v);
-      return;
+      return false;
     }
     if (pat.type === pt) {
       let eff = v;
       if (v.k === 'undef' && pat.right) {
         clearAstAnnotations(pat.right);
-        if (onDefaultExpr) onDefaultExpr(pat.right, evalEnv);
+        if (onDefaultExpr) onDefaultExpr(pat.right, evalEnv, false);
+        if (pat.right.__thrownInfo?.onlyThrow) return true;
         eff = evalExpr(pat.right, evalEnv, modCtx);
       } else if (v.k === 'dyn' && pat.right) {
         clearAstAnnotations(pat.right);
-        if (onDefaultExpr) onDefaultExpr(pat.right, evalEnv);
+        if (onDefaultExpr) onDefaultExpr(pat.right, evalEnv, true);
         eff = mergeBranchVals({ k: 'dyn' }, evalExpr(pat.right, evalEnv, modCtx));
+      } else if (pat.right && onDefaultExpr) {
+        onDefaultExpr(pat.right, evalEnv, 'dead');
       }
-      bindPattern(pat.left, eff, evalEnv, modCtx, onBind, onDefaultExpr);
-      return;
+      return bindPattern(pat.left, eff, evalEnv, modCtx, onBind, onDefaultExpr);
     }
     if (pat.type === Pn) {
       const sibEnv = evalEnv?.__isBindPatEnv
@@ -1392,7 +1396,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
             : propKeyName(prop.key);
           if (k !== null) usedKeys.add(k);
           const sub = k !== null ? propVal(v, k, modCtx) : { k: 'dyn' };
-          bindPattern(prop.value, sub, sibEnv, modCtx, sibBind, onDefaultExpr);
+          if (bindPattern(prop.value, sub, sibEnv, modCtx, sibBind, onDefaultExpr)) return true;
         } else if (prop?.type === Gt) {
           const ep = enumerablePropsOf(v);
           const restProps = [];
@@ -1400,19 +1404,23 @@ export async function verifyProductionBundles(Mt, options = {}) {
           for (const [rk, rv] of ep.entries) {
             if (!usedKeys.has(rk)) restProps.push({ key: rk, val: rv });
           }
-          bindPattern(
-            prop.argument,
-            ep.dyn && restProps.length === 1
-              ? { k: 'dyn' }
-              : { k: 'obj', id: ++objSeq, fn: evalEnv?.f ?? 0, props: restProps },
-            sibEnv,
-            modCtx,
-            sibBind,
-            onDefaultExpr
-          );
+          if (
+            bindPattern(
+              prop.argument,
+              ep.dyn && restProps.length === 1
+                ? { k: 'dyn' }
+                : { k: 'obj', id: ++objSeq, fn: evalEnv?.f ?? 0, props: restProps },
+              sibEnv,
+              modCtx,
+              sibBind,
+              onDefaultExpr
+            )
+          ) {
+            return true;
+          }
         }
       }
-      return;
+      return false;
     }
     if (pat.type === Un) {
       const sibEnv = evalEnv?.__isBindPatEnv
@@ -1449,16 +1457,17 @@ export async function verifyProductionBundles(Mt, options = {}) {
                 if (sk >= idx) setArrayElem(sliced, sk - idx, sv);
               }
             }
-            bindPattern(el.argument, sliced, sibEnv, modCtx, sibBind, onDefaultExpr);
+            if (bindPattern(el.argument, sliced, sibEnv, modCtx, sibBind, onDefaultExpr)) return true;
           } else {
-            bindPattern(el.argument, { k: 'dyn' }, sibEnv, modCtx, sibBind, onDefaultExpr);
+            if (bindPattern(el.argument, { k: 'dyn' }, sibEnv, modCtx, sibBind, onDefaultExpr)) return true;
           }
         } else {
           const sub = v.k === 'arr' ? getArrayElem(v, idx) : { k: 'dyn' };
-          bindPattern(el, sub, sibEnv, modCtx, sibBind, onDefaultExpr);
+          if (bindPattern(el, sub, sibEnv, modCtx, sibBind, onDefaultExpr)) return true;
         }
       }
     }
+    return false;
   }
 
   function parseSingleDynamicImportOptionVal(r) {
@@ -1898,6 +1907,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
     let activeThrowBucket = null;
     let activeTryCatchDepth = 0;
     let activePromSettlement = null;
+    let branchUncertainDepth = 0;
     let activeGenState = null;
     let activeGenInstance = null;
     let topModuleEnv = null;
@@ -2217,23 +2227,37 @@ export async function verifyProductionBundles(Mt, options = {}) {
       const prevThrowBucket = activeThrowBucket;
       const prevTryDepth = activeTryCatchDepth;
       const prevPromSettlement = activePromSettlement;
+      const prevBranchUncertain = branchUncertainDepth;
       const prevGen = activeGenState;
       const prevGenInst = activeGenInstance;
       const retVals = [];
       const throwVals = [];
       let lastCallThrowInfo = null;
 
+      const evaledCallerArgs = flatArgs.map((an) =>
+        an?.type === Xt ? { isSpread: true } : { isSpread: false, val: evalExpr(an, callerEnv, callerModCtx) }
+      );
+
       activeModCtx = calleeModCtx;
       if (genStepOpts?.throwHolder?.__promSettlement) {
         genStepOpts.throwHolder.__promSettlement.execThrowBucket = throwVals;
         activePromSettlement = genStepOpts.throwHolder.__promSettlement;
-      } else if (fnNode.async || genInst) {
+        branchUncertainDepth = 0;
+      } else if (
+        genInst ||
+        (genStepOpts?.throwHolder?.__catchesSyncThrow && !genStepOpts?.throwHolder?.__promSettlement)
+      ) {
         activePromSettlement = null;
       }
       try {
+        activeReturnBucket = retVals;
+        activeThrowBucket = throwVals;
+        activeTryCatchDepth = 0;
+
         let paramEnv;
         let bodyEnv;
         let freshBody = true;
+        let paramMustThrow = false;
         if (genInst?.frame) {
           paramEnv = genInst.frame.paramEnv;
           bodyEnv = genInst.frame.bodyEnv;
@@ -2245,8 +2269,16 @@ export async function verifyProductionBundles(Mt, options = {}) {
             paramEnv.m.set('this', effThis);
           }
           if (fnNode.type === je && fnNode.id?.name) paramEnv.m.set(fnNode.id.name, fnVal);
-          const walkDefault = (defNode, defEnv) =>
-            walkNode(defNode, callerFnOwner, callerCondDepth, defEnv ?? paramEnv, paramEnv, false, nextCallDepth);
+          const walkDefault = (defNode, defEnv, mode) =>
+            walkNode(
+              defNode,
+              callerFnOwner,
+              mode === true ? callerCondDepth + 1 : callerCondDepth,
+              defEnv ?? paramEnv,
+              paramEnv,
+              mode === 'dead',
+              nextCallDepth
+            );
           const params = fnNode.params ?? [];
           let sawUnknownSpread = false;
           for (let idx = 0; idx < params.length; idx += 1) {
@@ -2254,38 +2286,45 @@ export async function verifyProductionBundles(Mt, options = {}) {
             if (param?.type === Gt) {
               const restElems = [];
               let dyn = sawUnknownSpread;
-              for (let aIdx = idx; aIdx < flatArgs.length; aIdx += 1) {
-                const an = flatArgs[aIdx];
-                if (an?.type === Xt) {
+              for (let aIdx = idx; aIdx < evaledCallerArgs.length; aIdx += 1) {
+                const ea = evaledCallerArgs[aIdx];
+                if (ea.isSpread) {
                   dyn = true;
                 } else {
-                  restElems.push(evalExpr(an, callerEnv, callerModCtx));
+                  restElems.push(ea.val);
                 }
               }
-              bindPattern(
-                param.argument,
-                { k: 'arr', id: ++objSeq, fn: callerFnOwner, elems: restElems, dyn },
-                paramEnv,
-                activeModCtx,
-                (nm, vl) => paramEnv.m.set(nm, vl),
-                walkDefault
-              );
+              if (
+                bindPattern(
+                  param.argument,
+                  { k: 'arr', id: ++objSeq, fn: callerFnOwner, elems: restElems, dyn },
+                  paramEnv,
+                  activeModCtx,
+                  (nm, vl) => paramEnv.m.set(nm, vl),
+                  walkDefault
+                )
+              ) {
+                paramMustThrow = true;
+              }
               break;
             }
             let argVal;
             if (sawUnknownSpread) {
               argVal = { k: 'dyn' };
-            } else if (idx < flatArgs.length) {
-              if (flatArgs[idx]?.type === Xt) {
+            } else if (idx < evaledCallerArgs.length) {
+              if (evaledCallerArgs[idx].isSpread) {
                 sawUnknownSpread = true;
                 argVal = { k: 'dyn' };
               } else {
-                argVal = evalExpr(flatArgs[idx], callerEnv, callerModCtx);
+                argVal = evaledCallerArgs[idx].val;
               }
             } else {
               argVal = { k: 'undef' };
             }
-            bindPattern(param, argVal, paramEnv, activeModCtx, (nm, vl) => paramEnv.m.set(nm, vl), walkDefault);
+            if (bindPattern(param, argVal, paramEnv, activeModCtx, (nm, vl) => paramEnv.m.set(nm, vl), walkDefault)) {
+              paramMustThrow = true;
+              break;
+            }
           }
           if (!fnNode.body) return { k: 'undef' };
           bodyEnv = { m: new Map(), p: paramEnv, f: callerFnOwner, d: callerCondDepth };
@@ -2302,9 +2341,6 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
         if (!fnNode.body) return { k: 'undef' };
 
-        activeReturnBucket = retVals;
-        activeThrowBucket = throwVals;
-        activeTryCatchDepth = 0;
         activeGenInstance = genInst;
         activeGenState = genStepOpts?.collectOnly
           ? {
@@ -2330,15 +2366,17 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const rootVarEnv = genStepOpts?.customVarEnv ?? bodyEnv;
         const rootCondDepth = genStepOpts?.customCondDepth ?? callerCondDepth;
 
-        if (rootWalkNode.type === Ce && rootWalkNode === fnNode.body) {
-          walkStmts(fnNode.body.body, callerFnOwner, rootCondDepth, rootLexEnv, rootVarEnv, false, nextCallDepth);
-          if (!genInst && !mustTerminate(fnNode.body, 0, 0, 0)) {
-            retVals.push({ k: 'undef' });
-          }
-        } else {
-          walkNode(rootWalkNode, callerFnOwner, rootCondDepth, rootLexEnv, rootVarEnv, false, nextCallDepth);
-          if (!genInst && rootWalkNode === fnNode.body && !fnNode.body.__thrownInfo?.onlyThrow) {
-            retVals.push(evalExpr(fnNode.body, bodyEnv, activeModCtx));
+        if (!paramMustThrow) {
+          if (rootWalkNode.type === Ce && rootWalkNode === fnNode.body) {
+            walkStmts(fnNode.body.body, callerFnOwner, rootCondDepth, rootLexEnv, rootVarEnv, false, nextCallDepth);
+            if (!genInst && !mustTerminate(fnNode.body, 0, 0, 0)) {
+              retVals.push({ k: 'undef' });
+            }
+          } else {
+            walkNode(rootWalkNode, callerFnOwner, rootCondDepth, rootLexEnv, rootVarEnv, false, nextCallDepth);
+            if (!genInst && rootWalkNode === fnNode.body && !fnNode.body.__thrownInfo?.onlyThrow) {
+              retVals.push(evalExpr(fnNode.body, bodyEnv, activeModCtx));
+            }
           }
         }
         if (genInst && activeGenState) {
@@ -2365,10 +2403,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
           const mergedThrow =
             throwVals.length === 1 ? throwVals[0] : throwVals.reduce((a, b) => mergeBranchVals(a, b));
           const onlyThrow =
-            retVals.length === 0 &&
-            (fnNode.body.type === Ce
-              ? mustTerminate(fnNode.body, 0, 0, 0)
-              : !!fnNode.body.__thrownInfo?.onlyThrow);
+            paramMustThrow ||
+            (retVals.length === 0 &&
+              (fnNode.body.type === Ce
+                ? mustTerminate(fnNode.body, 0, 0, 0)
+                : !!fnNode.body.__thrownInfo?.onlyThrow));
           lastCallThrowInfo = { hasThrow: true, onlyThrow, rejVal: mergedThrow };
           const settledInTarget =
             activePromSettlement &&
@@ -2390,6 +2429,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         activeThrowBucket = prevThrowBucket;
         activeTryCatchDepth = prevTryDepth;
         activePromSettlement = prevPromSettlement;
+        branchUncertainDepth = prevBranchUncertain;
         activeGenState = prevGen;
         activeGenInstance = prevGenInst;
       }
@@ -2466,10 +2506,17 @@ export async function verifyProductionBundles(Mt, options = {}) {
         let allOnlyThrow = calVal.vals.length > 0;
         const choiceThrows = [];
         for (const optCal of calVal.vals) {
+          const branchSettlement = callAstNode?.__promSettlement
+            ? {
+                id: callAstNode.__promSettlement.id,
+                state: callAstNode.__promSettlement.state,
+                execThrowBucket: null,
+              }
+            : null;
           const holder = {
             type: '__ChoiceCall',
             __catchesSyncThrow: !!callAstNode?.__catchesSyncThrow,
-            ...(callAstNode?.__promSettlement ? { __promSettlement: callAstNode.__promSettlement } : {}),
+            ...(branchSettlement ? { __promSettlement: branchSettlement } : {}),
           };
           dispatchCallee(optCal, rawArgNodes, env, fnOwner, condDepth, callDepth, holder, callThisVal);
           const ti = holder.__thrownInfo;
@@ -2735,9 +2782,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
         return;
       }
       const driveGeneratorFinalizers = (g, exhaustMode) => {
-        const maxD = inUncalledPass ? 2 : 6;
-        const maxBytes = inUncalledPass ? 2048 : 16384;
-        const maxCalls = inUncalledPass ? 4 : 64;
+        const maxD = inUncalledPass ? (isRendererBundle ? 2 : 4) : 6;
+        const maxBytes = inUncalledPass ? (isRendererBundle ? 2048 : 4096) : 16384;
+        const maxCalls = inUncalledPass ? (isRendererBundle ? 4 : 16) : 64;
         if (
           callDepth >= maxD ||
           g.fn.node.end - g.fn.node.start > maxBytes
@@ -2882,9 +2929,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const targetSeg = calVal.exhaust ? Infinity : prevStep;
         if (!calVal.exhaust) g.step = prevStep + 1;
         else g.step = Infinity;
-        const maxD = inUncalledPass ? (isRendererBundle ? 2 : 3) : 6;
-        const maxBytes = inUncalledPass ? (isRendererBundle ? 1024 : 2048) : 16384;
-        const maxCalls = inUncalledPass ? (isRendererBundle ? 2 : 3) : 32;
+        const maxD = inUncalledPass ? (isRendererBundle ? 2 : 4) : 6;
+        const maxBytes = inUncalledPass ? (isRendererBundle ? 1024 : 4096) : 16384;
+        const maxCalls = inUncalledPass ? (isRendererBundle ? 2 : 12) : 32;
         if (
           callDepth < maxD &&
           g.fn.node.end - g.fn.node.start <= maxBytes &&
@@ -2906,13 +2953,20 @@ export async function verifyProductionBundles(Mt, options = {}) {
             g.callThisVal ?? null
           );
         } else {
+          if (!calVal.exhaust) g.step = prevStep;
           if (calVal.exhaust) g.exhaustYieldedVal = { k: 'dyn' };
           calledFnNodes.delete(g.fn.node);
         }
         return;
       }
       if (calVal.k === 'prom_res_cb' && calVal.bucket) {
-        if (calVal.settlement && calVal.settlement.state === 'settled') {
+        const syncSettle =
+          calVal.settlementId !== undefined && activePromSettlement?.id === calVal.settlementId
+            ? activePromSettlement
+            : null;
+        if (syncSettle) {
+          if (syncSettle.state === 'settled') return;
+        } else if (calVal.rootSettlement && calVal.rootSettlement.state === 'settled') {
           return;
         }
         const v0 = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : { k: 'undef' };
@@ -2935,8 +2989,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
             }
           }
         }
-        if (calVal.settlement) {
-          calVal.settlement.state = condDepth <= calVal.settlement.baseDepth ? 'settled' : 'maybe';
+        if (syncSettle) {
+          syncSettle.state = branchUncertainDepth === 0 ? 'settled' : 'maybe';
         }
         return;
       }
@@ -2988,7 +3042,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
       if (calVal.k === 'prom_then') {
         const srcProm = calVal.prom ?? { k: 'prom', val: calVal.val ?? { k: 'undef' }, rejVal: { k: 'dyn' }, state: 'maybe' };
-        const maxD = inUncalledPass ? (isRendererBundle ? 2 : 3) : 6;
+        const maxD = inUncalledPass && isRendererBundle ? 2 : 6;
         const hasRejArg = argNodes.length >= 2 && (firstUnknownSpreadIdx === -1 || firstUnknownSpreadIdx >= 2);
         const cb0 = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : null;
         const cb1 = hasRejArg ? evalExpr(argNodes[1], env, activeModCtx) : null;
@@ -3073,7 +3127,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (calVal.k === 'prom_catch' && arg0Known) {
         const srcProm = calVal.prom ?? { k: 'prom', val: calVal.val ?? { k: 'undef' }, rejVal: { k: 'dyn' }, state: 'maybe' };
         const cb = evalExpr(argNodes[0], env, activeModCtx);
-        const maxD = inUncalledPass ? (isRendererBundle ? 2 : 3) : 6;
+        const maxD = inUncalledPass && isRendererBundle ? 2 : 6;
         let outProm = srcProm;
         if (cb && cb.k !== 'undef' && callDepth < maxD) {
           if (srcProm.state === 'rejected') {
@@ -3121,7 +3175,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (calVal.k === 'prom_finally' && arg0Known) {
         const srcProm = calVal.prom ?? { k: 'prom', val: calVal.val ?? { k: 'undef' }, rejVal: { k: 'dyn' }, state: 'maybe' };
         const cb = evalExpr(argNodes[0], env, activeModCtx);
-        const maxD = inUncalledPass ? (isRendererBundle ? 2 : 3) : 6;
+        const maxD = inUncalledPass && isRendererBundle ? 2 : 6;
         let outProm = srcProm;
         if (cb && cb.k !== 'undef' && callDepth < maxD) {
           const holder = { type: '__FinallyCall', __catchesSyncThrow: true };
@@ -3225,6 +3279,39 @@ export async function verifyProductionBundles(Mt, options = {}) {
           if (callAstNode) callAstNode.__retVal = ret;
         }
       }
+    };
+
+    const walkPatternNonDefaults = (pat, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth) => {
+      if (!pat || typeof pat !== 'object' || pat.type === P) return;
+      if (pat.type === pt) {
+        walkPatternNonDefaults(pat.left, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth);
+        return;
+      }
+      if (pat.type === Gt) {
+        walkPatternNonDefaults(pat.argument, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth);
+        return;
+      }
+      if (pat.type === Un) {
+        for (const el of pat.elements ?? []) {
+          if (el) walkPatternNonDefaults(el, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth);
+        }
+        return;
+      }
+      if (pat.type === Pn) {
+        for (const pr of pat.properties ?? []) {
+          if (!pr) continue;
+          if (pr.type === Gn) {
+            if (pr.computed && pr.key) {
+              walkNode(pr.key, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth);
+            }
+            walkPatternNonDefaults(pr.value, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth);
+          } else if (pr.type === Gt) {
+            walkPatternNonDefaults(pr.argument, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth);
+          }
+        }
+        return;
+      }
+      walkNode(pat, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth);
     };
 
     const walkNode = (node, fnOwner, condDepth, lexEnv, varEnv, dead = false, callDepth = 0) => {
@@ -3481,9 +3568,14 @@ export async function verifyProductionBundles(Mt, options = {}) {
           cases.length > 16 ||
           !cases.some((cs) => (cs.consequent ?? []).some((st) => mayMutateState(st)))
         ) {
-          for (const cs of cases) {
-            if (cs.test) walkNode(cs.test, v, condDepth + 1, y, T, dead, callDepth);
-            walkStmts(cs.consequent, v, condDepth + 1, y, T, dead, callDepth);
+          branchUncertainDepth += 1;
+          try {
+            for (const cs of cases) {
+              if (cs.test) walkNode(cs.test, v, condDepth + 1, y, T, dead, callDepth);
+              walkStmts(cs.consequent, v, condDepth + 1, y, T, dead, callDepth);
+            }
+          } finally {
+            branchUncertainDepth -= 1;
           }
           return;
         }
@@ -3614,6 +3706,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
           }
           return;
         }
+        const throwLenBeforeTry = activeThrowBucket ? activeThrowBucket.length : 0;
+        const retLenBeforeTry = activeReturnBucket ? activeReturnBucket.length : 0;
         if (node.block) {
           if (node.handler) activeTryCatchDepth += 1;
           try {
@@ -3622,8 +3716,27 @@ export async function verifyProductionBundles(Mt, options = {}) {
             if (node.handler) activeTryCatchDepth -= 1;
           }
         }
-        if (node.handler) walkNode(node.handler, v, condDepth + 1, y, T, dead, callDepth);
-        if (node.finalizer) walkNode(node.finalizer, v, condDepth, y, T, dead, callDepth);
+        if (node.handler) {
+          branchUncertainDepth += 1;
+          try {
+            walkNode(node.handler, v, condDepth + 1, y, T, dead, callDepth);
+          } finally {
+            branchUncertainDepth -= 1;
+          }
+        }
+        if (node.finalizer) {
+          const throwLenBeforeFin = activeThrowBucket ? activeThrowBucket.length : 0;
+          const retLenBeforeFin = activeReturnBucket ? activeReturnBucket.length : 0;
+          walkNode(node.finalizer, v, condDepth, y, T, dead, callDepth);
+          if (isLive() && mustTerminate(node.finalizer, 0, 0, 0)) {
+            if (activeThrowBucket && throwLenBeforeFin > throwLenBeforeTry) {
+              activeThrowBucket.splice(throwLenBeforeTry, throwLenBeforeFin - throwLenBeforeTry);
+            }
+            if (activeReturnBucket && retLenBeforeFin > retLenBeforeTry) {
+              activeReturnBucket.splice(retLenBeforeTry, retLenBeforeFin - retLenBeforeTry);
+            }
+          }
+        }
         return;
       }
       if (node.type === Ae) {
@@ -3632,13 +3745,14 @@ export async function verifyProductionBundles(Mt, options = {}) {
           if (decl.init) walkNode(decl.init, v, condDepth, y, T, dead, callDepth);
           const liveNow = isLive();
           const initVal = liveNow && decl.init ? evalExpr(decl.init, y, activeModCtx) : { k: 'undef' };
-          if (decl.id) walkNode(decl.id, v, condDepth, y, T, dead, callDepth);
           if (liveNow && targetScope) {
             if (decl.init === null) {
+              if (decl.id) walkNode(decl.id, v, condDepth, y, T, dead, callDepth);
               if (node.kind !== 'var' && decl.id?.type === P) {
                 targetScope.m.set(decl.id.name, { k: 'undef' });
               }
             } else {
+              walkPatternNonDefaults(decl.id, v, condDepth, y, T, dead, callDepth);
               bindPattern(
                 decl.id,
                 initVal,
@@ -3651,9 +3765,20 @@ export async function verifyProductionBundles(Mt, options = {}) {
                     targetScope.m.set(nm, { k: 'dyn' });
                   }
                 },
-                (defNode, defEnv) => walkNode(defNode, v, condDepth + 1, defEnv ?? y, T, !liveNow, callDepth)
+                (defNode, defEnv, mode) =>
+                  walkNode(
+                    defNode,
+                    v,
+                    mode === true ? condDepth + 1 : condDepth,
+                    defEnv ?? y,
+                    T,
+                    mode === 'dead',
+                    callDepth
+                  )
               );
             }
+          } else if (decl.id) {
+            walkNode(decl.id, v, condDepth, y, T, true, callDepth);
           }
         }
         return;
@@ -3675,8 +3800,13 @@ export async function verifyProductionBundles(Mt, options = {}) {
           activeGenState?.collectOnly ||
           (!mayMutateState(node.consequent) && (!node.alternate || !mayMutateState(node.alternate)))
         ) {
-          walkNode(node.consequent, v, condDepth + 1, y, T, dead, callDepth);
-          if (node.alternate) walkNode(node.alternate, v, condDepth + 1, y, T, dead, callDepth);
+          branchUncertainDepth += 1;
+          try {
+            walkNode(node.consequent, v, condDepth + 1, y, T, dead, callDepth);
+            if (node.alternate) walkNode(node.alternate, v, condDepth + 1, y, T, dead, callDepth);
+          } finally {
+            branchUncertainDepth -= 1;
+          }
         } else {
           const baseSnap = createStateSnapshot(y, v);
           walkNode(node.consequent, v, condDepth, y, T, false, callDepth);
@@ -3711,8 +3841,13 @@ export async function verifyProductionBundles(Mt, options = {}) {
           isRendererBundle ||
           (!mayMutateState(node.consequent) && !mayMutateState(node.alternate))
         ) {
-          walkNode(node.consequent, v, condDepth + 1, y, T, false, callDepth);
-          walkNode(node.alternate, v, condDepth + 1, y, T, false, callDepth);
+          branchUncertainDepth += 1;
+          try {
+            walkNode(node.consequent, v, condDepth + 1, y, T, false, callDepth);
+            walkNode(node.alternate, v, condDepth + 1, y, T, false, callDepth);
+          } finally {
+            branchUncertainDepth -= 1;
+          }
           if (isLive()) {
             node.__retVal = mergeBranchVals(
               evalExpr(node.consequent, y, activeModCtx),
@@ -3752,7 +3887,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
           }
         } else if (isRendererBundle || !mayMutateState(node.right)) {
           const lv = evalExpr(node.left, y, activeModCtx);
-          walkNode(node.right, v, condDepth + 1, y, T, false, callDepth);
+          branchUncertainDepth += 1;
+          try {
+            walkNode(node.right, v, condDepth + 1, y, T, false, callDepth);
+          } finally {
+            branchUncertainDepth -= 1;
+          }
           if (isLive()) {
             const rv = evalExpr(node.right, y, activeModCtx);
             node.__retVal = evalLogicalVal(node.operator, lv, rv);
@@ -3789,10 +3929,16 @@ export async function verifyProductionBundles(Mt, options = {}) {
         if (node.init) walkNode(node.init, v, condDepth, y, T, dead, callDepth);
         if (node.test) walkNode(node.test, v, condDepth, y, T, dead, callDepth);
         const neverRuns = node.test?.type === le && !node.test.value;
-        const bodyDepth = node.test === null || (node.test?.type === le && !!node.test.value) ? condDepth : condDepth + 1;
-        walkNode(node.body, v, bodyDepth, y, T, dead || neverRuns, callDepth);
-        const updateDepth = bodyDepth > (y.d ?? 0) || mayJumpOut(node.body, 1, node.__lbl ?? null) ? condDepth + 1 : condDepth;
-        if (node.update) walkNode(node.update, v, updateDepth, y, T, dead || neverRuns, callDepth);
+        const alwaysEnters = node.test === null || (node.test?.type === le && !!node.test.value);
+        const bodyDepth = alwaysEnters ? condDepth : condDepth + 1;
+        if (!alwaysEnters) branchUncertainDepth += 1;
+        try {
+          walkNode(node.body, v, bodyDepth, y, T, dead || neverRuns, callDepth);
+          const updateDepth = bodyDepth > (y.d ?? 0) || mayJumpOut(node.body, 1, node.__lbl ?? null) ? condDepth + 1 : condDepth;
+          if (node.update) walkNode(node.update, v, updateDepth, y, T, dead || neverRuns, callDepth);
+        } finally {
+          if (!alwaysEnters) branchUncertainDepth -= 1;
+        }
         return;
       }
 
@@ -3800,7 +3946,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
         walkNode(node.test, v, condDepth, y, T, dead, callDepth);
         const neverRuns = node.test?.type === le && !node.test.value;
         const alwaysEnters = node.test?.type === le && !!node.test.value;
-        walkNode(node.body, v, alwaysEnters ? condDepth : condDepth + 1, y, T, dead || neverRuns, callDepth);
+        if (!alwaysEnters) branchUncertainDepth += 1;
+        try {
+          walkNode(node.body, v, alwaysEnters ? condDepth : condDepth + 1, y, T, dead || neverRuns, callDepth);
+        } finally {
+          if (!alwaysEnters) branchUncertainDepth -= 1;
+        }
         return;
       }
 
@@ -3836,16 +3987,27 @@ export async function verifyProductionBundles(Mt, options = {}) {
             while (rv.lastYielded && iterCount < 8) {
               iterCount += 1;
               const yVal = rv.lastYieldedVal ?? { k: 'dyn' };
-              walkNode(node.left, v, condDepth, y, T, false, callDepth);
               if (loopLhsPat) {
+                walkPatternNonDefaults(loopLhsPat, v, condDepth, y, T, false, callDepth);
                 bindPattern(
                   loopLhsPat,
                   yVal,
                   y,
                   activeModCtx,
                   (nm, vl) => assignVar(y, nm, vl, v, condDepth, false),
-                  (defNode, defEnv) => walkNode(defNode, v, condDepth, defEnv ?? y, T, false, callDepth)
+                  (defNode, defEnv, mode) =>
+                    walkNode(
+                      defNode,
+                      v,
+                      mode === true ? condDepth + 1 : condDepth,
+                      defEnv ?? y,
+                      T,
+                      mode === 'dead',
+                      callDepth
+                    )
                 );
+              } else {
+                walkNode(node.left, v, condDepth, y, T, false, callDepth);
               }
               walkNode(node.body, v, condDepth, y, T, false, callDepth);
               if (exitsFirst) {
@@ -3862,6 +4024,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
               if (rv.exhaustYieldedVal !== null && rv.exhaustYieldedVal !== undefined) {
                 const isLexLoopVar = node.left?.type === Ae && node.left.kind !== 'var';
                 if (loopLhsPat) {
+                  walkPatternNonDefaults(loopLhsPat, v, condDepth + 1, y, T, false, callDepth);
                   bindPattern(
                     loopLhsPat,
                     rv.exhaustYieldedVal,
@@ -3873,12 +4036,18 @@ export async function verifyProductionBundles(Mt, options = {}) {
                         : mergeBranchVals(lookupEnv(y, nm) ?? { k: 'undef' }, vl);
                       assignVar(y, nm, effVal, v, condDepth, false);
                     },
-                    (defNode, defEnv) => walkNode(defNode, v, condDepth + 1, defEnv ?? y, T, false, callDepth)
+                    (defNode, defEnv, mode) =>
+                      walkNode(defNode, v, condDepth + 1, defEnv ?? y, T, mode === 'dead', callDepth)
                   );
                 } else {
                   for (const nm of bound) assignVar(y, nm, { k: 'dyn' }, v, condDepth + 1, false);
                 }
-                walkNode(node.body, v, condDepth + 1, y, T, false, callDepth);
+                branchUncertainDepth += 1;
+                try {
+                  walkNode(node.body, v, condDepth + 1, y, T, false, callDepth);
+                } finally {
+                  branchUncertainDepth -= 1;
+                }
               }
             }
             return;
@@ -3895,7 +4064,6 @@ export async function verifyProductionBundles(Mt, options = {}) {
           (rhs?.type === mt && rhs.elements.length > 0) ||
           (rhsVal?.k === 'arr' && !rhsVal.dyn && (rhsVal.explicitLen ?? rhsVal.elems.length) > 0) ||
           (rhs?.type === le && typeof rhs.value === 'string' && rhs.value.length > 0);
-        walkNode(node.left, v, emptyIter ? condDepth + 1 : condDepth, y, T, dead || emptyIter, callDepth);
         const bound = new Set();
         if (node.left?.type === Ae) {
           for (const decl of node.left.declarations ?? []) collectPatternNames(decl.id, bound);
@@ -3924,20 +4092,38 @@ export async function verifyProductionBundles(Mt, options = {}) {
               elemVal = sawDynElem ? mergeBranchVals(merged, { k: 'dyn' }) : merged;
             }
           }
-          if (isLive() && loopLhsPat && elemVal.k !== 'dyn') {
+          if (isLive() && loopLhsPat) {
+            walkPatternNonDefaults(loopLhsPat, v, effDepth, y, T, false, callDepth);
             bindPattern(
               loopLhsPat,
               elemVal,
               y,
               activeModCtx,
               (nm, vl) => assignVar(y, nm, vl, v, isLexLoopVar ? condDepth : effDepth, false),
-              (defNode, defEnv) => walkNode(defNode, v, effDepth, defEnv ?? y, T, false, callDepth)
+              (defNode, defEnv, mode) =>
+                walkNode(
+                  defNode,
+                  v,
+                  mode === true ? condDepth + 1 : effDepth,
+                  defEnv ?? y,
+                  T,
+                  mode === 'dead',
+                  callDepth
+                )
             );
           } else {
+            walkNode(node.left, v, effDepth, y, T, dead, callDepth);
             for (const nm of bound) assignVar(y, nm, { k: 'dyn' }, v, effDepth, !isLive());
           }
+        } else {
+          walkNode(node.left, v, condDepth + 1, y, T, true, callDepth);
         }
-        walkNode(node.body, v, nonEmptyIter ? condDepth : condDepth + 1, y, T, dead || emptyIter, callDepth);
+        if (!nonEmptyIter) branchUncertainDepth += 1;
+        try {
+          walkNode(node.body, v, nonEmptyIter ? condDepth : condDepth + 1, y, T, dead || emptyIter, callDepth);
+        } finally {
+          if (!nonEmptyIter) branchUncertainDepth -= 1;
+        }
         return;
       }
 
@@ -3963,9 +4149,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
             }
           }
         }
-        if (node.left) walkNode(node.left, v, condDepth, y, T, dead, callDepth);
         const effDead = !liveNow;
         if (node.left?.type === Be) {
+          walkNode(node.left, v, condDepth, y, T, dead, callDepth);
           if (node.operator === '=' || rhsVal !== null) {
             mutateMemberProp(node.left, rhsVal, y, v, condDepth, effDead, activeModCtx);
           } else {
@@ -3973,16 +4159,27 @@ export async function verifyProductionBundles(Mt, options = {}) {
           }
           return;
         }
-        if (node.operator === '=' || rhsVal !== null) {
+        if (!effDead && (node.operator === '=' || rhsVal !== null)) {
+          walkPatternNonDefaults(node.left, v, condDepth, y, T, dead, callDepth);
           bindPattern(
             node.left,
             rhsVal,
             y,
             activeModCtx,
-            (nm, vl) => assignVar(y, nm, vl, v, condDepth, effDead),
-            (defNode, defEnv) => walkNode(defNode, v, condDepth + 1, defEnv ?? y, T, effDead, callDepth)
+            (nm, vl) => assignVar(y, nm, vl, v, condDepth, false),
+            (defNode, defEnv, mode) =>
+              walkNode(
+                defNode,
+                v,
+                mode === true ? condDepth + 1 : condDepth,
+                defEnv ?? y,
+                T,
+                mode === 'dead',
+                callDepth
+              )
           );
         } else {
+          if (node.left) walkNode(node.left, v, condDepth, y, T, dead, callDepth);
           const names = new Set();
           collectPatternNames(node.left, names);
           if (node.operator === '||=' || node.operator === '??=') {
@@ -4079,6 +4276,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
               activeThrowBucket.push(mergedRej);
             }
           }
+          activePromSettlement = null;
         }
         return;
       }
@@ -4117,24 +4315,47 @@ export async function verifyProductionBundles(Mt, options = {}) {
           const bucket = [];
           const rejBucket = [];
           if (firstUnknownSpreadIdx !== 0 && evalArgs.length >= 1 && evalArgs[0]) {
-            const maxD = inUncalledPass ? (isRendererBundle ? 2 : 3) : 6;
+            const maxD = inUncalledPass && isRendererBundle ? 2 : 6;
             if (callDepth < maxD) {
-              const settlement = { state: 'unsettled', baseDepth: condDepth, execThrowBucket: null };
-              const execHolder = { type: '__PromExec', __catchesSyncThrow: true, __promSettlement: settlement };
-              dispatchCallee(
-                evalArgs[0],
-                [
-                  { type: '__Val', __retVal: { k: 'prom_res_cb', bucket, rejBucket, settlement } },
-                  { type: '__Val', __retVal: { k: 'prom_res_cb', bucket: rejBucket, isReject: true, settlement } },
-                ],
-                y,
-                v,
-                condDepth,
-                callDepth,
-                execHolder
-              );
-              if (execHolder.__thrownInfo?.hasThrow) {
-                rejBucket.push(execHolder.__thrownInfo.rejVal);
+              const execOpts = evalArgs[0].k === 'choice' ? evalArgs[0].vals : [evalArgs[0]];
+              const baseExecSnap = execOpts.length > 1 ? createStateSnapshot(y, v) : null;
+              const execBranchSnaps = [];
+              for (const execOpt of execOpts) {
+                if (baseExecSnap) restoreStateSnapshot(baseExecSnap);
+                const settleId = ++objSeq;
+                const settlement = { id: settleId, state: 'unsettled', execThrowBucket: null };
+                const execHolder = { type: '__PromExec', __catchesSyncThrow: true, __promSettlement: settlement };
+                dispatchCallee(
+                  execOpt,
+                  [
+                    {
+                      type: '__Val',
+                      __retVal: { k: 'prom_res_cb', bucket, rejBucket, settlementId: settleId, rootSettlement: settlement },
+                    },
+                    {
+                      type: '__Val',
+                      __retVal: {
+                        k: 'prom_res_cb',
+                        bucket: rejBucket,
+                        isReject: true,
+                        settlementId: settleId,
+                        rootSettlement: settlement,
+                      },
+                    },
+                  ],
+                  y,
+                  v,
+                  condDepth,
+                  callDepth,
+                  execHolder
+                );
+                if (execHolder.__thrownInfo?.hasThrow) {
+                  rejBucket.push(execHolder.__thrownInfo.rejVal);
+                }
+                if (baseExecSnap) execBranchSnaps.push(createStateSnapshot(y, v));
+              }
+              if (baseExecSnap && execBranchSnaps.length > 0) {
+                mergeStateSnapshots(baseExecSnap, execBranchSnaps);
               }
             }
           }

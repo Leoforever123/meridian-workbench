@@ -384,6 +384,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             return (await verifyProductionBundles(d)).missing;
           } finally {
             fs.rmSync(fp, { force: true });
+            await new Promise((r) => setTimeout(r, 0));
           }
         };
 
@@ -750,6 +751,100 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             ].join('\n')
           )
         ).toEqual([]);
+
+        // Round 29 regressions:
+        // 1) Conditional executor choice isolation (`const exec = cond ? r => r('node:path') : r => r('./absent.mjs')`)
+        // 2) Deferred `.then()` / async-after-await callbacks do NOT synchronously settle outer `new Promise`
+        // 3) Single execution of destructuring default side-effects (`const [x = names.push('node:path')] = []` & assignment)
+        // 4) Lazy uncalled handler generator exhaustion (both 4th and 9th elements inside registered IPC handlers)
+        // 5) Callback parameter default throw (`Promise.resolve([]).then(([s = fail()]) => s).catch(s => import(s))`)
+        // 6) `try { await Promise.reject(); } finally { return 'node:path'; }` overrides rejection
+        // 7) Early return before unconditional settlement (`if (cond) return resolve('node:path'); resolve('node:fs'); throw './dead.mjs'`)
+        expect(
+          (
+            await checkCode(
+              'r29-cond-exec-and-deferred-settle.mjs',
+              [
+                "const exec = process.platform === 'win32' ? (resolve) => resolve('node:path') : (resolve) => resolve('./absent-r29-cond-exec.mjs');",
+                'await import(await new Promise(exec));',
+                "const specDef1 = await new Promise((resolve) => { Promise.resolve().then(() => resolve('node:path')); resolve('./absent-r29-sync-wins.mjs'); });",
+                'await import(specDef1);',
+                "await new Promise((resolve) => { Promise.resolve().then(() => resolve('node:path')); throw './absent-r29-sync-throw-wins.mjs'; }).catch((s) => import(s));",
+                "const specDef2 = await new Promise((resolve) => { (async () => { await Promise.resolve(); resolve('node:path'); })(); resolve('./absent-r29-after-async-helper.mjs'); });",
+                'await import(specDef2);',
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r29-cond-exec.mjs') ||
+              m.includes('absent-r29-sync-wins.mjs') ||
+              m.includes('absent-r29-sync-throw-wins.mjs') ||
+              m.includes('absent-r29-after-async-helper.mjs')
+          ).length
+        ).toBe(4);
+
+        expect(
+          (
+            await checkCode(
+              'r29-single-default-exec-and-param-throw.mjs',
+              [
+                'const names1 = [];',
+                "const [x1 = names1.push('node:path')] = [];",
+                "names1.push('./absent-r29-decl-def-once.mjs');",
+                'await import(names1[1]);',
+                'const names2 = [];',
+                'let x2;',
+                "[x2 = names2.push('node:path')] = [];",
+                "names2.push('./absent-r29-assign-def-once.mjs');",
+                'await import(names2[1]);',
+                "const failParam = () => { throw './absent-r29-param-def-throw.mjs'; };",
+                'await Promise.resolve([]).then(([s = failParam()]) => s).catch((s) => import(s));',
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r29-decl-def-once.mjs') ||
+              m.includes('absent-r29-assign-def-once.mjs') ||
+              m.includes('absent-r29-param-def-throw.mjs')
+          ).length
+        ).toBe(3);
+
+        expect(
+          (
+            await checkCode(
+              'r29-lazy-handler-generator-fourth-and-ninth.mjs',
+              [
+                'export async function lazyLoadPlugins() {',
+                '  const names4 = [];',
+                "  names4[3] = './absent-r29-lazy-gen4.mjs';",
+                '  function* gen4() { yield* names4; }',
+                '  for (const s4 of gen4()) { if (s4) await import(s4); }',
+                '  const names9 = [];',
+                "  names9[8] = './absent-r29-lazy-gen9.mjs';",
+                '  function* gen9() { yield* names9; }',
+                '  for (const s9 of gen9()) { if (s9) await import(s9); }',
+                '}',
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r29-lazy-gen4.mjs') ||
+              m.includes('absent-r29-lazy-gen9.mjs')
+          ).length
+        ).toBe(2);
+
+        expect(
+          await checkCode(
+            'r29-finally-override-and-early-return-settle-valid.mjs',
+            [
+              "async function initOverride() { try { await Promise.reject(); } finally { return 'node:path'; } }",
+              "const s1 = await initOverride().catch(() => './unreachable-r29-finally-override.mjs');",
+              'await import(s1);',
+              "const s2 = await new Promise((resolve) => { if (process.platform === 'win32') return resolve('node:path'); resolve('node:fs'); throw './unreachable-r29-after-early-ret.mjs'; }).catch((e) => import(e));",
+              "if (typeof s2 === 'string') await import(s2);",
+            ].join('\n')
+          )
+        ).toEqual([]);
       }
     },
     60000
@@ -843,6 +938,43 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         expect(runStage(dHungDispose).status).not.toBe(0);
         await yieldLoop();
         expect(runStage(dHungDispose, { MERIDIAN_ELECTRON_BIN: process.execPath }).status).not.toBe(0);
+        await yieldLoop();
+
+        // Round 29 end-to-end staging gate: lazy IPC handler missing dependency MUST fail staging, while overridden finally / early-return valid lazy handler MUST pass
+        const dLazyBad = cloneBuiltWorkspace(tmp, 'lazy-handler-bad');
+        fs.appendFileSync(
+          path.join(dLazyBad, 'dist-electron/electron/main.js'),
+          [
+            '',
+            'export async function __r29LazyBadHandler() {',
+            '  const names = [];',
+            "  names[8] = './absent-r29-staged-lazy.mjs';",
+            '  function* g() { yield* names; }',
+            '  for (const s of g()) { if (s) await import(s); }',
+            '}',
+            '',
+          ].join('\n')
+        );
+        expect(runStage(dLazyBad).status).not.toBe(0);
+        await yieldLoop();
+
+        const dLazyValid = cloneBuiltWorkspace(tmp, 'lazy-handler-valid');
+        fs.appendFileSync(
+          path.join(dLazyValid, 'dist-electron/electron/main.js'),
+          [
+            '',
+            'export async function __r29LazyValidHandler() {',
+            "  async function initOk() { try { await Promise.reject(); } finally { return 'node:path'; } }",
+            "  const s1 = await initOk().catch(() => './absent-r29-overridden.mjs');",
+            '  await import(s1);',
+            "  const s2 = await new Promise((res) => { if (process.platform === 'win32') return res('node:path'); res('node:fs'); throw './absent-r29-dead.mjs'; }).catch((e) => import(e));",
+            "  if (typeof s2 === 'string') await import(s2);",
+            '}',
+            '',
+          ].join('\n')
+        );
+        const resLazyValid = runStage(dLazyValid);
+        expect(resLazyValid.status, resLazyValid.stderr).toBe(0);
         await yieldLoop();
       }
 
@@ -1032,15 +1164,18 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         };
 
         const winHash1 = buildCross('win-1', 'win32', 'x64', winZip);
+        await yieldLoop();
         const macHash1 = buildCross('mac-1', 'darwin', 'arm64', macZip);
         await new Promise((r) => setTimeout(r, 1150));
         const winHash2 = buildCross('win-2', 'win32', 'x64', winZip);
+        await yieldLoop();
         const macHash2 = buildCross('mac-2', 'darwin', 'arm64', macZip);
+        await yieldLoop();
 
         expect(winHash1).toBe(winHash2);
         expect(macHash1).toBe(macHash2);
       }
     },
-    90000
+    120000
   );
 });
