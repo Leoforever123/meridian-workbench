@@ -85,7 +85,7 @@ const ELECTRON40_API_EXPORTS = Z(
   'BaseWindow BrowserView BrowserWindow Menu MenuItem MessageChannelMain Notification ShareMenu TouchBar Tray View WebContentsView app autoUpdater clipboard contentTracing contextBridge crashReporter desktopCapturer dialog globalShortcut inAppPurchase ipcMain ipcRenderer nativeImage nativeTheme net netLog powerMonitor powerSaveBlocker protocol pushNotifications safeStorage screen session shell systemPreferences utilityProcess webContents webFrame webFrameMain webUtils default'
 );
 // Node 26+ exports absent from Electron 40 (Node 24.15.0)
-const POST_ELECTRON40_BUILTIN_EXPORTS = {
+export const POST_ELECTRON40_BUILTIN_EXPORTS = {
   buffer: Z('isLatin1'),
   crypto: Z('createMac getMacs parsePKCS12 randomUUIDv7'),
   fs: Z('mkstemp mkstempSync openAsBlobSync'),
@@ -115,7 +115,14 @@ const isCap = (v) =>
   v?.k === 'npath' ||
   v?.k === 'npath_fn' ||
   v?.k === 'nurl' ||
-  v?.k === 'nurl_fn';
+  v?.k === 'nurl_fn' ||
+  v?.k === 'get_builtin' ||
+  v?.k === 'refl_apply' ||
+  v?.k === 'obj_assign' ||
+  v?.k === 'call_m' ||
+  v?.k === 'apply_m' ||
+  v?.k === 'bind_m' ||
+  v?.k === 'arr_push';
 
 function stripBom(s) {
   return typeof s === 'string' && s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
@@ -381,7 +388,15 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (key === 'resolve') return { k: 'reqres', base: target.base, dynBase: target.dynBase };
       if (key === 'bind' || key === 'call' || key === 'apply') return { k: key + '_m', target };
     }
-    if (target.k === 'reqres' || target.k === 'creq' || target.k === 'fn') {
+    if (
+      target.k === 'reqres' ||
+      target.k === 'creq' ||
+      target.k === 'fn' ||
+      target.k === 'get_builtin' ||
+      target.k === 'npath_fn' ||
+      target.k === 'nurl_fn' ||
+      target.k === 'url_tostr'
+    ) {
       if (key === 'bind' || key === 'call' || key === 'apply') return { k: key + '_m', target };
     }
     if (target.k === 'cjsmod') {
@@ -430,15 +445,41 @@ export async function verifyProductionBundles(Mt, options = {}) {
     if (target.k === 'gen') {
       if (key === 'next') return { k: 'gen_next', gen: target };
     }
-    if (target.k === 'arr' && /^\d+$/.test(key)) {
-      const idx = Number(key);
-      return idx < target.elems.length ? target.elems[idx] : target.dyn ? { k: 'dyn' } : { k: 'undef' };
+    if (target.k === 'arr') {
+      if (key === 'push') return { k: 'arr_push', arr: target };
+      if (/^\d+$/.test(key)) {
+        const idx = Number(key);
+        return idx < target.elems.length ? target.elems[idx] : target.dyn ? { k: 'dyn' } : { k: 'undef' };
+      }
     }
     if (target.k === 'obj') {
       const snap = materializeObj(target);
       return snap.m.get(key) ?? (snap.dyn ? { k: 'dyn' } : { k: 'undef' });
     }
     return { k: 'dyn' };
+  }
+
+  function expandArgValues(rawArgs, env, modCtx, depth = 0) {
+    const vals = [];
+    let hasUnknownSpread = false;
+    for (const an of rawArgs ?? []) {
+      if (!an) {
+        vals.push({ k: 'undef' });
+      } else if (an.type === Xt) {
+        const sv = evalExpr(an.argument, env, modCtx, depth + 1);
+        if (sv.k === 'arr') {
+          vals.push(...sv.elems);
+          if (sv.dyn) hasUnknownSpread = true;
+        } else if (sv.k === 'str') {
+          for (const ch of Array.from(sv.v)) vals.push({ k: 'str', v: ch });
+        } else {
+          hasUnknownSpread = true;
+        }
+      } else {
+        vals.push(evalExpr(an, env, modCtx, depth + 1));
+      }
+    }
+    return { vals, hasUnknownSpread };
   }
 
   function evalExpr(e, env, modCtx, depth = 0) {
@@ -481,8 +522,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
       return propVal(obj, key, modCtx);
     }
     if (e.type === 'NewExpression' && e.callee?.type === P && e.callee.name === 'URL') {
-      const a0 = evalExpr(e.arguments?.[0], env, modCtx, depth + 1);
-      const a1 = e.arguments && e.arguments.length > 1 ? evalExpr(e.arguments[1], env, modCtx, depth + 1) : null;
+      const { vals: urlVals, hasUnknownSpread: urlDyn } = expandArgValues(e.arguments, env, modCtx, depth);
+      if (urlDyn) return { k: 'dyn' };
+      const a0 = urlVals[0];
+      const a1 = urlVals.length > 1 ? urlVals[1] : null;
       const s0 = a0?.k === 'str' ? a0.v : a0?.k === 'url' ? a0.href : null;
       const s1 =
         a1 === null || a1?.k === 'undef'
@@ -504,35 +547,37 @@ export async function verifyProductionBundles(Mt, options = {}) {
     if (e.type === Qt) {
       const cal = evalExpr(e.callee, env, modCtx, depth + 1);
       const args = e.arguments ?? [];
+      const { vals: argVals, hasUnknownSpread } = expandArgValues(args, env, modCtx, depth);
       if (cal?.k === 'url_tostr') return { k: 'str', v: cal.href };
       if (cal?.k === 'bind_m' && cal.target) {
+        if (hasUnknownSpread) return cal.target;
         if (cal.target.k === 'req' || cal.target.k === 'reqres' || cal.target.k === 'creq') {
-          const boundArg0 = args.length >= 2 ? evalExpr(args[1], env, modCtx, depth + 1) : undefined;
+          const boundArg0 = argVals.length >= 2 ? argVals[1] : undefined;
           return { ...cal.target, boundArg0 };
         }
         return cal.target;
       }
       if (cal?.k === 'creq') {
-        const argVal = cal.boundArg0 ?? (args[0] ? evalExpr(args[0], env, modCtx, depth + 1) : null);
+        if (hasUnknownSpread && !cal.boundArg0) return { k: 'req', base: modCtx?.modPath ?? null, dynBase: true };
+        const argVal = cal.boundArg0 ?? (argVals[0] ?? null);
         return resolveCreateRequireVal(argVal, modCtx, false);
       }
-      if (cal?.k === 'req' && (cal.boundArg0 || args.length >= 1)) {
-        const sp = cal.boundArg0?.k === 'str' ? cal.boundArg0.v : evalStr(args[0], env, modCtx, depth + 1);
+      if (cal?.k === 'req' && (cal.boundArg0 || (!hasUnknownSpread && argVals.length >= 1))) {
+        const sp = cal.boundArg0?.k === 'str' ? cal.boundArg0.v : argVals[0]?.k === 'str' ? argVals[0].v : null;
         const bn = sp ? builtinNamespaceForSpec(sp) : null;
         if (bn) return bn;
       }
-      if (cal?.k === 'get_builtin' && args.length >= 1) {
-        const sp = evalStr(args[0], env, modCtx, depth + 1);
+      if (cal?.k === 'get_builtin' && !hasUnknownSpread && argVals.length >= 1) {
+        const sp = argVals[0]?.k === 'str' ? argVals[0].v : null;
         const bn = sp ? builtinNamespaceForSpec(sp) : null;
         if (bn) return bn;
       }
       if (cal?.k === 'npath_fn') {
+        if (hasUnknownSpread) return { k: 'dyn' };
         const strs = [];
-        for (const a of args) {
-          if (a?.type === Xt) return { k: 'dyn' };
-          const sv = evalStr(a, env, modCtx, depth + 1);
-          if (sv === null) return { k: 'dyn' };
-          strs.push(sv);
+        for (const av of argVals) {
+          if (av?.k !== 'str') return { k: 'dyn' };
+          strs.push(av.v);
         }
         try {
           if (cal.op === 'join' && strs.length > 0) return { k: 'str', v: A.join(...strs) };
@@ -542,8 +587,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
           return { k: 'dyn' };
         }
       }
-      if (cal?.k === 'nurl_fn' && args.length >= 1) {
-        const a0 = evalExpr(args[0], env, modCtx, depth + 1);
+      if (cal?.k === 'nurl_fn' && !hasUnknownSpread && argVals.length >= 1) {
+        const a0 = argVals[0];
         try {
           if (cal.op === 'fileURLToPath' && (a0.k === 'str' || a0.k === 'url')) {
             return { k: 'str', v: ut(a0.k === 'url' ? a0.href : a0.v) };
@@ -556,10 +601,20 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
       }
       if (cal?.k === 'fn' && cal.node.generator) {
-        return { k: 'gen', fn: cal, args, callEnv: env, step: 0 };
+        return {
+          k: 'gen',
+          fn: cal,
+          args,
+          callEnv: env,
+          callerModCtx: modCtx,
+          step: 0,
+          done: false,
+          frame: null,
+          delegatedMap: new Map(),
+        };
       }
     }
-    if (e.type === je || e.type === Oe) return { k: 'fn', node: e, env };
+    if (e.type === je || e.type === Oe) return { k: 'fn', node: e, env, modCtx };
     if (isUndefinedExpr(e)) return { k: 'undef' };
     const litStr = staticLiteralString(e);
     if (litStr !== null) return { k: 'str', v: litStr };
@@ -673,23 +728,42 @@ export async function verifyProductionBundles(Mt, options = {}) {
     for (let scope = env; scope; scope = scope.p) {
       if (scope.m.has(cur.name)) {
         const rootObj = scope.m.get(cur.name);
-        if (rootObj?.k !== 'obj') return;
+        if (rootObj?.k !== 'obj' && rootObj?.k !== 'arr') return;
         let target = rootObj;
         for (let idx = 0; idx < keys.length - 1; idx += 1) {
           if (keys[idx] === null) {
-            if (target.fn === fnOwner) target.props.push({ dyn: true });
+            if (target.fn === fnOwner) {
+              if (target.k === 'obj') target.props.push({ dyn: true });
+              else target.dyn = true;
+            }
             return;
           }
-          const next = materializeObj(target).m.get(keys[idx]);
-          if (next?.k !== 'obj') return;
+          const next =
+            target.k === 'obj'
+              ? materializeObj(target).m.get(keys[idx])
+              : /^\d+$/.test(keys[idx])
+                ? target.elems[Number(keys[idx])]
+                : null;
+          if (next?.k !== 'obj' && next?.k !== 'arr') return;
           target = next;
         }
-        if (target.fn !== fnOwner) return;
-        if (condDepth > (scope.d ?? 0) || keys[keys.length - 1] === null) {
+        if (target.fn !== undefined && target.fn !== fnOwner) return;
+        const lastKey = keys[keys.length - 1];
+        if (target.k === 'arr') {
+          if (condDepth > (scope.d ?? 0) || lastKey === null || !/^\d+$/.test(lastKey)) {
+            target.dyn = true;
+          } else {
+            const aIdx = Number(lastKey);
+            while (target.elems.length < aIdx) target.elems.push({ k: 'undef' });
+            target.elems[aIdx] = val?.k === 'del' ? { k: 'undef' } : val;
+          }
+          return;
+        }
+        if (condDepth > (scope.d ?? 0) || lastKey === null) {
           target.props.push({ dyn: true });
           return;
         }
-        target.props.push({ key: keys[keys.length - 1], val });
+        target.props.push({ key: lastKey, val });
         return;
       }
     }
@@ -846,6 +920,78 @@ export async function verifyProductionBundles(Mt, options = {}) {
     return false;
   }
 
+  function mustExitLoopFirstIter(
+    stmt,
+    ownLabel = null,
+    innerLoopDepth = 0,
+    switchDepth = 0,
+    tryCatchDepth = 0,
+    innerLabels = new Set()
+  ) {
+    if (!stmt || typeof stmt !== 'object') return false;
+    if (stmt.type === Jt) return true;
+    if (stmt.type === Ut) return tryCatchDepth === 0;
+    if (stmt.type === It) {
+      return stmt.label?.name ? !innerLabels.has(stmt.label.name) : innerLoopDepth === 0 && switchDepth === 0;
+    }
+    if (stmt.type === Wt) {
+      return !!(stmt.label?.name && stmt.label.name !== ownLabel && !innerLabels.has(stmt.label.name));
+    }
+    if (stmt.type === Ce) {
+      return (stmt.body ?? []).some((d) =>
+        mustExitLoopFirstIter(d, ownLabel, innerLoopDepth, switchDepth, tryCatchDepth, innerLabels)
+      );
+    }
+    if (stmt.type === at) {
+      const next = new Set(innerLabels);
+      if (stmt.label?.name) next.add(stmt.label.name);
+      return mustExitLoopFirstIter(stmt.body, ownLabel, innerLoopDepth, switchDepth, tryCatchDepth, next);
+    }
+    if (stmt.type === ht) {
+      if (stmt.test?.type === le) {
+        return mustExitLoopFirstIter(
+          stmt.test.value ? stmt.consequent : stmt.alternate,
+          ownLabel,
+          innerLoopDepth,
+          switchDepth,
+          tryCatchDepth,
+          innerLabels
+        );
+      }
+      return (
+        !!stmt.alternate &&
+        mustExitLoopFirstIter(stmt.consequent, ownLabel, innerLoopDepth, switchDepth, tryCatchDepth, innerLabels) &&
+        mustExitLoopFirstIter(stmt.alternate, ownLabel, innerLoopDepth, switchDepth, tryCatchDepth, innerLabels)
+      );
+    }
+    if (stmt.type === yt) {
+      return (
+        (mustExitLoopFirstIter(
+          stmt.block,
+          ownLabel,
+          innerLoopDepth,
+          switchDepth,
+          stmt.handler ? tryCatchDepth + 1 : tryCatchDepth,
+          innerLabels
+        ) &&
+          (!stmt.handler ||
+            mustExitLoopFirstIter(
+              stmt.handler.body,
+              ownLabel,
+              innerLoopDepth,
+              switchDepth,
+              tryCatchDepth,
+              innerLabels
+            ))) ||
+        !!(
+          stmt.finalizer &&
+          mustExitLoopFirstIter(stmt.finalizer, ownLabel, innerLoopDepth, switchDepth, tryCatchDepth, innerLabels)
+        )
+      );
+    }
+    return false;
+  }
+
   function mayJumpOut(stmt, forUpdateMode = 0, ownLabel = null, loopDepth = 0, switchDepth = 0, tryDepth = 0, labels = new Set()) {
     if (!stmt || typeof stmt !== 'object' || stmt.type === be || stmt.type === je || stmt.type === Oe) return false;
     if (stmt.type === Jt) return true;
@@ -940,11 +1086,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
     }
   }
 
-  function hoistFunctionDecls(stmts, env) {
+  function hoistFunctionDecls(stmts, env, modCtx) {
     for (const raw of stmts ?? []) {
       const r = unwrapExportDecl(raw);
       if (r?.type === be && r.id?.name) {
-        env.m.set(r.id.name, { k: 'fn', node: r, env });
+        env.m.set(r.id.name, { k: 'fn', node: r, env, modCtx });
       }
     }
   }
@@ -955,7 +1101,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
     const modPath = moduleFilePath ? A.resolve(moduleFilePath) : null;
     const modDir = modPath ? A.dirname(modPath) : null;
     const modHref = modPath ? ge(modPath).href : null;
-    const modCtx = { modPath, modDir, modHref, errors: [] };
+    const rootModCtx = { modPath, modDir, modHref, errors: [] };
+    let activeModCtx = rootModCtx;
 
     const esmSpecs = [];
     const cjsRequireSpecs = [];
@@ -969,6 +1116,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
     const requiredImports = [];
     const preboundImports = new Map();
     let defaultExportExpr = null;
+    let defaultExportVal = null;
     let hasTopLevelAwait = false;
 
     if (isModule) {
@@ -1032,7 +1180,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
                 if (sp.local?.name) {
                   importBindings.set(sp.local.name, { spec, importedName: imported });
                   if (bns) {
-                    const pv = propVal(bns, imported, modCtx);
+                    const pv = propVal(bns, imported, rootModCtx);
                     if (pv.k !== 'dyn') preboundImports.set(sp.local.name, pv);
                   } else if (resolveLocalImportedVal) {
                     const rv = resolveLocalImportedVal(modHref, spec, imported);
@@ -1109,9 +1257,36 @@ export async function verifyProductionBundles(Mt, options = {}) {
     let inUncalledPass = false;
     let activeReturnBucket = null;
     let activeGenState = null;
+    let activeGenInstance = null;
     let topModuleEnv = null;
     const allFns = [];
     const calledFnNodes = new Set();
+
+    const flattenCallArgNodes = (rawArgs, env, mCtx) => {
+      const out = [];
+      for (const an of rawArgs ?? []) {
+        if (!an) {
+          out.push({ type: '__Val', __retVal: { k: 'undef' } });
+        } else if (an.type === Xt) {
+          const sv = evalExpr(an.argument, env, mCtx);
+          if (sv.k === 'arr') {
+            for (const el of sv.elems) out.push({ type: '__Val', __retVal: el });
+            if (sv.dyn) out.push({ type: Xt, argument: { type: '__Val', __retVal: { k: 'dyn' } } });
+          } else if (sv.k === 'str') {
+            for (const ch of Array.from(sv.v)) out.push({ type: '__Val', __retVal: { k: 'str', v: ch } });
+          } else {
+            out.push({ type: Xt, argument: { type: '__Val', __retVal: { k: 'dyn' } } });
+          }
+        } else {
+          out.push(
+            Object.prototype.hasOwnProperty.call(an, '__retVal')
+              ? an
+              : { type: '__Val', __retVal: evalExpr(an, env, mCtx) }
+          );
+        }
+      }
+      return out;
+    };
 
     const walkStmts = (stmts, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth) => {
       let curDepth = condDepth;
@@ -1126,76 +1301,136 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
     };
 
-    const invokeInlineFn = (fnVal, argNodes, callerEnv, callerFnOwner, callerCondDepth, nextCallDepth, genStepTarget = null) => {
+    const invokeInlineFn = (
+      fnVal,
+      argNodes,
+      callerEnv,
+      callerFnOwner,
+      callerCondDepth,
+      nextCallDepth,
+      genStepOpts = null
+    ) => {
       const fnNode = fnVal.node;
+      const genInst = genStepOpts?.gen ?? null;
+      const genStepTarget = genStepOpts ? genStepOpts.targetSeg : null;
+      if (genInst?.done) return { k: 'undef' };
       if (genStepTarget === null || genStepTarget === Infinity) {
         calledFnNodes.add(fnNode);
       }
-      const paramEnv = { m: new Map(), p: fnVal.env, f: callerFnOwner, d: callerCondDepth };
-      if (fnNode.type === je && fnNode.id?.name) paramEnv.m.set(fnNode.id.name, fnVal);
-      const walkDefault = (defNode) =>
-        walkNode(defNode, callerFnOwner, callerCondDepth, paramEnv, paramEnv, false, nextCallDepth);
-      const params = fnNode.params ?? [];
-      for (let idx = 0; idx < params.length; idx += 1) {
-        const param = params[idx];
-        if (param?.type === Gt) {
-          const restElems = [];
-          let dyn = false;
-          for (let aIdx = idx; aIdx < argNodes.length; aIdx += 1) {
-            const an = argNodes[aIdx];
-            if (an?.type === Xt) {
-              const sv = evalExpr(an.argument, callerEnv, modCtx);
-              if (sv.k === 'arr') {
-                restElems.push(...sv.elems);
-                if (sv.dyn) dyn = true;
-              } else {
-                dyn = true;
-              }
-            } else {
-              restElems.push(evalExpr(an, callerEnv, modCtx));
-            }
-          }
-          bindPattern(
-            param.argument,
-            { k: 'arr', elems: restElems, dyn },
-            paramEnv,
-            modCtx,
-            (nm, vl) => paramEnv.m.set(nm, vl),
-            walkDefault
-          );
-          break;
-        }
-        const argVal =
-          idx < argNodes.length
-            ? argNodes[idx]?.type === Xt
-              ? { k: 'dyn' }
-              : evalExpr(argNodes[idx], callerEnv, modCtx)
-            : { k: 'undef' };
-        bindPattern(param, argVal, paramEnv, modCtx, (nm, vl) => paramEnv.m.set(nm, vl), walkDefault);
-      }
-      if (!fnNode.body) return { k: 'undef' };
-      const bodyEnv = { m: new Map(), p: paramEnv, f: callerFnOwner, d: callerCondDepth };
-      const hoisted = new Set();
-      collectHoistedVars(fnNode.body, hoisted);
-      if (fnNode.body.type === Ce) collectLexicalDecls(fnNode.body.body, hoisted);
-      for (const nm of hoisted) bodyEnv.m.set(nm, { k: 'dyn' });
+      const callerModCtx = genStepOpts?.callerModCtx ?? activeModCtx;
+      const calleeModCtx = fnVal.modCtx
+        ? fnVal.modCtx.errors === rootModCtx.errors
+          ? fnVal.modCtx
+          : { ...fnVal.modCtx, errors: rootModCtx.errors }
+        : activeModCtx;
+      const flatArgs = flattenCallArgNodes(argNodes, callerEnv, callerModCtx);
 
+      const prevModCtx = activeModCtx;
       const prevBucket = activeReturnBucket;
       const prevGen = activeGenState;
+      const prevGenInst = activeGenInstance;
       const retVals = [];
-      activeReturnBucket = retVals;
-      activeGenState = genStepTarget !== null ? { curSeg: 0, targetSeg: genStepTarget } : null;
+
+      activeModCtx = calleeModCtx;
       try {
+        let paramEnv;
+        let bodyEnv;
+        let freshBody = true;
+        if (genInst?.frame) {
+          paramEnv = genInst.frame.paramEnv;
+          bodyEnv = genInst.frame.bodyEnv;
+          freshBody = false;
+        } else {
+          paramEnv = { m: new Map(), p: fnVal.env, f: callerFnOwner, d: callerCondDepth };
+          if (fnNode.type === je && fnNode.id?.name) paramEnv.m.set(fnNode.id.name, fnVal);
+          const walkDefault = (defNode) =>
+            walkNode(defNode, callerFnOwner, callerCondDepth, paramEnv, paramEnv, false, nextCallDepth);
+          const params = fnNode.params ?? [];
+          let sawUnknownSpread = false;
+          for (let idx = 0; idx < params.length; idx += 1) {
+            const param = params[idx];
+            if (param?.type === Gt) {
+              const restElems = [];
+              let dyn = sawUnknownSpread;
+              for (let aIdx = idx; aIdx < flatArgs.length; aIdx += 1) {
+                const an = flatArgs[aIdx];
+                if (an?.type === Xt) {
+                  dyn = true;
+                } else {
+                  restElems.push(evalExpr(an, callerEnv, callerModCtx));
+                }
+              }
+              bindPattern(
+                param.argument,
+                { k: 'arr', elems: restElems, dyn },
+                paramEnv,
+                activeModCtx,
+                (nm, vl) => paramEnv.m.set(nm, vl),
+                walkDefault
+              );
+              break;
+            }
+            let argVal;
+            if (sawUnknownSpread) {
+              argVal = { k: 'dyn' };
+            } else if (idx < flatArgs.length) {
+              if (flatArgs[idx]?.type === Xt) {
+                sawUnknownSpread = true;
+                argVal = { k: 'dyn' };
+              } else {
+                argVal = evalExpr(flatArgs[idx], callerEnv, callerModCtx);
+              }
+            } else {
+              argVal = { k: 'undef' };
+            }
+            bindPattern(param, argVal, paramEnv, activeModCtx, (nm, vl) => paramEnv.m.set(nm, vl), walkDefault);
+          }
+          if (!fnNode.body) return { k: 'undef' };
+          bodyEnv = { m: new Map(), p: paramEnv, f: callerFnOwner, d: callerCondDepth };
+          const hoisted = new Set();
+          collectHoistedVars(fnNode.body, hoisted);
+          if (fnNode.body.type === Ce) collectLexicalDecls(fnNode.body.body, hoisted);
+          for (const nm of hoisted) bodyEnv.m.set(nm, { k: 'dyn' });
+          if (fnNode.body.type === Ce) {
+            hoistFunctionDecls(fnNode.body.body, bodyEnv, activeModCtx);
+          }
+          if (genInst) {
+            genInst.frame = { paramEnv, bodyEnv };
+          }
+        }
+        if (!fnNode.body) return { k: 'undef' };
+
+        activeReturnBucket = retVals;
+        activeGenInstance = genInst;
+        activeGenState =
+          genStepTarget !== null
+            ? {
+                curSeg: 0,
+                targetSeg: genStepTarget,
+                minSeg: genStepOpts?.minSeg ?? 0,
+                yielded: false,
+              }
+            : null;
+
         if (fnNode.body.type === Ce) {
-          hoistFunctionDecls(fnNode.body.body, bodyEnv);
+          if (freshBody && !genInst) {
+            // already hoisted above
+          }
           walkStmts(fnNode.body.body, callerFnOwner, callerCondDepth, bodyEnv, bodyEnv, false, nextCallDepth);
         } else {
           walkNode(fnNode.body, callerFnOwner, callerCondDepth, bodyEnv, bodyEnv, false, nextCallDepth);
-          retVals.push(evalExpr(fnNode.body, bodyEnv, modCtx));
+          retVals.push(evalExpr(fnNode.body, bodyEnv, activeModCtx));
+        }
+        if (genInst && activeGenState) {
+          if (genStepTarget === Infinity || !activeGenState.yielded) {
+            genInst.done = true;
+          }
         }
       } finally {
+        activeModCtx = prevModCtx;
         activeReturnBucket = prevBucket;
         activeGenState = prevGen;
+        activeGenInstance = prevGenInst;
       }
       if (retVals.length === 0) return { k: 'undef' };
       if (retVals.length === 1) return retVals[0];
@@ -1207,24 +1442,39 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
     const handleRequireCall = (reqVal, specStr) => {
       if (specStr === null) return;
-      cjsRequireSpecs.push({ spec: specStr, base: reqVal.base ?? modPath, dynBase: !!reqVal.dynBase });
+      cjsRequireSpecs.push({ spec: specStr, base: reqVal.base ?? activeModCtx.modPath, dynBase: !!reqVal.dynBase });
     };
 
     const handleResolveCall = (resVal, specStr) => {
       if (specStr === null) return;
-      cjsResolveSpecs.push({ spec: specStr, base: resVal.base ?? modPath, dynBase: !!resVal.dynBase });
+      cjsResolveSpecs.push({ spec: specStr, base: resVal.base ?? activeModCtx.modPath, dynBase: !!resVal.dynBase });
     };
 
-    const dispatchCallee = (calVal, argNodes, env, fnOwner, condDepth, callDepth, callAstNode) => {
+    const dispatchCallee = (calVal, rawArgNodes, env, fnOwner, condDepth, callDepth, callAstNode) => {
       if (!calVal) return;
+      const argNodes = flattenCallArgNodes(rawArgNodes, env, activeModCtx);
+      const hasUnknownSpread = argNodes.some((a) => a?.type === Xt);
+      if (calVal.k === 'bind_m' && calVal.target) {
+        let bound = calVal.target;
+        if (
+          !hasUnknownSpread &&
+          (calVal.target.k === 'req' || calVal.target.k === 'reqres' || calVal.target.k === 'creq')
+        ) {
+          const boundArg0 = argNodes.length >= 2 ? evalExpr(argNodes[1], env, activeModCtx) : undefined;
+          bound = { ...calVal.target, boundArg0 };
+        }
+        if (callAstNode) callAstNode.__retVal = bound;
+        return;
+      }
       if (calVal.k === 'call_m' && calVal.target) {
         dispatchCallee(calVal.target, argNodes.slice(1), env, fnOwner, condDepth, callDepth, callAstNode);
         return;
       }
       if (calVal.k === 'apply_m' && calVal.target) {
-        const arrVal = argNodes[1] ? evalExpr(argNodes[1], env, modCtx) : null;
+        const arrVal = argNodes[1] ? evalExpr(argNodes[1], env, activeModCtx) : null;
         if (arrVal?.k === 'arr') {
           const synthArgs = arrVal.elems.map((ev) => ({ type: '__Val', __retVal: ev }));
+          if (arrVal.dyn) synthArgs.push({ type: Xt, argument: { type: '__Val', __retVal: { k: 'dyn' } } });
           dispatchCallee(calVal.target, synthArgs, env, fnOwner, condDepth, callDepth, callAstNode);
         } else if (!argNodes[1] || arrVal?.k === 'undef') {
           dispatchCallee(calVal.target, [], env, fnOwner, condDepth, callDepth, callAstNode);
@@ -1232,49 +1482,113 @@ export async function verifyProductionBundles(Mt, options = {}) {
         return;
       }
       if (calVal.k === 'refl_apply' && argNodes.length >= 2) {
-        const targetFn = evalExpr(argNodes[0], env, modCtx);
-        const arrVal = argNodes[2] ? evalExpr(argNodes[2], env, modCtx) : null;
+        const targetFn = evalExpr(argNodes[0], env, activeModCtx);
+        const arrVal = argNodes[2] ? evalExpr(argNodes[2], env, activeModCtx) : null;
         if (arrVal?.k === 'arr') {
           const synthArgs = arrVal.elems.map((ev) => ({ type: '__Val', __retVal: ev }));
+          if (arrVal.dyn) synthArgs.push({ type: Xt, argument: { type: '__Val', __retVal: { k: 'dyn' } } });
           dispatchCallee(targetFn, synthArgs, env, fnOwner, condDepth, callDepth, callAstNode);
         } else if (!argNodes[2] || arrVal?.k === 'undef') {
           dispatchCallee(targetFn, [], env, fnOwner, condDepth, callDepth, callAstNode);
         }
         return;
       }
+      if (calVal.k === 'url_tostr') {
+        if (callAstNode) callAstNode.__retVal = { k: 'str', v: calVal.href };
+        return;
+      }
+      if (calVal.k === 'arr_push' && calVal.arr) {
+        if (calVal.arr.fn === undefined || calVal.arr.fn === fnOwner) {
+          if (hasUnknownSpread) {
+            calVal.arr.dyn = true;
+          } else {
+            for (const an of argNodes) calVal.arr.elems.push(evalExpr(an, env, activeModCtx));
+          }
+        }
+        return;
+      }
+      if (calVal.k === 'npath_fn') {
+        if (!hasUnknownSpread && callAstNode) {
+          const strs = [];
+          let ok = true;
+          for (const an of argNodes) {
+            const sv = evalStr(an, env, activeModCtx);
+            if (sv === null) {
+              ok = false;
+              break;
+            }
+            strs.push(sv);
+          }
+          if (ok) {
+            try {
+              if (calVal.op === 'join' && strs.length > 0) callAstNode.__retVal = { k: 'str', v: A.join(...strs) };
+              else if (calVal.op === 'resolve') callAstNode.__retVal = { k: 'str', v: A.resolve(K, ...strs) };
+              else if (calVal.op === 'dirname' && strs.length >= 1) {
+                callAstNode.__retVal = { k: 'str', v: A.dirname(strs[0]) };
+              }
+            } catch {}
+          }
+        }
+        return;
+      }
+      if (calVal.k === 'nurl_fn' && !hasUnknownSpread && argNodes.length >= 1) {
+        const a0 = evalExpr(argNodes[0], env, activeModCtx);
+        if (callAstNode) {
+          try {
+            if (calVal.op === 'fileURLToPath' && (a0.k === 'str' || a0.k === 'url')) {
+              callAstNode.__retVal = { k: 'str', v: ut(a0.k === 'url' ? a0.href : a0.v) };
+            } else if (calVal.op === 'pathToFileURL' && a0.k === 'str') {
+              callAstNode.__retVal = { k: 'url', href: ge(a0.v).href };
+            }
+          } catch {}
+        }
+        return;
+      }
       if (calVal.k === 'creq') {
-        const argVal = calVal.boundArg0 ?? (argNodes[0] ? evalExpr(argNodes[0], env, modCtx) : null);
-        const rv = resolveCreateRequireVal(argVal, modCtx, true);
+        const argVal =
+          calVal.boundArg0 ??
+          (hasUnknownSpread ? { k: 'dyn' } : argNodes[0] ? evalExpr(argNodes[0], env, activeModCtx) : null);
+        const rv = resolveCreateRequireVal(argVal, activeModCtx, true);
         if (callAstNode) callAstNode.__retVal = rv;
         return;
       }
-      if (calVal.k === 'get_builtin' && argNodes.length >= 1) {
-        const sp = evalStr(argNodes[0], env, modCtx);
-        if (sp !== null) builtinProbes.push(sp);
+      if (calVal.k === 'get_builtin' && !hasUnknownSpread && argNodes.length >= 1) {
+        const sp = evalStr(argNodes[0], env, activeModCtx);
+        if (sp !== null) {
+          builtinProbes.push(sp);
+          const bn = builtinNamespaceForSpec(sp);
+          if (bn && callAstNode) callAstNode.__retVal = bn;
+        }
         return;
       }
       if (calVal.k === 'req') {
         const sp = calVal.boundArg0?.k === 'str'
           ? calVal.boundArg0.v
-          : argNodes.length >= 1
-            ? evalStr(argNodes[0], env, modCtx)
+          : !hasUnknownSpread && argNodes.length >= 1
+            ? evalStr(argNodes[0], env, activeModCtx)
             : null;
         handleRequireCall(calVal, sp);
+        if (sp !== null && callAstNode) {
+          const bn = builtinNamespaceForSpec(sp);
+          if (bn) callAstNode.__retVal = bn;
+        }
         return;
       }
       if (calVal.k === 'reqres') {
         const sp = calVal.boundArg0?.k === 'str'
           ? calVal.boundArg0.v
-          : argNodes.length >= 1
-            ? evalStr(argNodes[0], env, modCtx)
+          : !hasUnknownSpread && argNodes.length >= 1
+            ? evalStr(argNodes[0], env, activeModCtx)
             : null;
         handleResolveCall(calVal, sp);
         return;
       }
       if (calVal.k === 'gen_next' && calVal.gen?.fn) {
         const g = calVal.gen;
-        const targetSeg = calVal.exhaust ? Infinity : (g.step ?? 0);
-        if (!calVal.exhaust) g.step = targetSeg + 1;
+        if (g.done) return;
+        const prevStep = g.step ?? 0;
+        const targetSeg = calVal.exhaust ? Infinity : prevStep;
+        if (!calVal.exhaust) g.step = prevStep + 1;
         else g.step = Infinity;
         const maxD = inUncalledPass ? 2 : 6;
         const maxBytes = inUncalledPass ? 2048 : 16384;
@@ -1284,14 +1598,19 @@ export async function verifyProductionBundles(Mt, options = {}) {
           g.fn.node.end - g.fn.node.start <= maxBytes &&
           (g.fn.c = (g.fn.c ?? 0) + 1) <= maxCalls
         ) {
-          invokeInlineFn(g.fn, g.args, g.callEnv, fnOwner, condDepth, callDepth + 1, targetSeg);
+          invokeInlineFn(g.fn, g.args, g.callEnv, fnOwner, condDepth, callDepth + 1, {
+            gen: g,
+            targetSeg,
+            minSeg: prevStep,
+            callerModCtx: g.callerModCtx ?? activeModCtx,
+          });
         } else {
           calledFnNodes.delete(g.fn.node);
         }
         return;
       }
-      if (calVal.k === 'prom_then' && argNodes.length >= 1) {
-        const cb = evalExpr(argNodes[0], env, modCtx);
+      if (calVal.k === 'prom_then' && !hasUnknownSpread && argNodes.length >= 1) {
+        const cb = evalExpr(argNodes[0], env, activeModCtx);
         if (cb?.k === 'fn' && !cb.node.generator) {
           const maxD = inUncalledPass ? 2 : 6;
           if (callDepth < maxD) {
@@ -1301,11 +1620,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
         return;
       }
-      if (calVal.k === 'obj_assign' && argNodes.length >= 1) {
-        const dst = evalExpr(argNodes[0], env, modCtx);
+      if (calVal.k === 'obj_assign' && !hasUnknownSpread && argNodes.length >= 1) {
+        const dst = evalExpr(argNodes[0], env, activeModCtx);
         if (dst?.k === 'obj' && dst.fn === fnOwner) {
           for (let ai = 1; ai < argNodes.length; ai += 1) {
-            const sv = evalExpr(argNodes[ai], env, modCtx);
+            const sv = evalExpr(argNodes[ai], env, activeModCtx);
             const ep = enumerablePropsOf(sv);
             if (ep.dyn) dst.props.push({ dyn: true });
             for (const [qk, qv] of ep.entries) dst.props.push({ key: qk, val: qv });
@@ -1316,7 +1635,17 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
       if (calVal.k === 'fn' && calVal.node.generator) {
         if (callAstNode) {
-          callAstNode.__retVal = { k: 'gen', fn: calVal, args: argNodes, callEnv: env, step: 0 };
+          callAstNode.__retVal = {
+            k: 'gen',
+            fn: calVal,
+            args: argNodes,
+            callEnv: env,
+            callerModCtx: activeModCtx,
+            step: 0,
+            done: false,
+            frame: null,
+            delegatedMap: new Map(),
+          };
         }
         return;
       }
@@ -1343,19 +1672,67 @@ export async function verifyProductionBundles(Mt, options = {}) {
       const isLive = () =>
         !dead &&
         (activeGenState === null ||
-          activeGenState.targetSeg === Infinity ||
-          activeGenState.curSeg === activeGenState.targetSeg);
+          (activeGenState.targetSeg === Infinity
+            ? activeGenState.curSeg >= (activeGenState.minSeg ?? 0)
+            : activeGenState.curSeg === activeGenState.targetSeg));
 
       if (node.type === 'YieldExpression') {
         if (node.argument) walkNode(node.argument, v, condDepth, y, T, dead, callDepth);
-        if (isLive() && node.delegate && node.argument) {
-          const subGen = evalExpr(node.argument, y, modCtx);
+        if (!dead && activeGenState) {
+          if (node.delegate && node.argument) {
+            let delState = activeGenInstance?.delegatedMap?.get(node) ?? null;
+            const delVal = delState ? delState.val : evalExpr(node.argument, y, activeModCtx);
+            if (!delState && activeGenInstance?.delegatedMap && delVal?.k === 'gen') {
+              delState = { val: delVal, yieldsDone: 0 };
+              activeGenInstance.delegatedMap.set(node, delState);
+            }
+            if (delVal?.k === 'arr' && !delVal.dyn) {
+              const count = delVal.elems.length;
+              if (
+                activeGenState.targetSeg !== Infinity &&
+                activeGenState.curSeg <= activeGenState.targetSeg &&
+                activeGenState.curSeg + count > activeGenState.targetSeg
+              ) {
+                activeGenState.yielded = true;
+              }
+              if (activeGenState.targetSeg !== Infinity) activeGenState.curSeg += count;
+            } else if (delVal?.k === 'str') {
+              const count = Array.from(delVal.v).length;
+              if (
+                activeGenState.targetSeg !== Infinity &&
+                activeGenState.curSeg <= activeGenState.targetSeg &&
+                activeGenState.curSeg + count > activeGenState.targetSeg
+              ) {
+                activeGenState.yielded = true;
+              }
+              if (activeGenState.targetSeg !== Infinity) activeGenState.curSeg += count;
+            } else if (delVal?.k === 'gen' && delVal.fn) {
+              if (activeGenState.targetSeg === Infinity) {
+                dispatchCallee({ k: 'gen_next', gen: delVal, exhaust: true }, [], y, v, condDepth, callDepth, null);
+              } else {
+                const st = delState ?? { val: delVal, yieldsDone: 0 };
+                while (!st.val.done && activeGenState.curSeg + st.yieldsDone <= activeGenState.targetSeg) {
+                  dispatchCallee({ k: 'gen_next', gen: st.val, exhaust: false }, [], y, v, condDepth, callDepth, null);
+                  if (!st.val.done) {
+                    st.yieldsDone += 1;
+                    activeGenState.yielded = true;
+                  }
+                }
+                activeGenState.curSeg += st.yieldsDone;
+              }
+            } else {
+              if (activeGenState.curSeg === activeGenState.targetSeg) activeGenState.yielded = true;
+              if (activeGenState.targetSeg !== Infinity) activeGenState.curSeg += 1;
+            }
+          } else {
+            if (activeGenState.curSeg === activeGenState.targetSeg) activeGenState.yielded = true;
+            if (activeGenState.targetSeg !== Infinity) activeGenState.curSeg += 1;
+          }
+        } else if (!dead && !activeGenState && node.delegate && node.argument) {
+          const subGen = evalExpr(node.argument, y, activeModCtx);
           if (subGen?.k === 'gen' && subGen.fn) {
             dispatchCallee({ k: 'gen_next', gen: subGen, exhaust: true }, [], y, v, condDepth, callDepth, null);
           }
-        }
-        if (!dead && activeGenState && activeGenState.targetSeg !== Infinity) {
-          activeGenState.curSeg += 1;
         }
         return;
       }
@@ -1366,6 +1743,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
       if (node.type === Cn && node.declaration) {
         walkNode(node.declaration, v, condDepth, y, T, dead, callDepth);
+        if (defaultExportExpr !== null && node.declaration === defaultExportExpr && isLive()) {
+          defaultExportVal = evalExpr(node.declaration, y, activeModCtx);
+        }
         return;
       }
 
@@ -1378,7 +1758,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         collectLexicalDecls(ast.body, hoisted);
         for (const nm of hoisted) y.m.set(nm, { k: 'dyn' });
         for (const [nm, val] of preboundImports) y.m.set(nm, val);
-        hoistFunctionDecls(ast.body, y);
+        hoistFunctionDecls(ast.body, y, activeModCtx);
         walkStmts(ast.body, 0, 0, y, T, dead, callDepth);
         return;
       }
@@ -1401,13 +1781,13 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const lex = new Set();
         collectLexicalDecls(cjsWrapperBody.body, lex);
         for (const nm of lex) y.m.set(nm, { k: 'dyn' });
-        hoistFunctionDecls(cjsWrapperBody.body, y);
+        hoistFunctionDecls(cjsWrapperBody.body, y, activeModCtx);
         walkStmts(cjsWrapperBody.body, 0, 0, y, T, dead, callDepth);
         return;
       }
 
       if (node.type === be || node.type === je || node.type === Oe) {
-        allFns.push({ node, declEnv: y, dead });
+        allFns.push({ node, declEnv: y, dead, fnModCtx: activeModCtx });
         return;
       }
 
@@ -1418,7 +1798,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         if (lex.size) {
           y = { m: new Map(), p: y, f: v, d: condDepth + 1 };
           for (const nm of lex) y.m.set(nm, { k: 'dyn' });
-          for (const cs of node.cases ?? []) hoistFunctionDecls(cs.consequent, y);
+          for (const cs of node.cases ?? []) hoistFunctionDecls(cs.consequent, y, activeModCtx);
         }
         for (const cs of node.cases ?? []) {
           if (cs.test) walkNode(cs.test, v, condDepth + 1, y, T, dead, callDepth);
@@ -1428,21 +1808,35 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
 
       if (node.type === Ce) {
-        const lex = new Set();
-        collectLexicalDecls(node.body, lex);
-        if (lex.size) {
-          y = { m: new Map(), p: y, f: v, d: condDepth };
-          for (const nm of lex) y.m.set(nm, { k: 'dyn' });
+        let blockEnv = activeGenInstance ? node.__genEnvs?.get(activeGenInstance) : null;
+        if (!blockEnv) {
+          const lex = new Set();
+          collectLexicalDecls(node.body, lex);
+          if (lex.size) {
+            blockEnv = { m: new Map(), p: y, f: v, d: condDepth };
+            for (const nm of lex) blockEnv.m.set(nm, { k: 'dyn' });
+          } else {
+            blockEnv = y;
+          }
+          hoistFunctionDecls(node.body, blockEnv, activeModCtx);
+          if (activeGenInstance) {
+            if (!node.__genEnvs) node.__genEnvs = new WeakMap();
+            node.__genEnvs.set(activeGenInstance, blockEnv);
+          }
         }
-        hoistFunctionDecls(node.body, y);
-        walkStmts(node.body, v, condDepth, y, T, dead, callDepth);
+        walkStmts(node.body, v, condDepth, blockEnv, T, dead, callDepth);
         return;
       }
 
       if (node.type === Jt) {
         if (node.argument) walkNode(node.argument, v, condDepth, y, T, dead, callDepth);
-        if (isLive() && activeReturnBucket) {
-          activeReturnBucket.push(node.argument ? evalExpr(node.argument, y, modCtx) : { k: 'undef' });
+        if (isLive()) {
+          if (activeReturnBucket) {
+            activeReturnBucket.push(node.argument ? evalExpr(node.argument, y, activeModCtx) : { k: 'undef' });
+          }
+          if (activeGenInstance) {
+            activeGenInstance.done = true;
+          }
         }
         return;
       }
@@ -1482,7 +1876,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         for (const decl of node.declarations ?? []) {
           if (decl.init) walkNode(decl.init, v, condDepth, y, T, dead, callDepth);
           const liveNow = isLive();
-          const initVal = liveNow && decl.init ? evalExpr(decl.init, y, modCtx) : { k: 'undef' };
+          const initVal = liveNow && decl.init ? evalExpr(decl.init, y, activeModCtx) : { k: 'undef' };
           if (decl.id) walkNode(decl.id, v, condDepth, y, T, dead, callDepth);
           if (liveNow && targetScope) {
             if (decl.init === null) {
@@ -1490,7 +1884,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
                 targetScope.m.set(decl.id.name, { k: 'undef' });
               }
             } else {
-              bindPattern(decl.id, initVal, y, modCtx, (nm, boundVal) => {
+              bindPattern(decl.id, initVal, y, activeModCtx, (nm, boundVal) => {
                 if (node.kind !== 'var' || condDepth <= (targetScope.d ?? 0) || isCap(boundVal)) {
                   targetScope.m.set(nm, boundVal);
                 } else if (!isCap(targetScope.m.get(nm))) {
@@ -1609,7 +2003,15 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
       if (node.type === at) {
         if (node.body) {
-          if (node.body.type === Ve) node.body.__lbl = node.label?.name ?? null;
+          if (
+            node.body.type === Ve ||
+            node.body.type === Ke ||
+            node.body.type === Ge ||
+            node.body.type === Zt ||
+            node.body.type === Ht
+          ) {
+            node.body.__lbl = node.label?.name ?? null;
+          }
           walkNode(node.body, v, condDepth, y, T, dead, callDepth);
         }
         return;
@@ -1645,9 +2047,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (node.type === Ge || node.type === Ke) {
         walkNode(node.right, v, condDepth, y, T, dead, callDepth);
         if (isLive() && node.type === Ke) {
-          const rv = evalExpr(node.right, y, modCtx);
+          const rv = evalExpr(node.right, y, activeModCtx);
           if (rv?.k === 'gen' && rv.fn) {
-            dispatchCallee({ k: 'gen_next', gen: rv, exhaust: true }, [], y, v, condDepth, callDepth, null);
+            const exitsFirst = mustExitLoopFirstIter(node.body, node.__lbl ?? null);
+            dispatchCallee({ k: 'gen_next', gen: rv, exhaust: !exitsFirst }, [], y, v, condDepth, callDepth, null);
           }
         }
         const rhs = node.right;
@@ -1675,16 +2078,16 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (node.type === Nt) {
         if (node.right) walkNode(node.right, v, condDepth, y, T, dead, callDepth);
         const liveNow = isLive();
-        const rhsVal = liveNow && node.operator === '=' ? evalExpr(node.right, y, modCtx) : null;
+        const rhsVal = liveNow && node.operator === '=' ? evalExpr(node.right, y, activeModCtx) : null;
         if (node.left) walkNode(node.left, v, condDepth, y, T, dead, callDepth);
         const effDead = !liveNow;
         if (node.left?.type === Be) {
-          if (node.operator === '=') mutateMemberProp(node.left, rhsVal, y, v, condDepth, effDead, modCtx);
-          else mutateMemberProp(node.left, { k: 'dyn' }, y, v, condDepth + 1, effDead, modCtx);
+          if (node.operator === '=') mutateMemberProp(node.left, rhsVal, y, v, condDepth, effDead, activeModCtx);
+          else mutateMemberProp(node.left, { k: 'dyn' }, y, v, condDepth + 1, effDead, activeModCtx);
           return;
         }
         if (node.operator === '=') {
-          bindPattern(node.left, rhsVal, y, modCtx, (nm, vl) => assignVar(y, nm, vl, v, condDepth, effDead));
+          bindPattern(node.left, rhsVal, y, activeModCtx, (nm, vl) => assignVar(y, nm, vl, v, condDepth, effDead));
         } else {
           const names = new Set();
           collectPatternNames(node.left, names);
@@ -1702,19 +2105,19 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (node.type === zt) {
         const effDead = !isLive();
         if (node.argument?.type === P) assignVar(y, node.argument.name, { k: 'dyn' }, v, condDepth, effDead);
-        else if (node.argument?.type === Be) mutateMemberProp(node.argument, { k: 'dyn' }, y, v, condDepth + 1, effDead, modCtx);
+        else if (node.argument?.type === Be) mutateMemberProp(node.argument, { k: 'dyn' }, y, v, condDepth + 1, effDead, activeModCtx);
         return;
       }
 
       if (node.type === dt && node.operator === 'delete' && node.argument?.type === Be) {
-        mutateMemberProp(node.argument, { k: 'del' }, y, v, condDepth, !isLive(), modCtx);
+        mutateMemberProp(node.argument, { k: 'del' }, y, v, condDepth, !isLive(), activeModCtx);
         return;
       }
 
       if (node.type === Xt) {
         if (node.argument) walkNode(node.argument, v, condDepth, y, T, dead, callDepth);
         if (isLive() && node.argument) {
-          const sv = evalExpr(node.argument, y, modCtx);
+          const sv = evalExpr(node.argument, y, activeModCtx);
           if (sv?.k === 'gen' && sv.fn) {
             dispatchCallee({ k: 'gen_next', gen: sv, exhaust: true }, [], y, v, condDepth, callDepth, null);
           }
@@ -1724,11 +2127,18 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
       if (node.type === zn) {
         if (node.source) walkNode(node.source, v, condDepth, y, T, dead, callDepth);
-        const liveSrc = isLive() && node.source ? evalStr(node.source, y, modCtx) : null;
+        const liveSrc = isLive() && node.source ? evalStr(node.source, y, activeModCtx) : null;
         if (node.options) walkNode(node.options, v, condDepth, y, T, dead, callDepth);
         if (isLive() && liveSrc !== null) {
-          const { importType, badAttr } = parseDynamicImportOptions(node.options, y, modCtx);
-          esmSpecs.push({ spec: liveSrc, importType, badAttr, isStatic: false });
+          const { importType, badAttr } = parseDynamicImportOptions(node.options, y, activeModCtx);
+          esmSpecs.push({
+            spec: liveSrc,
+            importType,
+            badAttr,
+            isStatic: false,
+            baseHref: activeModCtx.modHref,
+            basePath: activeModCtx.modPath,
+          });
         }
         return;
       }
@@ -1737,11 +2147,24 @@ export async function verifyProductionBundles(Mt, options = {}) {
         if (node.callee) walkNode(node.callee, v, condDepth, y, T, dead, callDepth);
         const isUrlCtor = isLive() && node.callee?.type === P && node.callee.name === 'URL';
         const evalArgs = [];
+        let hasUnknownSpread = false;
         for (const arg of node.arguments ?? []) {
           if (arg) walkNode(arg, v, condDepth, y, T, dead, callDepth);
-          if (isUrlCtor && arg) evalArgs.push(evalExpr(arg, y, modCtx));
+          if (isUrlCtor && arg) {
+            if (arg.type === Xt) {
+              const sv = evalExpr(arg.argument, y, activeModCtx);
+              if (sv.k === 'arr') {
+                evalArgs.push(...sv.elems);
+                if (sv.dyn) hasUnknownSpread = true;
+              } else {
+                hasUnknownSpread = true;
+              }
+            } else {
+              evalArgs.push(evalExpr(arg, y, activeModCtx));
+            }
+          }
         }
-        if (isUrlCtor) {
+        if (isUrlCtor && !hasUnknownSpread) {
           const a0 = evalArgs[0];
           const a1 = evalArgs.length > 1 ? evalArgs[1] : null;
           const s0 = a0?.k === 'str' ? a0.v : a0?.k === 'url' ? a0.href : null;
@@ -1766,16 +2189,26 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
       if (node.type === Qt) {
         if (node.callee) walkNode(node.callee, v, condDepth, y, T, dead, callDepth);
-        const calVal = isLive() && node.callee ? evalExpr(node.callee, y, modCtx) : null;
+        const calVal = isLive() && node.callee ? evalExpr(node.callee, y, activeModCtx) : null;
         const evalArgs = [];
         for (const arg of node.arguments ?? []) {
           if (arg) walkNode(arg, v, condDepth, y, T, dead, callDepth);
           if (isLive() && arg) {
-            evalArgs.push(
-              arg.type === Xt
-                ? { type: Xt, argument: { type: '__Val', __retVal: evalExpr(arg.argument, y, modCtx) } }
-                : { type: '__Val', __retVal: evalExpr(arg, y, modCtx) }
-            );
+            if (arg.type === Xt) {
+              const sv = evalExpr(arg.argument, y, activeModCtx);
+              if (sv.k === 'arr') {
+                for (const el of sv.elems) evalArgs.push({ type: '__Val', __retVal: el });
+                if (sv.dyn) evalArgs.push({ type: Xt, argument: { type: '__Val', __retVal: { k: 'dyn' } } });
+              } else if (sv.k === 'str') {
+                for (const ch of Array.from(sv.v)) {
+                  evalArgs.push({ type: '__Val', __retVal: { k: 'str', v: ch } });
+                }
+              } else {
+                evalArgs.push({ type: Xt, argument: { type: '__Val', __retVal: { k: 'dyn' } } });
+              }
+            } else {
+              evalArgs.push({ type: '__Val', __retVal: evalExpr(arg, y, activeModCtx) });
+            }
           }
         }
         if (isLive()) {
@@ -1802,34 +2235,42 @@ export async function verifyProductionBundles(Mt, options = {}) {
     // cannot mutate outer import-attribute objects, while still collecting all dependencies inside them.
     inUncalledPass = true;
     for (let idx = 0; idx < allFns.length; idx += 1) {
-      const { node: fnNode, declEnv, dead: declDead } = allFns[idx];
+      const { node: fnNode, declEnv, dead: declDead, fnModCtx } = allFns[idx];
       if (calledFnNodes.has(fnNode)) continue;
-      const fnId = ++fnSeq;
-      const pEnv = { m: new Map(), p: declEnv, f: fnId, d: 0 };
-      if (fnNode.type === je && fnNode.id?.name) pEnv.m.set(fnNode.id.name, { k: 'fn', node: fnNode, env: declEnv });
-      const pNames = new Set();
-      for (const param of fnNode.params ?? []) collectPatternNames(param, pNames);
-      for (const nm of pNames) pEnv.m.set(nm, { k: 'dyn' });
-      for (const param of fnNode.params ?? []) walkNode(param, fnId, 0, pEnv, pEnv, declDead, 0);
-      if (fnNode.body) {
-        const bEnv = { m: new Map(), p: pEnv, f: fnId, d: 0 };
-        const hoisted = new Set();
-        collectHoistedVars(fnNode.body, hoisted);
-        if (fnNode.body.type === Ce) collectLexicalDecls(fnNode.body.body, hoisted);
-        for (const nm of hoisted) bEnv.m.set(nm, { k: 'dyn' });
-        if (fnNode.body.type === Ce) {
-          hoistFunctionDecls(fnNode.body.body, bEnv);
-          walkStmts(fnNode.body.body, fnId, 0, bEnv, bEnv, declDead, 0);
-        } else {
-          walkNode(fnNode.body, fnId, 0, bEnv, bEnv, declDead, 0);
+      const prevModCtx = activeModCtx;
+      activeModCtx = fnModCtx ?? rootModCtx;
+      try {
+        const fnId = ++fnSeq;
+        const pEnv = { m: new Map(), p: declEnv, f: fnId, d: 0 };
+        if (fnNode.type === je && fnNode.id?.name) {
+          pEnv.m.set(fnNode.id.name, { k: 'fn', node: fnNode, env: declEnv, modCtx: activeModCtx });
         }
+        const pNames = new Set();
+        for (const param of fnNode.params ?? []) collectPatternNames(param, pNames);
+        for (const nm of pNames) pEnv.m.set(nm, { k: 'dyn' });
+        for (const param of fnNode.params ?? []) walkNode(param, fnId, 0, pEnv, pEnv, declDead, 0);
+        if (fnNode.body) {
+          const bEnv = { m: new Map(), p: pEnv, f: fnId, d: 0 };
+          const hoisted = new Set();
+          collectHoistedVars(fnNode.body, hoisted);
+          if (fnNode.body.type === Ce) collectLexicalDecls(fnNode.body.body, hoisted);
+          for (const nm of hoisted) bEnv.m.set(nm, { k: 'dyn' });
+          if (fnNode.body.type === Ce) {
+            hoistFunctionDecls(fnNode.body.body, bEnv, activeModCtx);
+            walkStmts(fnNode.body.body, fnId, 0, bEnv, bEnv, declDead, 0);
+          } else {
+            walkNode(fnNode.body, fnId, 0, bEnv, bEnv, declDead, 0);
+          }
+        }
+      } finally {
+        activeModCtx = prevModCtx;
       }
     }
 
     const exportedValMap = new Map();
     if (isModule && topModuleEnv) {
       if (defaultExportExpr) {
-        exportedValMap.set('default', evalExpr(defaultExportExpr, topModuleEnv, modCtx));
+        exportedValMap.set('default', defaultExportVal ?? evalExpr(defaultExportExpr, topModuleEnv, rootModCtx));
       }
       for (const [expName, locName] of localExportMap) {
         if (locName === '*default*') continue;
@@ -1858,7 +2299,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       for (const [expName, { spec: reSpec, importedName: reImp }] of reExportMap) {
         const bns = builtinNamespaceForSpec(reSpec);
         if (bns) {
-          const pv = reImp === 'default' ? bns : propVal(bns, reImp, modCtx);
+          const pv = reImp === 'default' ? bns : propVal(bns, reImp, rootModCtx);
           if (pv.k !== 'dyn') exportedValMap.set(expName, pv);
         } else if (resolveLocalImportedVal) {
           const rv = resolveLocalImportedVal(modHref, reSpec, reImp);
@@ -1892,7 +2333,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       starExports,
       requiredImports,
       hasTopLevelAwait,
-      modErrors: modCtx.errors,
+      modErrors: rootModCtx.errors,
       exportedValMap,
     };
   }
@@ -2338,7 +2779,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (!depMod?.exportedValMap) return null;
       if (importedName === '*') return depMod.exportedValMap;
       const v = depMod.exportedValMap.get(importedName);
-      return isCap(v) || v?.k === 'str' || v?.k === 'url' || v?.k === 'obj' || v?.k === 'fn' ? v : null;
+      return v && v.k !== 'dyn' ? v : null;
     };
     if (fmt === 'auto') {
       const asCjs = xe(source, 'cjs', realTarget);
@@ -2388,14 +2829,16 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
     if (inAppPayload(realTarget)) {
       for (const specInfo of esmSpecs) {
-        const local = resolveLocalEsmSpec(realHref, specInfo.spec);
+        const specBaseHref = specInfo.baseHref || realHref;
+        const specBasePath = specInfo.basePath || realTarget;
+        const local = resolveLocalEsmSpec(specBaseHref, specInfo.spec);
         if (local) {
           handleResolvedEsmLocalTarget(realRel, specInfo, local.absTarget, local.urlHref, !!local.outOfApp);
         } else if (specInfo.spec?.startsWith('data:')) {
           if (specInfo.badAttr) C.push(`${realRel} (unsupported import attribute for '${specInfo.spec}')`);
         } else if (specInfo.spec) {
           if (specInfo.badAttr) C.push(`${realRel} (unsupported import attribute for '${specInfo.spec}')`);
-          else recordBareDependency(realRel, realTarget, specInfo.spec, true, specInfo.importType, requiredImports);
+          else recordBareDependency(realRel, specBasePath, specInfo.spec, true, specInfo.importType, requiredImports);
         }
       }
 
@@ -2558,9 +3001,18 @@ export async function verifyProductionBundles(Mt, options = {}) {
     if (isElectron40Builtin(spec)) {
       try {
         const clean = spec.startsWith('node:') ? spec.slice(5) : spec;
-        const bUrl = spec.startsWith('node:') ? spec : `node:${spec}`;
+        const mappedClean =
+          !process.versions.electron && clean === 'original-fs'
+            ? 'fs'
+            : !process.versions.electron && clean === 'original-fs/promises'
+              ? 'fs/promises'
+              : clean;
+        const bUrl =
+          process.versions.electron
+            ? (spec.startsWith('node:') ? spec : `node:${spec}`)
+            : `node:${mappedClean}`;
         const ns = await import(bUrl);
-        const excluded = POST_ELECTRON40_BUILTIN_EXPORTS[clean];
+        const excluded = POST_ELECTRON40_BUILTIN_EXPORTS[mappedClean];
         const entry = {
           kind: 'pkg',
           moduleId: bUrl,

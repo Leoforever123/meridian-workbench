@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import url from 'node:url';
 import zlib from 'node:zlib';
-import { verifyProductionBundles } from './verify-production-bundles.mjs';
+import { POST_ELECTRON40_BUILTIN_EXPORTS, verifyProductionBundles } from './verify-production-bundles.mjs';
 
 // Prevent Electron's ASAR fs wrapper from intercepting default_app.asar paths when run under ELECTRON_RUN_AS_NODE=1
 process.noAsar = true;
@@ -329,12 +329,49 @@ function readAndValidatePackageJson(pkgJsonPath, label) {
   return parsed;
 }
 
+const probedElectronBins = new Map();
+function resolveHostElectronProbeBin(preferredElectronBin = null) {
+  const candidates = [
+    preferredElectronBin,
+    process.env.MERIDIAN_ELECTRON_BIN || null,
+    process.platform === 'linux' && process.arch === 'x64' ? '/usr/lib/electron40/electron' : null,
+  ];
+  for (const cand of candidates) {
+    if (!cand) continue;
+    if (probedElectronBins.has(cand)) {
+      if (probedElectronBins.get(cand)) return cand;
+      continue;
+    }
+    let ok = false;
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        fs.accessSync(cand, fs.constants.X_OK);
+        const res = spawnSync(cand, ['-e', 'process.exit(0)'], {
+          env: {
+            ...process.env,
+            ELECTRON_RUN_AS_NODE: '1',
+            NODE_OPTIONS: '',
+          },
+          timeout: 8000,
+        });
+        ok = res.status === 0;
+      }
+    } catch {
+      ok = false;
+    }
+    probedElectronBins.set(cand, ok);
+    if (ok) return cand;
+  }
+  return process.execPath;
+}
+
 async function verifyStagedAppRuntimeDependencies(
   isolatedAppDir,
   isoParent,
   expectedDeps,
   mainRelPath,
-  collectedSpecs
+  collectedSpecs,
+  preferredElectronBin = null
 ) {
   const canonicalAppDir = fs.realpathSync(isolatedAppDir);
   const esmBareSpecs = Array.from(new Set(collectedSpecs?.esm ?? [])).sort();
@@ -350,6 +387,9 @@ async function verifyStagedAppRuntimeDependencies(
 
   const emptyHome = path.join(isoParent, 'empty-home');
   fs.mkdirSync(emptyHome, { recursive: true });
+  const postE40ExcludedObj = Object.fromEntries(
+    Object.entries(POST_ELECTRON40_BUILTIN_EXPORTS).map(([k, v]) => [k, Array.from(v)])
+  );
   const guardCjsPath = path.join(isoParent, 'cjs-containment-guard.cjs');
   fs.writeFileSync(
     guardCjsPath,
@@ -360,6 +400,24 @@ const path = require('node:path');
 const appRoot = ${JSON.stringify(canonicalAppDir)};
 const appPrefix = appRoot + path.sep;
 const nmRoot = path.join(appRoot, 'node_modules');
+const e40Unpref = new Set(${JSON.stringify(Array.from(ELECTRON40_UNPREFIXED_BUILTINS))});
+const e40PrefOnly = new Set(${JSON.stringify(Array.from(ELECTRON40_PREFIX_ONLY_BUILTINS))});
+const isE40 = (s) =>
+  s === 'electron' || s === 'electron/main' || s === 'electron/renderer' || s === 'electron/common' ||
+  (s.startsWith('node:') ? (e40PrefOnly.has(s) || e40Unpref.has(s.slice(5))) : e40Unpref.has(s));
+const mapOriginalFs = (req) => {
+  if (process.versions.electron || typeof req !== 'string') return req;
+  if (req === 'original-fs' || req === 'node:original-fs') return 'node:fs';
+  if (req === 'original-fs/promises' || req === 'node:original-fs/promises') return 'node:fs/promises';
+  return req;
+};
+if (!process.versions.electron && typeof process.getBuiltinModule === 'function') {
+  const origGetBuiltin = process.getBuiltinModule.bind(process);
+  process.getBuiltinModule = function (id) {
+    if (typeof id === 'string' && !isE40(id)) return undefined;
+    return origGetBuiltin(mapOriginalFs(id));
+  };
+}
 Module.globalPaths.length = 0;
 const origPaths = Module._nodeModulePaths;
 Module._nodeModulePaths = function (from) {
@@ -367,7 +425,16 @@ Module._nodeModulePaths = function (from) {
 };
 const origResolve = Module._resolveFilename;
 Module._resolveFilename = function (request, parent, isMain, options) {
-  const resolved = origResolve.call(this, request, parent, isMain, options);
+  if (
+    typeof request === 'string' &&
+    (/^node:/i.test(request) || (!request.startsWith('.') && !path.isAbsolute(request) && Module.isBuiltin(request))) &&
+    !isE40(request)
+  ) {
+    const err = new Error("Cannot find module '" + request + "'");
+    err.code = 'MODULE_NOT_FOUND';
+    throw err;
+  }
+  const resolved = origResolve.call(this, mapOriginalFs(request), parent, isMain, options);
   if (typeof resolved === 'string' && path.isAbsolute(resolved)) {
     let real = resolved;
     try { real = fs.realpathSync(resolved); } catch {}
@@ -391,9 +458,18 @@ import { Worker } from 'node:worker_threads';
 
 const e40Unpref = new Set(${JSON.stringify(Array.from(ELECTRON40_UNPREFIXED_BUILTINS))});
 const e40PrefOnly = new Set(${JSON.stringify(Array.from(ELECTRON40_PREFIX_ONLY_BUILTINS))});
+const postE40Excluded = Object.fromEntries(
+  Object.entries(${JSON.stringify(postE40ExcludedObj)}).map(([k, arr]) => [k, new Set(arr)])
+);
 const isE40 = (s) =>
   s === 'electron' || s === 'electron/main' || s === 'electron/renderer' || s === 'electron/common' ||
   (s.startsWith('node:') ? (e40PrefOnly.has(s) || e40Unpref.has(s.slice(5))) : e40Unpref.has(s));
+const cleanE40Builtin = (s) => {
+  const c = s.startsWith('node:') ? s.slice(5) : s;
+  if (!process.versions.electron && c === 'original-fs') return 'fs';
+  if (!process.versions.electron && c === 'original-fs/promises') return 'fs/promises';
+  return c;
+};
 
 const appDir = fs.realpathSync(process.cwd());
 const appRootHref = pathToFileURL(appDir + path.sep).href;
@@ -447,9 +523,16 @@ const linkByHref = new Map();
 for (const detail of esmDetails ?? []) {
   if (!detail?.spec) continue;
   if (isE40(detail.spec)) {
-    if (process.versions.electron && detail.spec !== 'electron' && !detail.spec.startsWith('electron/')) {
-      const bHref = detail.spec.startsWith('node:') ? detail.spec : 'node:' + detail.spec;
+    if (detail.spec !== 'electron' && !detail.spec.startsWith('electron/')) {
+      const mappedClean = cleanE40Builtin(detail.spec);
+      const excl = postE40Excluded[mappedClean];
+      const bHref = process.versions.electron
+        ? (detail.spec.startsWith('node:') ? detail.spec : 'node:' + detail.spec)
+        : 'node:' + mappedClean;
       for (const n of detail.importedNames ?? []) {
+        if (!process.versions.electron && excl && excl.has(n)) {
+          throw new SyntaxError(\`The requested module '\${detail.spec}' does not provide an export named '\${n}' in Electron 40\`);
+        }
         let s = linkByHref.get(bHref);
         if (!s) { s = new Set(); linkByHref.set(bHref, s); }
         s.add(n);
@@ -568,6 +651,8 @@ await new Promise((resolve, reject) => {
   });
   const stubObj = Object.fromEntries(eNames.map((n) => [n, n === 'app' ? appStub : makeProxy()]));
   globalThis.__meridianElectronStub = stubObj;
+  globalThis.__meridianE40Builtins = Object.create(null);
+  globalThis.__meridianE40BuiltinDefaults = Object.create(null);
   const electronStubCode =
     eNames.map((n) => \`export const \${n} = globalThis.__meridianElectronStub[\${JSON.stringify(n)}];\`).join('\\n') +
     '\\nexport default globalThis.__meridianElectronStub;\\n';
@@ -583,11 +668,24 @@ await new Promise((resolve, reject) => {
           e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
           throw e;
         }
+        if (!process.versions.electron && isE40(specifier)) {
+          const mapped = cleanE40Builtin(specifier);
+          const rawClean = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
+          if (rawClean === 'original-fs' || rawClean === 'original-fs/promises' || postE40Excluded[mapped]) {
+            return { url: 'meridian-e40-builtin:' + mapped, shortCircuit: true };
+          }
+        }
         const res = nextResolve(specifier, context);
         if (res.url.startsWith('node:') && !isE40(res.url)) {
           const e = new Error(\`ERR_UNKNOWN_BUILTIN_MODULE: Unsupported Electron 40 builtin '\${res.url}'\`);
           e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
           throw e;
+        }
+        if (!process.versions.electron && res.url.startsWith('node:')) {
+          const mapped = cleanE40Builtin(res.url);
+          if (postE40Excluded[mapped]) {
+            return { url: 'meridian-e40-builtin:' + mapped, shortCircuit: true };
+          }
         }
         if (res.url.startsWith('file:')) {
           const rp = fs.realpathSync(fileURLToPath(res.url));
@@ -603,6 +701,24 @@ await new Promise((resolve, reject) => {
         if (url === 'meridian-stub:electron') {
           return { format: 'module', source: electronStubCode, shortCircuit: true };
         }
+        if (!process.versions.electron && url.startsWith('meridian-e40-builtin:')) {
+          const realClean = url.slice('meridian-e40-builtin:'.length);
+          const rawMod = process.getBuiltinModule('node:' + realClean);
+          const excl = postE40Excluded[realClean] || new Set();
+          globalThis.__meridianE40Builtins[realClean] = rawMod;
+          const fnInternal = typeof rawMod === 'function' ? new Set(['length', 'name', 'prototype', 'arguments', 'caller']) : null;
+          const keys = Reflect.ownKeys(rawMod).filter(
+            (k) => typeof k === 'string' && k !== 'default' && !excl.has(k) && (!fnInternal || !fnInternal.has(k))
+          );
+          const decls = keys
+            .map((k, i) => \`const _e\${i} = globalThis.__meridianE40Builtins[\${JSON.stringify(realClean)}][\${JSON.stringify(k)}];\`)
+            .join('\\n');
+          const exps = keys.map((k, i) => \`_e\${i} as \${JSON.stringify(k)}\`).join(', ');
+          globalThis.__meridianE40BuiltinDefaults[realClean] =
+            typeof rawMod === 'function' ? rawMod : Object.fromEntries(keys.map((k) => [k, rawMod[k]]));
+          const src = \`\${decls}\\nexport { \${exps} };\\nexport default globalThis.__meridianE40BuiltinDefaults[\${JSON.stringify(realClean)}];\\n\`;
+          return { format: 'module', source: src, shortCircuit: true };
+        }
         return nextLoad(url, context);
       },
     });
@@ -617,36 +733,30 @@ await new Promise((resolve, reject) => {
       e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
       throw e;
     }
-    return origLoad.call(this, request, parent, isMain);
+    const effReq =
+      !process.versions.electron && (request === 'original-fs' || request === 'node:original-fs')
+        ? 'node:fs'
+        : !process.versions.electron && (request === 'original-fs/promises' || request === 'node:original-fs/promises')
+          ? 'node:fs/promises'
+          : request;
+    return origLoad.call(this, effReq, parent, isMain);
   };
 
   process.env.MERIDIAN_IMPORT_ONLY = '1';
   process.argv = [process.execPath, resolvedMain];
 
-  const isModuleGraphError = (err) => {
-    if (!err) return false;
-    const code = String(err.code || '');
-    if (
-      code === 'MODULE_NOT_FOUND' ||
-      code.startsWith('ERR_MODULE_') ||
-      code.startsWith('ERR_IMPORT_') ||
-      code.startsWith('ERR_PACKAGE_') ||
-      code.startsWith('ERR_UNKNOWN_BUILTIN') ||
-      code.startsWith('ERR_UNSUPPORTED_') ||
-      code.startsWith('ERR_REQUIRE_') ||
-      code.startsWith('ERR_INVALID_PACKAGE') ||
-      code.startsWith('ERR_INVALID_FILE_URL') ||
-      code.startsWith('ERR_INVALID_URL') ||
-      code === 'ERR_INVALID_ARG_VALUE'
-    ) {
-      return true;
-    }
-    if (err instanceof SyntaxError) return true;
-    if (err instanceof TypeError && /import attribute|second argument to import|Cannot find/i.test(String(err.message))) {
-      return true;
-    }
-    return false;
-  };
+  const deferredGraphErrors = [];
+  process.on('unhandledRejection', (reason) => {
+    process.exitCode = 1;
+    const e = reason instanceof Error ? reason : new Error(String(reason));
+    deferredGraphErrors.push(e);
+    console.error(e);
+  });
+  process.on('uncaughtException', (err) => {
+    process.exitCode = 1;
+    console.error(err);
+    process.exit(1);
+  });
 
   const entryTargets = [resolvedMain];
   const stdMain = path.join(appDir, 'dist-electron/electron/main.js');
@@ -655,24 +765,22 @@ await new Promise((resolve, reject) => {
   if (fs.existsSync(stdPreload) && fs.realpathSync(stdPreload) !== resolvedMain) entryTargets.push(stdPreload);
 
   for (const targetFile of entryTargets) {
-    try {
-      await import(pathToFileURL(targetFile).href);
-    } catch (err) {
-      if (isModuleGraphError(err)) throw err;
-    }
+    await import(pathToFileURL(targetFile).href);
+  }
+  for (let turn = 0; turn < 5; turn += 1) {
+    await new Promise((r) => setImmediate(r));
+    if (deferredGraphErrors.length > 0) break;
+  }
+  if (deferredGraphErrors.length === 0) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  if (deferredGraphErrors.length > 0) {
+    process.exit(1);
   }
 }
-process.exit(0);
+process.exit(process.exitCode || 0);
 `;
-  let probeRuntime = process.execPath;
-  if (process.platform === 'linux' && process.arch === 'x64' && fs.existsSync('/usr/lib/electron40/electron')) {
-    try {
-      fs.accessSync('/usr/lib/electron40/electron', fs.constants.X_OK);
-      probeRuntime = '/usr/lib/electron40/electron';
-    } catch {
-      // fall back to process.execPath
-    }
-  }
+  const probeRuntime = resolveHostElectronProbeBin(preferredElectronBin);
   runChecked(
     probeRuntime,
     [
@@ -704,7 +812,7 @@ process.exit(0);
   );
 }
 
-async function stageProductionAppPayload(destAppDir) {
+async function stageProductionAppPayload(destAppDir, preferredElectronBin = null) {
   const livePkgJson = readAndValidatePackageJson(path.join(rootDir, 'package.json'), 'root package.json');
   const liveLockJson = readAndValidatePackageJson(path.join(rootDir, 'package-lock.json'), 'root package-lock.json');
   if (typeof livePkgJson.main !== 'string' || !livePkgJson.main.trim()) {
@@ -848,7 +956,8 @@ async function stageProductionAppPayload(destAppDir) {
       isoParent,
       directDepNames,
       livePkgJson.main,
-      stagedSpecs
+      stagedSpecs,
+      preferredElectronBin
     );
 
     fs.mkdirSync(destAppDir, { recursive: true });
@@ -860,13 +969,13 @@ async function stageProductionAppPayload(destAppDir) {
   }
 }
 
-async function stageArchPkgDir(pkgDir, epochSec) {
+async function stageArchPkgDir(pkgDir, epochSec, preferredElectronBin = null) {
   const appLibDir = path.join(pkgDir, 'usr/lib/meridian-workbench');
   const binDir = path.join(pkgDir, 'usr/bin');
   const desktopDir = path.join(pkgDir, 'usr/share/applications');
   const iconDir = path.join(pkgDir, 'usr/share/icons/hicolor/scalable/apps');
 
-  await stageProductionAppPayload(appLibDir);
+  await stageProductionAppPayload(appLibDir, preferredElectronBin);
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(desktopDir, { recursive: true });
   fs.mkdirSync(iconDir, { recursive: true });
@@ -973,7 +1082,11 @@ async function buildStandaloneLinuxTarball(runtimeSourceDir, arch, releaseTag, o
   const bundleName = `meridian-workbench-${releaseTag}-linux-${arch}`;
   const stageRoot = path.join(tmpBase, bundleName);
   copyElectronRuntimeFromDir(runtimeSourceDir, stageRoot);
-  await stageProductionAppPayload(path.join(stageRoot, 'resources/app'));
+  const candidateBin =
+    process.platform === 'linux' && normalizeArchName(arch) === normalizeArchName(process.arch)
+      ? path.join(stageRoot, 'electron')
+      : null;
+  await stageProductionAppPayload(path.join(stageRoot, 'resources/app'), candidateBin);
 
   fs.writeFileSync(
     path.join(stageRoot, 'meridian-workbench'),
@@ -1095,11 +1208,11 @@ function toArchPkgVer(releaseTag) {
     .replace(/-/g, '_');
 }
 
-async function buildArchPacmanPackage(arch, releaseTag, outDir, tmpBase, epochSec) {
+async function buildArchPacmanPackage(arch, releaseTag, outDir, tmpBase, epochSec, preferredElectronBin = null) {
   const pkgVer = toArchPkgVer(releaseTag);
   const archName = arch === 'arm64' || arch === 'aarch64' ? 'aarch64' : 'x86_64';
   const pkgRoot = path.join(tmpBase, `arch-pkgroot-${archName}`);
-  await stageArchPkgDir(pkgRoot, epochSec);
+  await stageArchPkgDir(pkgRoot, epochSec, preferredElectronBin);
 
   let sizeBytes = 0;
   const sumBytes = (p) => {
@@ -1473,10 +1586,13 @@ function detectBinaryArch(binPath, platform) {
                   secOff < headerAndCmdBytes ||
                   secOff + secSize > sliceSizeBig ||
                   secOff < fileoff ||
-                  secOff + secSize > fileoff + filesize
+                  secOff + secSize > fileoff + filesize ||
+                  secAddr < vmaddr ||
+                  secAddr + secSize > vmaddr + vmsize ||
+                  secAddr - vmaddr !== secOff - fileoff
                 ) {
                   throw new Error(
-                    `Truncated or out-of-bounds Mach-O section ${s} in segment '${segName}' of ${label} in '${binPath}'`
+                    `Truncated, out-of-bounds, or unmapped Mach-O section ${s} in segment '${segName}' of ${label} in '${binPath}'`
                   );
                 }
                 if (((secFlags & 0x80000000) !== 0 || (secFlags & 0x00000400) !== 0) && (initprot & 4) !== 0) {
@@ -1769,7 +1885,11 @@ async function packageFromElectronZip(opts, tmpBase, epochSec) {
     }
     const defaultAsar = path.join(dstApp, 'Contents/Resources/default_app.asar');
     if (fs.existsSync(defaultAsar)) fs.rmSync(defaultAsar, { force: true });
-    await stageProductionAppPayload(path.join(dstApp, 'Contents/Resources/app'));
+    const candidateMacBin =
+      process.platform === 'darwin' && normalizeArchName(opts.arch) === normalizeArchName(process.arch)
+        ? path.join(dstApp, 'Contents/MacOS/Electron')
+        : null;
+    await stageProductionAppPayload(path.join(dstApp, 'Contents/Resources/app'), candidateMacBin);
 
     const plistPath = path.join(dstApp, 'Contents/Info.plist');
     if (fs.existsSync(plistPath)) {
@@ -1830,7 +1950,11 @@ async function packageFromElectronZip(opts, tmpBase, epochSec) {
     copyTreePortableSync(extractDir, winStage);
     const defaultAsar = path.join(winStage, 'resources/default_app.asar');
     if (fs.existsSync(defaultAsar)) fs.rmSync(defaultAsar, { force: true });
-    await stageProductionAppPayload(path.join(winStage, 'resources/app'));
+    const candidateWinBin =
+      process.platform === 'win32' && normalizeArchName(opts.arch) === normalizeArchName(process.arch)
+        ? path.join(winStage, 'electron.exe')
+        : null;
+    await stageProductionAppPayload(path.join(winStage, 'resources/app'), candidateWinBin);
 
     fs.writeFileSync(
       path.join(winStage, 'MeridianWorkbench.cmd'),
@@ -1894,14 +2018,38 @@ try {
   if (opts.electronZip) {
     built.push(...(await packageFromElectronZip(opts, tmpBase, sourceEpoch)));
     if (opts.withArchPkg) {
+      const extractedLinuxBin =
+        opts.platform === 'linux' &&
+        process.platform === 'linux' &&
+        normalizeArchName(opts.arch) === normalizeArchName(process.arch)
+          ? path.join(tmpBase, `electron-${opts.platform}-${opts.arch}`, 'electron')
+          : null;
       built.push(
-        await buildArchPacmanPackage(opts.arch, opts.releaseTag, opts.outDir, tmpBase, sourceEpoch)
+        await buildArchPacmanPackage(
+          opts.arch,
+          opts.releaseTag,
+          opts.outDir,
+          tmpBase,
+          sourceEpoch,
+          extractedLinuxBin
+        )
       );
     }
   } else if (opts.target === 'linux-local') {
     verifyElectronRuntimeLayout(opts.electronDir, 'linux', opts.arch);
+    const localElectronBin =
+      process.platform === 'linux' && normalizeArchName(opts.arch) === normalizeArchName(process.arch)
+        ? path.join(opts.electronDir, 'electron')
+        : null;
     built.push(
-      await buildArchPacmanPackage(opts.arch, opts.releaseTag, opts.outDir, tmpBase, sourceEpoch)
+      await buildArchPacmanPackage(
+        opts.arch,
+        opts.releaseTag,
+        opts.outDir,
+        tmpBase,
+        sourceEpoch,
+        localElectronBin
+      )
     );
     const { stageRoot, outTarGz } = await buildStandaloneLinuxTarball(
       opts.electronDir,
