@@ -7,6 +7,9 @@ import path from 'node:path';
 import url from 'node:url';
 import zlib from 'node:zlib';
 
+// Prevent Electron's ASAR fs wrapper from intercepting default_app.asar paths when run under ELECTRON_RUN_AS_NODE=1
+process.noAsar = true;
+
 const rootDir = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
 const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
 const lockJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'package-lock.json'), 'utf8'));
@@ -177,7 +180,8 @@ let bundlesVerifiedOnce = false;
 async function verifyBuiltArtifactsComplete() {
   if (bundlesVerifiedOnce) return;
   const startShPath = path.join(rootDir, 'start.sh');
-  const startSh = fs.readFileSync(startShPath, 'utf8');
+  // Normalize CRLF -> LF so Windows git autocrlf checkouts extract the embedded verifier cleanly
+  const startSh = fs.readFileSync(startShPath, 'utf8').replace(/\r\n/g, '\n');
   const markerOpen = "<<'NODE_EOF'\n";
   const markerClose = '\nNODE_EOF';
   const iOpen = startSh.indexOf(markerOpen);
@@ -240,11 +244,21 @@ async function stageProductionAppPayload(destAppDir) {
   );
 
   const lockPackages = lockJson.packages ?? {};
+  for (const depName of Object.keys(pkgJson.dependencies ?? {}).sort()) {
+    const depPkgJson = path.join(rootDir, 'node_modules', depName, 'package.json');
+    if (!fs.existsSync(depPkgJson) || !fs.statSync(depPkgJson).isFile()) {
+      throw new Error(`Missing required production dependency in node_modules: ${depName}`);
+    }
+  }
   for (const lockKey of Object.keys(lockPackages).sort()) {
     const meta = lockPackages[lockKey];
     if (!lockKey.startsWith('node_modules/') || meta?.dev === true) continue;
     const srcModDir = path.join(rootDir, lockKey);
-    if (!fs.existsSync(srcModDir)) continue;
+    const srcModPkg = path.join(srcModDir, 'package.json');
+    if (!fs.existsSync(srcModDir) || !fs.existsSync(srcModPkg)) {
+      if (meta?.optional === true) continue;
+      throw new Error(`Missing required production package in node_modules: ${lockKey}`);
+    }
     const dstModDir = path.join(destAppDir, lockKey);
     fs.mkdirSync(path.dirname(dstModDir), { recursive: true });
     fs.cpSync(srcModDir, dstModDir, {
@@ -537,9 +551,48 @@ async function buildArchPacmanPackage(arch, releaseTag, outDir, tmpBase, epochSe
   return outPkg;
 }
 
+function verifyElectronRuntimeLayout(runtimeDir, platform) {
+  const mustExistFiles =
+    platform === 'win32'
+      ? ['electron.exe']
+      : platform === 'darwin'
+        ? ['Electron.app/Contents/MacOS/Electron', 'Electron.app/Contents/Info.plist']
+        : ['electron'];
+  for (const rel of mustExistFiles) {
+    const full = path.join(runtimeDir, rel);
+    let ok = false;
+    try {
+      const st = fs.statSync(full);
+      ok = st.isFile() && st.size > 0;
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      throw new Error(
+        `Incomplete Electron ${platform} runtime in ${runtimeDir}: missing required executable '${rel}'`
+      );
+    }
+  }
+  const resourcesRel =
+    platform === 'darwin' ? 'Electron.app/Contents/Resources' : 'resources';
+  const resourcesFull = path.join(runtimeDir, resourcesRel);
+  let resOk = false;
+  try {
+    resOk = fs.statSync(resourcesFull).isDirectory();
+  } catch {
+    resOk = false;
+  }
+  if (!resOk) {
+    throw new Error(
+      `Incomplete Electron ${platform} runtime in ${runtimeDir}: missing required directory '${resourcesRel}'`
+    );
+  }
+}
+
 async function packageFromElectronZip(opts, tmpBase, epochSec) {
   const extractDir = path.join(tmpBase, `electron-${opts.platform}-${opts.arch}`);
   extractZipPreservingLinks(opts.electronZip, extractDir);
+  verifyElectronRuntimeLayout(extractDir, opts.platform);
   const created = [];
 
   if (opts.platform === 'linux') {
@@ -703,9 +756,7 @@ try {
       );
     }
   } else if (opts.target === 'linux-local') {
-    if (!fs.existsSync(path.join(opts.electronDir, 'electron'))) {
-      throw new Error(`System Electron 40 directory not found at ${opts.electronDir}`);
-    }
+    verifyElectronRuntimeLayout(opts.electronDir, 'linux');
     built.push(
       await buildArchPacmanPackage(opts.arch, opts.releaseTag, opts.outDir, tmpBase, sourceEpoch)
     );

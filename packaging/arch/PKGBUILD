@@ -2,6 +2,7 @@
 pkgname=meridian-workbench
 pkgver=0.1.0
 pkgrel=1
+_releasetag="v0.1.0-alpha.0"
 pkgdesc="Local-first sovereign personal research, media, and messaging workbench powered by Electron 40+ and DeepSeek Harness"
 arch=('x86_64' 'aarch64')
 url="https://github.com/Leoforever123/meridian-workbench"
@@ -14,10 +15,30 @@ optdepends=(
   'wl-clipboard: Wayland clipboard fallback for reply drafts'
 )
 options=('!strip')
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Leoforever123/meridian-workbench/archive/refs/tags/${_releasetag}.tar.gz")
+sha256sums=('SKIP')
+
+_resolve_meridian_repo_root() {
+  if [[ -n "${startdir:-}" && -f "${startdir}/../../package.json" && -f "${startdir}/../../scripts/package-release.mjs" ]]; then
+    (cd "${startdir}/../.." && pwd)
+    return 0
+  fi
+  if [[ -n "${srcdir:-}" && -d "${srcdir}" ]]; then
+    local cand
+    for cand in "${srcdir}/${pkgname}-"* "${srcdir}/meridian-workbench"*; do
+      if [[ -d "$cand" && -f "$cand/package.json" && -f "$cand/scripts/package-release.mjs" ]]; then
+        (cd "$cand" && pwd)
+        return 0
+      fi
+    done
+  fi
+  echo "Error: Meridian Workbench source tree not found. Run 'makepkg' to fetch source=() or run inside packaging/arch/ of a repository checkout." >&2
+  return 1
+}
 
 build() {
   local repo_root
-  repo_root="$(cd "${startdir}/../.." && pwd)"
+  repo_root="$(_resolve_meridian_repo_root)"
   cd "$repo_root"
   if [[ ! -x "$repo_root/node_modules/.bin/vite" || ! -x "$repo_root/node_modules/.bin/tsc" ]]; then
     npm ci --no-audit --no-fund
@@ -27,6 +48,6 @@ build() {
 
 package() {
   local repo_root
-  repo_root="$(cd "${startdir}/../.." && pwd)"
+  repo_root="$(_resolve_meridian_repo_root)"
   node "$repo_root/scripts/package-release.mjs" --stage-arch-pkgdir "$pkgdir"
 }
