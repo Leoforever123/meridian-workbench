@@ -69,32 +69,139 @@ const parse5 = await import('parse5');
 
 const jsAnalysisCache = (globalThis.__meridianJsAnalysisCache ??= new Map());
 
-function extractSpecifiersFromAcornAst(ast, isModule) {
+function collectPatternBoundNames(pat, outSet) {
+  if (!pat || typeof pat !== 'object') return;
+  if (pat.type === 'Identifier' && typeof pat.name === 'string') {
+    outSet.add(pat.name);
+  } else if (pat.type === 'ObjectPattern') {
+    for (const prop of pat.properties ?? []) {
+      if (prop.type === 'RestElement') collectPatternBoundNames(prop.argument, outSet);
+      else collectPatternBoundNames(prop.value, outSet);
+    }
+  } else if (pat.type === 'ArrayPattern') {
+    for (const elem of pat.elements ?? []) {
+      if (elem) collectPatternBoundNames(elem, outSet);
+    }
+  } else if (pat.type === 'RestElement') {
+    collectPatternBoundNames(pat.argument, outSet);
+  } else if (pat.type === 'AssignmentPattern') {
+    collectPatternBoundNames(pat.left, outSet);
+  }
+}
+
+function getModuleExportIdentOrValue(idOrLit) {
+  if (!idOrLit || typeof idOrLit !== 'object') return null;
+  if (idOrLit.type === 'Identifier' && typeof idOrLit.name === 'string') return idOrLit.name;
+  if (idOrLit.type === 'Literal' && typeof idOrLit.value === 'string') return idOrLit.value;
+  return null;
+}
+
+function extractStaticStringArg(argNode) {
+  if (!argNode || typeof argNode !== 'object') return null;
+  if (argNode.type === 'Literal' && typeof argNode.value === 'string') {
+    return argNode.value;
+  }
+  if (
+    argNode.type === 'TemplateLiteral' &&
+    argNode.expressions.length === 0 &&
+    argNode.quasis.length === 1 &&
+    typeof argNode.quasis[0].value?.cooked === 'string'
+  ) {
+    return argNode.quasis[0].value.cooked;
+  }
+  return null;
+}
+
+function extractModuleMetadataFromAcornAst(ast, mode /* 'module' | 'classic' | 'cjs' */) {
+  const isModule = mode === 'module';
+  const isCjs = mode === 'cjs';
   const specs = [];
+  const directExports = new Set();
+  const reExportMap = new Map();
+  const starExports = [];
+  const requiredImports = [];
+
+  if (isModule) {
+    for (const stmt of ast.body ?? []) {
+      if (!stmt || typeof stmt !== 'object') continue;
+      if (stmt.type === 'ImportDeclaration' && stmt.source && typeof stmt.source.value === 'string') {
+        const spec = stmt.source.value;
+        specs.push(spec);
+        for (const sp of stmt.specifiers ?? []) {
+          if (sp.type === 'ImportDefaultSpecifier') {
+            requiredImports.push({ spec, importedName: 'default' });
+          } else if (sp.type === 'ImportSpecifier') {
+            const impName = getModuleExportIdentOrValue(sp.imported);
+            if (impName !== null) requiredImports.push({ spec, importedName: impName });
+          }
+        }
+      } else if (stmt.type === 'ExportDefaultDeclaration') {
+        directExports.add('default');
+      } else if (stmt.type === 'ExportNamedDeclaration') {
+        if (stmt.source && typeof stmt.source.value === 'string') {
+          const spec = stmt.source.value;
+          specs.push(spec);
+          for (const sp of stmt.specifiers ?? []) {
+            if (sp.type === 'ExportSpecifier') {
+              const impName = getModuleExportIdentOrValue(sp.local);
+              const expName = getModuleExportIdentOrValue(sp.exported);
+              if (impName !== null && expName !== null) {
+                reExportMap.set(expName, { spec, importedName: impName });
+                requiredImports.push({ spec, importedName: impName });
+              }
+            }
+          }
+        } else {
+          for (const sp of stmt.specifiers ?? []) {
+            if (sp.type === 'ExportSpecifier') {
+              const expName = getModuleExportIdentOrValue(sp.exported);
+              if (expName !== null) directExports.add(expName);
+            }
+          }
+          const decl = stmt.declaration;
+          if (decl) {
+            if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') && decl.id?.name) {
+              directExports.add(decl.id.name);
+            } else if (decl.type === 'VariableDeclaration') {
+              for (const d of decl.declarations ?? []) {
+                collectPatternBoundNames(d.id, directExports);
+              }
+            }
+          }
+        }
+      } else if (stmt.type === 'ExportAllDeclaration' && stmt.source && typeof stmt.source.value === 'string') {
+        const spec = stmt.source.value;
+        specs.push(spec);
+        if (stmt.exported) {
+          const expName = getModuleExportIdentOrValue(stmt.exported);
+          if (expName !== null) directExports.add(expName);
+        } else {
+          starExports.push(spec);
+        }
+      }
+    }
+  }
+
   const stack = [ast];
   while (stack.length > 0) {
     const node = stack.pop();
     if (!node || typeof node !== 'object') continue;
-    if (
-      isModule &&
-      (node.type === 'ImportDeclaration' ||
-        node.type === 'ExportAllDeclaration' ||
-        node.type === 'ExportNamedDeclaration')
-    ) {
-      if (node.source && typeof node.source.value === 'string') {
-        specs.push(node.source.value);
-      }
-    } else if (node.type === 'ImportExpression' && node.source) {
-      const s = node.source;
-      if (s.type === 'Literal' && typeof s.value === 'string') {
-        specs.push(s.value);
-      } else if (
-        s.type === 'TemplateLiteral' &&
-        s.expressions.length === 0 &&
-        s.quasis.length === 1 &&
-        typeof s.quasis[0].value?.cooked === 'string'
-      ) {
-        specs.push(s.quasis[0].value.cooked);
+    if (node.type === 'ImportExpression' && node.source) {
+      const lit = extractStaticStringArg(node.source);
+      if (lit !== null) specs.push(lit);
+    } else if (isCjs && node.type === 'CallExpression' && Array.isArray(node.arguments) && node.arguments.length >= 1) {
+      const callee = node.callee;
+      const isRequireCall =
+        (callee?.type === 'Identifier' && callee.name === 'require') ||
+        (callee?.type === 'MemberExpression' &&
+          !callee.computed &&
+          callee.object?.type === 'Identifier' &&
+          callee.object.name === 'require' &&
+          callee.property?.type === 'Identifier' &&
+          callee.property.name === 'resolve');
+      if (isRequireCall) {
+        const lit = extractStaticStringArg(node.arguments[0]);
+        if (lit !== null) specs.push(lit);
       }
     }
     for (const key of Object.keys(node)) {
@@ -109,7 +216,8 @@ function extractSpecifiersFromAcornAst(ast, isModule) {
       }
     }
   }
-  return specs;
+
+  return { specs, directExports, reExportMap, starExports, requiredImports };
 }
 
 function analyzeJsSource(jsSource, mode /* 'module' | 'classic' | 'cjs' */) {
@@ -118,37 +226,102 @@ function analyzeJsSource(jsSource, mode /* 'module' | 'classic' | 'cjs' */) {
   if (cached !== undefined) return cached;
 
   let valid = false;
-  let specs = [];
+  let meta = {
+    specs: [],
+    directExports: new Set(),
+    reExportMap: new Map(),
+    starExports: [],
+    requiredImports: [],
+  };
   try {
-    const ast = acorn.parse(jsSource, {
-      ecmaVersion: 'latest',
-      sourceType: mode === 'module' ? 'module' : 'script',
-      allowHashBang: true,
-      allowReturnOutsideFunction: mode === 'cjs',
-    });
-    if (mode === 'classic') {
-      new vm.Script(jsSource);
-    } else if (mode === 'cjs') {
-      vm.compileFunction(jsSource, ['exports', 'require', 'module', '__filename', '__dirname']);
-    } else if (typeof vm.SourceTextModule === 'function') {
-      new vm.SourceTextModule(jsSource);
+    if (mode === 'cjs') {
+      const cjsBody = jsSource.startsWith('#!') ? jsSource.replace(/^#![^\r\n]*/, '') : jsSource;
+      const wrappedCjs = `(function (exports, require, module, __filename, __dirname) {${cjsBody}\n})`;
+      const ast = acorn.parse(wrappedCjs, {
+        ecmaVersion: 'latest',
+        sourceType: 'script',
+      });
+      vm.compileFunction(cjsBody, ['exports', 'require', 'module', '__filename', '__dirname']);
+      meta = extractModuleMetadataFromAcornAst(ast, 'cjs');
+    } else {
+      const ast = acorn.parse(jsSource, {
+        ecmaVersion: 'latest',
+        sourceType: mode === 'module' ? 'module' : 'script',
+        allowHashBang: true,
+      });
+      if (mode === 'classic') {
+        new vm.Script(jsSource);
+      } else if (typeof vm.SourceTextModule === 'function') {
+        new vm.SourceTextModule(jsSource);
+      }
+      meta = extractModuleMetadataFromAcornAst(ast, mode);
     }
-    specs = extractSpecifiersFromAcornAst(ast, mode === 'module');
     valid = true;
   } catch {
     valid = false;
-    // Best-effort scan for any literal imports preceding a syntax error
-    const fallbackRe = /(?:^|[^.\w$])(?:import|from)\s*\(?\s*(['"])([^'"]+)\1/g;
+    const fallbackRe = /(?:^|[^.\w$])(?:import|from|require(?:\s*\.\s*resolve)?)\s*\(?\s*(['"])([^'"]+)\1/g;
     let m;
     while ((m = fallbackRe.exec(jsSource)) !== null) {
-      specs.push(m[2]);
+      meta.specs.push(m[2]);
     }
   }
 
-  const res = { valid, specs };
+  const res = { valid, ...meta };
   if (jsAnalysisCache.size > 512) jsAnalysisCache.clear();
   jsAnalysisCache.set(cacheKey, res);
   return res;
+}
+
+// ECMA-262 §16.2.1.6.3 ResolveExport static module graph export resolver
+function resolveEsmExportInGraph(absModulePath, exportName, parsedModulesMap, resolveLocalSpecFn, resolveSet = new Set()) {
+  const visitKey = `${absModulePath}::${exportName}`;
+  if (resolveSet.has(visitKey)) return { status: 'circular' };
+  resolveSet.add(visitKey);
+
+  const modInfo = parsedModulesMap.get(absModulePath);
+  if (!modInfo || !modInfo.valid) return { status: 'opaque' };
+  if (modInfo.directExports.has(exportName)) {
+    return { status: 'found', binding: `${absModulePath}::${exportName}` };
+  }
+  if (modInfo.reExportMap.has(exportName)) {
+    const { spec, importedName } = modInfo.reExportMap.get(exportName);
+    const target = resolveLocalSpecFn(absModulePath, spec);
+    if (target.kind === 'opaque') return { status: 'opaque' };
+    return resolveEsmExportInGraph(target.absPath, importedName, parsedModulesMap, resolveLocalSpecFn, resolveSet);
+  }
+  if (exportName === 'default') {
+    return { status: 'not_found' };
+  }
+  let starBinding = null;
+  let sawOpaqueStar = false;
+  for (const starSpec of modInfo.starExports) {
+    const target = resolveLocalSpecFn(absModulePath, starSpec);
+    if (target.kind === 'opaque') {
+      sawOpaqueStar = true;
+      continue;
+    }
+    const r = resolveEsmExportInGraph(
+      target.absPath,
+      exportName,
+      parsedModulesMap,
+      resolveLocalSpecFn,
+      new Set(resolveSet)
+    );
+    if (r.status === 'ambiguous') return r;
+    if (r.status === 'opaque') {
+      sawOpaqueStar = true;
+      continue;
+    }
+    if (r.status === 'found') {
+      if (starBinding !== null && starBinding !== r.binding) {
+        return { status: 'ambiguous' };
+      }
+      starBinding = r.binding;
+    }
+  }
+  if (starBinding !== null) return { status: 'found', binding: starBinding };
+  if (sawOpaqueStar) return { status: 'opaque' };
+  return { status: 'not_found' };
 }
 
 function checkNonEmptyFile(relPath) {
@@ -167,39 +340,72 @@ function checkNonEmptyFile(relPath) {
 }
 
 const distElectronDir = path.resolve(rootDir, 'dist-electron');
-const visitedBackendJsPaths = new Set();
+const visitedBackendJsPaths = new Map();
+const parsedBackendEsmModules = new Map();
+const pendingBackendEsmLinkChecks = [];
+
+function resolveBackendTargetPath(baseAbsFile, spec, isCjsCaller) {
+  if (!spec || !/^(?:\.\.?\/|file:)/i.test(spec)) return null;
+  let targetAbs;
+  try {
+    const u = new URL(spec, pathToFileURL(baseAbsFile));
+    if (u.protocol !== 'file:') return null;
+    targetAbs = path.resolve(fileURLToPath(u));
+  } catch {
+    return null;
+  }
+  if (!targetAbs.startsWith(distElectronDir + path.sep)) return null;
+  if (isCjsCaller && !fs.existsSync(targetAbs) && !/\.[a-z0-9]+$/i.test(path.basename(targetAbs))) {
+    for (const cand of [
+      `${targetAbs}.js`,
+      `${targetAbs}.cjs`,
+      `${targetAbs}.json`,
+      path.join(targetAbs, 'index.js'),
+      path.join(targetAbs, 'index.cjs'),
+      path.join(targetAbs, 'index.json'),
+    ]) {
+      if (fs.existsSync(cand)) return cand;
+    }
+  }
+  return targetAbs;
+}
+
+function resolveBackendEsmSpecForLink(fromAbsFile, spec) {
+  const targetAbs = resolveBackendTargetPath(fromAbsFile, spec, false);
+  if (!targetAbs || !/\.(?:m?js)$/i.test(targetAbs)) return { kind: 'opaque' };
+  const info = parsedBackendEsmModules.get(targetAbs);
+  if (!info || !info.valid) return { kind: 'opaque' };
+  return { kind: 'esm', absPath: targetAbs };
+}
 
 function checkVerifiedJsFile(relPath, mode /* 'module' | 'classic' | 'cjs' */) {
   if (!checkNonEmptyFile(relPath)) return false;
   const full = path.resolve(rootDir, relPath);
-  if (visitedBackendJsPaths.has(`${mode}:${full}`)) return true;
-  visitedBackendJsPaths.add(`${mode}:${full}`);
+  const visitKey = `${mode}:${full}`;
+  if (visitedBackendJsPaths.has(visitKey)) return visitedBackendJsPaths.get(visitKey);
+  visitedBackendJsPaths.set(visitKey, true);
 
   let src;
   try {
     src = fs.readFileSync(full, 'utf8');
   } catch {
     missing.push(relPath);
+    visitedBackendJsPaths.set(visitKey, false);
     return false;
   }
-  const { valid, specs } = analyzeJsSource(src, mode);
+  const analysis = analyzeJsSource(src, mode);
+  const { valid, specs, requiredImports } = analysis;
   if (!valid) {
     missing.push(`${relPath} (JavaScript syntax error)`);
+    visitedBackendJsPaths.set(visitKey, false);
   }
-  // Follow local relative/file imports inside dist-electron/ so any required sibling .js/.mjs/.cjs is verified too
+  if (mode === 'module' && full.startsWith(distElectronDir + path.sep)) {
+    parsedBackendEsmModules.set(full, analysis);
+  }
   if (full.startsWith(distElectronDir + path.sep)) {
-    const baseUrl = pathToFileURL(full);
     for (const spec of specs) {
-      if (!spec || !/^(?:\.\.?\/|file:)/i.test(spec)) continue;
-      let targetAbs;
-      try {
-        const u = new URL(spec, baseUrl);
-        if (u.protocol !== 'file:') continue;
-        targetAbs = path.resolve(fileURLToPath(u));
-      } catch {
-        continue;
-      }
-      if (!targetAbs.startsWith(distElectronDir + path.sep)) continue;
+      const targetAbs = resolveBackendTargetPath(full, spec, mode === 'cjs');
+      if (!targetAbs) continue;
       const targetRel = path.relative(rootDir, targetAbs).split(path.sep).join('/');
       if (/\.cjs$/i.test(targetAbs)) {
         checkVerifiedJsFile(targetRel, 'cjs');
@@ -208,6 +414,9 @@ function checkVerifiedJsFile(relPath, mode /* 'module' | 'classic' | 'cjs' */) {
       } else {
         checkNonEmptyFile(targetRel);
       }
+    }
+    if (mode === 'module' && valid) {
+      pendingBackendEsmLinkChecks.push({ relPath, full, requiredImports });
     }
   }
   return valid;
@@ -250,6 +459,22 @@ function walkTsSources(relDir) {
 }
 for (const sub of ['src/electron', 'src/core', 'src/bridges', 'src/shared']) {
   walkTsSources(sub);
+}
+for (const { relPath, full, requiredImports } of pendingBackendEsmLinkChecks) {
+  for (const req of requiredImports) {
+    const target = resolveBackendEsmSpecForLink(full, req.spec);
+    if (target.kind === 'esm') {
+      const linkRes = resolveEsmExportInGraph(
+        target.absPath,
+        req.importedName,
+        parsedBackendEsmModules,
+        resolveBackendEsmSpecForLink
+      );
+      if (linkRes.status === 'not_found' || linkRes.status === 'ambiguous' || linkRes.status === 'circular') {
+        missing.push(`${relPath} (ESM link error: '${req.spec}' does not provide export '${req.importedName}')`);
+      }
+    }
+  }
 }
 
 // 3. Parse dist/index.html with parse5 (WHATWG HTML5 spec-compliant tokenizer/tree-builder, scriptingEnabled: true)
@@ -367,7 +592,51 @@ if (fs.existsSync(indexHtmlPath)) {
 
   const getCurrentBaseUrl = () => establishedBaseUrl;
 
-  const stripCssCommentsToSpace = (s) => {
+  // W3C CSS Syntax Level 3 §4.3.7 escape decoding helpers
+  const decodeCssHexCodePoint = (cp) =>
+    cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)
+      ? '\ufffd'
+      : String.fromCodePoint(cp);
+
+  const unescapeCssIdent = (raw) => {
+    const s = String(raw ?? '');
+    if (!s.includes('\\')) return s;
+    let out = '';
+    let i = 0;
+    const n = s.length;
+    while (i < n) {
+      if (s[i] !== '\\') {
+        out += s[i];
+        i += 1;
+        continue;
+      }
+      if (i + 1 >= n) {
+        out += '\ufffd';
+        break;
+      }
+      const next = s[i + 1];
+      if (next === '\n' || next === '\r' || next === '\f') {
+        out += s[i];
+        i += 1;
+        continue;
+      }
+      const hexMatch = /^[0-9a-fA-F]{1,6}/.exec(s.slice(i + 1, i + 7));
+      if (hexMatch) {
+        const cp = parseInt(hexMatch[0], 16);
+        out += decodeCssHexCodePoint(cp);
+        i += 1 + hexMatch[0].length;
+        if (s[i] === '\r' && s[i + 1] === '\n') i += 2;
+        else if (i < n && /[\t\n\f\r ]/.test(s[i])) i += 1;
+        continue;
+      }
+      out += next;
+      i += 2;
+    }
+    return out;
+  };
+
+  const unescapeCssOutsideStrings = (raw, preservePunctEscapes = false) => {
+    const s = String(raw ?? '');
     let out = '';
     let idx = 0;
     const len = s.length;
@@ -398,6 +667,38 @@ if (fs.existsSync(indexHtmlPath)) {
         out += ' ';
         continue;
       }
+      if (c === '\\') {
+        if (idx + 1 >= len) {
+          out += '\ufffd';
+          break;
+        }
+        const next = s[idx + 1];
+        if (next === '\n' || next === '\r' || next === '\f') {
+          out += c;
+          idx += 1;
+          continue;
+        }
+        const hexMatch = /^[0-9a-fA-F]{1,6}/.exec(s.slice(idx + 1, idx + 7));
+        if (hexMatch) {
+          const decoded = decodeCssHexCodePoint(parseInt(hexMatch[0], 16));
+          if (preservePunctEscapes && !/[a-zA-Z0-9_\u0080-\u{10ffff}-]/u.test(decoded)) {
+            out += '\\' + decoded;
+          } else {
+            out += decoded;
+          }
+          idx += 1 + hexMatch[0].length;
+          if (s[idx] === '\r' && s[idx + 1] === '\n') idx += 2;
+          else if (idx < len && /[\t\n\f\r ]/.test(s[idx])) idx += 1;
+          continue;
+        }
+        if (preservePunctEscapes && !/[a-zA-Z0-9_-]/.test(next)) {
+          out += '\\' + next;
+        } else {
+          out += next;
+        }
+        idx += 2;
+        continue;
+      }
       out += c;
       idx += 1;
     }
@@ -406,15 +707,6 @@ if (fs.existsSync(indexHtmlPath)) {
 
   // W3C Media Queries Level 4 + Chromium 144 media feature & condition validator
   const RESERVED_MEDIA_TYPES = new Set(['only', 'not', 'and', 'or', 'layer']);
-  const LENGTH_UNITS = new Set([
-    'px', 'em', 'rem', 'ex', 'rex', 'ch', 'rch', 'ic', 'ric', 'cap', 'rcap', 'lh', 'rlh',
-    'vw', 'vh', 'vi', 'vb', 'vmin', 'vmax',
-    'svw', 'svh', 'svi', 'svb', 'svmin', 'svmax',
-    'lvw', 'lvh', 'lvi', 'lvb', 'lvmin', 'lvmax',
-    'dvw', 'dvh', 'dvi', 'dvb', 'dvmin', 'dvmax',
-    'cm', 'mm', 'q', 'in', 'pt', 'pc',
-  ]);
-  const RESOLUTION_UNITS = new Set(['dpi', 'dpcm', 'dppx', 'x']);
   const MEDIA_FEATURE_KINDS = new Map([
     ['width', 'length'],
     ['height', 'length'],
@@ -457,62 +749,79 @@ if (fs.existsSync(indexHtmlPath)) {
     ['nav-controls', new Set(['none', 'back'])],
   ]);
 
-  const isValidFeatureOperand = (kind, valNode) => {
+  const isValidFeatureOperand = (kind, valNode, querySource) => {
     if (!valNode || typeof valNode !== 'object') return false;
+    const opText = valNode.loc
+      ? trimAscii(querySource.slice(valNode.loc.start.offset, valNode.loc.end.offset))
+      : '';
     if (kind === 'length') {
-      if (valNode.type === 'Dimension') {
-        return Number.isFinite(Number(valNode.value)) && LENGTH_UNITS.has(String(valNode.unit ?? '').toLowerCase());
-      }
-      if (valNode.type === 'Number') {
-        return Number(valNode.value) === 0;
-      }
-      return false;
+      return opText.length > 0 && csstree.lexer.matchType('length', opText).error === null;
     }
     if (kind === 'resolution') {
-      return (
-        valNode.type === 'Dimension' &&
-        Number(valNode.value) > 0 &&
-        RESOLUTION_UNITS.has(String(valNode.unit ?? '').toLowerCase())
-      );
+      if (valNode.type === 'Dimension' && Number(valNode.value) < 0) return false;
+      return opText.length > 0 && csstree.lexer.matchType('resolution', opText).error === null;
     }
     if (kind === 'number') {
-      return valNode.type === 'Number' && Number.isFinite(Number(valNode.value)) && Number(valNode.value) >= 0;
+      if (valNode.type === 'Number' && Number(valNode.value) < 0) return false;
+      return opText.length > 0 && csstree.lexer.matchType('number', opText).error === null;
     }
     if (kind === 'integer') {
-      return valNode.type === 'Number' && /^-?\d+$/.test(String(valNode.value)) && Number(valNode.value) >= 0;
+      if (valNode.type === 'Number' && Number(valNode.value) < 0) return false;
+      return opText.length > 0 && csstree.lexer.matchType('integer', opText).error === null;
     }
     if (kind === 'ratio') {
-      if (valNode.type === 'Ratio') {
-        return Number(valNode.left?.value ?? valNode.left) > 0 && Number(valNode.right?.value ?? valNode.right) > 0;
-      }
-      if (valNode.type === 'Number') {
-        return Number(valNode.value) > 0;
-      }
-      return false;
+      return opText.length > 0 && csstree.lexer.matchType('ratio', opText).error === null;
     }
     if (kind instanceof Set) {
-      if (valNode.type === 'Identifier') return kind.has(String(valNode.name ?? '').toLowerCase());
+      if (valNode.type === 'Identifier') return kind.has(unescapeCssIdent(valNode.name).toLowerCase());
       if (valNode.type === 'Number') return kind.has(String(valNode.value));
     }
     return false;
   };
 
-  const validateMediaConditionAst = (node, allowOr) => {
+  const validateMediaConditionAst = (node, allowOr, querySource) => {
     if (!node || typeof node !== 'object') return false;
-    if (node.type === 'GeneralEnclosed' || node.type === 'Raw') return false;
+    if (node.type === 'Raw') return false;
+    if (node.type === 'GeneralEnclosed') {
+      // css-tree parses single-'=' range syntax like (width = 1280px) as GeneralEnclosed
+      if (
+        node.function === null &&
+        Array.isArray(node.children) &&
+        node.children.length === 1 &&
+        node.children[0]?.type === 'Raw' &&
+        typeof node.children[0].value === 'string' &&
+        node.children[0].value.includes('=') &&
+        !/[<>]/.test(node.children[0].value)
+      ) {
+        const eqParts = node.children[0].value.split('=');
+        if (eqParts.length === 2 && trimAscii(eqParts[0]) && trimAscii(eqParts[1])) {
+          const synth = `(${trimAscii(eqParts[0])} <= ${trimAscii(eqParts[1])})`;
+          try {
+            const synthAst = csstree.toPlainObject(csstree.parse(synth, { context: 'mediaQuery', positions: true }));
+            const synthChild = synthAst?.condition?.children?.[0];
+            if (synthChild?.type === 'FeatureRange') {
+              return validateMediaConditionAst(synthChild, false, synth);
+            }
+          } catch {
+            return false;
+          }
+        }
+      }
+      return false;
+    }
     if (node.type === 'Condition') {
       const ch = node.children ?? [];
-      if (ch.length === 2 && ch[0]?.type === 'Identifier' && ch[0].name.toLowerCase() === 'not') {
-        return validateMediaConditionAst(ch[1], true);
+      if (ch.length === 2 && ch[0]?.type === 'Identifier' && unescapeCssIdent(ch[0].name).toLowerCase() === 'not') {
+        return validateMediaConditionAst(ch[1], true, querySource);
       }
       if (ch.length < 1 || ch.length % 2 !== 1) return false;
       let joinOp = null;
       for (let idx = 0; idx < ch.length; idx += 1) {
         if (idx % 2 === 0) {
-          if (!validateMediaConditionAst(ch[idx], true)) return false;
+          if (!validateMediaConditionAst(ch[idx], true, querySource)) return false;
         } else {
           if (ch[idx]?.type !== 'Identifier') return false;
-          const op = ch[idx].name.toLowerCase();
+          const op = unescapeCssIdent(ch[idx].name).toLowerCase();
           if (op !== 'and' && op !== 'or') return false;
           if (op === 'or' && !allowOr) return false;
           if (joinOp !== null && joinOp !== op) return false;
@@ -522,9 +831,8 @@ if (fs.existsSync(indexHtmlPath)) {
       return true;
     }
     if (node.type === 'Feature') {
-      const rawName = String(node.name ?? '').toLowerCase();
+      const rawName = unescapeCssIdent(node.name).toLowerCase();
       if (node.value === null) {
-        // W3C MQ4 §4.2: min-/max- prefixed features are invalid in boolean context
         if (/^(?:-webkit-)?(?:min|max)-/.test(rawName)) return false;
         return MEDIA_FEATURE_KINDS.has(rawName);
       }
@@ -539,28 +847,49 @@ if (fs.existsSync(indexHtmlPath)) {
       }
       const kind = MEDIA_FEATURE_KINDS.get(baseName);
       if (!kind) return false;
-      if (hadMinMax && kind instanceof Set) return false; // discrete keyword features cannot take min-/max-
-      return isValidFeatureOperand(kind, node.value);
+      if (hadMinMax && kind instanceof Set) return false;
+      return isValidFeatureOperand(kind, node.value, querySource);
     }
     if (node.type === 'FeatureRange') {
-      const identNodes = [node.left, node.middle, node.right].filter((x) => x && x.type === 'Identifier');
-      if (identNodes.length !== 1) return false;
-      const featName = String(identNodes[0].name ?? '').toLowerCase();
+      if (node.right === null) {
+        // 2-term range: <mf-name> op <mf-value> OR <mf-value> op <mf-name>
+        const leftIsId = node.left?.type === 'Identifier';
+        const midIsId = node.middle?.type === 'Identifier';
+        if (leftIsId === midIsId) return false;
+        const idNode = leftIsId ? node.left : node.middle;
+        const valNode = leftIsId ? node.middle : node.left;
+        const featName = unescapeCssIdent(idNode.name).toLowerCase();
+        const kind = MEDIA_FEATURE_KINDS.get(featName);
+        if (!kind || kind instanceof Set) return false;
+        return isValidFeatureOperand(kind, valNode, querySource);
+      }
+      // 3-term chained range: <mf-value> (<|<=) <mf-name> (<|<=) <mf-value> OR (>|>=) ... (>|>=)
+      if (
+        node.middle?.type !== 'Identifier' ||
+        node.left?.type === 'Identifier' ||
+        node.right?.type === 'Identifier'
+      ) {
+        return false;
+      }
+      const c1 = node.leftComparison;
+      const c2 = node.rightComparison;
+      const bothLess = (c1 === '<' || c1 === '<=') && (c2 === '<' || c2 === '<=');
+      const bothGreater = (c1 === '>' || c1 === '>=') && (c2 === '>' || c2 === '>=');
+      if (!bothLess && !bothGreater) return false;
+      const featName = unescapeCssIdent(node.middle.name).toLowerCase();
       const kind = MEDIA_FEATURE_KINDS.get(featName);
       if (!kind || kind instanceof Set) return false;
-      for (const operand of [node.left, node.middle, node.right]) {
-        if (!operand || operand === identNodes[0]) continue;
-        if (!isValidFeatureOperand(kind, operand)) return false;
-      }
-      return true;
+      return (
+        isValidFeatureOperand(kind, node.left, querySource) &&
+        isValidFeatureOperand(kind, node.right, querySource)
+      );
     }
     return false;
   };
 
   const classifySingleMediaQuery = (rawQ) => {
-    const q = trimAscii(rawQ);
+    const q = trimAscii(unescapeCssOutsideStrings(rawQ, false));
     if (q === '') {
-      // Empty item inside a comma-separated media-query-list is a syntax error -> 'not all'
       return 'never';
     }
     if (csstree.lexer.matchType('media-query', q).error !== null) {
@@ -568,17 +897,17 @@ if (fs.existsSync(indexHtmlPath)) {
     }
     let mqAst;
     try {
-      mqAst = csstree.toPlainObject(csstree.parse(q, { context: 'mediaQuery' }));
+      mqAst = csstree.toPlainObject(csstree.parse(q, { context: 'mediaQuery', positions: true }));
     } catch {
       return 'never';
     }
     if (!mqAst || mqAst.type !== 'MediaQuery') return 'never';
-    const modifier = mqAst.modifier ? String(mqAst.modifier).toLowerCase() : '';
-    const mediaType = mqAst.mediaType ? String(mqAst.mediaType).toLowerCase() : null;
+    const modifier = mqAst.modifier ? unescapeCssIdent(mqAst.modifier).toLowerCase() : '';
+    const mediaType = mqAst.mediaType ? unescapeCssIdent(mqAst.mediaType).toLowerCase() : null;
     if (mediaType !== null && RESERVED_MEDIA_TYPES.has(mediaType)) {
       return 'never';
     }
-    if (mqAst.condition !== null && !validateMediaConditionAst(mqAst.condition, mediaType === null)) {
+    if (mqAst.condition !== null && !validateMediaConditionAst(mqAst.condition, mediaType === null, q)) {
       return 'never';
     }
     if (mediaType === null) {
@@ -588,13 +917,12 @@ if (fs.existsSync(indexHtmlPath)) {
       if (mqAst.condition !== null) return 'conditional';
       return modifier === 'not' ? 'never' : 'always';
     }
-    // Valid non-screen media type (e.g. print, speech): false on screen, so 'not (...)' is always true
     return modifier === 'not' ? 'always' : 'never';
   };
 
   const classifyMediaQueryList = (rawMediaAttr) => {
     if (rawMediaAttr === null || rawMediaAttr === undefined) return 'always';
-    const cleaned = trimAscii(stripCssCommentsToSpace(String(rawMediaAttr)));
+    const cleaned = trimAscii(unescapeCssOutsideStrings(String(rawMediaAttr), false));
     if (cleaned === '') return 'always';
     const parts = [];
     let cur = '';
@@ -649,12 +977,18 @@ if (fs.existsSync(indexHtmlPath)) {
     'spelling-error', 'state', 'target', 'target-text', 'user-invalid', 'user-valid',
     'valid', 'visited', 'where',
   ]);
+  const SUPPORTED_FONT_FORMATS = new Set(['woff2', 'woff', 'truetype', 'opentype', 'collection']);
+  const SUPPORTED_FONT_TECHS = new Set([
+    'color-colrv0', 'color-colrv1', 'color-sbix', 'color-cbdt',
+    'features-opentype', 'features-aat', 'features-graphite',
+    'variations', 'palettes', 'incremental',
+  ]);
 
   const validateSupportsSelectorAst = (selNode) => {
     if (!selNode || typeof selNode !== 'object') return false;
     if (selNode.type === 'Raw') return false;
     if (selNode.type === 'PseudoClassSelector' || selNode.type === 'PseudoElementSelector') {
-      const pName = String(selNode.name ?? '').toLowerCase();
+      const pName = unescapeCssIdent(selNode.name).toLowerCase();
       if (!pName.startsWith('-webkit-') && !SUPPORTED_CHROMIUM_PSEUDOS.has(pName)) {
         return false;
       }
@@ -673,22 +1007,67 @@ if (fs.existsSync(indexHtmlPath)) {
     return true;
   };
 
+  const inspectVarSubstitutionInValue = (valNode) => {
+    let sawVar = false;
+    let invalidVar = false;
+    const walkVal = (n) => {
+      if (!n || typeof n !== 'object' || invalidVar) return;
+      if (n.type === 'Function') {
+        const fn = unescapeCssIdent(n.name).toLowerCase();
+        if (fn === 'var') {
+          sawVar = true;
+          const ch = n.children ?? [];
+          if (
+            ch.length === 0 ||
+            ch[0]?.type !== 'Identifier' ||
+            !unescapeCssIdent(ch[0].name).startsWith('--') ||
+            unescapeCssIdent(ch[0].name).length < 3 ||
+            (ch.length >= 2 && (ch[1]?.type !== 'Operator' || ch[1]?.value !== ','))
+          ) {
+            invalidVar = true;
+            return;
+          }
+        } else if (fn === 'env') {
+          sawVar = true;
+          const ch = n.children ?? [];
+          if (ch.length === 0 || ch[0]?.type !== 'Identifier') {
+            invalidVar = true;
+            return;
+          }
+        }
+      }
+      if (Array.isArray(n.children)) {
+        for (const c of n.children) walkVal(c);
+      }
+    };
+    walkVal(valNode);
+    return { sawVar, invalidVar };
+  };
+
   const evalCssSupportsAst = (node, rawCssSource) => {
     if (!node || typeof node !== 'object') return null;
     if (node.type === 'SupportsDeclaration') {
       return evalCssSupportsAst(node.declaration, rawCssSource);
     }
     if (node.type === 'Declaration') {
-      const prop = String(node.property ?? '');
+      const prop = unescapeCssIdent(node.property);
       if (!prop || !node.value?.loc) return false;
-      const valText = trimAscii(rawCssSource.slice(node.value.loc.start.offset, node.value.loc.end.offset));
+      const rawValSlice = rawCssSource.slice(node.value.loc.start.offset, node.value.loc.end.offset);
+      const valText = trimAscii(unescapeCssOutsideStrings(rawValSlice, false));
       if (!valText) return false;
       if (prop.startsWith('--')) return true;
-      return csstree.lexer.matchProperty(prop.toLowerCase(), valText).error === null;
+      const propLower = prop.toLowerCase();
+      if (!csstree.lexer.properties[propLower]) return false;
+      const varCheck = inspectVarSubstitutionInValue(node.value);
+      if (varCheck.invalidVar) return false;
+      if (varCheck.sawVar) return true;
+      return csstree.lexer.matchProperty(propLower, valText).error === null;
     }
     if (node.type === 'FeatureFunction') {
-      if (String(node.feature ?? '').toLowerCase() === 'selector' && node.value?.loc) {
-        const selText = trimAscii(rawCssSource.slice(node.value.loc.start.offset, node.value.loc.end.offset));
+      const featName = unescapeCssIdent(node.feature).toLowerCase();
+      if (featName === 'selector' && node.value?.loc) {
+        const rawSelSlice = rawCssSource.slice(node.value.loc.start.offset, node.value.loc.end.offset);
+        const selText = trimAscii(unescapeCssOutsideStrings(rawSelSlice, true));
         if (!selText || csstree.lexer.matchType('complex-real-selector-list', selText).error !== null) {
           return false;
         }
@@ -698,7 +1077,7 @@ if (fs.existsSync(indexHtmlPath)) {
     }
     if (node.type === 'Condition') {
       const ch = node.children ?? [];
-      if (ch.length === 2 && ch[0]?.type === 'Identifier' && ch[0].name.toLowerCase() === 'not') {
+      if (ch.length === 2 && ch[0]?.type === 'Identifier' && unescapeCssIdent(ch[0].name).toLowerCase() === 'not') {
         const inner = evalCssSupportsAst(ch[1], rawCssSource);
         return inner === null ? null : !inner;
       }
@@ -712,7 +1091,7 @@ if (fs.existsSync(indexHtmlPath)) {
           vals.push(v);
         } else {
           if (ch[idx]?.type !== 'Identifier') return null;
-          const op = ch[idx].name.toLowerCase();
+          const op = unescapeCssIdent(ch[idx].name).toLowerCase();
           if (op !== 'and' && op !== 'or') return null;
           if (joinOp !== null && joinOp !== op) return null;
           joinOp = op;
@@ -720,7 +1099,19 @@ if (fs.existsSync(indexHtmlPath)) {
       }
       return joinOp === 'or' ? vals.some(Boolean) : vals.every(Boolean);
     }
-    if (node.type === 'GeneralEnclosed') return false;
+    if (node.type === 'GeneralEnclosed') {
+      if (typeof node.function === 'string') {
+        const fn = unescapeCssIdent(node.function).toLowerCase();
+        const rawArg = trimAscii(
+          unescapeCssIdent((node.children ?? []).map((c) => c.value ?? c.name ?? '').join(''))
+        )
+          .replace(/^['"]|['"]$/g, '')
+          .toLowerCase();
+        if (fn === 'font-format') return SUPPORTED_FONT_FORMATS.has(rawArg);
+        if (fn === 'font-tech') return SUPPORTED_FONT_TECHS.has(rawArg);
+      }
+      return false;
+    }
     return null;
   };
 
@@ -864,7 +1255,7 @@ if (fs.existsSync(indexHtmlPath)) {
     return resolved;
   };
 
-  // Recursively verify CSS @import, @media, @supports, url(...), and image-set(...) subresources via css-tree
+  // Recursively verify CSS @import, @media, @supports, custom properties, url(...), and image-set(...) subresources via css-tree
   const visitedCssAbsPaths = new Set();
   const scanCssTextSubresources = (cssText, cssBaseUrl, isInlineStyle = false) => {
     let plainAst;
@@ -873,6 +1264,7 @@ if (fs.existsSync(indexHtmlPath)) {
         csstree.parse(cssText, {
           context: isInlineStyle ? 'declarationList' : 'stylesheet',
           positions: true,
+          parseCustomProperty: true,
         })
       );
     } catch {
@@ -882,24 +1274,33 @@ if (fs.existsSync(indexHtmlPath)) {
     const walkCssNode = (node) => {
       if (!node || typeof node !== 'object') return;
       if (node.type === 'Atrule') {
-        const atName = String(node.name ?? '').toLowerCase();
+        const atName = unescapeCssIdent(node.name).toLowerCase();
         if (atName === 'import') {
           if (node.block !== null || !node.prelude?.loc) return;
           const pChildren = node.prelude.children ?? [];
           if (pChildren.length === 0) return;
           const first = pChildren[0];
-          if ((first.type !== 'String' && first.type !== 'Url') || typeof first.value !== 'string') {
+          let importUrl = null;
+          if ((first.type === 'String' || first.type === 'Url') && typeof first.value === 'string') {
+            importUrl = first.value;
+          } else if (
+            first.type === 'Function' &&
+            unescapeCssIdent(first.name).toLowerCase() === 'url' &&
+            first.children?.[0]?.type === 'String' &&
+            typeof first.children[0].value === 'string'
+          ) {
+            importUrl = first.children[0].value;
+          } else {
             return;
           }
-          const importUrl = first.value;
           let idx = 1;
-          if (pChildren[idx]?.type === 'Identifier' && pChildren[idx].name.toLowerCase() === 'layer') {
+          if (pChildren[idx]?.type === 'Identifier' && unescapeCssIdent(pChildren[idx].name).toLowerCase() === 'layer') {
             idx += 1;
-          } else if (pChildren[idx]?.type === 'Function' && pChildren[idx].name.toLowerCase() === 'layer') {
+          } else if (pChildren[idx]?.type === 'Function' && unescapeCssIdent(pChildren[idx].name).toLowerCase() === 'layer') {
             if ((pChildren[idx].children ?? []).length === 0) return;
             idx += 1;
           }
-          if (pChildren[idx]?.type === 'Function' && pChildren[idx].name.toLowerCase() === 'supports') {
+          if (pChildren[idx]?.type === 'Function' && unescapeCssIdent(pChildren[idx].name).toLowerCase() === 'supports') {
             const supChildren = pChildren[idx].children ?? [];
             if (supChildren.length !== 1 || evalCssSupportsAst(supChildren[0], cssText) !== true) {
               return;
@@ -947,14 +1348,25 @@ if (fs.existsSync(indexHtmlPath)) {
       }
 
       if (node.type === 'Function') {
-        const fnName = String(node.name ?? '').toLowerCase();
+        const fnName = unescapeCssIdent(node.name).toLowerCase();
+        if (fnName === 'url') {
+          const arg0 = node.children?.[0];
+          if (arg0?.type === 'String' && typeof arg0.value === 'string') {
+            validateAttrUrl(arg0.value, 'css url()', cssBaseUrl);
+          } else if (arg0?.loc) {
+            const rawArg = trimAscii(
+              unescapeCssIdent(cssText.slice(arg0.loc.start.offset, node.loc ? node.loc.end.offset - 1 : arg0.loc.end.offset))
+            );
+            if (rawArg) validateAttrUrl(rawArg, 'css url()', cssBaseUrl);
+          }
+          return;
+        }
         if (fnName === 'image-set' || fnName === '-webkit-image-set') {
           for (const child of node.children ?? []) {
             if (!child || typeof child !== 'object') continue;
             if (child.type === 'String' && typeof child.value === 'string') {
               validateAttrUrl(child.value, 'css image-set()', cssBaseUrl);
-            } else if (child.type === 'Function' && String(child.name ?? '').toLowerCase() === 'type') {
-              // Skip MIME strings inside type("image/webp")
+            } else if (child.type === 'Function' && unescapeCssIdent(child.name).toLowerCase() === 'type') {
               continue;
             } else {
               walkCssNode(child);
@@ -990,9 +1402,50 @@ if (fs.existsSync(indexHtmlPath)) {
     scanCssTextSubresources(cssContent, pathToFileURL(cssAbsPath), false);
   };
 
-  // Recursively verify ES module and classic script syntax + import graphs inside dist/
+  // Recursively verify ES module and classic script syntax, import graphs, and named/default ESM export linking inside dist/
   const visitedJsModuleValidity = new Map();
+  const parsedDistEsmModules = new Map();
   const visitedClassicScriptValidity = new Map();
+
+  const resolveDistEsmSpecForLink = (fromBaseOrAbsPath, spec) => {
+    if (!spec || !/^(?:\.\.?\/|\/|file:)/i.test(spec)) {
+      return { kind: 'opaque' };
+    }
+    const baseUrl =
+      fromBaseOrAbsPath instanceof URL ? fromBaseOrAbsPath : pathToFileURL(fromBaseOrAbsPath);
+    const resolved = resolveDistAsset(spec, baseUrl);
+    if (!resolved || 'invalid' in resolved || !/\.(?:m?js)$/i.test(resolved.absTarget)) {
+      return { kind: 'opaque' };
+    }
+    const info = parsedDistEsmModules.get(resolved.absTarget);
+    if (!info || !info.valid) {
+      return { kind: 'opaque' };
+    }
+    return { kind: 'esm', absPath: resolved.absTarget };
+  };
+
+  const pendingDistEsmLinkChecks = [];
+  const verifyRequiredDistEsmExports = (ownerLabel, baseOrAbsPath, requiredImports) => {
+    pendingDistEsmLinkChecks.push({ ownerLabel, baseOrAbsPath, requiredImports });
+  };
+  const flushPendingDistEsmLinkChecks = () => {
+    for (const { ownerLabel, baseOrAbsPath, requiredImports } of pendingDistEsmLinkChecks) {
+      for (const req of requiredImports) {
+        const target = resolveDistEsmSpecForLink(baseOrAbsPath, req.spec);
+        if (target.kind === 'esm') {
+          const linkRes = resolveEsmExportInGraph(
+            target.absPath,
+            req.importedName,
+            parsedDistEsmModules,
+            resolveDistEsmSpecForLink
+          );
+          if (linkRes.status === 'not_found' || linkRes.status === 'ambiguous' || linkRes.status === 'circular') {
+            missing.push(`${ownerLabel} (ESM link error: '${req.spec}' does not provide export '${req.importedName}')`);
+          }
+        }
+      }
+    }
+  };
 
   const verifyEsmSpecifiersAgainstBase = (specs, moduleBaseUrl) => {
     let resolvedLocalJsCount = 0;
@@ -1028,12 +1481,17 @@ if (fs.existsSync(indexHtmlPath)) {
       visitedJsModuleValidity.set(jsAbsPath, false);
       return false;
     }
-    const { valid, specs } = analyzeJsSource(jsSource, 'module');
+    const analysis = analyzeJsSource(jsSource, 'module');
+    const { valid, specs, requiredImports } = analysis;
+    parsedDistEsmModules.set(jsAbsPath, analysis);
     if (!valid) {
       missing.push(`${relPath} (JavaScript syntax error)`);
       visitedJsModuleValidity.set(jsAbsPath, false);
     }
     verifyEsmSpecifiersAgainstBase(specs, pathToFileURL(jsAbsPath));
+    if (valid) {
+      verifyRequiredDistEsmExports(relPath, jsAbsPath, requiredImports);
+    }
     return valid;
   }
 
@@ -1227,11 +1685,14 @@ if (fs.existsSync(indexHtmlPath)) {
         if (trimAscii(inlineCode).length === 0) continue;
         if (!isInlineScriptAllowedByActiveCsp(el, inlineCode)) continue;
         if (scriptKind === 'module') {
-          const { valid, specs } = analyzeJsSource(inlineCode, 'module');
+          const { valid, specs, requiredImports } = analyzeJsSource(inlineCode, 'module');
           if (!valid) {
             missing.push('dist/index.html (inline module script syntax error)');
           }
           const resolvedCount = verifyEsmSpecifiersAgainstBase(specs, curBaseUrl);
+          if (valid) {
+            verifyRequiredDistEsmExports('dist/index.html (inline module)', curBaseUrl, requiredImports);
+          }
           if (valid && resolvedCount > 0) {
             validExecutableEntryScripts += 1;
           }
@@ -1387,6 +1848,8 @@ if (fs.existsSync(indexHtmlPath)) {
       }
     }
   }
+
+  flushPendingDistEsmLinkChecks();
 
   if (validExecutableEntryScripts === 0) {
     missing.push('dist/index.html (missing executable local JavaScript <script src> entry)');
