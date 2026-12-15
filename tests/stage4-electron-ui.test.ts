@@ -14784,9 +14784,11 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           // (e) Persistent `unlink` failure in `removeDisposableVisualGateFixtureFileSync`: throws `/Quarantine unlink failed/`,
           //     restores original `sample.pdf` (`nlink === 1`), observes `0` `"700/700"` seal pairs, AND keeps subsequent
           //     `verifyCanonicalDisposableVisualGateDir()` passing (`ok: true`)!
-          const { verifyCanonicalDisposableVisualGateDir } = await import(
-            '../src/shared/visual-gate-policy.js'
-          );
+          const {
+            verifyCanonicalDisposableVisualGateDir,
+            retireOwnedEmptyDirectorySync,
+            shutdownPersistentRetireDaemonSync,
+          } = await import('../src/shared/visual-gate-policy.js');
           for (const [comboOp, comboKind] of [
             ['new', 'lateAndNewer'],
             ['new', 'postMoveAndNewer'],
@@ -16442,10 +16444,12 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               const allInners: number[] = [];
               let foreignOuterFd = -1;
               let foreignOuterPath = '';
+              let foreignOrigIno = -1;
+              let relocatedSinkPath = '';
+              let sinkInterventionConfirmed = false;
+              let rd40Error: unknown = null;
               let foreignSubDirFd = -1;
               let subSymInjected = false;
-              let boundaryRaceChild: ReturnType<typeof cp.spawn> | null = null;
-              let boundaryRaceInFd = -1;
               let old = -1;
               let repFd = -1;
               let newerFd = -1;
@@ -16464,7 +16468,6 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               const origFc40 = fs.fchmodSync.bind(fs);
               const origCh40 = fs.chmodSync.bind(fs);
               const origRd40 = fs.readdirSync.bind(fs);
-              const origSpawn40 = cp.spawn.bind(cp);
 
               const sample = () => {
                 if (inner >= 0 && outer >= 0) {
@@ -16551,94 +16554,64 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     if (r40Sc === 'replaceBeforeFinalRetireReaddir') {
                       swapOuterWithEmptyForeign(nm);
                     } else {
-                      foreignOuterPath = path.join(base, 'foreign-final-boundary');
-                      origMk40(foreignOuterPath, { mode: 0o750 });
-                      origCh40(foreignOuterPath, 0o750);
-                      foreignOuterFd = hold(foreignOuterPath, oPathDir);
-                      const boundaryPy = [
-                        'import ctypes, os, struct, sys, time',
-                        'libc = ctypes.CDLL(None, use_errno=True)',
-                        'disp, base, foreign = sys.argv[1], sys.argv[2], sys.argv[3]',
-                        'os.set_blocking(0, False)',
-                        'ifd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)',
-                        'w_disp = libc.inotify_add_watch(ifd, os.fsencode(disp), 0x1f0) if ifd >= 0 else -1',
-                        'os.write(1, b"READY\\n")',
-                        'deadline = time.monotonic() + 0.35',
-                        'swapped = False',
-                        'def try_swap(cand_name):',
-                        '  global swapped',
-                        '  if swapped: return',
-                        '  cp_path = os.path.join(disp, cand_name)',
-                        '  aside = os.path.join(base, "stolen-" + cand_name)',
-                        '  try:',
-                        '    os.rename(cp_path, aside)',
-                        '    os.rename(foreign, cp_path)',
-                        '    swapped = True',
-                        '  except OSError:',
-                        '    pass',
-                        'while time.monotonic() < deadline:',
-                        '  try:',
-                        '    if b"STOP" in os.read(0, 32): break',
-                        '  except OSError:',
-                        '    pass',
-                        '  if ifd >= 0:',
-                        '    while True:',
-                        '      try: raw = os.read(ifd, 4096)',
-                        '      except OSError: break',
-                        '      if not raw: break',
-                        '      off = 0',
-                        '      while off + 16 <= len(raw):',
-                        '        wd, mask, _c, ln = struct.unpack_from("=iIII", raw, off)',
-                        '        off += 16',
-                        '        nm_b = raw[off:off+ln].split(b"\\0", 1)[0]',
-                        '        off += ln',
-                        '        s = os.fsdecode(nm_b)',
-                        '        if s.startswith(".vg-dr-") and (mask & 0x90):',
-                        '          try_swap(s)',
-                        '  try:',
-                        '    for ent in os.listdir(disp):',
-                        '      if ent.startswith(".vg-dr-"):',
-                        '        try_swap(ent)',
-                        '    for bent in os.listdir(base):',
-                        '      if bent.startswith(".meridian-vgr-"):',
-                        '        try: os.listdir(os.path.join(base, bent))',
-                        '        except OSError: pass',
-                        '  except OSError:',
-                        '    pass',
-                      ].join('\n');
-                      boundaryRaceChild = origSpawn40(
-                        '/usr/bin/python3',
-                        ['-c', boundaryPy, dir, base, foreignOuterPath],
-                        { stdio: ['pipe', 'pipe', 'ignore'] }
-                      );
-                      boundaryRaceInFd =
-                        (
-                          boundaryRaceChild.stdin as unknown as {
-                            _handle?: { fd?: number };
-                          } | null
-                        )?._handle?.fd ?? -1;
-                      const raceOutFd =
-                        (
-                          boundaryRaceChild.stdout as unknown as {
-                            _handle?: { fd?: number };
-                          } | null
-                        )?._handle?.fd ?? -1;
-                      if (raceOutFd >= 0) {
-                        const ch = Buffer.alloc(1);
-                        let line = '';
-                        while (line.length < 32) {
-                          try {
-                            const n = fs.readSync(raceOutFd, ch, 0, 1, null);
-                            if (n <= 0) break;
-                            if (ch[0] === 0x0a) break;
-                            line += ch.toString('utf8');
-                          } catch (e) {
-                            if ((e as NodeJS.ErrnoException)?.code === 'EAGAIN') continue;
-                            break;
+                      try {
+                        const targetDev = fs.statSync(dir).dev;
+                        const sinkRoot =
+                          ['/dev/shm', '/tmp', tmpRoot].find((cand) => {
+                            try {
+                              return fs.statSync(cand).dev === targetDev;
+                            } catch {
+                              return false;
+                            }
+                          }) ?? '/dev/shm';
+                        shutdownPersistentRetireDaemonSync();
+                        const beforeSinks = new Set(
+                          (origRd40(sinkRoot) as string[]).filter((n) =>
+                            n.startsWith('.meridian-vgsink-')
+                          )
+                        );
+                        const warmDir = path.join(base, 'warmup-retire');
+                        origMk40(warmDir, { mode: 0o700 });
+                        const warmSt = fs.lstatSync(warmDir);
+                        const baseDirFd = hold(
+                          base,
+                          fs.constants.O_RDONLY | fs.constants.O_DIRECTORY
+                        );
+                        const warmRes = retireOwnedEmptyDirectorySync(
+                          baseDirFd,
+                          'warmup-retire',
+                          warmSt.dev,
+                          warmSt.ino
+                        );
+                        expect(warmRes, 'retireFinalBoundarySub warmup').toBe('retired');
+                        const newSinkName = (origRd40(sinkRoot) as string[]).find(
+                          (n) => n.startsWith('.meridian-vgsink-') && !beforeSinks.has(n)
+                        );
+                        if (newSinkName) {
+                          const activeSinkPath = path.join(sinkRoot, newSinkName);
+                          // Same-parent rename in `sinkRoot` succeeds on a `0o000` directory (no `..` parent update)!
+                          relocatedSinkPath = path.join(
+                            sinkRoot,
+                            `.meridian-reloc-${process.pid}-${path.basename(base)}`
+                          );
+                          const foreignInit = path.join(base, 'foreign-final-boundary');
+                          origMk40(foreignInit, { mode: 0o750 });
+                          origCh40(foreignInit, 0o750);
+                          foreignOuterFd = hold(foreignInit, oPathDir);
+                          foreignOrigIno = fs.fstatSync(foreignOuterFd).ino;
+                          fs.renameSync(activeSinkPath, relocatedSinkPath);
+                          fs.renameSync(foreignInit, activeSinkPath);
+                          foreignOuterPath = activeSinkPath;
+                          sinkInterventionConfirmed =
+                            fs.existsSync(relocatedSinkPath) &&
+                            fs.lstatSync(activeSinkPath).ino === foreignOrigIno;
+                          if (sinkInterventionConfirmed) {
+                            injections += 1;
                           }
                         }
+                      } catch (e) {
+                        rd40Error = e;
                       }
-                      injections += 1;
                     }
                   }
                 }
@@ -16957,44 +16930,16 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 rd40.mockRestore();
                 fc40.mockRestore();
                 mk40.mockRestore();
-                const activeRaceChild = boundaryRaceChild as ReturnType<typeof cp.spawn> | null;
-                if (activeRaceChild) {
-                  if (boundaryRaceInFd >= 0) {
-                    try {
-                      fs.writeSync(boundaryRaceInFd, 'STOP\n');
-                    } catch {
-                      // ignore
-                    }
-                  }
-                  if (typeof activeRaceChild.pid === 'number' && activeRaceChild.pid > 0) {
-                    origSpawnSync('/usr/bin/python3', [
-                      '-c',
-                      'import os,sys,time\np=int(sys.argv[1])\nfor _ in range(50):\n try: os.kill(p,0); time.sleep(0.005)\n except OSError: break',
-                      String(activeRaceChild.pid),
-                    ]);
-                  }
-                  try {
-                    activeRaceChild.stdin?.destroy();
-                    activeRaceChild.stdout?.destroy();
-                  } catch {
-                    // ignore
-                  }
-                  if (
-                    typeof activeRaceChild.pid === 'number' &&
-                    activeRaceChild.pid > 0 &&
-                    activeRaceChild.exitCode === null
-                  ) {
-                    try {
-                      activeRaceChild.kill();
-                    } catch {
-                      // ignore
-                    }
-                  }
+                if (r40Sc === 'retireFinalBoundarySub') {
+                  // Shut down the persistent retirement daemon BEFORE asserting `foreignOuterFd` so daemon exit cleanup
+                  // is also proven never to remove the substituted foreign directory!
+                  shutdownPersistentRetireDaemonSync();
                 }
               }
 
               try {
                 const tag = `${r40Op}:${r40Sc}`;
+                expect(rd40Error, `${tag} rd40 hook error`).toBeNull();
                 expect(injections, `${tag} fault fired`).toBeGreaterThan(0);
                 expect(events.includes('700/700'), `${tag} zero 700/700`).toBe(false);
                 expect(allInners.length, tag).toBeGreaterThan(0);
@@ -17022,10 +16967,28 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   }
                 }
                 if (r40Sc === 'retireFinalBoundarySub') {
+                  expect(sinkInterventionConfirmed, `${tag} intervention confirmed`).toBe(true);
+                  expect(nlinkOf(outer), `${tag} owned airlock outer retired`).toBe(0);
                   expect(
-                    fs.readdirSync(base).filter((n) => n.startsWith('.meridian-vgr-')),
-                    `${tag} zero sink leftovers`
+                    fs.readdirSync(dir).filter((n) => /\.vg-(airlock|qair|newclean)-/.test(n)),
+                    `${tag} zero unretired airlock dirs`
                   ).toEqual([]);
+                  if (
+                    foreignOuterPath &&
+                    fs.existsSync(foreignOuterPath) &&
+                    fs.lstatSync(foreignOuterPath).ino === foreignOrigIno
+                  ) {
+                    fs.rmdirSync(foreignOuterPath);
+                  }
+                  if (relocatedSinkPath && fs.existsSync(relocatedSinkPath)) {
+                    fs.chmodSync(relocatedSinkPath, 0o700);
+                    for (const childEnt of fs.readdirSync(relocatedSinkPath)) {
+                      const cpFull = path.join(relocatedSinkPath, childEnt);
+                      fs.chmodSync(cpFull, 0o700);
+                      fs.rmdirSync(cpFull);
+                    }
+                    fs.rmdirSync(relocatedSinkPath);
+                  }
                 }
 
                 if (r40Sc === 'vaultBlockedSubSymlinkBeforeRestore') {
@@ -17552,6 +17515,358 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                       { op: 'new', targetExists: false, pyCalls: 1, ownedNlink: 0, ok: true },
                       { op: 'remove', targetExists: false, pyCalls: 1, ownedNlink: 0, ok: true },
                     ],
+                  });
+                }
+              }
+
+              // Round 43 file-backed subprocess regressions under both Node 26 and Electron 40:
+              // - Python post-rename mismatch (`fallbackBefore`, `fallbackBetween`, `fallbackAfter` across `new` & `remove`)
+              //   never publishes an independent substitute and preserves displaced newer publications;
+              // - Exceptional restoration/evacuation with unavailable watcher (`evacOK`, `evacLost`, `restoreLost`)
+              //   never displaces newer publications and never publishes substituted sources;
+              // - `prctl(PR_SET_DUMPABLE, 0)` failure fails closed (`'skipped'`, `nlink === 2`) and mid-flight
+              //   sink-anchor substitution reports `'incomplete_cleanup'` (not `'retired'`) while preserving foreign `nlink === 2`!
+              {
+                const runtimes43: Array<{ label: string; bin: string; env: NodeJS.ProcessEnv }> = [
+                  { label: 'node', bin: process.execPath, env: { ...process.env } },
+                ];
+                if (fs.existsSync('/usr/lib/electron40/electron')) {
+                  const elEnv: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+                  delete elEnv.NODE_OPTIONS;
+                  runtimes43.push({
+                    label: 'electron40',
+                    bin: '/usr/lib/electron40/electron',
+                    env: elEnv,
+                  });
+                }
+                for (const rt of runtimes43) {
+                  const subRoot43 = fs.mkdtempSync(path.join(tmpRoot, `r43-sub-${rt.label}-`));
+                  const outFile43 = path.join(subRoot43, 'r43-result.json');
+                  const r43Script = `
+                    import cp from 'node:child_process';
+                    import fs from 'node:fs';
+                    import path from 'node:path';
+                    const origSpawnSync = cp.spawnSync.bind(cp);
+                    const origSpawn = cp.spawn.bind(cp);
+                    let sc = '', op = '';
+                    let customSpawnHook = null;
+                    cp.spawn = ((cmd, args, opts) => {
+                      if (typeof customSpawnHook === 'function') {
+                        const hookedChild = customSpawnHook(cmd, args, opts);
+                        if (hookedChild) return hookedChild;
+                      }
+                      if (
+                        args?.[1]?.includes('w_src =') &&
+                        (sc.startsWith('fallback') ||
+                          (sc === 'evacLost' && String(args.at(-1)).includes('.sub-')) ||
+                          (sc === 'restoreLost' && args.at(-1) === 'sample.pdf'))
+                      ) {
+                        return origSpawn('/nonexistent-meridian-r43-watcher', args, opts);
+                      }
+                      return origSpawn(cmd, args, opts);
+                    });
+                    const pol = await import(${JSON.stringify(
+                      path.resolve(process.cwd(), 'dist-electron/shared/visual-gate-policy.js')
+                    )});
+                    const root = ${JSON.stringify(subRoot43)};
+                    const results = [];
+                    for (sc of ['fallbackBefore', 'fallbackBetween', 'fallbackAfter', 'evacOK', 'evacLost', 'restoreLost']) {
+                      for (op of sc.startsWith('fallback') ? ['new', 'remove'] : ['remove']) {
+                        const base = fs.mkdtempSync(path.join(root, 'case-'));
+                        const dir = fs.mkdtempSync(path.join(base, 'meridian-visual-gate-ledger-'));
+                        const target = path.join(dir, 'sample.pdf');
+                        const opts = { targetPath: target, disposableRootDir: dir, durableRoots: [path.join(base, 'unused')] };
+                        fs.writeFileSync(path.join(dir, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
+                        const write = (p, b) => fs.writeFileSync(p, b, { mode: 0o600, flag: 'wx' });
+                        let prevFd = -1, newFd = -1, indepFd = -1, injected = false;
+                        if (op === 'remove') {
+                          write(target, 'ours');
+                          prevFd = fs.openSync(target, 'r');
+                        }
+                        cp.spawnSync = ((bin, args, o) => {
+                          const arr = Array.from(args ?? []).map(String);
+                          const src = path.basename(arr.at(-2) ?? '');
+                          const dst = path.basename(arr.at(-1) ?? '');
+                          const mv = String(bin).endsWith('/mv') && arr.includes('-n');
+                          const fallback = String(bin).endsWith('/python3') && Boolean(arr[1]?.includes('libc.renameat2(3,'));
+                          const s = o?.stdio?.[3], d = o?.stdio?.[4];
+                          if (sc.startsWith('fallback')) {
+                            if (mv && src === 'sample.pdf') {
+                              return { status: 1, stdout: '', stderr: 'mv: cannot move sample.pdf: Permission denied\\n' };
+                            }
+                            if (fallback && src === 'sample.pdf') {
+                              const a = arr.slice();
+                              if (sc === 'fallbackBefore') {
+                                fs.renameSync(target, path.join(base, 'moved'));
+                                write(target, 'newer');
+                                newFd = fs.openSync(target, 'r');
+                                injected = true;
+                              }
+                              if (sc === 'fallbackBetween') {
+                                a[1] = a[1].replace(
+                                  '  rc = libc.renameat2(3,',
+                                  '  os.rename(src,b".before",src_dir_fd=3,dst_dir_fd=3)\\n  f=os.open(src,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600,dir_fd=3)\\n  os.write(f,b"newer")\\n  os.close(f)\\n  rc = libc.renameat2(3,'
+                                );
+                              }
+                              if (sc === 'fallbackAfter') {
+                                a[1] = a[1].replace(
+                                  '        st1 = os.lstat(cur_name, dir_fd=4)',
+                                  '        os.rename(dst,b".aside",src_dir_fd=4,dst_dir_fd=4)\\n        f=os.open(dst,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600,dir_fd=4)\\n        os.write(f,b"independent")\\n        os.close(f)\\n        st1 = os.lstat(cur_name, dir_fd=4)'
+                                );
+                              }
+                              const ret = origSpawnSync(bin, a, o);
+                              if (sc === 'fallbackAfter') {
+                                injected = fs.existsSync('/proc/self/fd/' + d + '/.aside');
+                                indepFd = fs.openSync('/proc/self/fd/' + d + '/' + dst, 'r');
+                              }
+                              if (sc === 'fallbackBetween') {
+                                injected = fs.existsSync(path.join(dir, '.before'));
+                                if (injected) {
+                                  fs.renameSync(path.join(dir, '.before'), path.join(base, 'before-moved'));
+                                }
+                              }
+                              return ret;
+                            }
+                          } else {
+                            if ((mv || fallback) && typeof d === 'number' && fs.readlinkSync('/proc/self/fd/' + d).includes('/.vg-vsub-')) {
+                              throw Object.assign(new Error('vault EIO'), { code: 'EIO' });
+                            }
+                            if ((mv || fallback) && dst === 'sample.pdf' && !injected && typeof s === 'number' && fs.readlinkSync('/proc/self/fd/' + s).endsWith('/q')) {
+                              const child = '/proc/self/fd/' + s + '/' + src;
+                              fs.renameSync(child, path.join(base, 'moved'));
+                              write(child, 'substitute');
+                              indepFd = fs.openSync(child, 'r');
+                              injected = true;
+                            }
+                            if (sc !== 'restoreLost' && (mv || fallback) && src === 'sample.pdf' && dst.includes('.sub-') && newFd < 0) {
+                              const fresh = path.join(base, 'newer');
+                              write(fresh, 'newer');
+                              fs.renameSync(fresh, target);
+                              newFd = fs.openSync(target, 'r');
+                            }
+                          }
+                          const ret = origSpawnSync(bin, args, o);
+                          if (String(bin).endsWith('/ln') && op === 'new') {
+                            prevFd = fs.openSync(target, 'r');
+                            throw new Error('rejected');
+                          }
+                          return ret;
+                        });
+                        try {
+                          if (op === 'new') pol.writeDisposableVisualGateFixtureFileSync({ ...opts, content: 'ours' });
+                          else pol.removeDisposableVisualGateFixtureFileSync(opts);
+                        } catch {
+                          // expected
+                        } finally {
+                          cp.spawnSync = origSpawnSync;
+                        }
+                        const body = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null;
+                        const owned = prevFd >= 0 ? fs.fstatSync(prevFd).nlink : -1;
+                        const newer = newFd >= 0 ? fs.fstatSync(newFd).nlink : -1;
+                        const indep = indepFd >= 0 ? fs.fstatSync(indepFd).nlink : -1;
+                        if (prevFd >= 0) fs.closeSync(prevFd);
+                        if (newFd >= 0) fs.closeSync(newFd);
+                        if (indepFd >= 0) fs.closeSync(indepFd);
+                        results.push({ key: sc + ':' + op, injected, body, owned, newer, indep });
+                      }
+                    }
+
+                    // Test prctl(PR_SET_DUMPABLE, 0) failure fails closed ('skipped', nlink === 2):
+                    pol.shutdownPersistentRetireDaemonSync();
+                    const pDir = fs.mkdtempSync(path.join(root, 'prctl-'));
+                    const pLeaf = path.join(pDir, 'keep-on-prctl-fail');
+                    fs.mkdirSync(pLeaf, { mode: 0o700 });
+                    const pSt = fs.lstatSync(pLeaf);
+                    const pParentFd = fs.openSync(pDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+                    process.env.MERIDIAN_TEST_FORCE_PRCTL_FAIL = '1';
+                    const prctlVerdict = pol.retireOwnedEmptyDirectorySync(pParentFd, 'keep-on-prctl-fail', pSt.dev, pSt.ino);
+                    delete process.env.MERIDIAN_TEST_FORCE_PRCTL_FAIL;
+                    const prctlKept = fs.existsSync(pLeaf) && fs.lstatSync(pLeaf).nlink === 2;
+                    fs.closeSync(pParentFd);
+                    pol.shutdownPersistentRetireDaemonSync();
+
+                    // Test mid-retirement sink-anchor swap returns 'incomplete_cleanup' while retiring target & preserving foreign!
+                    const mDir = fs.mkdtempSync(path.join(root, 'midswap-'));
+                    const sinkRoot = ['/dev/shm', '/tmp', root].find((c) => {
+                      try { return fs.statSync(c).dev === fs.statSync(mDir).dev; } catch { return false; }
+                    }) ?? '/dev/shm';
+                    const beforeSinks = new Set(fs.readdirSync(sinkRoot).filter((n) => n.startsWith('.meridian-vgsink-')));
+                    const wLeaf = path.join(mDir, 'warm');
+                    fs.mkdirSync(wLeaf, { mode: 0o700 });
+                    const wSt = fs.lstatSync(wLeaf);
+                    const mParentFd = fs.openSync(mDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+                    const warmVerdict = pol.retireOwnedEmptyDirectorySync(mParentFd, 'warm', wSt.dev, wSt.ino);
+                    const activeSink = fs.readdirSync(sinkRoot).find((n) => n.startsWith('.meridian-vgsink-') && !beforeSinks.has(n));
+                    const activeSinkFull = path.join(sinkRoot, activeSink);
+                    const heldSinkFull = path.join(sinkRoot, '.meridian-held-' + process.pid + '-' + path.basename(mDir));
+                    const foreignFull = path.join(mDir, 'foreign-dir');
+                    fs.mkdirSync(foreignFull, { mode: 0o750 });
+                    const foreignFd = fs.openSync(foreignFull, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+                    const realLeaf = path.join(mDir, 'target-dir');
+                    fs.mkdirSync(realLeaf, { mode: 0o700 });
+                    const realSt = fs.lstatSync(realLeaf);
+                    // Test direct handle_retire taint by restarting daemon via pre-import customSpawnHook:
+                    sc = '';
+                    pol.shutdownPersistentRetireDaemonSync();
+                    let midHookFired = false;
+                    customSpawnHook = ((cmd, args, opts) => {
+                      if (String(cmd).endsWith('/python3') && args?.[1]?.includes('def handle_retire(')) {
+                        const patchedDaemon = args[1].replace(
+                          '      tainted_now = drain_cand_taint(entry)',
+                          '      cur_p = os.path.join(' + JSON.stringify(sinkRoot) + ', entry["outer_leaf"].decode("ascii"))\\n      if os.path.exists(cur_p) and not os.path.exists(' + JSON.stringify(heldSinkFull) + '):\\n        os.rename(cur_p, ' + JSON.stringify(heldSinkFull) + ')\\n        os.rename(' + JSON.stringify(foreignFull) + ', cur_p)\\n      tainted_now = drain_cand_taint(entry)'
+                        );
+                        midHookFired = true;
+                        return origSpawn(cmd, [args[0], patchedDaemon, ...args.slice(2)], opts);
+                      }
+                      return null;
+                    });
+                    const midVerdict = pol.retireOwnedEmptyDirectorySync(mParentFd, 'target-dir', realSt.dev, realSt.ino);
+                    customSpawnHook = null;
+                    pol.shutdownPersistentRetireDaemonSync();
+                    const foreignNlinkAfterShutdown = fs.fstatSync(foreignFd).nlink;
+                    const targetRetired = !fs.existsSync(realLeaf);
+                    fs.closeSync(foreignFd);
+                    fs.closeSync(mParentFd);
+                    // Clean up relocated sink & foreign dir in sinkRoot:
+                    for (const sName of fs.readdirSync(sinkRoot)) {
+                      if (!sName.startsWith('.meridian-vgsink-') || beforeSinks.has(sName)) continue;
+                      const sp = path.join(sinkRoot, sName);
+                      try {
+                        if (fs.lstatSync(sp).ino === fs.lstatSync(heldSinkFull).ino || fs.readdirSync(sp).length === 0) {
+                          fs.rmdirSync(sp);
+                        }
+                      } catch {
+                        // ignore
+                      }
+                    }
+                    if (fs.existsSync(heldSinkFull)) {
+                      fs.chmodSync(heldSinkFull, 0o700);
+                      for (const c of fs.readdirSync(heldSinkFull)) {
+                        fs.chmodSync(path.join(heldSinkFull, c), 0o700);
+                        fs.rmdirSync(path.join(heldSinkFull, c));
+                      }
+                      fs.rmdirSync(heldSinkFull);
+                    }
+
+                    fs.writeFileSync(
+                      ${JSON.stringify(outFile43)},
+                      JSON.stringify({
+                        results,
+                        prctlVerdict,
+                        prctlKept,
+                        warmVerdict,
+                        midHookFired,
+                        midVerdict,
+                        targetRetired,
+                        foreignNlinkAfterShutdown,
+                      })
+                    );
+                  `;
+                  const sub43 = origSpawnSync(
+                    rt.bin,
+                    ['--max-old-space-size=192', '--input-type=module', '-e', r43Script],
+                    { stdio: 'ignore', env: rt.env }
+                  );
+                  expect(sub43.status, `r43 ${rt.label} signal=${sub43.signal}`).toBe(0);
+                  const parsed43 = JSON.parse(fs.readFileSync(outFile43, 'utf8')) as {
+                    results: Array<{
+                      key: string;
+                      injected: boolean;
+                      body: string | null;
+                      owned: number;
+                      newer: number;
+                      indep: number;
+                    }>;
+                    prctlVerdict: string;
+                    prctlKept: boolean;
+                    warmVerdict: string;
+                    midHookFired: boolean;
+                    midVerdict: string;
+                    targetRetired: boolean;
+                    foreignNlinkAfterShutdown: number;
+                  };
+                  expect(parsed43, `r43 ${rt.label}`).toEqual({
+                    results: [
+                      {
+                        key: 'fallbackBefore:new',
+                        injected: true,
+                        body: 'newer',
+                        owned: 1,
+                        newer: 1,
+                        indep: -1,
+                      },
+                      {
+                        key: 'fallbackBefore:remove',
+                        injected: true,
+                        body: 'newer',
+                        owned: 1,
+                        newer: 1,
+                        indep: -1,
+                      },
+                      {
+                        key: 'fallbackBetween:new',
+                        injected: true,
+                        body: 'newer',
+                        owned: 1,
+                        newer: -1,
+                        indep: -1,
+                      },
+                      {
+                        key: 'fallbackBetween:remove',
+                        injected: true,
+                        body: 'newer',
+                        owned: 1,
+                        newer: -1,
+                        indep: -1,
+                      },
+                      {
+                        key: 'fallbackAfter:new',
+                        injected: true,
+                        body: null,
+                        owned: 0,
+                        newer: -1,
+                        indep: 1,
+                      },
+                      {
+                        key: 'fallbackAfter:remove',
+                        injected: true,
+                        body: null,
+                        owned: 0,
+                        newer: -1,
+                        indep: 1,
+                      },
+                      {
+                        key: 'evacOK:remove',
+                        injected: true,
+                        body: 'newer',
+                        owned: 1,
+                        newer: 1,
+                        indep: 0,
+                      },
+                      {
+                        key: 'evacLost:remove',
+                        injected: true,
+                        body: 'newer',
+                        owned: 1,
+                        newer: 1,
+                        indep: 0,
+                      },
+                      {
+                        key: 'restoreLost:remove',
+                        injected: true,
+                        body: null,
+                        owned: 1,
+                        newer: -1,
+                        indep: 1,
+                      },
+                    ],
+                    prctlVerdict: 'skipped',
+                    prctlKept: true,
+                    warmVerdict: 'retired',
+                    midHookFired: true,
+                    midVerdict: 'incomplete_cleanup',
+                    targetRetired: true,
+                    foreignNlinkAfterShutdown: 2,
                   });
                 }
               }

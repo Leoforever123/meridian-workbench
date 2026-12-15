@@ -1077,37 +1077,145 @@ interface NoClobberMoveResult {
 }
 
 const PY_FALLBACK_RENAMEAT2 = [
-  'import ctypes, os, sys',
+  'import ctypes, os, struct, sys',
   'libc = ctypes.CDLL(None, use_errno=True)',
   'src = os.fsencode(sys.argv[1])',
   'dst = os.fsencode(sys.argv[2])',
   'exp_dev_s = os.environ.get("MERIDIAN_EXP_DEV")',
   'exp_ino_s = os.environ.get("MERIDIAN_EXP_INO")',
+  'req_inotify = os.environ.get("MERIDIAN_REQUIRE_INOTIFY") == "1"',
   'if exp_dev_s and exp_ino_s:',
   '  exp_dev = int(exp_dev_s)',
   '  exp_ino = int(exp_ino_s)',
+  '  ifd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)',
+  '  w_src = libc.inotify_add_watch(ifd, b"/proc/self/fd/3", 0x40) if ifd >= 0 else -1',
+  '  w_dst = libc.inotify_add_watch(ifd, b"/proc/self/fd/4", 0x200003c0) if ifd >= 0 else -1',
+  '  if req_inotify and (ifd < 0 or w_src < 0 or w_dst < 0):',
+  '    if ifd >= 0:',
+  '      try: os.close(ifd)',
+  '      except OSError: pass',
+  '    sys.exit(18)',
   '  try:',
   '    st0 = os.lstat(src, dir_fd=3)',
   '  except OSError as ex:',
+  '    if ifd >= 0:',
+  '      try: os.close(ifd)',
+  '      except OSError: pass',
   '    sys.exit(17 if ex.errno in (2, 17) else 1)',
   '  if st0.st_dev != exp_dev or st0.st_ino != exp_ino:',
+  '    if ifd >= 0:',
+  '      try: os.close(ifd)',
+  '      except OSError: pass',
   '    sys.exit(18)',
   '  rc = libc.renameat2(3, src, 4, dst, 1)',
   '  e = ctypes.get_errno()',
   '  if rc != 0:',
+  '    if ifd >= 0:',
+  '      try: os.close(ifd)',
+  '      except OSError: pass',
   '    sys.exit(17 if e in (2, 17) else 1)',
-  '  try:',
-  '    st1 = os.lstat(dst, dir_fd=4)',
-  '  except OSError:',
-  '    st1 = None',
-  '  if st1 is None or st1.st_dev != exp_dev or st1.st_ino != exp_ino:',
-  '    libc.renameat2(4, dst, 3, src, 1)',
-  '    sys.exit(18)',
+  '  if ifd >= 0 and w_src >= 0 and w_dst >= 0:',
+  '    def drain():',
+  '      raw = b""',
+  '      while True:',
+  '        try:',
+  '          ch = os.read(ifd, 65536)',
+  '          if not ch: break',
+  '          raw += ch',
+  '        except OSError:',
+  '          break',
+  '      ev = []',
+  '      off = 0',
+  '      while off + 16 <= len(raw):',
+  '        wd, mask, cookie, ln = struct.unpack_from("=iIII", raw, off)',
+  '        off += 16',
+  '        nm = raw[off:off + ln].split(b"\\0", 1)[0]',
+  '        off += ln',
+  '        ev.append((wd, mask, cookie, nm))',
+  '      return ev',
+  '    events = drain()',
+  '    from_cookies = {c for (wd, mask, c, nm) in events if c != 0 and wd == w_src and (mask & 0x40) and nm == src}',
+  '    arr_idx = -1',
+  '    for idx, (wd, mask, c, nm) in enumerate(events):',
+  '      if wd == w_dst and (mask & 0x80) and nm == dst and c in from_cookies:',
+  '        arr_idx = idx',
+  '        break',
+  '    if arr_idx >= 0:',
+  '      cur_name = dst',
+  '      still_in_dst = True',
+  '      pos = arr_idx + 1',
+  '      while pos < len(events):',
+  '        wd, mask, c, nm = events[pos]',
+  '        if wd == w_dst and nm == cur_name:',
+  '          if (mask & 0x40) and c != 0:',
+  '            moved_to_idx = -1',
+  '            for j in range(pos + 1, len(events)):',
+  '              wd2, mask2, c2, nm2 = events[j]',
+  '              if wd2 == w_dst and (mask2 & 0x80) and c2 == c:',
+  '                moved_to_idx = j',
+  '                cur_name = nm2',
+  '                break',
+  '            if moved_to_idx < 0:',
+  '              still_in_dst = False',
+  '              break',
+  '            pos = moved_to_idx + 1',
+  '            continue',
+  '          elif mask & (0x40 | 0x80 | 0x100 | 0x200):',
+  '            still_in_dst = False',
+  '            break',
+  '        pos += 1',
+  '      if not still_in_dst:',
+  '        try: os.close(ifd)',
+  '        except OSError: pass',
+  '        os.write(1, b"SUBSTITUTED\\n")',
+  '        sys.exit(0)',
+  '      pre_len = len(events)',
+  '      try:',
+  '        st1 = os.lstat(cur_name, dir_fd=4)',
+  '      except OSError:',
+  '        st1 = None',
+  '      events.extend(drain())',
+  '      try: os.close(ifd)',
+  '      except OSError: pass',
+  '      if st1 is None or any(wd == w_dst and nm == cur_name and (mask & 0x3c0) for (wd, mask, _c, nm) in events[pre_len:]):',
+  '        os.write(1, b"SUBSTITUTED\\n")',
+  '        sys.exit(0)',
+  '      os.write(1, f"MOVED {st1.st_dev} {st1.st_ino} {cur_name.hex()}\\n".encode("ascii"))',
+  '      sys.exit(0)',
+  '    try: os.close(ifd)',
+  '    except OSError: pass',
   '  sys.exit(0)',
   'rc = libc.renameat2(3, src, 4, dst, 1)',
   'e = ctypes.get_errno()',
   'sys.exit(0 if rc == 0 else (17 if e in (2, 17) else 1))',
 ].join('\n');
+
+function parseInlineKernelProvenanceLine(
+  rawStdout: string | null | undefined
+): KernelRenameProvenanceResult | null {
+  if (typeof rawStdout !== 'string') return null;
+  const line = rawStdout.trim();
+  if (!line) return null;
+  if (line === 'SUBSTITUTED') return { kind: 'substituted' };
+  if (line === 'NOOP') return { kind: 'noop' };
+  if (line.startsWith('MOVED ')) {
+    const parts = line.split(' ');
+    const dev = Number(parts[1]);
+    const ino = Number(parts[2]);
+    const hexLeaf = parts[3] ?? '';
+    if (Number.isFinite(dev) && Number.isFinite(ino) && hexLeaf.length > 0) {
+      return {
+        kind: 'moved',
+        identity: {
+          dev,
+          ino,
+          currentLeaf: Buffer.from(hexLeaf, 'hex').toString('utf8'),
+        },
+      };
+    }
+  }
+  return null;
+}
 
 function moveNoClobberBetweenDirsSync(
   srcFd: number,
@@ -1115,102 +1223,117 @@ function moveNoClobberBetweenDirsSync(
   dstFd: number,
   dstLeaf: string,
   trackProvenance = false,
-  expectedSourceIdentity?: { dev: number; ino: number }
+  expectedSourceIdentity?: { dev: number; ino: number },
+  requireSourceIdentityBeforeMove = false
 ): NoClobberMoveResult {
   const provWatch = trackProvenance
     ? startKernelRenameProvenanceWatchSync(srcFd, srcLeaf, dstFd, dstLeaf)
     : null;
   try {
-    let mvThrew = false;
-    let mvRes: cp.SpawnSyncReturns<string> | null = null;
-    try {
-      mvRes = cp.spawnSync(
-        '/usr/bin/mv',
-        ['-n', '-v', '-T', `/proc/self/fd/3/${srcLeaf}`, `/proc/self/fd/4/${dstLeaf}`],
-        {
-          stdio: ['ignore', 'pipe', 'pipe', srcFd, dstFd],
-          encoding: 'utf8',
-          env: { ...process.env, LC_ALL: 'C' },
-        }
-      );
-    } catch {
-      mvThrew = true;
-    }
+    const skipUnguardedGnuMv =
+      trackProvenance && provWatch === null && requireSourceIdentityBeforeMove;
+    let kpMv: KernelRenameProvenanceResult | null = null;
+    if (!skipUnguardedGnuMv) {
+      let mvThrew = false;
+      let mvRes: cp.SpawnSyncReturns<string> | null = null;
+      try {
+        mvRes = cp.spawnSync(
+          '/usr/bin/mv',
+          ['-n', '-v', '-T', `/proc/self/fd/3/${srcLeaf}`, `/proc/self/fd/4/${dstLeaf}`],
+          {
+            stdio: ['ignore', 'pipe', 'pipe', srcFd, dstFd],
+            encoding: 'utf8',
+            env: { ...process.env, LC_ALL: 'C' },
+          }
+        );
+      } catch {
+        mvThrew = true;
+      }
 
-    // Reconcile observed kernel rename provenance IMMEDIATELY after GNU `mv` before ever retrying against
-    // a potentially changed source (`P1-01-A`)!
-    const kpMv = provWatch ? provWatch.querySync() : null;
-    if (kpMv?.kind === 'moved') {
-      return {
-        outcome: 'moved',
-        helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
-        movedIdentity: kpMv.identity,
-        slotSubstitutedAfterMove: false,
-      };
-    }
-    if (kpMv?.kind === 'substituted') {
-      return {
-        outcome: 'moved',
-        helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
-        movedIdentity: null,
-        slotSubstitutedAfterMove: true,
-      };
-    }
-
-    if (!mvThrew && mvRes && mvRes.status === 0 && typeof mvRes.stdout === 'string') {
-      const mvVerboseRenamed = mvRes.stdout.trim().length > 0;
-      if (!mvVerboseRenamed) {
+      // Reconcile observed kernel rename provenance IMMEDIATELY after GNU `mv` before ever retrying against
+      // a potentially changed source (`P1-01-A`)!
+      kpMv = provWatch ? provWatch.querySync() : null;
+      if (kpMv?.kind === 'moved') {
         return {
-          outcome: 'collision_noop',
+          outcome: 'moved',
+          helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
+          movedIdentity: kpMv.identity,
+          slotSubstitutedAfterMove: false,
+        };
+      }
+      if (kpMv?.kind === 'substituted') {
+        return {
+          outcome: 'moved',
+          helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
+          movedIdentity: null,
+          slotSubstitutedAfterMove: true,
+        };
+      }
+
+      if (!mvThrew && mvRes && mvRes.status === 0 && typeof mvRes.stdout === 'string') {
+        const mvVerboseRenamed = mvRes.stdout.trim().length > 0;
+        if (!mvVerboseRenamed) {
+          return {
+            outcome: 'collision_noop',
+            helperFaulted: false,
+            movedIdentity: null,
+            slotSubstitutedAfterMove: false,
+          };
+        }
+        return {
+          outcome: 'moved',
           helperFaulted: false,
           movedIdentity: null,
           slotSubstitutedAfterMove: false,
         };
       }
-      return {
-        outcome: 'moved',
-        helperFaulted: false,
-        movedIdentity: null,
-        slotSubstitutedAfterMove: false,
-      };
-    }
 
-    const mvExitedNonZeroCleanly =
-      !mvThrew && mvRes !== null && typeof mvRes.status === 'number' && mvRes.status !== 0;
-    const mvVerboseRenamedStdout =
-      typeof mvRes?.stdout === 'string' && mvRes.stdout.trim().length > 0;
-    const mvPostRenameVerboseWriteError =
-      mvExitedNonZeroCleanly &&
-      typeof mvRes?.stderr === 'string' &&
-      /^(?:\/usr\/bin\/)?mv: write error(?:: [^'"\r\n]+)?\r?$/m.test(mvRes.stderr);
-    const mvReportedPreRenameFailure =
-      mvExitedNonZeroCleanly &&
-      !mvVerboseRenamedStdout &&
-      !mvPostRenameVerboseWriteError &&
-      typeof mvRes?.stderr === 'string' &&
-      mvRes.stderr.trim().length > 0;
+      const mvExitedNonZeroCleanly =
+        !mvThrew && mvRes !== null && typeof mvRes.status === 'number' && mvRes.status !== 0;
+      const mvVerboseRenamedStdout =
+        typeof mvRes?.stdout === 'string' && mvRes.stdout.trim().length > 0;
+      const mvPostRenameVerboseWriteError =
+        mvExitedNonZeroCleanly &&
+        typeof mvRes?.stderr === 'string' &&
+        /^(?:\/usr\/bin\/)?mv: write error(?:: [^'"\r\n]+)?\r?$/m.test(mvRes.stderr);
+      const mvReportedPreRenameFailure =
+        mvExitedNonZeroCleanly &&
+        !mvVerboseRenamedStdout &&
+        !mvPostRenameVerboseWriteError &&
+        typeof mvRes?.stderr === 'string' &&
+        mvRes.stderr.trim().length > 0;
 
-    if (mvVerboseRenamedStdout || mvPostRenameVerboseWriteError) {
-      return {
-        outcome: 'moved',
-        helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
-        movedIdentity: null,
-        slotSubstitutedAfterMove: false,
-      };
-    }
-
-    if (inspectRollbackStatSync(`/proc/self/fd/${dstFd}/${dstLeaf}`, dstFd, dstLeaf) !== null) {
-      if (kpMv?.kind === 'noop' || mvReportedPreRenameFailure) {
+      if (mvVerboseRenamedStdout || mvPostRenameVerboseWriteError) {
         return {
-          outcome: 'collision_noop',
+          outcome: 'moved',
           helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
           movedIdentity: null,
           slotSubstitutedAfterMove: false,
         };
       }
+
+      if (inspectRollbackStatSync(`/proc/self/fd/${dstFd}/${dstLeaf}`, dstFd, dstLeaf) !== null) {
+        if (kpMv?.kind === 'noop' || mvReportedPreRenameFailure) {
+          return {
+            outcome: 'collision_noop',
+            helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
+            movedIdentity: null,
+            slotSubstitutedAfterMove: false,
+          };
+        }
+        return {
+          outcome: 'ambiguous',
+          helperFaulted: true,
+          movedIdentity: null,
+          slotSubstitutedAfterMove: false,
+        };
+      }
+    } else if (
+      inspectRollbackStatSync(`/proc/self/fd/${dstFd}/${dstLeaf}`, dstFd, dstLeaf) !== null
+    ) {
       return {
-        outcome: 'ambiguous',
-        helperFaulted: true,
+        outcome: 'collision_noop',
+        helperFaulted: false,
         movedIdentity: null,
         slotSubstitutedAfterMove: false,
       };
@@ -1247,8 +1370,9 @@ function moveNoClobberBetweenDirsSync(
     }
 
     // GNU `mv` did not complete a rename and `dstLeaf` is empty (including pre-rename GNU failure diagnostics
-    // while source remains available): keep `provWatch` active across the Python `renameat2` fallback and
-    // prioritize proven kernel movement over fallback exit status (`P1-01-A`)!
+    // while source remains available, or identity-required restoration/evacuation with unavailable watcher):
+    // keep `provWatch` active across the Python `renameat2` fallback (plus in-process `inotify` provenance
+    // inside `PY_FALLBACK_RENAMEAT2`, NEVER restoring post-move mismatches directly from mutable `dir_fd=4`)!
     let pyThrew = false;
     let pyRes: cp.SpawnSyncReturns<string> | null = null;
     try {
@@ -1258,6 +1382,7 @@ function moveNoClobberBetweenDirsSync(
               ...process.env,
               MERIDIAN_EXP_DEV: String(expectedSourceIdentity.dev),
               MERIDIAN_EXP_INO: String(expectedSourceIdentity.ino),
+              ...(requireSourceIdentityBeforeMove ? { MERIDIAN_REQUIRE_INOTIFY: '1' } : {}),
             }
           : process.env;
       pyRes = cp.spawnSync('/usr/bin/python3', ['-c', PY_FALLBACK_RENAMEAT2, srcLeaf, dstLeaf], {
@@ -1269,7 +1394,9 @@ function moveNoClobberBetweenDirsSync(
       pyThrew = true;
     }
 
-    const kpFallback = provWatch ? provWatch.querySync() : null;
+    const kpFallback =
+      (provWatch ? provWatch.querySync() : null) ??
+      (!pyThrew && pyRes ? parseInlineKernelProvenanceLine(pyRes.stdout) : null);
     if (kpFallback?.kind === 'moved') {
       return {
         outcome: 'moved',
@@ -1435,206 +1562,512 @@ function chmodProcFdToModeWithRetryOrRethrowSync(
   throw lastErr ?? new Error(`Failed to set mode 0o${expected.toString(8)} on ${procPath}`);
 }
 
-const PY_RETIRE_OWNED_EMPTY_DIR = [
-  'import ctypes, errno, os, sys',
+export type DirectoryRetirementOutcome =
+  | 'retired'
+  | 'restored'
+  | 'nonempty'
+  | 'skipped'
+  | 'incomplete_cleanup'
+  | 'error';
+
+const PY_PERSISTENT_RETIRE_DAEMON = [
+  'import array, ctypes, errno, hmac, os, select, socket, struct, sys',
   'libc = ctypes.CDLL(None, use_errno=True)',
-  'try:',
-  '  libc.prctl(4, 0, 0, 0, 0)',
-  'except Exception:',
-  '  pass',
-  'O_PATH = getattr(os, "O_PATH", 0o10000000)',
-  'leaf = os.fsencode(sys.argv[1])',
-  'exp_dev = int(sys.argv[2])',
-  'exp_ino = int(sys.argv[3])',
-  'verdict = b"SKIP\\n"',
-  'ifd = -1',
-  'outer_path = None',
-  'outer_ino = -1',
-  'fd1 = -1',
-  'pfd_s = -1',
-  'sink_fd = -1',
-  's_name = b".s-" + os.urandom(16).hex().encode("ascii")',
-  'try:',
+  'def verify_non_dumpable():',
+  '  if os.environ.get("MERIDIAN_TEST_FORCE_PRCTL_FAIL") == "1":',
+  '    return False',
   '  try:',
-  '    st0 = os.lstat(leaf, dir_fd=3)',
+  '    rc = libc.prctl(4, 0, 0, 0, 0)',
+  '  except Exception:',
+  '    return False',
+  '  if rc != 0:',
+  '    return False',
+  '  try:',
+  '    pst = os.lstat(f"/proc/{os.getpid()}/fd")',
+  '    if pst.st_uid != 0 or (pst.st_mode & 0o077) != 0:',
+  '      return False',
   '  except OSError:',
-  '    st0 = None',
-  '  if st0 is not None and (st0.st_mode & 0o170000) == 0o040000 and st0.st_dev == exp_dev and st0.st_ino == exp_ino:',
-  '    ifd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)',
-  '    if ifd >= 0:',
-  '      cands = []',
-  '      try:',
-  '        cur = os.path.dirname(os.readlink("/proc/self/fd/3"))',
-  '        for _ in range(12):',
-  '          if not cur or cur == "/":',
-  '            break',
-  '          if not any(seg.startswith("meridian-visual-gate-ledger-") for seg in cur.split("/")):',
-  '            cands.append(cur)',
-  '          nxt = os.path.dirname(cur)',
-  '          if nxt == cur:',
-  '            break',
-  '          cur = nxt',
-  '      except OSError:',
-  '        pass',
-  '      for fb in ("/dev/shm", "/tmp"):',
-  '        if fb not in cands:',
-  '          cands.append(fb)',
-  '      for cand in cands:',
-  '        try:',
-  '          cst = os.stat(cand)',
-  '        except OSError:',
-  '          continue',
-  '        if cst.st_dev != exp_dev:',
-  '          continue',
-  '        op = os.path.join(cand, ".meridian-vgr-" + os.urandom(16).hex())',
-  '        try:',
-  '          os.mkdir(op, 0o700)',
-  '        except OSError:',
-  '          continue',
-  '        outer_path = op',
-  '        try:',
-  '          fd1 = os.open(op, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)',
-  '          fst1 = os.fstat(fd1)',
-  '          if fst1.st_dev != exp_dev or fst1.st_nlink != 2 or (fst1.st_mode & 0o777) != 0o700:',
-  '            raise OSError(errno.EINVAL, "bad outer")',
-  '          outer_ino = fst1.st_ino',
-  '          wd = libc.inotify_add_watch(ifd, f"/proc/self/fd/{fd1}".encode("ascii"), 0x20)',
-  '          if wd < 0:',
-  '            raise OSError(errno.EINVAL, "no watch")',
-  '          os.mkdir(s_name, 0o000, dir_fd=fd1)',
-  '          pfd_s = os.open(s_name, O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd1)',
-  '          os.fchmod(fd1, 0o000)',
-  '          if (os.fstat(fd1).st_mode & 0o777) != 0o000:',
-  '            raise OSError(errno.EINVAL, "seal failed")',
-  '          leaked = False',
-  '          while True:',
-  '            try:',
-  '              chunk = os.read(ifd, 4096)',
-  '              if chunk:',
-  '                leaked = True',
-  '              else:',
-  '                break',
-  '            except BlockingIOError:',
-  '              break',
-  '            except OSError:',
-  '              leaked = True',
-  '              break',
-  '          if leaked:',
-  '            raise OSError(errno.EACCES, "outer enumerated")',
-  '          os.chmod(f"/proc/self/fd/{pfd_s}", 0o700)',
-  '          sink_fd = os.open(f"/proc/self/fd/{pfd_s}", os.O_RDONLY | os.O_DIRECTORY)',
-  '          break',
-  '        except OSError:',
-  '          if sink_fd >= 0:',
-  '            try: os.close(sink_fd)',
-  '            except OSError: pass',
-  '            sink_fd = -1',
-  '          if pfd_s >= 0:',
-  '            try: os.chmod(f"/proc/self/fd/{pfd_s}", 0o000)',
-  '            except OSError: pass',
-  '            try: os.close(pfd_s)',
-  '            except OSError: pass',
-  '            pfd_s = -1',
-  '          if fd1 >= 0:',
-  '            try:',
-  '              os.fchmod(fd1, 0o700)',
-  '              os.rmdir(s_name, dir_fd=fd1)',
-  '            except OSError:',
-  '              pass',
-  '            if outer_path and outer_ino >= 0:',
-  '              try:',
-  '                ost = os.lstat(outer_path)',
-  '                if ost.st_dev == exp_dev and ost.st_ino == outer_ino:',
-  '                  os.rmdir(outer_path)',
-  '              except OSError:',
-  '                pass',
-  '            try: os.close(fd1)',
-  '            except OSError: pass',
-  '            fd1 = -1',
-  '          elif outer_path:',
-  '            try: os.rmdir(outer_path)',
-  '            except OSError: pass',
-  '          outer_path = None',
-  '          outer_ino = -1',
-  '          continue',
-  '      if sink_fd >= 0:',
-  '        t_name = b".t-" + os.urandom(16).hex().encode("ascii")',
-  '        if libc.renameat2(3, leaf, sink_fd, t_name, 1) == 0:',
-  '          def restore_back():',
-  '            if libc.renameat2(sink_fd, t_name, 3, leaf, 1) == 0:',
-  '              return',
-  '            for _ in range(4):',
-  '              alt = leaf[:180] + b".preserved-" + os.urandom(6).hex().encode("ascii")',
-  '              if libc.renameat2(sink_fd, t_name, 3, alt, 1) == 0:',
-  '                return',
-  '          dfd = -1',
-  '          try:',
-  '            st2 = os.lstat(t_name, dir_fd=sink_fd)',
-  '            if (st2.st_mode & 0o170000) != 0o040000 or st2.st_dev != exp_dev or st2.st_ino != exp_ino:',
-  '              restore_back()',
-  '              verdict = b"RESTORED\\n"',
-  '            else:',
-  '              dfd = os.open(t_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sink_fd)',
-  '              fst = os.fstat(dfd)',
-  '              empty = (fst.st_dev == exp_dev and fst.st_ino == exp_ino and len(os.listdir(dfd)) == 0)',
-  '              if empty:',
-  '                os.rmdir(t_name, dir_fd=sink_fd)',
-  '                os.close(dfd)',
-  '                dfd = -1',
-  '                verdict = b"DONE\\n"',
-  '              else:',
-  '                os.close(dfd)',
-  '                dfd = -1',
-  '                restore_back()',
-  '                verdict = b"NONEMPTY\\n"',
-  '          except OSError:',
-  '            if dfd >= 0:',
-  '              try: os.close(dfd)',
-  '              except OSError: pass',
-  '            restore_back()',
-  '            verdict = b"ERR\\n"',
-  'finally:',
-  '  if ifd >= 0:',
-  '    try: os.close(ifd)',
-  '    except OSError: pass',
-  '  sink_empty = False',
-  '  if sink_fd >= 0:',
+  '    return False',
+  '  return True',
+  'if not verify_non_dumpable():',
+  '  os.write(1, b"PRCTL_FAIL\\n")',
+  '  sys.exit(0)',
+  'O_PATH = getattr(os, "O_PATH", 0o10000000)',
+  'sock_name = sys.argv[1]',
+  'auth_tok = sys.argv[2].encode("utf-8")',
+  'srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)',
+  'try:',
+  '  srv.bind(b"\\0" + sock_name.encode("ascii"))',
+  '  srv.listen(16)',
+  'except OSError:',
+  '  os.write(1, b"SOCK_FAIL\\n")',
+  '  sys.exit(0)',
+  'sinks = {}',
+  'all_sinks = []',
+  'def drain_cand_taint(entry):',
+  '  if entry["tainted"]:',
+  '    return True',
+  '  ifd_c = entry["ifd_cand"]',
+  '  outer_b = entry["outer_leaf"]',
+  '  raw = b""',
+  '  while True:',
   '    try:',
-  '      if len(os.listdir(sink_fd)) == 0:',
-  '        os.fchmod(sink_fd, 0o000)',
-  '        sink_empty = ((os.fstat(sink_fd).st_mode & 0o777) == 0o000)',
+  '      ch = os.read(ifd_c, 16384)',
+  '      if not ch: break',
+  '      raw += ch',
+  '    except BlockingIOError:',
+  '      break',
   '    except OSError:',
-  '      sink_empty = False',
-  '    try: os.close(sink_fd)',
+  '      entry["tainted"] = True',
+  '      return True',
+  '  off = 0',
+  '  while off + 16 <= len(raw):',
+  '    _wd, mask, _c, ln = struct.unpack_from("=iIII", raw, off)',
+  '    off += 16',
+  '    nm = raw[off:off + ln].split(b"\\0", 1)[0]',
+  '    off += ln',
+  '    if nm == outer_b and (mask & 0x2c0):',
+  '      entry["tainted"] = True',
+  '  try:',
+  '    ost = os.lstat(outer_b, dir_fd=entry["cand_fd"])',
+  '    if (ost.st_mode & 0o170000) != 0o040000 or ost.st_dev != entry["dev"] or ost.st_ino != entry["outer_ino"]:',
+  '      entry["tainted"] = True',
+  '  except OSError:',
+  '    entry["tainted"] = True',
+  '  return entry["tainted"]',
+  'def seal_and_retire_tainted_sink(entry):',
+  '  sfd = entry["sink_fd"]',
+  '  if sfd >= 0:',
+  '    try: os.fchmod(sfd, 0o000)',
   '    except OSError: pass',
-  '  if pfd_s >= 0:',
-  '    try: os.close(pfd_s)',
+  '    try: os.close(sfd)',
   '    except OSError: pass',
+  '    entry["sink_fd"] = -1',
+  '  fd1 = entry["fd1"]',
   '  if fd1 >= 0:',
-  '    if sink_empty:',
-  '      try:',
-  '        os.fchmod(fd1, 0o700)',
-  '        os.rmdir(s_name, dir_fd=fd1)',
-  '        if outer_path and outer_ino >= 0:',
-  '          ost = os.lstat(outer_path)',
-  '          if ost.st_dev == exp_dev and ost.st_ino == outer_ino:',
-  '            os.rmdir(outer_path)',
-  '      except OSError:',
-  '        pass',
+  '    try: os.fchmod(fd1, 0o000)',
+  '    except OSError: pass',
   '    try: os.close(fd1)',
   '    except OSError: pass',
-  '  try: os.close(3)',
-  '  except OSError: pass',
-  '  try: os.write(1, verdict)',
+  '    entry["fd1"] = -1',
+  '  if entry["ifd_cand"] >= 0:',
+  '    try: os.close(entry["ifd_cand"])',
+  '    except OSError: pass',
+  '    entry["ifd_cand"] = -1',
+  '  if entry["cand_fd"] >= 0:',
+  '    try: os.close(entry["cand_fd"])',
+  '    except OSError: pass',
+  '    entry["cand_fd"] = -1',
+  'def get_sink(exp_dev, pfd):',
+  '  cur_entry = sinks.get(exp_dev)',
+  '  if cur_entry is not None:',
+  '    if not drain_cand_taint(cur_entry) and cur_entry["sink_fd"] >= 0:',
+  '      return cur_entry',
+  '    sinks.pop(exp_dev, None)',
+  '    seal_and_retire_tainted_sink(cur_entry)',
+  '  cands = ["/dev/shm", "/tmp"]',
+  '  env_tmp = os.environ.get("MERIDIAN_TMP_DIR", "")',
+  '  if env_tmp and env_tmp not in cands:',
+  '    cands.append(env_tmp)',
+  '  try:',
+  '    anc = os.path.dirname(os.readlink(f"/proc/self/fd/{pfd}"))',
+  '    for _ in range(12):',
+  '      if not anc or anc == "/": break',
+  '      if not any(seg.startswith("meridian-visual-gate-ledger-") for seg in anc.split("/")) and anc not in cands:',
+  '        cands.append(anc)',
+  '      nxt = os.path.dirname(anc)',
+  '      if nxt == anc: break',
+  '      anc = nxt',
+  '  except OSError:',
+  '    pass',
+  '  for cand in cands:',
+  '    cand_fd = -1',
+  '    ifd_cand = -1',
+  '    ifd_open = -1',
+  '    fd1 = -1',
+  '    pfd_s = -1',
+  '    sink_fd = -1',
+  '    outer_leaf = b".meridian-vgsink-" + str(os.getpid()).encode("ascii") + b"-" + os.urandom(16).hex().encode("ascii")',
+  '    s_name = b".s-" + os.urandom(16).hex().encode("ascii")',
+  '    try:',
+  '      cand_fd = os.open(cand, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)',
+  '      cst = os.fstat(cand_fd)',
+  '      if cst.st_dev != exp_dev:',
+  '        os.close(cand_fd)',
+  '        cand_fd = -1',
+  '        continue',
+  '      ifd_cand = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)',
+  '      ifd_open = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)',
+  '      if ifd_cand < 0 or ifd_open < 0:',
+  '        raise OSError(errno.EINVAL, "no inotify")',
+  '      if libc.inotify_add_watch(ifd_cand, f"/proc/self/fd/{cand_fd}".encode("ascii"), 0x2c0) < 0:',
+  '        raise OSError(errno.EINVAL, "no cand watch")',
+  '      os.mkdir(outer_leaf, 0o700, dir_fd=cand_fd)',
+  '      fd1 = os.open(outer_leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cand_fd)',
+  '      fst1 = os.fstat(fd1)',
+  '      if fst1.st_dev != exp_dev or fst1.st_nlink != 2 or (fst1.st_mode & 0o777) != 0o700:',
+  '        raise OSError(errno.EINVAL, "bad outer")',
+  '      if libc.inotify_add_watch(ifd_open, f"/proc/self/fd/{fd1}".encode("ascii"), 0x20) < 0:',
+  '        raise OSError(errno.EINVAL, "no open watch")',
+  '      os.mkdir(s_name, 0o000, dir_fd=fd1)',
+  '      pfd_s = os.open(s_name, O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd1)',
+  '      os.fchmod(fd1, 0o000)',
+  '      if (os.fstat(fd1).st_mode & 0o777) != 0o000:',
+  '        raise OSError(errno.EINVAL, "seal failed")',
+  '      leaked = False',
+  '      while True:',
+  '        try:',
+  '          ch = os.read(ifd_open, 4096)',
+  '          if ch: leaked = True',
+  '          else: break',
+  '        except BlockingIOError: break',
+  '        except OSError:',
+  '          leaked = True',
+  '          break',
+  '      os.close(ifd_open)',
+  '      ifd_open = -1',
+  '      if leaked:',
+  '        raise OSError(errno.EACCES, "outer enumerated")',
+  '      os.chmod(f"/proc/self/fd/{pfd_s}", 0o700)',
+  '      sink_fd = os.open(f"/proc/self/fd/{pfd_s}", os.O_RDONLY | os.O_DIRECTORY)',
+  '      os.close(pfd_s)',
+  '      pfd_s = -1',
+  '      entry = {',
+  '        "dev": exp_dev,',
+  '        "cand_fd": cand_fd,',
+  '        "ifd_cand": ifd_cand,',
+  '        "outer_leaf": outer_leaf,',
+  '        "outer_ino": fst1.st_ino,',
+  '        "fd1": fd1,',
+  '        "s_name": s_name,',
+  '        "sink_fd": sink_fd,',
+  '        "tainted": False,',
+  '      }',
+  '      if drain_cand_taint(entry):',
+  '        seal_and_retire_tainted_sink(entry)',
+  '        continue',
+  '      sinks[exp_dev] = entry',
+  '      all_sinks.append(entry)',
+  '      return entry',
+  '    except OSError:',
+  '      if ifd_open >= 0:',
+  '        try: os.close(ifd_open)',
+  '        except OSError: pass',
+  '      if sink_fd >= 0:',
+  '        try: os.fchmod(sink_fd, 0o000)',
+  '        except OSError: pass',
+  '        try: os.close(sink_fd)',
+  '        except OSError: pass',
+  '      if pfd_s >= 0:',
+  '        try: os.chmod(f"/proc/self/fd/{pfd_s}", 0o000)',
+  '        except OSError: pass',
+  '        try: os.close(pfd_s)',
+  '        except OSError: pass',
+  '      if fd1 >= 0:',
+  '        try: os.fchmod(fd1, 0o000)',
+  '        except OSError: pass',
+  '        try: os.close(fd1)',
+  '        except OSError: pass',
+  '      if ifd_cand >= 0:',
+  '        try: os.close(ifd_cand)',
+  '        except OSError: pass',
+  '      if cand_fd >= 0:',
+  '        try: os.close(cand_fd)',
+  '        except OSError: pass',
+  '      continue',
+  '  return None',
+  'def handle_retire(pfd, leaf, exp_dev, exp_ino):',
+  '  try:',
+  '    st0 = os.lstat(leaf, dir_fd=pfd)',
+  '  except OSError:',
+  '    return b"SKIP\\n"',
+  '  if (st0.st_mode & 0o170000) != 0o040000 or st0.st_dev != exp_dev or st0.st_ino != exp_ino:',
+  '    return b"SKIP\\n"',
+  '  entry = get_sink(exp_dev, pfd)',
+  '  if entry is None:',
+  '    return b"SKIP\\n"',
+  '  sink_fd = entry["sink_fd"]',
+  '  t_name = b".t-" + os.urandom(16).hex().encode("ascii")',
+  '  if libc.renameat2(pfd, leaf, sink_fd, t_name, 1) != 0:',
+  '    return b"SKIP\\n"',
+  '  def restore_back():',
+  '    if libc.renameat2(sink_fd, t_name, pfd, leaf, 1) == 0:',
+  '      return True',
+  '    for _ in range(4):',
+  '      alt = leaf[:180] + b".preserved-" + os.urandom(6).hex().encode("ascii")',
+  '      if libc.renameat2(sink_fd, t_name, pfd, alt, 1) == 0:',
+  '        return True',
+  '    return False',
+  '  dfd = -1',
+  '  try:',
+  '    st2 = os.lstat(t_name, dir_fd=sink_fd)',
+  '    if (st2.st_mode & 0o170000) != 0o040000 or st2.st_dev != exp_dev or st2.st_ino != exp_ino:',
+  '      ok_r = restore_back()',
+  '      return b"RESTORED\\n" if ok_r else b"INCOMPLETE\\n"',
+  '    dfd = os.open(t_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sink_fd)',
+  '    fst = os.fstat(dfd)',
+  '    empty = (fst.st_dev == exp_dev and fst.st_ino == exp_ino and len(os.listdir(dfd)) == 0)',
+  '    if empty:',
+  '      os.rmdir(t_name, dir_fd=sink_fd)',
+  '      os.close(dfd)',
+  '      dfd = -1',
+  '      sink_clean = (len(os.listdir(sink_fd)) == 0)',
+  '      tainted_now = drain_cand_taint(entry)',
+  '      if tainted_now:',
+  '        sinks.pop(exp_dev, None)',
+  '        seal_and_retire_tainted_sink(entry)',
+  '        return b"INCOMPLETE\\n"',
+  '      return b"DONE\\n" if sink_clean else b"INCOMPLETE\\n"',
+  '    else:',
+  '      os.close(dfd)',
+  '      dfd = -1',
+  '      ok_r = restore_back()',
+  '      return b"NONEMPTY\\n" if ok_r else b"INCOMPLETE\\n"',
+  '  except OSError:',
+  '    if dfd >= 0:',
+  '      try: os.close(dfd)',
+  '      except OSError: pass',
+  '    restore_back()',
+  '    return b"ERR\\n"',
+  'os.write(1, b"READY\\n")',
+  'try:',
+  '  while True:',
+  '    rlist, _, _ = select.select([0, srv], [], [])',
+  '    if 0 in rlist:',
+  '      try:',
+  '        if not os.read(0, 64): break',
+  '      except OSError:',
+  '        break',
+  '    if srv in rlist:',
+  '      conn, _ = srv.accept()',
+  '      pfd = -1',
+  '      try:',
+  '        fds = array.array("i")',
+  '        msg, anc, _, _ = conn.recvmsg(4096, socket.CMSG_SPACE(fds.itemsize))',
+  '        for lvl, tp, data in anc:',
+  '          if lvl == socket.SOL_SOCKET and tp == socket.SCM_RIGHTS:',
+  '            fds.frombytes(data[:len(data) - (len(data) % fds.itemsize)])',
+  '        if len(fds) != 1:',
+  '          conn.sendall(b"ERR\\n")',
+  '          continue',
+  '        pfd = fds[0]',
+  '        parts = msg.split(b"\\0")',
+  '        if len(parts) != 4 or not hmac.compare_digest(parts[0], auth_tok):',
+  '          conn.sendall(b"ERR\\n")',
+  '          continue',
+  '        verdict = handle_retire(pfd, parts[1], int(parts[2]), int(parts[3]))',
+  '        conn.sendall(verdict)',
+  '      except Exception:',
+  '        try: conn.sendall(b"ERR\\n")',
+  '        except OSError: pass',
+  '      finally:',
+  '        if pfd >= 0:',
+  '          try: os.close(pfd)',
+  '          except OSError: pass',
+  '        try: conn.close()',
+  '        except OSError: pass',
+  'finally:',
+  '  for entry in all_sinks:',
+  '    if entry["sink_fd"] < 0 or entry["fd1"] < 0 or entry["cand_fd"] < 0:',
+  '      seal_and_retire_tainted_sink(entry)',
+  '      continue',
+  '    if drain_cand_taint(entry):',
+  '      seal_and_retire_tainted_sink(entry)',
+  '      continue',
+  '    try:',
+  '      if len(os.listdir(entry["sink_fd"])) == 0:',
+  '        os.fchmod(entry["sink_fd"], 0o000)',
+  '        if (os.fstat(entry["sink_fd"]).st_mode & 0o777) == 0o000 and not drain_cand_taint(entry):',
+  '          os.close(entry["sink_fd"])',
+  '          entry["sink_fd"] = -1',
+  '          os.fchmod(entry["fd1"], 0o700)',
+  '          os.rmdir(entry["s_name"], dir_fd=entry["fd1"])',
+  '          if not drain_cand_taint(entry):',
+  '            os.rmdir(entry["outer_leaf"], dir_fd=entry["cand_fd"])',
+  '    except OSError:',
+  '      pass',
+  '    seal_and_retire_tainted_sink(entry)',
+  '  try: srv.close()',
   '  except OSError: pass',
 ].join('\n');
 
-function retireOwnedEmptyDirectorySync(
+const PY_RETIRE_CLIENT = [
+  'import array, ctypes, os, socket, sys',
+  'libc = ctypes.CDLL(None, use_errno=True)',
+  'def verify_non_dumpable():',
+  '  if os.environ.get("MERIDIAN_TEST_FORCE_PRCTL_FAIL") == "1":',
+  '    return False',
+  '  try:',
+  '    rc = libc.prctl(4, 0, 0, 0, 0)',
+  '  except Exception:',
+  '    return False',
+  '  if rc != 0:',
+  '    return False',
+  '  try:',
+  '    pst = os.lstat(f"/proc/{os.getpid()}/fd")',
+  '    if pst.st_uid != 0 or (pst.st_mode & 0o077) != 0:',
+  '      return False',
+  '  except OSError:',
+  '    return False',
+  '  return True',
+  'if not verify_non_dumpable():',
+  '  try: os.close(3)',
+  '  except OSError: pass',
+  '  os.write(1, b"SKIP\\n")',
+  '  sys.exit(0)',
+  'leaf_s, dev_s, ino_s, sock_name, tok = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]',
+  's = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)',
+  'resp = b"SKIP\\n"',
+  'try:',
+  '  s.connect(b"\\0" + sock_name.encode("ascii"))',
+  '  payload = tok.encode("utf-8") + b"\\0" + os.fsencode(leaf_s) + b"\\0" + dev_s.encode("ascii") + b"\\0" + ino_s.encode("ascii")',
+  '  s.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [3]))])',
+  '  got = s.recv(64)',
+  '  if got:',
+  '    resp = got',
+  'except OSError:',
+  '  resp = b"SKIP\\n"',
+  'finally:',
+  '  try: s.close()',
+  '  except OSError: pass',
+  '  try: os.close(3)',
+  '  except OSError: pass',
+  '  try: os.write(1, resp)',
+  '  except OSError: pass',
+].join('\n');
+
+interface PersistentRetireDaemonHandle {
+  sockName: string;
+  authToken: string;
+  pid: number;
+  shutdownSync: () => void;
+}
+
+let activePersistentRetireDaemon: PersistentRetireDaemonHandle | null = null;
+let retireDaemonExitHookRegistered = false;
+
+export function shutdownPersistentRetireDaemonSync(): void {
+  const cur = activePersistentRetireDaemon;
+  activePersistentRetireDaemon = null;
+  cur?.shutdownSync();
+}
+
+function ensurePersistentRetireDaemonSync(): PersistentRetireDaemonHandle | null {
+  if (activePersistentRetireDaemon) {
+    try {
+      process.kill(activePersistentRetireDaemon.pid, 0);
+      return activePersistentRetireDaemon;
+    } catch {
+      activePersistentRetireDaemon = null;
+    }
+  }
+  const sockName = `meridian-vgr-${process.pid}-${crypto.randomBytes(16).toString('hex')}`;
+  const authToken = crypto.randomBytes(32).toString('hex');
+  let child: cp.ChildProcess | null = null;
+  try {
+    child = rawCpSpawn('/usr/bin/python3', ['-c', PY_PERSISTENT_RETIRE_DAEMON, sockName, authToken], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    child.on('error', () => {
+      // Ignore asynchronous helper startup failure; preserving an empty 0o700 airlock directory is safe
+    });
+    child.stdin?.on('error', () => {
+      // Ignore asynchronous stream teardown errors
+    });
+    child.stdout?.on('error', () => {
+      // Ignore asynchronous stream teardown errors
+    });
+    child.unref();
+    (child.stdin as unknown as { unref?: () => void } | null)?.unref?.();
+    (child.stdout as unknown as { unref?: () => void } | null)?.unref?.();
+  } catch {
+    return null;
+  }
+  const activeChild = child;
+  const outFd =
+    typeof (activeChild.stdout as { _handle?: { fd?: number } } | null)?._handle?.fd === 'number'
+      ? (activeChild.stdout as unknown as { _handle: { fd: number } })._handle.fd
+      : -1;
+  let shut = false;
+  const shutdownSync = (): void => {
+    if (shut) return;
+    shut = true;
+    try {
+      activeChild.stdin?.end();
+      activeChild.stdin?.destroy();
+    } catch {
+      // ignore
+    }
+    try {
+      activeChild.stdout?.destroy();
+    } catch {
+      // ignore
+    }
+    if (typeof activeChild.pid === 'number' && activeChild.pid > 0) {
+      for (let w = 0; w < 40; w++) {
+        if (activeChild.exitCode !== null) break;
+        try {
+          process.kill(activeChild.pid, 0);
+        } catch {
+          break;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3);
+      }
+    }
+    if (
+      typeof activeChild.pid === 'number' &&
+      activeChild.pid > 0 &&
+      activeChild.exitCode === null
+    ) {
+      try {
+        activeChild.kill();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      activeChild.unref();
+    } catch {
+      // ignore
+    }
+  };
+
+  if (typeof activeChild.pid !== 'number' || activeChild.pid <= 0 || outFd < 0) {
+    shutdownSync();
+    return null;
+  }
+  const banner = readPipeLineRawSync(outFd);
+  if (banner !== 'READY') {
+    shutdownSync();
+    return null;
+  }
+  try {
+    activeChild.stdout?.destroy();
+  } catch {
+    // ignore
+  }
+  const handle: PersistentRetireDaemonHandle = {
+    sockName,
+    authToken,
+    pid: activeChild.pid,
+    shutdownSync,
+  };
+  activePersistentRetireDaemon = handle;
+  if (!retireDaemonExitHookRegistered) {
+    retireDaemonExitHookRegistered = true;
+    process.once('exit', () => {
+      shutdownPersistentRetireDaemonSync();
+    });
+  }
+  return handle;
+}
+
+export function retireOwnedEmptyDirectorySync(
   parentDirFd: number,
   dirLeaf: string,
   expectedDev: number,
   expectedIno: number
-): void {
+): DirectoryRetirementOutcome {
   const boundOrig = `/proc/self/fd/${parentDirFd}/${dirLeaf}`;
   try {
     const curSt = fs.lstatSync(boundOrig);
@@ -1644,19 +2077,31 @@ function retireOwnedEmptyDirectorySync(
       curSt.dev !== expectedDev ||
       curSt.ino !== expectedIno
     ) {
-      return;
+      return 'skipped';
     }
     if (fs.readdirSync(boundOrig).length !== 0) {
-      return;
+      return 'nonempty';
     }
   } catch {
-    return;
+    return 'skipped';
+  }
+  const daemon = ensurePersistentRetireDaemonSync();
+  if (!daemon) {
+    return 'skipped';
   }
   let child: cp.ChildProcess | null = null;
   try {
     child = rawCpSpawn(
       '/usr/bin/python3',
-      ['-c', PY_RETIRE_OWNED_EMPTY_DIR, dirLeaf, String(expectedDev), String(expectedIno)],
+      [
+        '-c',
+        PY_RETIRE_CLIENT,
+        dirLeaf,
+        String(expectedDev),
+        String(expectedIno),
+        daemon.sockName,
+        daemon.authToken,
+      ],
       {
         stdio: ['ignore', 'pipe', 'ignore', parentDirFd],
       }
@@ -1669,16 +2114,17 @@ function retireOwnedEmptyDirectorySync(
     });
     child.unref();
   } catch {
-    return;
+    return 'skipped';
   }
   const activeChild = child;
   const outFd =
     typeof (activeChild.stdout as { _handle?: { fd?: number } } | null)?._handle?.fd === 'number'
       ? (activeChild.stdout as unknown as { _handle: { fd: number } })._handle.fd
       : -1;
+  let line: string | null = null;
   try {
     if (typeof activeChild.pid === 'number' && activeChild.pid > 0 && outFd >= 0) {
-      readPipeLineRawSync(outFd);
+      line = readPipeLineRawSync(outFd);
     }
   } finally {
     try {
@@ -1703,6 +2149,12 @@ function retireOwnedEmptyDirectorySync(
       // ignore
     }
   }
+  if (line === 'DONE') return 'retired';
+  if (line === 'RESTORED') return 'restored';
+  if (line === 'NONEMPTY') return 'nonempty';
+  if (line === 'INCOMPLETE') return 'incomplete_cleanup';
+  if (line === 'ERR') return 'error';
+  return 'skipped';
 }
 
 interface VerifiedRescueDirInfo {
@@ -4069,7 +4521,8 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               dirHandle.parentDirFd,
               leafName,
               true,
-              { dev: st.dev, ino: st.ino }
+              { dev: st.dev, ino: st.ino },
+              true
             );
             if (restMv.outcome !== 'moved') {
               return;
@@ -4108,7 +4561,8 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               qDirFd,
               subBackLeaf,
               true,
-              { dev: movedForeignIdentity.dev, ino: movedForeignIdentity.ino }
+              { dev: movedForeignIdentity.dev, ino: movedForeignIdentity.ino },
+              true
             );
             if (
               evMv.outcome === 'moved' &&
@@ -4152,7 +4606,8 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
                   dirHandle.parentDirFd,
                   leafName,
                   true,
-                  { dev: displacedNewer.dev, ino: displacedNewer.ino }
+                  { dev: displacedNewer.dev, ino: displacedNewer.ino },
+                  true
                 );
                 if (putBackNewer.outcome !== 'moved') {
                   break;
@@ -4187,7 +4642,8 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
                     {
                       dev: putBackNewer.movedIdentity.dev,
                       ino: putBackNewer.movedIdentity.ino,
-                    }
+                    },
+                    true
                   );
                   continue;
                 }
