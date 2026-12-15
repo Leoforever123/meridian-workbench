@@ -660,6 +660,96 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             )
           ).some((m: string) => m.includes('absent-r27-tuple-def.mjs'))
         ).toBe(true);
+
+        // Round 28 regressions:
+        // 1) Stale __thrownInfo cleared across repeated calls to same AST site
+        // 2) await Promise.reject() (undefined rejection payload) triggers .catch() fallback
+        // 3) 9th yielded generator element (index 8) + regular yield immediately after 8 delegated elements
+        // 4) Choice callback throw metadata in .finally(cleanup)
+        // 5) Executable sibling defaults [name, spec = id(name)] and [name, mod = import(name)]
+        // 6) Handled .then() throw + .catch() inside async function must NOT leak into outer async rejection
+        // 7) new Promise(resolve => { resolve('node:path'); throw './dead.mjs'; }) first-settlement semantics
+        expect(
+          (
+            await checkCode(
+              'r28-stale-throw-retry.mjs',
+              [
+                'function load(check, spec) { check(); return import(spec); }',
+                "try { await load(() => { throw new Error('offline'); }, 'node:path'); } catch {}",
+                "await load(() => {}, './absent-r28-retry.mjs');",
+              ].join('\n')
+            )
+          ).some((m: string) => m.includes('absent-r28-retry.mjs'))
+        ).toBe(true);
+
+        expect(
+          (
+            await checkCode(
+              'r28-await-empty-reject.mjs',
+              [
+                'async function init() { await Promise.reject(); }',
+                "const spec = await init().catch(() => './absent-r28-empty-rej-fallback.mjs');",
+                'await import(spec);',
+              ].join('\n')
+            )
+          ).some((m: string) => m.includes('absent-r28-empty-rej-fallback.mjs'))
+        ).toBe(true);
+
+        expect(
+          (
+            await checkCode(
+              'r28-ninth-yield-boundary.mjs',
+              [
+                'const names = [];',
+                "names[8] = './absent-r28-ninth-sparse.mjs';",
+                'function* plugins() { yield* names; }',
+                'for (const spec of plugins()) { if (spec) await import(spec); }',
+                "const eight = ['a','b','c','d','e','f','g','h'];",
+                "function* afterEight() { yield* eight; yield './absent-r28-ninth-after8.mjs'; }",
+                "for (const s of afterEight()) { if (s.startsWith('./')) await import(s); }",
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r28-ninth-sparse.mjs') ||
+              m.includes('absent-r28-ninth-after8.mjs')
+          ).length
+        ).toBe(2);
+
+        expect(
+          (
+            await checkCode(
+              'r28-choice-finally-and-exec-defaults.mjs',
+              [
+                "const cleanup = process.platform === 'win32' ? () => {} : () => { throw './absent-r28-choice-fin.mjs'; };",
+                "await Promise.resolve('node:path').finally(cleanup).catch((s) => import(s));",
+                'const id = (x) => x;',
+                "const rows1 = [['node:path'], ['./absent-r28-id-def.mjs']];",
+                'for (const [name, spec = id(name)] of rows1) await import(spec);',
+                "const rows2 = [['node:path'], ['./absent-r28-imp-def.mjs']];",
+                'for (const [name, mod = import(name)] of rows2) await mod;',
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r28-choice-fin.mjs') ||
+              m.includes('absent-r28-id-def.mjs') ||
+              m.includes('absent-r28-imp-def.mjs')
+          ).length
+        ).toBe(3);
+
+        expect(
+          await checkCode(
+            'r28-handled-throw-and-first-settlement-valid.mjs',
+            [
+              "async function run() { return await Promise.resolve(1).then(() => { throw './not-leaked-r28.mjs'; }).catch(() => 'node:path'); }",
+              'const okSpec = await run().catch((leaked) => import(leaked));',
+              "if (typeof okSpec === 'string') await import(okSpec);",
+              "const settledFirst = await new Promise((resolve) => { resolve('node:path'); throw './ignored-after-resolve-r28.mjs'; }).catch((s) => import(s));",
+              "if (typeof settledFirst === 'string') await import(settledFirst);",
+            ].join('\n')
+          )
+        ).toEqual([]);
       }
     },
     60000
