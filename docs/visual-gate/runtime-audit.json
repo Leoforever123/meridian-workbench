@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-15T04:25:13.868Z",
+  "generatedAt": "2026-12-15T04:47:37.593Z",
   "electronVersion": "40.10.6",
   "chromeVersion": "144.0.7559.236",
   "nodeVersion": "24.15.0",
@@ -836,7 +836,7 @@
     },
     {
       "filename": "02-dark-1440-videos-partition.png",
-      "bytes": 278342,
+      "bytes": 278241,
       "width": 1440,
       "height": 920
     },
@@ -848,19 +848,19 @@
     },
     {
       "filename": "04-dark-1440-newsletter-gfm-katex.png",
-      "bytes": 316827,
+      "bytes": 316994,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "05-dark-1440-paper-grounded-digest.png",
-      "bytes": 337521,
+      "bytes": 336112,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "06-dark-1440-paper-pdfium-stage.png",
-      "bytes": 241644,
+      "bytes": 240193,
       "width": 1440,
       "height": 920
     },
@@ -872,13 +872,13 @@
     },
     {
       "filename": "06c-dark-1440-composed-pdfium-stage.png",
-      "bytes": 254937,
+      "bytes": 253450,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "07-dark-1440-command-palette-occlusion.png",
-      "bytes": 244193,
+      "bytes": 243126,
       "width": 1440,
       "height": 920
     },
@@ -902,31 +902,31 @@
     },
     {
       "filename": "11-paper-1440-editorial-papers.png",
-      "bytes": 344705,
+      "bytes": 343492,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "12-paper-1440-settings-vault.png",
-      "bytes": 325100,
+      "bytes": 325480,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "13-paper-1280-compact-reader.png",
-      "bytes": 266109,
+      "bytes": 266205,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "14-dark-1280-copilot-drawer.png",
-      "bytes": 250453,
+      "bytes": 250513,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "15-paper-860-icon-rail-reflow.png",
-      "bytes": 177621,
+      "bytes": 177669,
       "width": 860,
       "height": 720
     },
@@ -938,13 +938,13 @@
     },
     {
       "filename": "17-paper-1440-discovery-zoom-200pct.png",
-      "bytes": 194542,
+      "bytes": 194546,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "17b-paper-1440-discovery-zoom-200pct-scrolled.png",
-      "bytes": 206844,
+      "bytes": 206849,
       "width": 1440,
       "height": 920
     },

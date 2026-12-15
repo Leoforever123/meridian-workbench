@@ -158,8 +158,17 @@ function resolveSymlinkTargetCanonicalPath(symlinkPath: string): string | null {
   return resolveCanonicalPathAllowingNonExistentLeaf(symlinkPath);
 }
 
-let lastVerifiedDurableRoots: string[] = [];
+const verifiedProtectedRootRegistry = new Set<string>();
 const activeDurableRootScopes: Array<readonly string[]> = [];
+
+function registerVerifiedProtectedRoots(dirs: readonly string[]): void {
+  for (const raw of dirs) {
+    if (typeof raw !== 'string' || raw.trim().length === 0) continue;
+    const clean = raw === '/' ? '/' : raw.replace(/\/+$/, '');
+    if (clean === '/' || clean === '/dev/shm' || clean === '/tmp') continue;
+    verifiedProtectedRootRegistry.add(clean);
+  }
+}
 
 /**
  * Verifies canonical filesystem and SQLite database-file isolation for a disposable visual-gate ledger directory:
@@ -394,6 +403,7 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     return null;
   };
 
+  const verifiedProtectedDirs: string[] = [];
   for (const rawDurable of options.durableRoots ?? []) {
     // Use `.trim()` strictly to detect blank strings; preserve exact path characters (including trailing spaces)
     // and avoid pre-symlink lexical `path.resolve` so `sym_dir/..` follows POSIX kernel order (`P1-01`)!
@@ -486,12 +496,13 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
         }
       }
     }
+    verifiedProtectedDirs.push(rawDurableNoTrailingSlash, canonicalDurable, canonicalNestedLedger);
+    if (nestedDurablePdfs) {
+      verifiedProtectedDirs.push(nestedDurablePdfs);
+    }
   }
 
-  lastVerifiedDurableRoots = (options.durableRoots ?? []).filter(
-    (r): r is string =>
-      typeof r === 'string' && r.trim().length > 0 && r !== '/dev/shm' && r !== '/tmp'
-  );
+  registerVerifiedProtectedRoots(verifiedProtectedDirs);
   return { ok: true, canonicalDir };
 }
 
@@ -1672,54 +1683,114 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '    try: os.close(entry["cand_fd"])',
   '    except OSError: pass',
   '    entry["cand_fd"] = -1',
-  'def resolve_nonexistent_realpath(raw_p):',
-  '  if not raw_p:',
+  'def resolve_posix_canonical(raw_p, max_hops=64):',
+  '  if not raw_p or "\\0" in raw_p:',
   '    return None',
-  '  cur = os.path.abspath(raw_p)',
-  '  tail = []',
-  '  for _ in range(32):',
-  '    if os.path.exists(cur) or os.path.islink(cur):',
-  '      rp = os.path.realpath(cur)',
-  '      for seg in reversed(tail):',
-  '        rp = os.path.join(rp, seg)',
-  '      return rp',
-  '    parent = os.path.dirname(cur)',
-  '    base = os.path.basename(cur)',
-  '    if parent == cur:',
-  '      break',
-  '    if base:',
-  '      tail.append(base)',
-  '    cur = parent',
-  '  return os.path.realpath(raw_p)',
-  'def build_forbid_sets(forbid_hex_csv):',
+  '  if raw_p.startswith("/"):',
+  '    cur_segs = []',
+  '  else:',
+  '    try:',
+  '      cwd_rp = os.path.realpath(os.getcwd())',
+  '    except OSError:',
+  '      return None',
+  '    cur_segs = [g for g in cwd_rp.split("/") if g]',
+  '  queue = [g for g in raw_p.split("/") if g]',
+  '  hops = 0',
+  '  nonexist = 0',
+  '  steps = 0',
+  '  while queue:',
+  '    steps += 1',
+  '    if steps > 16384:',
+  '      return None',
+  '    seg = queue.pop(0)',
+  '    if seg == "." or seg == "":',
+  '      continue',
+  '    if seg == "..":',
+  '      if cur_segs:',
+  '        cur_segs.pop()',
+  '      if nonexist > 0:',
+  '        nonexist -= 1',
+  '      continue',
+  '    if nonexist > 0:',
+  '      cur_segs.append(seg)',
+  '      nonexist += 1',
+  '      continue',
+  '    cand_p = "/" + "/".join(cur_segs + [seg])',
+  '    try:',
+  '      st = os.lstat(cand_p)',
+  '    except OSError as ex:',
+  '      if ex.errno == errno.ENOENT:',
+  '        cur_segs.append(seg)',
+  '        nonexist = 1',
+  '        continue',
+  '      return None',
+  '    if (st.st_mode & 0o170000) == 0o120000:',
+  '      hops += 1',
+  '      if hops > max_hops:',
+  '        return None',
+  '      try:',
+  '        target = os.readlink(cand_p)',
+  '      except OSError:',
+  '        return None',
+  '      if not target or "\\0" in target:',
+  '        return None',
+  '      if target.startswith("/"):',
+  '        cur_segs = []',
+  '        nonexist = 0',
+  '      t_segs = [g for g in target.split("/") if g]',
+  '      queue = t_segs + queue',
+  '      continue',
+  '    if queue and (st.st_mode & 0o170000) != 0o040000:',
+  '      return None',
+  '    cur_segs.append(seg)',
+  '  return "/" + "/".join(cur_segs)',
+  'def build_forbid_sets(req_hex_csv, def_hex_csv):',
   '  f_paths = set()',
   '  f_inodes = set()',
-  '  if forbid_hex_csv and forbid_hex_csv != "-":',
-  '    for h in forbid_hex_csv.split(","):',
+  '  for is_req, csv_s in ((True, req_hex_csv), (False, def_hex_csv)):',
+  '    if not csv_s or csv_s == "-":',
+  '      continue',
+  '    for h in csv_s.split(","):',
   '      if not h:',
   '        continue',
   '      try:',
   '        raw_s = bytes.fromhex(h).decode("utf-8", "surrogateescape")',
   '      except ValueError:',
+  '        if is_req:',
+  '          return None, None',
   '        continue',
   '      raw_clean = "/" if raw_s == "/" else raw_s.rstrip("/")',
   '      if not raw_clean:',
   '        continue',
-  '      f_paths.add(os.path.abspath(raw_clean))',
-  '      rp = resolve_nonexistent_realpath(raw_clean)',
-  '      if rp:',
-  '        f_paths.add("/" if rp == "/" else rp.rstrip("/"))',
-  '      for cand_p in (raw_clean, rp):',
-  '        if not cand_p:',
-  '          continue',
-  '        for st_fn in (os.lstat, os.stat):',
-  '          try:',
-  '            st = st_fn(cand_p)',
-  '            f_inodes.add((st.st_dev, st.st_ino))',
-  '          except OSError:',
-  '            pass',
+  '      rp_dur = resolve_posix_canonical(raw_clean)',
+  '      if rp_dur is None:',
+  '        if is_req:',
+  '          return None, None',
+  '        f_paths.add(raw_clean)',
+  '        continue',
+  '      rp_ledger = resolve_posix_canonical(("" if rp_dur == "/" else rp_dur.rstrip("/")) + "/ledger")',
+  '      rp_pdfs = resolve_posix_canonical(("" if rp_ledger == "/" else rp_ledger.rstrip("/")) + "/pdfs") if rp_ledger else None',
+  '      if is_req and (rp_ledger is None or rp_pdfs is None):',
+  '        return None, None',
+  '      derived = [p for p in (rp_dur, rp_ledger, rp_pdfs) if p]',
+  '      for dp in derived:',
+  '        f_paths.add("/" if dp == "/" else dp.rstrip("/"))',
+  '      for cand_p in [raw_clean] + derived:',
+  '        try:',
+  '          st = os.stat(cand_p)',
+  '          f_inodes.add((st.st_dev, st.st_ino))',
+  '        except OSError:',
+  '          pass',
+  '        try:',
+  '          lst = os.lstat(cand_p)',
+  '          if (lst.st_mode & 0o170000) != 0o120000:',
+  '            f_inodes.add((lst.st_dev, lst.st_ino))',
+  '        except OSError:',
+  '          pass',
   '  return f_paths, f_inodes',
   'def is_cand_allowed(cand_fd, cst, f_paths, f_inodes):',
+  '  if f_paths is None or f_inodes is None:',
+  '    return False',
   '  if (cst.st_dev, cst.st_ino) in f_inodes:',
   '    return False',
   '  try:',
@@ -1739,7 +1810,8 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '  if any(g.startswith("meridian-visual-gate-ledger-") for g in segs):',
   '    return False',
   '  cur = rp',
-  '  for _ in range(32):',
+  '  reached_root = False',
+  '  for _ in range(4096):',
   '    if os.path.lexists(os.path.join(cur, ".meridian-disposable-visual-gate")):',
   '      return False',
   '    try:',
@@ -1749,11 +1821,14 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '    except OSError:',
   '      return False',
   '    if cur == "/":',
+  '      reached_root = True',
   '      break',
   '    nxt = os.path.dirname(cur)',
   '    if nxt == cur:',
   '      break',
   '    cur = nxt',
+  '  if not reached_root:',
+  '    return False',
   '  for fp in f_paths:',
   '    if not fp:',
   '      continue',
@@ -1762,6 +1837,8 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '      return False',
   '  return True',
   'def get_sink(exp_dev, pfd, f_paths, f_inodes):',
+  '  if f_paths is None or f_inodes is None:',
+  '    return None',
   '  cur_entry = sinks.get(exp_dev)',
   '  if cur_entry is not None:',
   '    if drain_cand_taint(cur_entry) or cur_entry["sink_fd"] < 0:',
@@ -1786,7 +1863,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '      cands.append(std_c)',
   '  try:',
   '    anc = os.path.dirname(os.readlink(f"/proc/self/fd/{pfd}"))',
-  '    for _ in range(12):',
+  '    for _ in range(4096):',
   '      if not anc or anc == "/": break',
   '      if anc not in cands:',
   '        cands.append(anc)',
@@ -2010,7 +2087,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        in_buf = b""',
   '        raise SystemExit(0)',
   '      parts = line_s.split(" ")',
-  '      if len(parts) != 9 or parts[0] != "RET":',
+  '      if len(parts) != 10 or parts[0] != "RET":',
   '        os.write(1, b"ERR\\n")',
   '        continue',
   '      pfd = -1',
@@ -2022,7 +2099,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        leaf_b = bytes.fromhex(parts[5])',
   '        e_dev = int(parts[6])',
   '        e_ino = int(parts[7])',
-  '        f_paths, f_inodes = build_forbid_sets(parts[8])',
+  '        f_paths, f_inodes = build_forbid_sets(parts[8], parts[9])',
   '        try:',
   '          pfd = os.open(f"/proc/{parent_pid}/fd/{pfd_num}", os.O_RDONLY | os.O_DIRECTORY)',
   '        except OSError:',
@@ -2222,37 +2299,44 @@ function ensurePersistentRetireDaemonSync(): PersistentRetireDaemonHandle | null
   return handle;
 }
 
-function buildForbiddenDurableRootsHexCsv(
+function buildForbiddenDurableRootsHexPair(
   durableRootsOrOptions?: readonly string[] | { durableRoots?: readonly string[] }
-): string {
+): { reqHexCsv: string; defHexCsv: string } {
   const explicit = Array.isArray(durableRootsOrOptions)
     ? durableRootsOrOptions
     : (durableRootsOrOptions as { durableRoots?: readonly string[] } | undefined)?.durableRoots ??
       [];
-  const scoped =
-    explicit.length > 0 || activeDurableRootScopes.length > 0
-      ? [...explicit, ...activeDurableRootScopes.flat()]
-      : [...lastVerifiedDurableRoots];
+  const requiredRaw = [
+    ...explicit,
+    ...activeDurableRootScopes.flat(),
+  ];
   const home = os.homedir();
-  const defaults: string[] = [
+  const defaultsRaw: string[] = [
+    ...verifiedProtectedRootRegistry,
     path.join(home, '.config', 'meridian-workbench'),
     path.join(home, '.config', 'Meridian Workbench'),
   ];
   if (process.env.XDG_CONFIG_HOME && process.env.XDG_CONFIG_HOME.trim().length > 0) {
-    defaults.push(
+    defaultsRaw.push(
       path.join(process.env.XDG_CONFIG_HOME, 'meridian-workbench'),
       path.join(process.env.XDG_CONFIG_HOME, 'Meridian Workbench')
     );
   }
   if (process.env.MERIDIAN_USER_DATA_DIR && process.env.MERIDIAN_USER_DATA_DIR.trim().length > 0) {
-    defaults.push(process.env.MERIDIAN_USER_DATA_DIR);
+    defaultsRaw.push(process.env.MERIDIAN_USER_DATA_DIR);
   }
-  const uniqueHex = new Set<string>();
-  for (const raw of [...scoped, ...defaults]) {
-    if (typeof raw !== 'string' || raw.trim().length === 0) continue;
-    uniqueHex.add(Buffer.from(raw, 'utf8').toString('hex'));
-  }
-  return uniqueHex.size > 0 ? Array.from(uniqueHex).join(',') : '-';
+  const encodeCsv = (items: readonly string[]): string => {
+    const uniqueHex = new Set<string>();
+    for (const raw of items) {
+      if (typeof raw !== 'string' || raw.trim().length === 0) continue;
+      uniqueHex.add(Buffer.from(raw, 'utf8').toString('hex'));
+    }
+    return uniqueHex.size > 0 ? Array.from(uniqueHex).join(',') : '-';
+  };
+  return {
+    reqHexCsv: encodeCsv(requiredRaw),
+    defHexCsv: encodeCsv(defaultsRaw),
+  };
 }
 
 export function retireOwnedEmptyDirectorySync(
@@ -2315,8 +2399,8 @@ export function retireOwnedEmptyDirectorySync(
   if (leafHex.length === 0) {
     return 'skipped';
   }
-  const forbidHexCsv = buildForbiddenDurableRootsHexCsv(durableRootsOrOptions);
-  const req = `RET ${parentDirFd} ${parentPathHex} ${parentSt.dev} ${parentSt.ino} ${leafHex} ${expectedDev} ${expectedIno} ${forbidHexCsv}\n`;
+  const { reqHexCsv, defHexCsv } = buildForbiddenDurableRootsHexPair(durableRootsOrOptions);
+  const req = `RET ${parentDirFd} ${parentPathHex} ${parentSt.dev} ${parentSt.ino} ${leafHex} ${expectedDev} ${expectedIno} ${reqHexCsv} ${defHexCsv}\n`;
   if (!writePipeRawSync(daemon.inFd, req)) {
     shutdownPersistentRetireDaemonSync();
     return 'skipped';
@@ -5124,13 +5208,18 @@ export function resolveWorkbenchLedgerDataDir(options: {
   const durableLedgerDir =
     resolveCanonicalPathAllowingNonExistentLeaf(rawDurableLedgerDir) ??
     path.join(canonicalUserDataRoot, 'ledger');
+  const durablePdfsDir =
+    resolveCanonicalPathAllowingNonExistentLeaf(
+      `${durableLedgerDir === '/' ? '' : durableLedgerDir}/pdfs`
+    ) ?? path.join(durableLedgerDir, 'pdfs');
   const durableRoots = [
     rawUserDataNoSlash,
     rawDurableLedgerDir,
     canonicalUserDataRoot,
     durableLedgerDir,
+    durablePdfsDir,
   ];
-  lastVerifiedDurableRoots = durableRoots.filter((r) => r !== '/dev/shm' && r !== '/tmp');
+  registerVerifiedProtectedRoots(durableRoots);
   const activeVisualGateOutDir = resolveActiveVisualGateOutDir(options.visualGateOutDir);
 
   if (activeVisualGateOutDir !== null) {
@@ -5182,12 +5271,19 @@ export function resolveWorkbenchLedgerDataDir(options: {
     };
   }
 
+  const resolvedNonGateDataDir =
+    options.envDataDir && options.envDataDir.trim().length > 0
+      ? (resolveCanonicalPathAllowingNonExistentLeaf(options.envDataDir) ??
+          path.resolve(options.envDataDir))
+      : durableLedgerDir;
+  registerVerifiedProtectedRoots([
+    resolvedNonGateDataDir,
+    resolveCanonicalPathAllowingNonExistentLeaf(
+      `${resolvedNonGateDataDir === '/' ? '' : resolvedNonGateDataDir}/pdfs`
+    ) ?? path.join(resolvedNonGateDataDir, 'pdfs'),
+  ]);
   return {
-    dataDir:
-      options.envDataDir && options.envDataDir.trim().length > 0
-        ? (resolveCanonicalPathAllowingNonExistentLeaf(options.envDataDir) ??
-            path.resolve(options.envDataDir))
-        : durableLedgerDir,
+    dataDir: resolvedNonGateDataDir,
     autoAllocatedVisualGateDir: null,
     activeVisualGateOutDir: null,
   };

@@ -18224,6 +18224,177 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     } catch {
                       aliasedLedgerRecursiveRmOk = false;
                     }
+
+                    // (c) Symlinked durable ledger & symlinked durable ledger/pdfs destinations (fresh creation + cached sink reuse):
+                    const symDurBase = fs.mkdtempSync(path.join(root, 'symdur-'));
+                    const symUserData = path.join(symDurBase, 'userdata');
+                    const extLedgerDest = path.join(symDurBase, 'ext-ledger');
+                    const extPdfsDest = path.join(symDurBase, 'ext-pdfs');
+                    fs.mkdirSync(symUserData, { mode: 0o700 });
+                    fs.mkdirSync(extLedgerDest, { mode: 0o700 });
+                    fs.mkdirSync(extPdfsDest, { mode: 0o700 });
+                    fs.symlinkSync(extLedgerDest, path.join(symUserData, 'ledger'));
+                    fs.symlinkSync(extPdfsDest, path.join(extLedgerDest, 'pdfs'));
+                    const symDisp = fs.mkdtempSync(path.join(symDurBase, 'meridian-visual-gate-ledger-'));
+                    fs.writeFileSync(path.join(symDisp, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
+
+                    process.env.MERIDIAN_TMP_DIR = extLedgerDest;
+                    pol.writeDisposableVisualGateFixtureFileSync({
+                      targetPath: path.join(symDisp, 'sample.pdf'),
+                      content: 'sym-ledger-check',
+                      disposableRootDir: symDisp,
+                      durableRoots: [symUserData],
+                    });
+                    process.env.MERIDIAN_TMP_DIR = extPdfsDest;
+                    pol.removeDisposableVisualGateFixtureFileSync({
+                      targetPath: path.join(symDisp, 'sample.pdf'),
+                      disposableRootDir: symDisp,
+                      durableRoots: [symUserData],
+                    });
+                    const symDurFreshSinks = pol.shutdownPersistentRetireDaemonSync();
+                    const symExtLedgerClean =
+                      fs.readdirSync(extLedgerDest).filter((n) => n !== 'pdfs').length === 0;
+                    const symExtPdfsClean = fs.readdirSync(extPdfsDest).length === 0;
+
+                    // Cached sink reuse check when cached directory later becomes symlinked durable ledger or symlinked durable ledger/pdfs:
+                    const runCachedSinkReuseCheck = (linkAsPdfs) => {
+                      const cDir = fs.mkdtempSync(path.join(symDurBase, linkAsPdfs ? 'cache-reuse-pdfs-' : 'cache-reuse-ledger-'));
+                      process.env.MERIDIAN_TMP_DIR = cDir;
+                      const pwHolder = fs.mkdtempSync(path.join(symDurBase, 'prewarm-'));
+                      fs.mkdirSync(path.join(pwHolder, 'w0'), { mode: 0o700 });
+                      const w0St = fs.lstatSync(path.join(pwHolder, 'w0'));
+                      const pwFd = fs.openSync(pwHolder, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+                      pol.retireOwnedEmptyDirectorySync(pwFd, 'w0', w0St.dev, w0St.ino);
+                      fs.closeSync(pwFd);
+                      const sinksBefore = fs.readdirSync(cDir).filter((n) => n.startsWith('.meridian-vgsink-')).length;
+                      const uDir = fs.mkdtempSync(path.join(symDurBase, 'userdata-cache-'));
+                      if (linkAsPdfs) {
+                        fs.mkdirSync(path.join(uDir, 'ledger'), { recursive: true, mode: 0o700 });
+                        fs.symlinkSync(cDir, path.join(uDir, 'ledger', 'pdfs'));
+                      } else {
+                        fs.symlinkSync(cDir, path.join(uDir, 'ledger'));
+                      }
+                      pol.writeDisposableVisualGateFixtureFileSync({
+                        targetPath: path.join(symDisp, 'sample.pdf'),
+                        content: 'cache-reuse-check',
+                        disposableRootDir: symDisp,
+                        durableRoots: [uDir],
+                      });
+                      pol.removeDisposableVisualGateFixtureFileSync({
+                        targetPath: path.join(symDisp, 'sample.pdf'),
+                        disposableRootDir: symDisp,
+                        durableRoots: [uDir],
+                      });
+                      const recs = pol.shutdownPersistentRetireDaemonSync();
+                      const sinksAfter = fs.readdirSync(cDir).filter((n) => n.startsWith('.meridian-vgsink-')).length;
+                      return {
+                        ok:
+                          sinksBefore === 1 &&
+                          sinksAfter === 1 &&
+                          recs.length === 2 &&
+                          recs[0].outerIno !== recs[1].outerIno,
+                        sysRecs: recs.slice(1),
+                      };
+                    };
+                    const cacheReuseLedgerRes = runCachedSinkReuseCheck(false);
+                    const cacheReusePdfsRes = runCachedSinkReuseCheck(true);
+                    const cacheReuseLedgerAllocatedDistinctSink = cacheReuseLedgerRes.ok;
+                    const cacheReuseAllocatedDistinctSink = cacheReusePdfsRes.ok;
+                    const cacheReuseRecs = [...cacheReuseLedgerRes.sysRecs, ...cacheReusePdfsRes.sysRecs];
+
+                    // (d) Previously verified durable roots preserved when subsequent fixture ops omit optional durableRoots:
+                    const omitBase = fs.mkdtempSync(path.join(root, 'omitdur-'));
+                    const omitUserData = path.join(omitBase, 'custom-userdata');
+                    fs.mkdirSync(omitUserData, { mode: 0o700 });
+                    const omitDisp = fs.mkdtempSync(path.join(omitBase, 'meridian-visual-gate-ledger-'));
+                    fs.writeFileSync(path.join(omitDisp, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
+                    pol.resolveWorkbenchLedgerDataDir({
+                      userDataDir: omitUserData,
+                      envDataDir: omitDisp,
+                      visualGateOutDir: path.join(omitBase, 'vg-out'),
+                    });
+                    process.env.MERIDIAN_TMP_DIR = omitUserData;
+                    pol.writeDisposableVisualGateFixtureFileSync({
+                      targetPath: path.join(omitDisp, 'sample.pdf'),
+                      content: 'omitted-durable-roots',
+                      disposableRootDir: omitDisp,
+                    });
+                    pol.removeDisposableVisualGateFixtureFileSync({
+                      targetPath: path.join(omitDisp, 'sample.pdf'),
+                      disposableRootDir: omitDisp,
+                    });
+                    const omitDurSinks = pol.shutdownPersistentRetireDaemonSync();
+                    const omitUserDataClean = fs.readdirSync(omitUserData).length === 0;
+
+                    // (e) 35-level deep ancestor validation (sentinel without prefix + POSIX intermediate_symlink/.. durable root):
+                    const hasAnySinkInSubtree = (d) => {
+                      for (const ent of fs.readdirSync(d)) {
+                        if (ent.startsWith('.meridian-vgsink-')) return true;
+                        const full = path.join(d, ent);
+                        const lst = fs.lstatSync(full);
+                        if (!lst.isSymbolicLink() && lst.isDirectory() && hasAnySinkInSubtree(full)) {
+                          return true;
+                        }
+                      }
+                      return false;
+                    };
+                    const deepBase = fs.mkdtempSync(path.join(root, 'deep35-'));
+                    const unprefixedSentinelRoot = path.join(deepBase, 'custom-sentinel-root');
+                    fs.mkdirSync(unprefixedSentinelRoot, { mode: 0o700 });
+                    fs.writeFileSync(
+                      path.join(unprefixedSentinelRoot, '.meridian-disposable-visual-gate'),
+                      'disposable-visual-gate\\n',
+                      { mode: 0o600 }
+                    );
+                    let curDeepSent = unprefixedSentinelRoot;
+                    for (let lv = 0; lv < 35; lv++) {
+                      curDeepSent = path.join(curDeepSent, 's' + lv);
+                      fs.mkdirSync(curDeepSent, { mode: 0o700 });
+                    }
+                    process.env.MERIDIAN_TMP_DIR = curDeepSent;
+                    const deepWork = fs.mkdtempSync(path.join(deepBase, 'work-'));
+                    fs.mkdirSync(path.join(deepWork, 't1'), { mode: 0o700 });
+                    const t1St = fs.lstatSync(path.join(deepWork, 't1'));
+                    const deepWorkFd = fs.openSync(deepWork, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+                    const deepSentVerdict = pol.retireOwnedEmptyDirectorySync(deepWorkFd, 't1', t1St.dev, t1St.ino);
+                    const deepSentSinks = pol.shutdownPersistentRetireDaemonSync();
+                    const deep35SentinelClean = !hasAnySinkInSubtree(unprefixedSentinelRoot);
+
+                    const posixRealParent = path.join(deepBase, 'real-parent');
+                    const posixHop = path.join(posixRealParent, 'hop');
+                    const posixRealDurable = path.join(posixRealParent, 'real-durable');
+                    const posixHolder = path.join(deepBase, 'sym-holder');
+                    fs.mkdirSync(posixHop, { recursive: true, mode: 0o700 });
+                    fs.mkdirSync(posixRealDurable, { recursive: true, mode: 0o700 });
+                    fs.mkdirSync(posixHolder, { recursive: true, mode: 0o700 });
+                    fs.symlinkSync(posixHop, path.join(posixHolder, 'jump'));
+                    const unnormalizedPosixDur = posixHolder + '/jump/../real-durable';
+                    let curDeepDur = posixRealDurable;
+                    for (let lv = 0; lv < 35; lv++) {
+                      curDeepDur = path.join(curDeepDur, 'd' + lv);
+                      fs.mkdirSync(curDeepDur, { mode: 0o700 });
+                    }
+                    process.env.MERIDIAN_TMP_DIR = curDeepDur;
+                    fs.mkdirSync(path.join(deepWork, 't2'), { mode: 0o700 });
+                    const t2St = fs.lstatSync(path.join(deepWork, 't2'));
+                    const deepPosixVerdict = pol.retireOwnedEmptyDirectorySync(
+                      deepWorkFd,
+                      't2',
+                      t2St.dev,
+                      t2St.ino,
+                      [unnormalizedPosixDur]
+                    );
+                    fs.closeSync(deepWorkFd);
+                    const deepPosixSinks = pol.shutdownPersistentRetireDaemonSync();
+                    const deep35PosixDurableClean = !hasAnySinkInSubtree(posixRealDurable);
+
+                    const extraR47SysSinks = [
+                      ...symDurFreshSinks,
+                      ...cacheReuseRecs,
+                      ...omitDurSinks,
+                      ...deepSentSinks,
+                      ...deepPosixSinks,
+                    ];
                     process.env.MERIDIAN_TMP_DIR = sinkRoot;
 
                     // Verify descriptor-bound + retireOwnedEmptyDirectorySync cleanup leaves unrelated directories untouched
@@ -18348,8 +18519,8 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                       });
                     }
                     fs.closeSync(sinkRootFd);
-                    // Also clean the two fallback sinks allocated in fallbackSysTmp during durIso / aliasIso using descriptor-bound helper:
-                    const sysFallbackSinks = [...durIsoSinks, ...aliasIsoSinks];
+                    // Also clean the fallback sinks allocated in fallbackSysTmp during isolation subtests using descriptor-bound helper:
+                    const sysFallbackSinks = [...durIsoSinks, ...aliasIsoSinks, ...extraR47SysSinks];
                     if (sysFallbackSinks.length > 0) {
                       const sysFd = fs.openSync(fallbackSysTmp, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
                       const sysMap = new Map(sysFallbackSinks.map((rec) => [rec.dev + ':' + rec.outerIno, rec.innerIno]));
@@ -18446,6 +18617,15 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                         aliasRetireVerdict,
                         aliasedSubClean,
                         aliasedLedgerRecursiveRmOk,
+                        symExtLedgerClean,
+                        symExtPdfsClean,
+                        cacheReuseLedgerAllocatedDistinctSink,
+                        cacheReuseAllocatedDistinctSink,
+                        omitUserDataClean,
+                        deepSentVerdict,
+                        deep35SentinelClean,
+                        deepPosixVerdict,
+                        deep35PosixDurableClean,
                         outerCleanSubInjected,
                         innerCleanSubInjected,
                         cleanOuterSubMode,
@@ -18713,6 +18893,15 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     aliasRetireVerdict: 'retired',
                     aliasedSubClean: true,
                     aliasedLedgerRecursiveRmOk: true,
+                    symExtLedgerClean: true,
+                    symExtPdfsClean: true,
+                    cacheReuseLedgerAllocatedDistinctSink: true,
+                    cacheReuseAllocatedDistinctSink: true,
+                    omitUserDataClean: true,
+                    deepSentVerdict: 'retired',
+                    deep35SentinelClean: true,
+                    deepPosixVerdict: 'retired',
+                    deep35PosixDurableClean: true,
                     outerCleanSubInjected: true,
                     innerCleanSubInjected: true,
                     cleanOuterSubMode: '750',
