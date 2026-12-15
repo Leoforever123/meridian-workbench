@@ -1076,12 +1076,46 @@ interface NoClobberMoveResult {
   slotSubstitutedAfterMove: boolean;
 }
 
+const PY_FALLBACK_RENAMEAT2 = [
+  'import ctypes, os, sys',
+  'libc = ctypes.CDLL(None, use_errno=True)',
+  'src = os.fsencode(sys.argv[1])',
+  'dst = os.fsencode(sys.argv[2])',
+  'exp_dev_s = os.environ.get("MERIDIAN_EXP_DEV")',
+  'exp_ino_s = os.environ.get("MERIDIAN_EXP_INO")',
+  'if exp_dev_s and exp_ino_s:',
+  '  exp_dev = int(exp_dev_s)',
+  '  exp_ino = int(exp_ino_s)',
+  '  try:',
+  '    st0 = os.lstat(src, dir_fd=3)',
+  '  except OSError as ex:',
+  '    sys.exit(17 if ex.errno in (2, 17) else 1)',
+  '  if st0.st_dev != exp_dev or st0.st_ino != exp_ino:',
+  '    sys.exit(18)',
+  '  rc = libc.renameat2(3, src, 4, dst, 1)',
+  '  e = ctypes.get_errno()',
+  '  if rc != 0:',
+  '    sys.exit(17 if e in (2, 17) else 1)',
+  '  try:',
+  '    st1 = os.lstat(dst, dir_fd=4)',
+  '  except OSError:',
+  '    st1 = None',
+  '  if st1 is None or st1.st_dev != exp_dev or st1.st_ino != exp_ino:',
+  '    libc.renameat2(4, dst, 3, src, 1)',
+  '    sys.exit(18)',
+  '  sys.exit(0)',
+  'rc = libc.renameat2(3, src, 4, dst, 1)',
+  'e = ctypes.get_errno()',
+  'sys.exit(0 if rc == 0 else (17 if e in (2, 17) else 1))',
+].join('\n');
+
 function moveNoClobberBetweenDirsSync(
   srcFd: number,
   srcLeaf: string,
   dstFd: number,
   dstLeaf: string,
-  trackProvenance = false
+  trackProvenance = false,
+  expectedSourceIdentity?: { dev: number; ino: number }
 ): NoClobberMoveResult {
   const provWatch = trackProvenance
     ? startKernelRenameProvenanceWatchSync(srcFd, srcLeaf, dstFd, dstLeaf)
@@ -1182,34 +1216,55 @@ function moveNoClobberBetweenDirsSync(
       };
     }
 
-    if (mvReportedPreRenameFailure) {
-      return {
-        outcome: 'collision_noop',
-        helperFaulted: true,
-        movedIdentity: null,
-        slotSubstitutedAfterMove: false,
-      };
+    if (trackProvenance && kpMv === null) {
+      // Kernel `inotify` watcher is unavailable (`kpMv === null`): treat provenance as indeterminate
+      // and prevent any unverified retry from moving a vanished or changed source (`P1-01-A`)!
+      if (!expectedSourceIdentity) {
+        return {
+          outcome: 'ambiguous',
+          helperFaulted: true,
+          movedIdentity: null,
+          slotSubstitutedAfterMove: false,
+        };
+      }
+      const curSrcBeforeFallback = inspectRollbackStatSync(
+        `/proc/self/fd/${srcFd}/${srcLeaf}`,
+        srcFd,
+        srcLeaf
+      );
+      if (
+        !curSrcBeforeFallback ||
+        curSrcBeforeFallback.dev !== expectedSourceIdentity.dev ||
+        curSrcBeforeFallback.ino !== expectedSourceIdentity.ino
+      ) {
+        return {
+          outcome: 'ambiguous',
+          helperFaulted: true,
+          movedIdentity: null,
+          slotSubstitutedAfterMove: false,
+        };
+      }
     }
 
-    // GNU `mv` did not complete a rename (`kpMv === 'noop' | null`) and `dstLeaf` is empty:
-    // keep `provWatch` active across the Python `renameat2` fallback and prioritize proven kernel movement
-    // over fallback exit status (`P1-01-A`)!
+    // GNU `mv` did not complete a rename and `dstLeaf` is empty (including pre-rename GNU failure diagnostics
+    // while source remains available): keep `provWatch` active across the Python `renameat2` fallback and
+    // prioritize proven kernel movement over fallback exit status (`P1-01-A`)!
     let pyThrew = false;
     let pyRes: cp.SpawnSyncReturns<string> | null = null;
     try {
-      pyRes = cp.spawnSync(
-        '/usr/bin/python3',
-        [
-          '-c',
-          'import ctypes,os,sys;libc=ctypes.CDLL(None,use_errno=True);rc=libc.renameat2(3,os.fsencode(sys.argv[1]),4,os.fsencode(sys.argv[2]),1);e=ctypes.get_errno();sys.exit(0 if rc==0 else (17 if e in (2,17) else 1))',
-          srcLeaf,
-          dstLeaf,
-        ],
-        {
-          stdio: ['ignore', 'pipe', 'pipe', srcFd, dstFd],
-          encoding: 'utf8',
-        }
-      );
+      const pyEnv: NodeJS.ProcessEnv =
+        trackProvenance && kpMv === null && expectedSourceIdentity
+          ? {
+              ...process.env,
+              MERIDIAN_EXP_DEV: String(expectedSourceIdentity.dev),
+              MERIDIAN_EXP_INO: String(expectedSourceIdentity.ino),
+            }
+          : process.env;
+      pyRes = cp.spawnSync('/usr/bin/python3', ['-c', PY_FALLBACK_RENAMEAT2, srcLeaf, dstLeaf], {
+        stdio: ['ignore', 'pipe', 'pipe', srcFd, dstFd],
+        encoding: 'utf8',
+        env: pyEnv,
+      });
     } catch {
       pyThrew = true;
     }
@@ -1229,6 +1284,14 @@ function moveNoClobberBetweenDirsSync(
         helperFaulted: pyThrew || !pyRes || pyRes.status !== 0,
         movedIdentity: null,
         slotSubstitutedAfterMove: true,
+      };
+    }
+    if (!pyThrew && pyRes && pyRes.status === 18) {
+      return {
+        outcome: 'ambiguous',
+        helperFaulted: true,
+        movedIdentity: null,
+        slotSubstitutedAfterMove: false,
       };
     }
     if (!pyThrew && pyRes && pyRes.status === 0) {
@@ -1373,52 +1436,196 @@ function chmodProcFdToModeWithRetryOrRethrowSync(
 }
 
 const PY_RETIRE_OWNED_EMPTY_DIR = [
-  'import ctypes, os, sys',
+  'import ctypes, errno, os, sys',
   'libc = ctypes.CDLL(None, use_errno=True)',
+  'try:',
+  '  libc.prctl(4, 0, 0, 0, 0)',
+  'except Exception:',
+  '  pass',
+  'O_PATH = getattr(os, "O_PATH", 0o10000000)',
   'leaf = os.fsencode(sys.argv[1])',
   'exp_dev = int(sys.argv[2])',
   'exp_ino = int(sys.argv[3])',
+  'verdict = b"SKIP\\n"',
+  'ifd = -1',
+  'outer_path = None',
+  'outer_ino = -1',
+  'fd1 = -1',
+  'pfd_s = -1',
+  'sink_fd = -1',
+  's_name = b".s-" + os.urandom(16).hex().encode("ascii")',
   'try:',
-  '  st = os.lstat(leaf, dir_fd=3)',
-  'except OSError:',
-  '  os.close(3)',
-  '  os.write(1, b"SKIP\\n")',
-  '  sys.exit(0)',
-  'if (st.st_mode & 0o170000) != 0o040000 or st.st_dev != exp_dev or st.st_ino != exp_ino:',
-  '  os.close(3)',
-  '  os.write(1, b"SKIP\\n")',
-  '  sys.exit(0)',
-  'tmp = b".vg-dr-" + os.urandom(16).hex().encode("ascii")',
-  'if libc.renameat2(3, leaf, 3, tmp, 1) != 0:',
-  '  os.close(3)',
-  '  os.write(1, b"SKIP\\n")',
-  '  sys.exit(0)',
-  'dfd = -1',
-  'try:',
-  '  st2 = os.lstat(tmp, dir_fd=3)',
-  '  if (st2.st_mode & 0o170000) != 0o040000 or st2.st_dev != exp_dev or st2.st_ino != exp_ino:',
-  '    libc.renameat2(3, tmp, 3, leaf, 1)',
-  '    os.write(1, b"RESTORED\\n")',
-  '    sys.exit(0)',
-  '  dfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=3)',
-  '  fst = os.fstat(dfd)',
-  '  empty = (fst.st_dev == exp_dev and fst.st_ino == exp_ino and len(os.listdir(dfd)) == 0)',
-  '  os.close(dfd)',
-  '  dfd = -1',
-  '  if empty:',
-  '    os.rmdir(tmp, dir_fd=3)',
-  '    os.write(1, b"DONE\\n")',
-  '  else:',
-  '    libc.renameat2(3, tmp, 3, leaf, 1)',
-  '    os.write(1, b"NONEMPTY\\n")',
-  'except OSError:',
-  '  if dfd >= 0:',
-  '    try: os.close(dfd)',
-  '    except OSError: pass',
-  '  libc.renameat2(3, tmp, 3, leaf, 1)',
-  '  os.write(1, b"ERR\\n")',
+  '  try:',
+  '    st0 = os.lstat(leaf, dir_fd=3)',
+  '  except OSError:',
+  '    st0 = None',
+  '  if st0 is not None and (st0.st_mode & 0o170000) == 0o040000 and st0.st_dev == exp_dev and st0.st_ino == exp_ino:',
+  '    ifd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)',
+  '    if ifd >= 0:',
+  '      cands = []',
+  '      try:',
+  '        cur = os.path.dirname(os.readlink("/proc/self/fd/3"))',
+  '        for _ in range(12):',
+  '          if not cur or cur == "/":',
+  '            break',
+  '          if not any(seg.startswith("meridian-visual-gate-ledger-") for seg in cur.split("/")):',
+  '            cands.append(cur)',
+  '          nxt = os.path.dirname(cur)',
+  '          if nxt == cur:',
+  '            break',
+  '          cur = nxt',
+  '      except OSError:',
+  '        pass',
+  '      for fb in ("/dev/shm", "/tmp"):',
+  '        if fb not in cands:',
+  '          cands.append(fb)',
+  '      for cand in cands:',
+  '        try:',
+  '          cst = os.stat(cand)',
+  '        except OSError:',
+  '          continue',
+  '        if cst.st_dev != exp_dev:',
+  '          continue',
+  '        op = os.path.join(cand, ".meridian-vgr-" + os.urandom(16).hex())',
+  '        try:',
+  '          os.mkdir(op, 0o700)',
+  '        except OSError:',
+  '          continue',
+  '        outer_path = op',
+  '        try:',
+  '          fd1 = os.open(op, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)',
+  '          fst1 = os.fstat(fd1)',
+  '          if fst1.st_dev != exp_dev or fst1.st_nlink != 2 or (fst1.st_mode & 0o777) != 0o700:',
+  '            raise OSError(errno.EINVAL, "bad outer")',
+  '          outer_ino = fst1.st_ino',
+  '          wd = libc.inotify_add_watch(ifd, f"/proc/self/fd/{fd1}".encode("ascii"), 0x20)',
+  '          if wd < 0:',
+  '            raise OSError(errno.EINVAL, "no watch")',
+  '          os.mkdir(s_name, 0o000, dir_fd=fd1)',
+  '          pfd_s = os.open(s_name, O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd1)',
+  '          os.fchmod(fd1, 0o000)',
+  '          if (os.fstat(fd1).st_mode & 0o777) != 0o000:',
+  '            raise OSError(errno.EINVAL, "seal failed")',
+  '          leaked = False',
+  '          while True:',
+  '            try:',
+  '              chunk = os.read(ifd, 4096)',
+  '              if chunk:',
+  '                leaked = True',
+  '              else:',
+  '                break',
+  '            except BlockingIOError:',
+  '              break',
+  '            except OSError:',
+  '              leaked = True',
+  '              break',
+  '          if leaked:',
+  '            raise OSError(errno.EACCES, "outer enumerated")',
+  '          os.chmod(f"/proc/self/fd/{pfd_s}", 0o700)',
+  '          sink_fd = os.open(f"/proc/self/fd/{pfd_s}", os.O_RDONLY | os.O_DIRECTORY)',
+  '          break',
+  '        except OSError:',
+  '          if sink_fd >= 0:',
+  '            try: os.close(sink_fd)',
+  '            except OSError: pass',
+  '            sink_fd = -1',
+  '          if pfd_s >= 0:',
+  '            try: os.chmod(f"/proc/self/fd/{pfd_s}", 0o000)',
+  '            except OSError: pass',
+  '            try: os.close(pfd_s)',
+  '            except OSError: pass',
+  '            pfd_s = -1',
+  '          if fd1 >= 0:',
+  '            try:',
+  '              os.fchmod(fd1, 0o700)',
+  '              os.rmdir(s_name, dir_fd=fd1)',
+  '            except OSError:',
+  '              pass',
+  '            if outer_path and outer_ino >= 0:',
+  '              try:',
+  '                ost = os.lstat(outer_path)',
+  '                if ost.st_dev == exp_dev and ost.st_ino == outer_ino:',
+  '                  os.rmdir(outer_path)',
+  '              except OSError:',
+  '                pass',
+  '            try: os.close(fd1)',
+  '            except OSError: pass',
+  '            fd1 = -1',
+  '          elif outer_path:',
+  '            try: os.rmdir(outer_path)',
+  '            except OSError: pass',
+  '          outer_path = None',
+  '          outer_ino = -1',
+  '          continue',
+  '      if sink_fd >= 0:',
+  '        t_name = b".t-" + os.urandom(16).hex().encode("ascii")',
+  '        if libc.renameat2(3, leaf, sink_fd, t_name, 1) == 0:',
+  '          def restore_back():',
+  '            if libc.renameat2(sink_fd, t_name, 3, leaf, 1) == 0:',
+  '              return',
+  '            for _ in range(4):',
+  '              alt = leaf[:180] + b".preserved-" + os.urandom(6).hex().encode("ascii")',
+  '              if libc.renameat2(sink_fd, t_name, 3, alt, 1) == 0:',
+  '                return',
+  '          dfd = -1',
+  '          try:',
+  '            st2 = os.lstat(t_name, dir_fd=sink_fd)',
+  '            if (st2.st_mode & 0o170000) != 0o040000 or st2.st_dev != exp_dev or st2.st_ino != exp_ino:',
+  '              restore_back()',
+  '              verdict = b"RESTORED\\n"',
+  '            else:',
+  '              dfd = os.open(t_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sink_fd)',
+  '              fst = os.fstat(dfd)',
+  '              empty = (fst.st_dev == exp_dev and fst.st_ino == exp_ino and len(os.listdir(dfd)) == 0)',
+  '              if empty:',
+  '                os.rmdir(t_name, dir_fd=sink_fd)',
+  '                os.close(dfd)',
+  '                dfd = -1',
+  '                verdict = b"DONE\\n"',
+  '              else:',
+  '                os.close(dfd)',
+  '                dfd = -1',
+  '                restore_back()',
+  '                verdict = b"NONEMPTY\\n"',
+  '          except OSError:',
+  '            if dfd >= 0:',
+  '              try: os.close(dfd)',
+  '              except OSError: pass',
+  '            restore_back()',
+  '            verdict = b"ERR\\n"',
   'finally:',
+  '  if ifd >= 0:',
+  '    try: os.close(ifd)',
+  '    except OSError: pass',
+  '  sink_empty = False',
+  '  if sink_fd >= 0:',
+  '    try:',
+  '      if len(os.listdir(sink_fd)) == 0:',
+  '        os.fchmod(sink_fd, 0o000)',
+  '        sink_empty = ((os.fstat(sink_fd).st_mode & 0o777) == 0o000)',
+  '    except OSError:',
+  '      sink_empty = False',
+  '    try: os.close(sink_fd)',
+  '    except OSError: pass',
+  '  if pfd_s >= 0:',
+  '    try: os.close(pfd_s)',
+  '    except OSError: pass',
+  '  if fd1 >= 0:',
+  '    if sink_empty:',
+  '      try:',
+  '        os.fchmod(fd1, 0o700)',
+  '        os.rmdir(s_name, dir_fd=fd1)',
+  '        if outer_path and outer_ino >= 0:',
+  '          ost = os.lstat(outer_path)',
+  '          if ost.st_dev == exp_dev and ost.st_ino == outer_ino:',
+  '            os.rmdir(outer_path)',
+  '      except OSError:',
+  '        pass',
+  '    try: os.close(fd1)',
+  '    except OSError: pass',
   '  try: os.close(3)',
+  '  except OSError: pass',
+  '  try: os.write(1, verdict)',
   '  except OSError: pass',
 ].join('\n');
 
@@ -2263,7 +2470,8 @@ function findEntryInDirectoryByInodeSync(
   containerDirFd: number,
   preferredLeaf: string | null,
   expectedDev: number,
-  expectedIno: number
+  expectedIno: number,
+  allowAnyEntryType = false
 ): string | null {
   if (preferredLeaf) {
     const prefSt = inspectRollbackStatSync(
@@ -2273,8 +2481,7 @@ function findEntryInDirectoryByInodeSync(
     );
     if (
       prefSt &&
-      !prefSt.isSymbolicLink() &&
-      prefSt.isFile() &&
+      (allowAnyEntryType || (!prefSt.isSymbolicLink() && prefSt.isFile())) &&
       prefSt.dev === expectedDev &&
       prefSt.ino === expectedIno
     ) {
@@ -2290,8 +2497,7 @@ function findEntryInDirectoryByInodeSync(
       );
       if (
         st &&
-        !st.isSymbolicLink() &&
-        st.isFile() &&
+        (allowAnyEntryType || (!st.isSymbolicLink() && st.isFile())) &&
         st.dev === expectedDev &&
         st.ino === expectedIno
       ) {
@@ -2312,6 +2518,7 @@ function restoreVerifiedDisplacedEntrySync(options: {
   parentDirFd: number;
   destLeaf: string;
   isOuterSealedSync: () => boolean;
+  allowAnyEntryType?: boolean;
 }): void {
   const {
     containerDirFd,
@@ -2321,12 +2528,14 @@ function restoreVerifiedDisplacedEntrySync(options: {
     parentDirFd,
     destLeaf,
     isOuterSealedSync,
+    allowAnyEntryType = false,
   } = options;
   const candLeaf = findEntryInDirectoryByInodeSync(
     containerDirFd,
     preferredLeaf,
     expectedDev,
-    expectedIno
+    expectedIno,
+    allowAnyEntryType
   );
   if (!candLeaf || !isOuterSealedSync()) {
     return;
@@ -2355,8 +2564,7 @@ function restoreVerifiedDisplacedEntrySync(options: {
     const vSt = inspectRollbackStatSync(vaultEntryPath, activeVault.vaultFd, candLeaf);
     if (
       !vSt ||
-      vSt.isSymbolicLink() ||
-      !vSt.isFile() ||
+      (!allowAnyEntryType && (vSt.isSymbolicLink() || !vSt.isFile())) ||
       vSt.dev !== expectedDev ||
       vSt.ino !== expectedIno ||
       !isOuterSealedSync() ||
@@ -2780,7 +2988,8 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                       leafName,
                       cleanDirFd,
                       slotLeaf,
-                      true
+                      true,
+                      { dev: origTmpDev, ino: origTmpIno }
                     );
                     const slotSt = inspectRollbackStatSync(
                       boundSlotPath,
@@ -3838,8 +4047,9 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
             destLeaf: leafName,
             isOuterSealedSync: isQSealedNowSync,
           });
-          // Fallback when sub-vault movement is blocked (`vaultMoveBlocked`): verify post-move provenance and
-          // immediately evacuate any substituted foreign occupant back into `qDirFd` without leaving it published!
+          // Fallback when sub-vault movement is blocked (`vaultMoveBlocked`): require independent kernel provenance
+          // before evacuating any substituted occupant (including non-regular directories/symlinks), and immediately
+          // restore any unrelated newer publication that arrived right before evacuation!
           for (let restorePass = 0; restorePass < 3; restorePass++) {
             const curDestBefore = inspectRollbackStatSync(
               boundFinalPath,
@@ -3858,7 +4068,8 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               ownedEntry,
               dirHandle.parentDirFd,
               leafName,
-              true
+              true,
+              { dev: st.dev, ino: st.ino }
             );
             if (restMv.outcome !== 'moved') {
               return;
@@ -3877,27 +4088,111 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
             ) {
               return;
             }
-            const movedForeignMatch =
-              restMv.movedIdentity !== null
-                ? (restMv.movedIdentity.dev !== st.dev || restMv.movedIdentity.ino !== st.ino) &&
-                  curDestAfter !== null &&
-                  !curDestAfter.isSymbolicLink() &&
-                  curDestAfter.isFile() &&
-                  curDestAfter.dev === restMv.movedIdentity.dev &&
-                  curDestAfter.ino === restMv.movedIdentity.ino
-                : curDestAfter !== null &&
-                  !curDestAfter.isSymbolicLink() &&
-                  curDestAfter.isFile() &&
-                  (curDestAfter.dev !== st.dev || curDestAfter.ino !== st.ino);
-            if (movedForeignMatch) {
-              const subBackLeaf = buildBoundedCollisionFreeLeaf(ownedEntry, 'sub');
-              moveNoClobberBetweenDirsSync(
-                dirHandle.parentDirFd,
-                leafName,
-                qDirFd,
-                subBackLeaf
-              );
-            } else {
+            const movedForeignIdentity =
+              restMv.movedIdentity !== null &&
+              (restMv.movedIdentity.dev !== st.dev || restMv.movedIdentity.ino !== st.ino)
+                ? restMv.movedIdentity
+                : null;
+            const movedForeignStillAtDest =
+              movedForeignIdentity !== null &&
+              curDestAfter !== null &&
+              curDestAfter.dev === movedForeignIdentity.dev &&
+              curDestAfter.ino === movedForeignIdentity.ino;
+            if (!movedForeignStillAtDest || !movedForeignIdentity) {
+              return;
+            }
+            const subBackLeaf = buildBoundedCollisionFreeLeaf(ownedEntry, 'sub');
+            const evMv = moveNoClobberBetweenDirsSync(
+              dirHandle.parentDirFd,
+              leafName,
+              qDirFd,
+              subBackLeaf,
+              true,
+              { dev: movedForeignIdentity.dev, ino: movedForeignIdentity.ino }
+            );
+            if (
+              evMv.outcome === 'moved' &&
+              evMv.movedIdentity !== null &&
+              (evMv.movedIdentity.dev !== movedForeignIdentity.dev ||
+                evMv.movedIdentity.ino !== movedForeignIdentity.ino)
+            ) {
+              const displacedNewer = evMv.movedIdentity;
+              restoreVerifiedDisplacedEntrySync({
+                containerDirFd: qDirFd,
+                preferredLeaf: displacedNewer.currentLeaf,
+                expectedDev: displacedNewer.dev,
+                expectedIno: displacedNewer.ino,
+                parentDirFd: dirHandle.parentDirFd,
+                destLeaf: leafName,
+                isOuterSealedSync: isQSealedNowSync,
+                allowAnyEntryType: true,
+              });
+              for (let newerPass = 0; newerPass < 3; newerPass++) {
+                const curNewerAtDest = inspectRollbackStatSync(
+                  boundFinalPath,
+                  dirHandle.parentDirFd,
+                  leafName
+                );
+                if (curNewerAtDest) {
+                  break;
+                }
+                const newerInQ = findEntryInDirectoryByInodeSync(
+                  qDirFd,
+                  newerPass === 0 ? displacedNewer.currentLeaf : null,
+                  displacedNewer.dev,
+                  displacedNewer.ino,
+                  true
+                );
+                if (!newerInQ) {
+                  break;
+                }
+                const putBackNewer = moveNoClobberBetweenDirsSync(
+                  qDirFd,
+                  newerInQ,
+                  dirHandle.parentDirFd,
+                  leafName,
+                  true,
+                  { dev: displacedNewer.dev, ino: displacedNewer.ino }
+                );
+                if (putBackNewer.outcome !== 'moved') {
+                  break;
+                }
+                const afterPutBack = inspectRollbackStatSync(
+                  boundFinalPath,
+                  dirHandle.parentDirFd,
+                  leafName
+                );
+                if (
+                  afterPutBack &&
+                  afterPutBack.dev === displacedNewer.dev &&
+                  afterPutBack.ino === displacedNewer.ino
+                ) {
+                  break;
+                }
+                if (
+                  putBackNewer.movedIdentity &&
+                  (putBackNewer.movedIdentity.dev !== displacedNewer.dev ||
+                    putBackNewer.movedIdentity.ino !== displacedNewer.ino) &&
+                  afterPutBack &&
+                  afterPutBack.dev === putBackNewer.movedIdentity.dev &&
+                  afterPutBack.ino === putBackNewer.movedIdentity.ino
+                ) {
+                  const subBackNewerLeaf = buildBoundedCollisionFreeLeaf(newerInQ, 'sub');
+                  moveNoClobberBetweenDirsSync(
+                    dirHandle.parentDirFd,
+                    leafName,
+                    qDirFd,
+                    subBackNewerLeaf,
+                    true,
+                    {
+                      dev: putBackNewer.movedIdentity.dev,
+                      ino: putBackNewer.movedIdentity.ino,
+                    }
+                  );
+                  continue;
+                }
+                break;
+              }
               return;
             }
           }
@@ -3948,7 +4243,8 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               leafName,
               qDirFd,
               qSlotName,
-              true
+              true,
+              { dev: st.dev, ino: st.ino }
             );
             const qSt = inspectRollbackStatSync(boundQSlot, qDirFd, qSlotName);
             const postTargetSt = inspectRollbackStatSync(

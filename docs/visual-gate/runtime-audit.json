@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-15T01:37:30.295Z",
+  "generatedAt": "2026-12-15T02:15:41.969Z",
   "electronVersion": "40.10.6",
   "chromeVersion": "144.0.7559.236",
   "nodeVersion": "24.15.0",
@@ -830,37 +830,37 @@
   "screenshots": [
     {
       "filename": "01-dark-1440-all-stream.png",
-      "bytes": 284227,
+      "bytes": 284295,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "02-dark-1440-videos-partition.png",
-      "bytes": 278112,
+      "bytes": 278184,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "03-dark-1440-podcast-audiobar.png",
-      "bytes": 337282,
+      "bytes": 337324,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "04-dark-1440-newsletter-gfm-katex.png",
-      "bytes": 316949,
+      "bytes": 316996,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "05-dark-1440-paper-grounded-digest.png",
-      "bytes": 337030,
+      "bytes": 339093,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "06-dark-1440-paper-pdfium-stage.png",
-      "bytes": 241269,
+      "bytes": 243187,
       "width": 1440,
       "height": 920
     },
@@ -872,13 +872,13 @@
     },
     {
       "filename": "06c-dark-1440-composed-pdfium-stage.png",
-      "bytes": 254490,
+      "bytes": 256396,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "07-dark-1440-command-palette-occlusion.png",
-      "bytes": 243951,
+      "bytes": 246200,
       "width": 1440,
       "height": 920
     },
@@ -902,37 +902,37 @@
     },
     {
       "filename": "11-paper-1440-editorial-papers.png",
-      "bytes": 344387,
+      "bytes": 346552,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "12-paper-1440-settings-vault.png",
-      "bytes": 322992,
+      "bytes": 326637,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "13-paper-1280-compact-reader.png",
-      "bytes": 266179,
+      "bytes": 266282,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "14-dark-1280-copilot-drawer.png",
-      "bytes": 250522,
+      "bytes": 250589,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "15-paper-860-icon-rail-reflow.png",
-      "bytes": 177828,
+      "bytes": 177930,
       "width": 860,
       "height": 720
     },
     {
       "filename": "16-dark-1440-zoom-200pct.png",
-      "bytes": 220811,
+      "bytes": 221044,
       "width": 1440,
       "height": 920
     },
