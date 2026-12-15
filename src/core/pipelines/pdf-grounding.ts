@@ -48,8 +48,12 @@ export async function extractPdfPagesFromFile(pdfPath: string): Promise<PaperPag
   }
 
   // IMPORTANT: Do NOT pass `-nopgbrk`; `\f` form-feeds are required for accurate 1-based page grounding!
+  const pdftotextBin =
+    ['/usr/bin/pdftotext', '/opt/homebrew/bin/pdftotext', '/usr/local/bin/pdftotext'].find((p) =>
+      fs.existsSync(p)
+    ) ?? (process.platform === 'win32' ? 'pdftotext.exe' : '/usr/bin/pdftotext');
   const { stdout } = await execFileAsync(
-    '/usr/bin/pdftotext',
+    pdftotextBin,
     ['-layout', resolved, '-'],
     {
       timeout: 30_000,

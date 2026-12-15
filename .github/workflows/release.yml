@@ -1,0 +1,139 @@
+name: Multi-Platform v0 Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to package (e.g. v0.1.0-alpha.0)'
+        required: false
+        default: 'v0.1.0-alpha.0'
+
+permissions:
+  contents: write
+
+env:
+  ELECTRON_RELEASE_VERSION: '40.0.0'
+
+jobs:
+  build-packages:
+    name: Package ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64 (Portable tar.gz + Debian .deb + Arch .pkg.tar.zst)
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+            build_arch_pkg: '1'
+          - label: Linux arm64 (Portable tar.gz + Debian .deb)
+            os: ubuntu-latest
+            platform: linux
+            arch: arm64
+            build_arch_pkg: '0'
+          - label: macOS Apple Silicon (arm64 .dmg + .zip)
+            os: macos-latest
+            platform: darwin
+            arch: arm64
+            build_arch_pkg: '0'
+          - label: macOS Intel (x64 .dmg + .zip)
+            os: macos-latest
+            platform: darwin
+            arch: x64
+            build_arch_pkg: '0'
+          - label: Windows x64 (.zip)
+            os: windows-latest
+            platform: win32
+            arch: x64
+            build_arch_pkg: '0'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install Linux archive tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libarchive-tools zstd binutils
+
+      - name: Install dependencies and build production bundles
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Download official Electron runtime and package ${{ matrix.platform }}-${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_NAME="${GITHUB_REF_NAME:-}"
+          if [[ ! "$TAG_NAME" =~ ^v ]]; then
+            TAG_NAME="${{ inputs.release_tag || 'v0.1.0-alpha.0' }}"
+          fi
+          ELECTRON_TAG="$(node -e '
+            const lock = require("./package-lock.json");
+            const v = lock.packages?.["node_modules/electron"]?.version || process.env.ELECTRON_RELEASE_VERSION;
+            process.stdout.write("v" + v);
+          ')"
+          ZIP_NAME="electron-${ELECTRON_TAG}-${{ matrix.platform }}-${{ matrix.arch }}.zip"
+          ZIP_PATH="${RUNNER_TEMP}/${ZIP_NAME}"
+          curl -fsSL --retry 4 "https://github.com/electron/electron/releases/download/${ELECTRON_TAG}/${ZIP_NAME}" -o "${ZIP_PATH}"
+          EXTRA_ARCH_FLAG=()
+          if [[ "${{ matrix.build_arch_pkg }}" == "1" ]]; then
+            EXTRA_ARCH_FLAG=(--with-arch-pkg)
+          fi
+          node scripts/package-release.mjs \
+            --electron-zip "${ZIP_PATH}" \
+            --platform "${{ matrix.platform }}" \
+            --arch "${{ matrix.arch }}" \
+            --release-tag "${TAG_NAME}" \
+            --out-dir "./release" \
+            "${EXTRA_ARCH_FLAG[@]}"
+          if [[ "${{ matrix.build_arch_pkg }}" == "1" ]]; then
+            cp packaging/arch/PKGBUILD ./release/PKGBUILD
+          fi
+          rm -f "./release/SHA256SUMS.txt"
+
+      - name: Upload artifact bundle (${{ matrix.platform }}-${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: meridian-${{ matrix.platform }}-${{ matrix.arch }}
+          path: release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Multi-Platform GitHub Release
+    needs: build-packages
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform packages
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd dist-artifacts
+          rm -f SHA256SUMS.txt
+          sha256sum * | tee SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if ! gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release create "${TAG_NAME}" --prerelease --title "Meridian Workbench ${TAG_NAME} (Preview v0)" --generate-notes
+          fi
+          gh release upload "${TAG_NAME}" dist-artifacts/* --clobber

@@ -15,7 +15,8 @@
     "pretest": "node scripts/pretest-build.mjs",
     "test": "vitest run --pool=threads --no-cache --configLoader runner",
     "test:electron-sqlite": "env -u NODE_OPTIONS ELECTRON_RUN_AS_NODE=1 /usr/lib/electron40/electron scripts/verify-electron-sqlite.mjs",
-    "test:visual-gate": "npm run build && node scripts/run-visual-gate.mjs"
+    "test:visual-gate": "npm run build && node scripts/run-visual-gate.mjs",
+    "package:release": "node scripts/package-release.mjs"
   },
   "dependencies": {
     "@fontsource-variable/newsreader": "^5.2.5",

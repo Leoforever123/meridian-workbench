@@ -5539,6 +5539,20 @@ export function resolveWorkbenchLedgerDataDir(options: {
   autoAllocatedVisualGateDir: string | null;
   activeVisualGateOutDir: string | null;
 } {
+  if (
+    process.platform === 'win32' &&
+    resolveActiveVisualGateOutDir(options.visualGateOutDir) === null
+  ) {
+    const winDataDir =
+      options.envDataDir && options.envDataDir.trim().length > 0
+        ? path.resolve(options.envDataDir)
+        : path.join(path.resolve(options.userDataDir), 'ledger');
+    return {
+      dataDir: winDataDir,
+      autoAllocatedVisualGateDir: null,
+      activeVisualGateOutDir: null,
+    };
+  }
   const rawUserDataNoSlash = anchorToCurrentCwdWithoutCollapse(options.userDataDir) || '/';
   const rawDurableLedgerDir =
     rawUserDataNoSlash === '/' ? '/ledger' : `${rawUserDataNoSlash}/ledger`;

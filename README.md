@@ -95,7 +95,21 @@ MERIDIAN_TMP_DIR=/dev/shm npm test
 
 # Full Electron 40 real-window visual & WCAG 2.1 AA contrast audit (23 screenshots + runtime-audit.json)
 MERIDIAN_TMP_DIR=/dev/shm npm run test:visual-gate
+
+# Package multi-distro Linux release bundles (.pkg.tar.zst, .deb, portable .tar.gz + SHA256SUMS.txt)
+npm run package:release
 ```
+
+---
+
+## Multi-Platform Release Packaging (v0 Preview)
+
+Meridian Workbench ships zero native C++ Node addons (using Electron 40's built-in `node:sqlite`), enabling deterministic packaging across **Linux**, **macOS**, and **Windows**:
+
+- **Arch / CachyOS Linux (`x86_64` / `aarch64`)**: Native pacman package (`.pkg.tar.zst`) and [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (`sudo pacman -U meridian-workbench-*.pkg.tar.zst`).
+- **Ubuntu / Debian Linux (`amd64` / `arm64`)**: Standalone `.deb` package (`sudo apt install ./meridian-workbench_*_amd64.deb`).
+- **Universal Portable Linux (`x64` / `arm64`)**: Self-contained `.tar.gz` bundle with desktop entry [`packaging/linux/meridian-workbench.desktop`](packaging/linux/meridian-workbench.desktop).
+- **macOS (`arm64` Apple Silicon & `x64` Intel) & Windows (`x64`)**: Automated cross-platform Electron 40 `.dmg` and `.zip` builds via [`scripts/package-release.mjs`](scripts/package-release.mjs) and [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ---
 

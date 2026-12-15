@@ -236,7 +236,7 @@ vi.mock('electron', () => {
     WebContentsView,
     app: {
       isPackaged: false,
-      getPath: () => os.tmpdir(),
+      getPath: () => path.join(os.tmpdir(), 'meridian-mock-electron-userdata'),
       exit: (code = 0) => {
         appExitCodes.push(code);
       },

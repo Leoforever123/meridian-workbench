@@ -2,7 +2,12 @@ node_modules/
 dist/
 dist-electron/
 data/
+release/
 reviews/
+packaging/arch/pkg/
+packaging/arch/src/
+*.pkg.tar.zst
+*.deb
 *.log
 .cordis/
 .env

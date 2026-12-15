@@ -1,0 +1,29 @@
+# Maintainer: Leo <https://github.com/Leoforever123/meridian-workbench>
+pkgname=meridian-workbench
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Local-first sovereign personal research, media, and messaging workbench powered by Electron 40+ and DeepSeek Harness"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Leoforever123/meridian-workbench"
+license=('MIT')
+depends=('electron40' 'nodejs')
+makedepends=('npm')
+optdepends=(
+  'poppler: PDF page-grounded academic paper digests (pdftotext)'
+  'dbus: Passive OS session D-Bus desktop IM notification capture'
+  'wl-clipboard: Wayland clipboard fallback for reply drafts'
+)
+options=('!strip')
+
+build() {
+  local repo_root
+  repo_root="$(cd "${startdir}/../.." && pwd)"
+  cd "$repo_root"
+  npm run build
+}
+
+package() {
+  local repo_root
+  repo_root="$(cd "${startdir}/../.." && pwd)"
+  node "$repo_root/scripts/package-release.mjs" --stage-arch-pkgdir "$pkgdir"
+}
