@@ -5,3 +5,7 @@ data/
 reviews/
 *.log
 .cordis/
+.env
+.env.*
+*.sqlite
+*.sqlite-*
