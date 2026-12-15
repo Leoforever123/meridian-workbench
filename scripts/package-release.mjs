@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import url from 'node:url';
 import zlib from 'node:zlib';
+import { verifyProductionBundles } from './verify-production-bundles.mjs';
 
 // Prevent Electron's ASAR fs wrapper from intercepting default_app.asar paths when run under ELECTRON_RUN_AS_NODE=1
 process.noAsar = true;
@@ -285,43 +286,11 @@ const verifiedBundleRoots = new Map();
 async function verifyBuiltArtifactsComplete(targetDir = rootDir) {
   const normDir = path.resolve(targetDir);
   if (verifiedBundleRoots.has(normDir)) return verifiedBundleRoots.get(normDir);
-  const startShPath = path.join(rootDir, 'start.sh');
-  // Normalize CRLF -> LF so Windows git autocrlf checkouts extract the embedded verifier cleanly
-  const startSh = fs.readFileSync(startShPath, 'utf8').replace(/\r\n/g, '\n');
-  const markerOpen = "<<'NODE_EOF'\n";
-  const markerClose = '\nNODE_EOF';
-  const iOpen = startSh.indexOf(markerOpen);
-  const iClose = startSh.indexOf(markerClose, iOpen);
-  if (iOpen < 0 || iClose < 0) {
-    throw new Error('Unable to locate production bundle verifier inside start.sh');
-  }
-  const rawVerifier = startSh.slice(iOpen + markerOpen.length, iClose);
-  const body = rawVerifier.slice(
-    rawVerifier.indexOf('const missing ='),
-    rawVerifier.lastIndexOf('if (missing.length > 0)')
-  );
-  const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
-  const imResolve =
+  const esmResolve =
     fs.realpathSync(normDir) === fs.realpathSync(rootDir)
       ? (spec) => import.meta.resolve(spec)
       : null;
-  const runVerifier = new AsyncFn(
-    'fs',
-    'path',
-    'fileURLToPath',
-    'pathToFileURL',
-    'rootDir',
-    'imResolve',
-    `${body}\nreturn { missing: Array.from(new Set(missing)), specs: globalThis.__meridianBackendBareSpecs ?? { esm: [], cjs: [], esmDetails: [] } };`
-  );
-  const { missing, specs } = await runVerifier(
-    fs,
-    path,
-    url.fileURLToPath,
-    url.pathToFileURL,
-    normDir,
-    imResolve
-  );
+  const { missing, specs } = await verifyProductionBundles(normDir, { esmResolve });
   if (missing.length > 0) {
     throw new Error(
       `[Meridian] Incomplete production build (${missing.length} missing): ${missing.slice(0, 6).join(', ')}`
@@ -437,7 +406,7 @@ const resolvedMain = fs.realpathSync(reqFromApp.resolve('./'));
 if (!resolvedMain.startsWith(appDir + path.sep) || !fs.statSync(resolvedMain).isFile()) {
   throw new Error(\`Invalid staged package main entry: \${mainRelPath}\`);
 }
-const resolvedMainEsm = fs.realpathSync(fileURLToPath(import.meta.resolve('./' + mainRelPath.replace(/^\\/+/, ''))));
+const resolvedMainEsm = fs.realpathSync(fileURLToPath(import.meta.resolve(pathToFileURL(resolvedMain).href)));
 if (!resolvedMainEsm.startsWith(appDir + path.sep) || !fs.statSync(resolvedMainEsm).isFile()) {
   throw new Error(\`Missing staged ESM main entry: \${mainRelPath}\`);
 }
@@ -601,11 +570,24 @@ async function stageProductionAppPayload(destAppDir) {
   if (typeof livePkgJson.main !== 'string' || !livePkgJson.main.trim()) {
     throw new Error('Invalid root package.json: missing non-empty "main" entry');
   }
-  const mainAbs = path.resolve(rootDir, livePkgJson.main);
+  let mainAbs = path.resolve(rootDir, livePkgJson.main);
+  if (!fs.existsSync(mainAbs) || !fs.statSync(mainAbs).isFile()) {
+    try {
+      const rootReq = url.fileURLToPath ? (await import('node:module')).createRequire(path.join(rootDir, 'package.json')) : null;
+      if (rootReq) mainAbs = rootReq.resolve('./');
+    } catch {
+      // fall through to validation error below
+    }
+  }
+  const canonicalRoot = fs.realpathSync(rootDir);
+  let canonicalMain = mainAbs;
+  try {
+    canonicalMain = fs.realpathSync(mainAbs);
+  } catch {}
   if (
-    !mainAbs.startsWith(rootDir + path.sep) ||
-    !fs.existsSync(mainAbs) ||
-    !fs.statSync(mainAbs).isFile()
+    !canonicalMain.startsWith(canonicalRoot + path.sep) ||
+    !fs.existsSync(canonicalMain) ||
+    !fs.statSync(canonicalMain).isFile()
   ) {
     throw new Error(`Missing root package.json "main" build artifact: ${livePkgJson.main}`);
   }
@@ -1097,22 +1079,60 @@ function detectBinaryArch(binPath, platform) {
           `Non-executable or truncated ELF64 header/table bounds (type=${eType}, phnum=${ePhnum}, size=${st.size}) in '${binPath}'`
         );
       }
+      if (eShnum > 0) {
+        const shTableBytes = eShnum * eShentsize;
+        const shBuf = Buffer.alloc(shTableBytes);
+        fs.readSync(fd, shBuf, 0, shTableBytes, Number(eShoff));
+        let hasExecSection = false;
+        for (let s = 0; s < eShnum; s += 1) {
+          const sBase = s * eShentsize;
+          const shType = shBuf.readUInt32LE(sBase + 4);
+          const shFlags = shBuf.readBigUInt64LE(sBase + 8);
+          const shOffset = shBuf.readBigUInt64LE(sBase + 24);
+          const shSize = shBuf.readBigUInt64LE(sBase + 32);
+          // SHT_NULL = 0, SHT_NOBITS = 8 (.bss)
+          if (shType !== 0 && shType !== 8 && shSize > 0n && shOffset + shSize > BigInt(st.size)) {
+            throw new Error(`Truncated ELF64 section ${s} data in '${binPath}'`);
+          }
+          if ((shFlags & 0x4n) !== 0n && shType !== 0 && shType !== 8 && shSize > 0n) {
+            hasExecSection = true;
+          }
+        }
+        if (!hasExecSection) {
+          throw new Error(`ELF64 executable '${binPath}' lacks a non-empty SHF_EXECINSTR section`);
+        }
+      }
       const phTableBytes = ePhnum * ePhentsize;
       const phBuf = Buffer.alloc(phTableBytes);
       fs.readSync(fd, phBuf, 0, phTableBytes, Number(ePhoff));
-      let hasLoadSegment = false;
+      let hasExecLoadCoveringEntry = false;
       for (let i = 0; i < ePhnum; i += 1) {
         const pBase = i * ePhentsize;
         const pType = phBuf.readUInt32LE(pBase);
+        const pFlags = phBuf.readUInt32LE(pBase + 4);
         const pOffset = phBuf.readBigUInt64LE(pBase + 8);
+        const pVaddr = phBuf.readBigUInt64LE(pBase + 16);
         const pFilesz = phBuf.readBigUInt64LE(pBase + 32);
+        const pMemsz = phBuf.readBigUInt64LE(pBase + 40);
         if (pFilesz > 0n && pOffset + pFilesz > BigInt(st.size)) {
           throw new Error(`Truncated ELF64 program segment ${i} in '${binPath}'`);
         }
-        if (pType === 1) hasLoadSegment = true;
+        if (pType === 1) {
+          if (pMemsz < pFilesz) {
+            throw new Error(`Malformed ELF64 PT_LOAD segment ${i} (memsz < filesz) in '${binPath}'`);
+          }
+          if ((pFlags & 1) !== 0 && pFilesz > 0n && eEntry >= pVaddr && eEntry < pVaddr + pFilesz) {
+            const entryFileOff = pOffset + (eEntry - pVaddr);
+            if (entryFileOff >= 64n && entryFileOff < BigInt(st.size)) {
+              hasExecLoadCoveringEntry = true;
+            }
+          }
+        }
       }
-      if (!hasLoadSegment) {
-        throw new Error(`ELF64 executable '${binPath}' lacks a PT_LOAD program segment`);
+      if (!hasExecLoadCoveringEntry) {
+        throw new Error(
+          `ELF64 executable '${binPath}' lacks a non-empty executable PT_LOAD segment covering e_entry`
+        );
       }
       if (eMachine === 62) return { format: 'elf', arch: 'x64' };
       if (eMachine === 183) return { format: 'elf', arch: 'arm64' };
@@ -1140,17 +1160,65 @@ function detectBinaryArch(binPath, platform) {
       const sizeOfOpt = peBuf.readUInt16LE(20);
       const characteristics = peBuf.readUInt16LE(22);
       const optMagic = peBuf.readUInt16LE(24);
+      const secTableOff = peOff + 24 + sizeOfOpt;
+      const secTableEnd = secTableOff + numSections * 40;
       if (
         numSections < 1 ||
         numSections > 96 ||
         sizeOfOpt < 112 ||
-        peOff + 24 + sizeOfOpt + numSections * 40 > st.size ||
+        secTableEnd > st.size ||
         (characteristics & 0x0002) === 0 ||
         (characteristics & 0x2000) !== 0 ||
         optMagic !== 0x020b
       ) {
         throw new Error(
           `Non-executable or truncated PE32+ image/section table (sections=${numSections}, optSize=${sizeOfOpt}, size=${st.size}, chars=0x${characteristics.toString(16)}, magic=0x${optMagic.toString(16)}) in '${binPath}'`
+        );
+      }
+      const optAndSecBuf = Buffer.alloc(sizeOfOpt + numSections * 40);
+      fs.readSync(fd, optAndSecBuf, 0, optAndSecBuf.length, peOff + 24);
+      const entryRva = optAndSecBuf.readUInt32LE(16);
+      const sizeOfImage = optAndSecBuf.readUInt32LE(56);
+      const sizeOfHeaders = optAndSecBuf.readUInt32LE(60);
+      if (
+        entryRva === 0 ||
+        sizeOfHeaders < secTableEnd ||
+        sizeOfHeaders > st.size ||
+        sizeOfImage <= sizeOfHeaders
+      ) {
+        throw new Error(
+          `Corrupt or truncated PE32+ optional header bounds (entryRva=0x${entryRva.toString(16)}, sizeOfHeaders=${sizeOfHeaders}, size=${st.size}) in '${binPath}'`
+        );
+      }
+      let hasExecSectionCoveringEntry = false;
+      for (let s = 0; s < numSections; s += 1) {
+        const sBase = sizeOfOpt + s * 40;
+        const virtualSize = optAndSecBuf.readUInt32LE(sBase + 8);
+        const virtualAddr = optAndSecBuf.readUInt32LE(sBase + 12);
+        const sizeOfRawData = optAndSecBuf.readUInt32LE(sBase + 16);
+        const ptrToRawData = optAndSecBuf.readUInt32LE(sBase + 20);
+        const secChars = optAndSecBuf.readUInt32LE(sBase + 36);
+        if (sizeOfRawData > 0) {
+          if (ptrToRawData < secTableEnd || ptrToRawData + sizeOfRawData > st.size) {
+            throw new Error(
+              `Truncated PE32+ section ${s} raw data (offset=${ptrToRawData}, rawSize=${sizeOfRawData}, fileSize=${st.size}) in '${binPath}'`
+            );
+          }
+        }
+        const isExecSec = (secChars & 0x20000000) !== 0 || (secChars & 0x00000020) !== 0;
+        if (
+          isExecSec &&
+          sizeOfRawData > 0 &&
+          entryRva >= virtualAddr &&
+          entryRva < virtualAddr + sizeOfRawData &&
+          (virtualSize === 0 || entryRva < virtualAddr + virtualSize)
+        ) {
+          hasExecSectionCoveringEntry = true;
+        }
+      }
+      if (!hasExecSectionCoveringEntry) {
+        throw new Error(
+          `PE32+ executable '${binPath}' lacks raw-backed executable section data covering AddressOfEntryPoint`
         );
       }
       if (machine === 0x8664) return { format: 'pe', arch: 'x64' };
@@ -1186,6 +1254,13 @@ function detectBinaryArch(binPath, platform) {
         }
         const cmdBuf = Buffer.alloc(sizeofcmds);
         fs.readSync(fd, cmdBuf, 0, sizeofcmds, sliceOffset + 32);
+        const headerAndCmdBytes = BigInt(32 + sizeofcmds);
+        const sliceSizeBig = BigInt(sliceBytes);
+        const execSegments = [];
+        const execInstSections = [];
+        let execSegmentHadSections = false;
+        let hasEntryCmd = false;
+        let lcMainEntryOff = null;
         let cmdCursor = 0;
         for (let c = 0; c < ncmds; c += 1) {
           if (cmdCursor + 8 > sizeofcmds) {
@@ -1198,11 +1273,98 @@ function detectBinaryArch(binPath, platform) {
               `Invalid Mach-O load command ${c} (cmd=0x${cmd.toString(16)}, cmdsize=${cmdSize}) in ${label} of '${binPath}'`
             );
           }
+          // LC_SEGMENT_64 = 0x19
+          if (cmd === 0x19) {
+            if (cmdSize < 72) {
+              throw new Error(`Malformed Mach-O LC_SEGMENT_64 size (${cmdSize}) in ${label} of '${binPath}'`);
+            }
+            const segName = cmdBuf
+              .subarray(cmdCursor + 8, cmdCursor + 24)
+              .toString('latin1')
+              .replace(/\0.*$/, '');
+            const vmsize = cmdBuf.readBigUInt64LE(cmdCursor + 32);
+            const fileoff = cmdBuf.readBigUInt64LE(cmdCursor + 40);
+            const filesize = cmdBuf.readBigUInt64LE(cmdCursor + 48);
+            const initprot = cmdBuf.readUInt32LE(cmdCursor + 60);
+            const nsects = cmdBuf.readUInt32LE(cmdCursor + 64);
+            if (nsects > 4096 || cmdSize !== 72 + nsects * 80) {
+              throw new Error(
+                `Malformed Mach-O LC_SEGMENT_64 '${segName}' section count (${nsects}) in ${label} of '${binPath}'`
+              );
+            }
+            if (fileoff + filesize > sliceSizeBig || (segName !== '__PAGEZERO' && filesize > 0n && vmsize < filesize)) {
+              throw new Error(
+                `Truncated Mach-O segment '${segName}' (fileoff=${fileoff}, filesize=${filesize}, sliceBytes=${sliceBytes}) in ${label} of '${binPath}'`
+              );
+            }
+            for (let s = 0; s < nsects; s += 1) {
+              const secBase = cmdCursor + 72 + s * 80;
+              const secSize = cmdBuf.readBigUInt64LE(secBase + 40);
+              const secOff = BigInt(cmdBuf.readUInt32LE(secBase + 48));
+              const secFlags = cmdBuf.readUInt32LE(secBase + 64);
+              const secType = secFlags & 0xff;
+              const isZeroFill = secType === 0x1 || secType === 0xc || secType === 0x12;
+              if (!isZeroFill && secSize > 0n) {
+                if (
+                  secOff < headerAndCmdBytes ||
+                  secOff + secSize > sliceSizeBig ||
+                  secOff < fileoff ||
+                  secOff + secSize > fileoff + filesize
+                ) {
+                  throw new Error(
+                    `Truncated or out-of-bounds Mach-O section ${s} in segment '${segName}' of ${label} in '${binPath}'`
+                  );
+                }
+                  if (((secFlags & 0x80000000) !== 0 || (secFlags & 0x00000400) !== 0) && (initprot & 4) !== 0) {
+                    execInstSections.push([secOff, secOff + secSize]);
+                  }
+              }
+            }
+            if ((initprot & 4) !== 0 && filesize > 0n && fileoff + filesize > headerAndCmdBytes) {
+              execSegments.push({ fileoff, filesize });
+              if (nsects > 0) execSegmentHadSections = true;
+            }
+          } else if (cmd === 0x80000028) {
+            // LC_MAIN
+            if (cmdSize < 24) {
+              throw new Error(`Malformed Mach-O LC_MAIN command in ${label} of '${binPath}'`);
+            }
+            hasEntryCmd = true;
+            lcMainEntryOff = cmdBuf.readBigUInt64LE(cmdCursor + 8);
+          } else if (cmd === 0x5) {
+            // LC_UNIXTHREAD
+            if (cmdSize < 16) {
+              throw new Error(`Malformed Mach-O LC_UNIXTHREAD command in ${label} of '${binPath}'`);
+            }
+            hasEntryCmd = true;
+          }
           cmdCursor += cmdSize;
         }
         if (cmdCursor !== sizeofcmds) {
           throw new Error(
             `Mach-O load command size mismatch (${cmdCursor} !== ${sizeofcmds}) in ${label} of '${binPath}'`
+          );
+        }
+        if (execSegments.length === 0 || !hasEntryCmd) {
+          throw new Error(
+            `Mach-O executable ${label} in '${binPath}' lacks backed executable segment data or entrypoint command`
+          );
+        }
+        if (
+          lcMainEntryOff !== null &&
+          (lcMainEntryOff < headerAndCmdBytes ||
+            lcMainEntryOff >= sliceSizeBig ||
+            !execSegments.some((seg) => lcMainEntryOff >= seg.fileoff && lcMainEntryOff < seg.fileoff + seg.filesize) ||
+            (execSegmentHadSections &&
+              !execInstSections.some(([lo, hi]) => lcMainEntryOff >= lo && lcMainEntryOff < hi)))
+        ) {
+          throw new Error(
+            `Mach-O LC_MAIN entryoff (${lcMainEntryOff}) falls outside executable segment/section data in ${label} of '${binPath}'`
+          );
+        }
+        if (execSegmentHadSections && execInstSections.length === 0) {
+          throw new Error(
+            `Mach-O executable ${label} in '${binPath}' lacks non-empty instruction sections in executable segment`
           );
         }
         if (cpu === 0x01000007) return 'x64';

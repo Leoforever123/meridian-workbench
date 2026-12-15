@@ -1,0 +1,3455 @@
+#!/usr/bin/env node
+import Vn from 'node:crypto';
+import G from 'node:fs';
+import Dn from 'node:module';
+import A from 'node:path';
+import { fileURLToPath as ut, pathToFileURL as ge } from 'node:url';
+import et from 'node:vm';
+import { spawnSync } from 'node:child_process';
+import * as Vt from 'acorn';
+import * as re from 'css-tree';
+import * as er from 'parse5';
+
+// Shared CSS/JS AST node type constants used by both backend and renderer verifiers
+const Oe = 'ArrowFunctionExpression';
+const Tn = 'ExportNamedDeclaration';
+const qn = 'ImportDefaultSpecifier';
+const An = 'ImportNamespaceSpecifier';
+const Cn = 'ExportDefaultDeclaration';
+const En = 'ExportAllDeclaration';
+const Mn = 'ConditionalExpression';
+const Ln = 'SupportsDeclaration';
+const Nn = 'PseudoElementSelector';
+const Wn = 'PseudoClassSelector';
+const be = 'FunctionDeclaration';
+const Ae = 'VariableDeclaration';
+const Nt = 'AssignmentExpression';
+const je = 'FunctionExpression';
+const Rn = 'ImportDeclaration';
+const pt = 'AssignmentPattern';
+const Wt = 'ContinueStatement';
+const Fn = 'LogicalExpression';
+const Rt = 'TemplateLiteral';
+const Be = 'MemberExpression';
+const zn = 'ImportExpression';
+const Ft = 'ObjectExpression';
+const zt = 'UpdateExpression';
+const at = 'LabeledStatement';
+const Ht = 'DoWhileStatement';
+const dt = 'UnaryExpression';
+const Hn = 'BinaryExpression';
+const On = 'ImportSpecifier';
+const Ot = 'ExportSpecifier';
+const Bt = 'SwitchStatement';
+const Jt = 'ReturnStatement';
+const Pt = 'GeneralEnclosed';
+const Bn = 'FeatureFunction';
+const Jn = 'SequenceExpression';
+const mt = 'ArrayExpression';
+const Ce = 'BlockStatement';
+const It = 'BreakStatement';
+const Ut = 'ThrowStatement';
+const Zt = 'WhileStatement';
+const Ge = 'ForInStatement';
+const Ke = 'ForOfStatement';
+const Qt = 'CallExpression';
+const Pn = 'ObjectPattern';
+const Xt = 'SpreadElement';
+const In = 'AwaitExpression';
+const Un = 'ArrayPattern';
+const yt = 'TryStatement';
+const Ve = 'ForStatement';
+const Yt = 'FeatureRange';
+const Zn = 'CatchClause';
+const ht = 'IfStatement';
+const Gt = 'RestElement';
+const Qn = 'Declaration';
+const Xn = 'Parentheses';
+const P = 'Identifier';
+const Yn = 'Percentage';
+const gt = 'WhiteSpace';
+const bt = 'Dimension';
+const Kt = 'Condition';
+const De = 'Operator';
+const Gn = 'Property';
+const _e = 'Function';
+const le = 'Literal';
+const Kn = 'Feature';
+
+const Z = (s) => new Set(s.split(' '));
+const Dt = Z(
+  '_http_agent _http_client _http_common _http_incoming _http_outgoing _http_server _stream_duplex _stream_passthrough _stream_readable _stream_transform _stream_wrap _stream_writable _tls_common _tls_wrap assert assert/strict async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns dns/promises domain events fs fs/promises http http2 https inspector inspector/promises module net original-fs original-fs/promises os path path/posix path/win32 perf_hooks process punycode querystring readline readline/promises repl stream stream/consumers stream/promises stream/web string_decoder sys timers timers/promises tls trace_events tty url util util/types v8 vm wasi worker_threads zlib'
+);
+const tr = Z('node:sea node:sqlite node:test node:test/reporters');
+const isElectron40Builtin = (s) =>
+  s === 'electron' ||
+  s === 'electron/main' ||
+  s === 'electron/renderer' ||
+  s === 'electron/common' ||
+  (s.startsWith('node:') ? tr.has(s) || Dt.has(s.slice(5)) : Dt.has(s));
+
+const isCap = (v) =>
+  v?.k === 'req' ||
+  v?.k === 'reqres' ||
+  v?.k === 'creq' ||
+  v?.k === 'nmod' ||
+  v?.k === 'npath' ||
+  v?.k === 'npath_fn' ||
+  v?.k === 'nurl' ||
+  v?.k === 'nurl_fn';
+
+function stripBom(s) {
+  return typeof s === 'string' && s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
+}
+
+function collectPatternNames(pat, out) {
+  if (!pat || typeof pat !== 'object') return;
+  if (pat.type === P && typeof pat.name === 'string') {
+    out.add(pat.name);
+  } else if (pat.type === Pn) {
+    for (const r of pat.properties ?? []) {
+      collectPatternNames(r.type === Gt ? r.argument : r.value, out);
+    }
+  } else if (pat.type === Un) {
+    for (const r of pat.elements ?? []) {
+      if (r) collectPatternNames(r, out);
+    }
+  } else if (pat.type === Gt) {
+    collectPatternNames(pat.argument, out);
+  } else if (pat.type === pt) {
+    collectPatternNames(pat.left, out);
+  }
+}
+
+function propKeyName(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.type === P && typeof node.name === 'string') return node.name;
+  if (
+    node.type === le &&
+    (typeof node.value === 'string' ||
+      typeof node.value === 'number' ||
+      typeof node.value === 'boolean' ||
+      typeof node.value === 'bigint')
+  ) {
+    return String(node.value);
+  }
+  return null;
+}
+
+function staticLiteralString(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.type === le && typeof node.value === 'string') return node.value;
+  if (
+    node.type === Rt &&
+    node.expressions.length === 0 &&
+    node.quasis.length === 1 &&
+    typeof node.quasis[0].value?.cooked === 'string'
+  ) {
+    return node.quasis[0].value.cooked;
+  }
+  return null;
+}
+
+function parseStaticImportAttributes(attrs) {
+  let importType = null;
+  let badAttr = false;
+  for (const p of attrs ?? []) {
+    const k = propKeyName(p?.key);
+    const v = staticLiteralString(p?.value);
+    if (k === 'type' && v === 'json') importType = 'json';
+    else badAttr = true;
+  }
+  return { importType, badAttr };
+}
+
+function materializeObj(objVal) {
+  const m = new Map();
+  let dyn = false;
+  for (const p of objVal?.props ?? []) {
+    if (p.dyn) {
+      dyn = true;
+      m.clear();
+    } else if (p.val?.k === 'del') {
+      m.delete(p.key);
+    } else {
+      m.set(p.key, p.val);
+    }
+  }
+  return { m, dyn };
+}
+
+function valEquals(a, b, seen = new Set()) {
+  if (a === b) return true;
+  if (!a || !b || a.k !== b.k) return false;
+  if (a.k === 'str') return a.v === b.v;
+  if (a.k === 'url') return a.href === b.href;
+  if (a.k === 'fn') return a.node === b.node;
+  if (a.k === 'req' || a.k === 'reqres') return a.base === b.base && !!a.dynBase === !!b.dynBase;
+  if (a.k === 'obj') {
+    const pair = a.id + ':' + b.id;
+    if (seen.has(pair)) return true;
+    seen.add(pair);
+    const sa = materializeObj(a);
+    const sb = materializeObj(b);
+    if (sa.dyn !== sb.dyn || sa.m.size !== sb.m.size) return false;
+    for (const [k, va] of sa.m) {
+      if (!sb.m.has(k) || !valEquals(va, sb.m.get(k), seen)) return false;
+    }
+    return true;
+  }
+  return a.k !== 'dyn';
+}
+
+function unwrapExportDecl(stmt) {
+  if (stmt?.type === Tn && !stmt.source && stmt.declaration) return stmt.declaration;
+  if (stmt?.type === Cn && stmt.declaration) return stmt.declaration;
+  return stmt;
+}
+
+export async function verifyProductionBundles(Mt, options = {}) {
+  const C = [];
+  const ce = (p) => {
+    try {
+      return G.realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  const ve = (p) => {
+    try {
+      return G.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const wt = (p) => {
+    try {
+      const st = G.statSync(p);
+      return st.isFile() && st.size > 0;
+    } catch {
+      return false;
+    }
+  };
+  const K = ce(A.resolve(Mt));
+  const We = (rel) => {
+    const full = A.resolve(K, rel);
+    if (wt(full)) return true;
+    C.push(rel);
+    return false;
+  };
+  const jt = (rel) => {
+    if (!We(rel)) return false;
+    const full = A.resolve(K, rel);
+    try {
+      JSON.parse(stripBom(G.readFileSync(full, 'utf8')));
+      return true;
+    } catch {
+      C.push(`${rel} (JSON syntax error)`);
+      return false;
+    }
+  };
+
+  let objSeq = 0;
+  const jsCache = new Map();
+
+  function lookupEnv(env, name) {
+    for (let cur = env; cur; cur = cur.p) {
+      if (cur.m.has(name)) return cur.m.get(name);
+    }
+    return undefined;
+  }
+
+  function assignVar(env, name, val, fnOwner, condDepth, dead) {
+    if (dead) return;
+    for (let cur = env; cur; cur = cur.p) {
+      if (cur.m.has(name)) {
+        if (cur.f !== fnOwner) return;
+        const prev = cur.m.get(name);
+        if (condDepth <= (cur.d ?? 0) || isCap(val)) {
+          cur.m.set(name, val);
+        } else if (!isCap(prev)) {
+          cur.m.set(name, { k: 'dyn' });
+        }
+        return;
+      }
+    }
+    if (env && condDepth <= (env.d ?? 0)) {
+      env.m.set(name, val);
+    }
+  }
+
+  function isUndefinedExpr(node) {
+    return (node?.type === P && node.name === 'undefined') || (node?.type === dt && node.operator === 'void');
+  }
+
+  function isPrimExpr(node) {
+    return (
+      node?.type === le ||
+      node?.type === Rt ||
+      (node?.type === dt && node.operator !== 'void') ||
+      node?.type === Hn ||
+      node?.type === zt
+    );
+  }
+
+  function builtinNamespaceForSpec(spec) {
+    if (spec === 'module' || spec === 'node:module') return { k: 'nmod' };
+    if (spec === 'path' || spec === 'node:path' || spec === 'path/posix' || spec === 'node:path/posix') {
+      return { k: 'npath' };
+    }
+    if (spec === 'url' || spec === 'node:url') return { k: 'nurl' };
+    return null;
+  }
+
+  function propVal(target, key, modCtx) {
+    if (!target || key === null) return { k: 'dyn' };
+    if (target.k === 'req') {
+      if (key === 'resolve') return { k: 'reqres', base: target.base, dynBase: target.dynBase };
+      if (key === 'bind' || key === 'call' || key === 'apply') return { k: key + '_m', target };
+    }
+    if (target.k === 'reqres' || target.k === 'creq' || target.k === 'fn') {
+      if (key === 'bind' || key === 'call' || key === 'apply') return { k: key + '_m', target };
+    }
+    if (target.k === 'cjsmod') {
+      if (key === 'require') return { k: 'req', base: target.base, dynBase: target.dynBase };
+      if (key === 'filename') return target.base ? { k: 'str', v: target.base } : { k: 'dyn' };
+      if (key === 'path') return target.base ? { k: 'str', v: A.dirname(target.base) } : { k: 'dyn' };
+    }
+    if (target.k === 'nmod') {
+      if (key === 'createRequire') return { k: 'creq' };
+      if (key === 'Module' || key === 'default') return target;
+    }
+    if (target.k === 'npath') {
+      if (key === 'join' || key === 'resolve' || key === 'dirname') return { k: 'npath_fn', op: key };
+      if (key === 'posix' || key === 'default') return target;
+    }
+    if (target.k === 'nurl') {
+      if (key === 'fileURLToPath' || key === 'pathToFileURL') return { k: 'nurl_fn', op: key };
+      if (key === 'default') return target;
+    }
+    if (target.k === 'npos') {
+      if (key === 'getBuiltinModule') return { k: 'get_builtin' };
+    }
+    if (target.k === 'nobj_ctor') {
+      if (key === 'assign') return { k: 'obj_assign' };
+    }
+    if (target.k === 'prom') {
+      if (key === 'then') return { k: 'prom_then', val: target.val };
+    }
+    if (target.k === 'nglob') {
+      if (key === 'process') return { k: 'npos' };
+      if (key === 'Object') return { k: 'nobj_ctor' };
+    }
+    if (target.k === 'imeta') {
+      if (key === 'url') return modCtx?.modHref ? { k: 'str', v: modCtx.modHref } : { k: 'dyn' };
+      if (key === 'filename') return modCtx?.modPath ? { k: 'str', v: modCtx.modPath } : { k: 'dyn' };
+      if (key === 'dirname') return modCtx?.modDir ? { k: 'str', v: modCtx.modDir } : { k: 'dyn' };
+    }
+    if (target.k === 'url') {
+      if (key === 'href') return { k: 'str', v: target.href };
+      if (key === 'toString') return { k: 'url_tostr', href: target.href };
+    }
+    if (target.k === 'gen') {
+      if (key === 'next') return { k: 'gen_next', gen: target };
+    }
+    if (target.k === 'arr' && /^\d+$/.test(key)) {
+      const idx = Number(key);
+      return idx < target.elems.length ? target.elems[idx] : target.dyn ? { k: 'dyn' } : { k: 'undef' };
+    }
+    if (target.k === 'obj') {
+      const snap = materializeObj(target);
+      return snap.m.get(key) ?? (snap.dyn ? { k: 'dyn' } : { k: 'undef' });
+    }
+    return { k: 'dyn' };
+  }
+
+  function evalExpr(e, env, modCtx, depth = 0) {
+    if (!e || typeof e !== 'object' || depth > 10) return { k: 'dyn' };
+    if (Object.prototype.hasOwnProperty.call(e, '__retVal') && e.__retVal) {
+      return e.__retVal;
+    }
+    if (e.type === P) {
+      const v = lookupEnv(env, e.name);
+      if (v !== undefined) return v;
+      if (e.name === 'undefined') return { k: 'undef' };
+      if (e.name === 'process') return { k: 'npos' };
+      if (e.name === 'Object') return { k: 'nobj_ctor' };
+      if (e.name === 'globalThis' || e.name === 'global') return { k: 'nglob' };
+      return { k: 'dyn' };
+    }
+    if (e.type === 'MetaProperty' && e.meta?.name === 'import' && e.property?.name === 'meta') {
+      return { k: 'imeta' };
+    }
+    if (e.type === zn) {
+      const sp = evalStr(e.source, env, modCtx, depth + 1);
+      const bn = sp ? builtinNamespaceForSpec(sp) : null;
+      if (bn) return { k: 'prom', val: bn };
+      return { k: 'dyn' };
+    }
+    if (e.type === In) {
+      const inner = evalExpr(e.argument, env, modCtx, depth + 1);
+      return inner?.k === 'prom' ? inner.val : inner;
+    }
+    if (e.type === Nt && e.operator === '=') return evalExpr(e.right, env, modCtx, depth + 1);
+    if (e.type === Jn && Array.isArray(e.expressions) && e.expressions.length > 0) {
+      return evalExpr(e.expressions[e.expressions.length - 1], env, modCtx, depth + 1);
+    }
+    if (e.type === Be) {
+      const obj = evalExpr(e.object, env, modCtx, depth + 1);
+      const key = e.computed
+        ? (evalStr(e.property, env, modCtx, depth + 1) ?? propKeyName(e.property))
+        : propKeyName(e.property);
+      return propVal(obj, key, modCtx);
+    }
+    if (e.type === 'NewExpression' && e.callee?.type === P && e.callee.name === 'URL') {
+      const a0 = evalExpr(e.arguments?.[0], env, modCtx, depth + 1);
+      const a1 = e.arguments && e.arguments.length > 1 ? evalExpr(e.arguments[1], env, modCtx, depth + 1) : null;
+      const s0 = a0?.k === 'str' ? a0.v : a0?.k === 'url' ? a0.href : null;
+      const s1 =
+        a1 === null || a1?.k === 'undef'
+          ? undefined
+          : a1?.k === 'str'
+            ? a1.v
+            : a1?.k === 'url'
+              ? a1.href
+              : null;
+      if (s0 !== null && (a1 === null || a1?.k === 'undef' || s1 !== null)) {
+        try {
+          return { k: 'url', href: new URL(s0, s1).href };
+        } catch {
+          return { k: 'invalid_url' };
+        }
+      }
+      return { k: 'dyn' };
+    }
+    if (e.type === Qt) {
+      const cal = evalExpr(e.callee, env, modCtx, depth + 1);
+      const args = e.arguments ?? [];
+      if (cal?.k === 'url_tostr') return { k: 'str', v: cal.href };
+      if (cal?.k === 'bind_m' && cal.target) {
+        if (cal.target.k === 'req' || cal.target.k === 'reqres' || cal.target.k === 'creq') {
+          const boundArg0 = args.length >= 2 ? evalExpr(args[1], env, modCtx, depth + 1) : undefined;
+          return { ...cal.target, boundArg0 };
+        }
+        return cal.target;
+      }
+      if (cal?.k === 'creq') {
+        const argVal = cal.boundArg0 ?? (args[0] ? evalExpr(args[0], env, modCtx, depth + 1) : null);
+        return resolveCreateRequireVal(argVal, modCtx, false);
+      }
+      if (cal?.k === 'req' && (cal.boundArg0 || args.length >= 1)) {
+        const sp = cal.boundArg0?.k === 'str' ? cal.boundArg0.v : evalStr(args[0], env, modCtx, depth + 1);
+        const bn = sp ? builtinNamespaceForSpec(sp) : null;
+        if (bn) return bn;
+      }
+      if (cal?.k === 'get_builtin' && args.length >= 1) {
+        const sp = evalStr(args[0], env, modCtx, depth + 1);
+        const bn = sp ? builtinNamespaceForSpec(sp) : null;
+        if (bn) return bn;
+      }
+      if (cal?.k === 'npath_fn') {
+        const strs = [];
+        for (const a of args) {
+          if (a?.type === Xt) return { k: 'dyn' };
+          const sv = evalStr(a, env, modCtx, depth + 1);
+          if (sv === null) return { k: 'dyn' };
+          strs.push(sv);
+        }
+        try {
+          if (cal.op === 'join' && strs.length > 0) return { k: 'str', v: A.join(...strs) };
+          if (cal.op === 'resolve') return { k: 'str', v: A.resolve(K, ...strs) };
+          if (cal.op === 'dirname' && strs.length >= 1) return { k: 'str', v: A.dirname(strs[0]) };
+        } catch {
+          return { k: 'dyn' };
+        }
+      }
+      if (cal?.k === 'nurl_fn' && args.length >= 1) {
+        const a0 = evalExpr(args[0], env, modCtx, depth + 1);
+        try {
+          if (cal.op === 'fileURLToPath' && (a0.k === 'str' || a0.k === 'url')) {
+            return { k: 'str', v: ut(a0.k === 'url' ? a0.href : a0.v) };
+          }
+          if (cal.op === 'pathToFileURL' && a0.k === 'str') {
+            return { k: 'url', href: ge(a0.v).href };
+          }
+        } catch {
+          return { k: 'dyn' };
+        }
+      }
+      if (cal?.k === 'fn' && cal.node.generator) {
+        return { k: 'gen', fn: cal, args, callEnv: env };
+      }
+    }
+    if (e.type === je || e.type === Oe) return { k: 'fn', node: e, env };
+    if (isUndefinedExpr(e)) return { k: 'undef' };
+    const litStr = staticLiteralString(e);
+    if (litStr !== null) return { k: 'str', v: litStr };
+    if (e.type === Rt) {
+      let acc = '';
+      for (let idx = 0; idx < e.quasis.length; idx += 1) {
+        const q = e.quasis[idx]?.value?.cooked;
+        if (typeof q !== 'string') return { k: 'dyn' };
+        acc += q;
+        if (idx < e.expressions.length) {
+          const ev = evalExpr(e.expressions[idx], env, modCtx, depth + 1);
+          if (ev.k === 'str') acc += ev.v;
+          else if (ev.k === 'url') acc += ev.href;
+          else return { k: 'dyn' };
+        }
+      }
+      return { k: 'str', v: acc };
+    }
+    if (e.type === Hn && e.operator === '+') {
+      const lv = evalExpr(e.left, env, modCtx, depth + 1);
+      const rv = evalExpr(e.right, env, modCtx, depth + 1);
+      if (lv.k === 'str' && rv.k === 'str') return { k: 'str', v: lv.v + rv.v };
+    }
+    if (isPrimExpr(e)) return { k: 'prim' };
+    if (e.type === mt) {
+      const elems = [];
+      let dyn = false;
+      for (const el of e.elements ?? []) {
+        if (!el) elems.push({ k: 'undef' });
+        else if (el.type === Xt) {
+          const sv = evalExpr(el.argument, env, modCtx, depth + 1);
+          if (sv.k === 'arr') {
+            elems.push(...sv.elems);
+            if (sv.dyn) dyn = true;
+          } else {
+            dyn = true;
+          }
+        } else {
+          elems.push(evalExpr(el, env, modCtx, depth + 1));
+        }
+      }
+      return { k: 'arr', elems, dyn };
+    }
+    if (e.type === Ft) {
+      const props = [];
+      for (const d of e.properties ?? []) {
+        if (d?.type === Xt) {
+          const sv = evalExpr(d.argument, env, modCtx, depth + 1);
+          if (sv.k === 'obj') {
+            const snap = materializeObj(sv);
+            if (snap.dyn) props.push({ dyn: true });
+            for (const [qk, qv] of snap.m) props.push({ key: qk, val: qv });
+          } else if (sv.k !== 'undef' && sv.k !== 'prim') {
+            props.push({ dyn: true });
+          }
+        } else if (d?.type === Gn) {
+          let key = null;
+          if (d.computed) {
+            const kv = evalExpr(d.key, env, modCtx, depth + 1);
+            key = kv.k === 'str' ? kv.v : propKeyName(d.key);
+          } else {
+            key = propKeyName(d.key);
+          }
+          if (key === null) props.push({ dyn: true });
+          else props.push({ key, val: evalExpr(d.value, env, modCtx, depth + 1) });
+        }
+      }
+      return { k: 'obj', id: ++objSeq, fn: env?.f ?? 0, props };
+    }
+    return { k: 'dyn' };
+  }
+
+  function evalStr(e, env, modCtx, depth = 0) {
+    const r = evalExpr(e, env, modCtx, depth);
+    return r.k === 'str' ? r.v : null;
+  }
+
+  function resolveCreateRequireVal(argVal, modCtx, recordErr) {
+    const fallbackBase = modCtx?.modPath ?? null;
+    if (!argVal) {
+      if (recordErr) modCtx?.errors?.push('ERR_INVALID_ARG_VALUE in createRequire()');
+      return { k: 'req', base: fallbackBase, dynBase: true };
+    }
+    if (argVal.k === 'dyn') {
+      return { k: 'req', base: fallbackBase, dynBase: true };
+    }
+    if (argVal.k === 'url' || argVal.k === 'str') {
+      try {
+        const raw = argVal.k === 'url' ? new URL(argVal.href) : argVal.v;
+        Dn.createRequire(raw);
+        let fp = argVal.k === 'url' ? ut(argVal.href) : argVal.v.startsWith('file:') ? ut(argVal.v) : argVal.v;
+        if (fp.endsWith('/') || fp.endsWith(A.sep)) fp = A.join(fp, 'noop.js');
+        return { k: 'req', base: fp, dynBase: false };
+      } catch {
+        if (recordErr) modCtx?.errors?.push('ERR_INVALID_ARG_VALUE in createRequire()');
+        return { k: 'req', base: fallbackBase, dynBase: true };
+      }
+    }
+    if (recordErr) modCtx?.errors?.push('ERR_INVALID_ARG_VALUE in createRequire()');
+    return { k: 'req', base: fallbackBase, dynBase: true };
+  }
+
+  function mutateMemberProp(memberNode, val, env, fnOwner, condDepth, dead, modCtx) {
+    if (dead) return;
+    const keys = [];
+    let cur = memberNode;
+    while (cur?.type === Be) {
+      const k = cur.computed
+        ? (evalStr(cur.property, env, modCtx) ?? propKeyName(cur.property))
+        : propKeyName(cur.property);
+      keys.unshift(k);
+      cur = cur.object;
+    }
+    if (cur?.type !== P || !keys.length) return;
+    for (let scope = env; scope; scope = scope.p) {
+      if (scope.m.has(cur.name)) {
+        const rootObj = scope.m.get(cur.name);
+        if (rootObj?.k !== 'obj') return;
+        let target = rootObj;
+        for (let idx = 0; idx < keys.length - 1; idx += 1) {
+          if (keys[idx] === null) {
+            if (target.fn === fnOwner) target.props.push({ dyn: true });
+            return;
+          }
+          const next = materializeObj(target).m.get(keys[idx]);
+          if (next?.k !== 'obj') return;
+          target = next;
+        }
+        if (target.fn !== fnOwner) return;
+        if (condDepth > (scope.d ?? 0) || keys[keys.length - 1] === null) {
+          target.props.push({ dyn: true });
+          return;
+        }
+        target.props.push({ key: keys[keys.length - 1], val });
+        return;
+      }
+    }
+  }
+
+  function bindPattern(pat, val, evalEnv, modCtx, onBind) {
+    if (!pat || typeof pat !== 'object') return;
+    const v = val ?? { k: 'undef' };
+    if (pat.type === P) {
+      onBind(pat.name, v);
+      return;
+    }
+    if (pat.type === pt) {
+      const eff = v.k === 'undef' && pat.right ? evalExpr(pat.right, evalEnv, modCtx) : v;
+      bindPattern(pat.left, eff, evalEnv, modCtx, onBind);
+      return;
+    }
+    if (pat.type === Pn) {
+      const usedKeys = new Set();
+      for (const prop of pat.properties ?? []) {
+        if (prop?.type === Gn) {
+          const k = prop.computed
+            ? (evalStr(prop.key, evalEnv, modCtx) ?? propKeyName(prop.key))
+            : propKeyName(prop.key);
+          if (k !== null) usedKeys.add(k);
+          const sub = k !== null ? propVal(v, k, modCtx) : { k: 'dyn' };
+          bindPattern(prop.value, sub, evalEnv, modCtx, onBind);
+        } else if (prop?.type === Gt) {
+          if (v.k === 'obj') {
+            const snap = materializeObj(v);
+            const restProps = [];
+            if (snap.dyn) restProps.push({ dyn: true });
+            for (const [rk, rv] of snap.m) {
+              if (!usedKeys.has(rk)) restProps.push({ key: rk, val: rv });
+            }
+            bindPattern(
+              prop.argument,
+              { k: 'obj', id: ++objSeq, fn: evalEnv?.f ?? 0, props: restProps },
+              evalEnv,
+              modCtx,
+              onBind
+            );
+          } else {
+            bindPattern(prop.argument, { k: 'dyn' }, evalEnv, modCtx, onBind);
+          }
+        }
+      }
+      return;
+    }
+    if (pat.type === Un) {
+      const elems = pat.elements ?? [];
+      for (let idx = 0; idx < elems.length; idx += 1) {
+        const el = elems[idx];
+        if (!el) continue;
+        if (el.type === Gt) {
+          if (v.k === 'arr') {
+            bindPattern(el.argument, { k: 'arr', elems: v.elems.slice(idx), dyn: v.dyn }, evalEnv, modCtx, onBind);
+          } else {
+            bindPattern(el.argument, { k: 'dyn' }, evalEnv, modCtx, onBind);
+          }
+        } else {
+          const sub =
+            v.k === 'arr'
+              ? idx < v.elems.length
+                ? v.elems[idx]
+                : v.dyn
+                  ? { k: 'dyn' }
+                  : { k: 'undef' }
+              : { k: 'dyn' };
+          bindPattern(el, sub, evalEnv, modCtx, onBind);
+        }
+      }
+    }
+  }
+
+  function parseDynamicImportOptions(optNode, env, modCtx) {
+    if (!optNode) return { importType: null, badAttr: false };
+    const r = evalExpr(optNode, env, modCtx);
+    if (r.k === 'undef' || r.k === 'nonwith' || r.k === 'arr' || r.k === 'fn') {
+      return { importType: null, badAttr: false };
+    }
+    if (r.k === 'prim' || r.k === 'str') return { importType: null, badAttr: true };
+    if (r.k !== 'obj') return { importType: 'dynamic', badAttr: false };
+    const top = materializeObj(r);
+    const w = top.m.get('with');
+    if (w === undefined) return { importType: top.dyn ? 'dynamic' : null, badAttr: false };
+    if (w.k === 'undef' || w.k === 'nonwith' || w.k === 'arr' || w.k === 'fn') {
+      return { importType: null, badAttr: false };
+    }
+    if (w.k === 'prim' || w.k === 'str') return { importType: null, badAttr: true };
+    if (w.k !== 'obj') return { importType: 'dynamic', badAttr: false };
+    const inner = materializeObj(w);
+    let importType = null;
+    let badType = false;
+    let extraKey = false;
+    for (const [k, v] of inner.m) {
+      if (k === 'type') {
+        if (v.k === 'str') {
+          importType = v.v;
+          badType = v.v !== 'json';
+        } else if (
+          v.k === 'undef' ||
+          v.k === 'prim' ||
+          v.k === 'obj' ||
+          v.k === 'arr' ||
+          v.k === 'nonwith' ||
+          v.k === 'fn'
+        ) {
+          importType = null;
+          badType = true;
+        } else {
+          importType = 'dynamic';
+          badType = false;
+        }
+      } else {
+        extraKey = true;
+      }
+    }
+    return { importType: importType ?? (inner.dyn ? 'dynamic' : null), badAttr: extraKey || badType };
+  }
+
+  function mustTerminate(stmt, loopDepth = 0, switchDepth = 0, tryCatchDepth = 0, labels = new Set()) {
+    if (!stmt || typeof stmt !== 'object') return false;
+    if (stmt.type === Jt) return true;
+    if (stmt.type === Ut) return tryCatchDepth === 0;
+    if (stmt.type === It) return stmt.label?.name ? !labels.has(stmt.label.name) : loopDepth === 0 && switchDepth === 0;
+    if (stmt.type === Wt) return stmt.label?.name ? !labels.has(stmt.label.name) : loopDepth === 0;
+    if (stmt.type === Ce) return (stmt.body ?? []).some((d) => mustTerminate(d, loopDepth, switchDepth, tryCatchDepth, labels));
+    if (stmt.type === at) {
+      const next = new Set(labels);
+      if (stmt.label?.name) next.add(stmt.label.name);
+      return mustTerminate(stmt.body, loopDepth, switchDepth, tryCatchDepth, next);
+    }
+    if (stmt.type === ht) {
+      if (stmt.test?.type === le) {
+        return mustTerminate(stmt.test.value ? stmt.consequent : stmt.alternate, loopDepth, switchDepth, tryCatchDepth, labels);
+      }
+      return (
+        !!stmt.alternate &&
+        mustTerminate(stmt.consequent, loopDepth, switchDepth, tryCatchDepth, labels) &&
+        mustTerminate(stmt.alternate, loopDepth, switchDepth, tryCatchDepth, labels)
+      );
+    }
+    if (stmt.type === yt) {
+      return (
+        (mustTerminate(stmt.block, loopDepth, switchDepth, stmt.handler ? tryCatchDepth + 1 : tryCatchDepth, labels) &&
+          (!stmt.handler || mustTerminate(stmt.handler.body, loopDepth, switchDepth, tryCatchDepth, labels))) ||
+        !!(stmt.finalizer && mustTerminate(stmt.finalizer, loopDepth, switchDepth, tryCatchDepth, labels))
+      );
+    }
+    return false;
+  }
+
+  function mayJumpOut(stmt, forUpdateMode = 0, ownLabel = null, loopDepth = 0, switchDepth = 0, tryDepth = 0, labels = new Set()) {
+    if (!stmt || typeof stmt !== 'object' || stmt.type === be || stmt.type === je || stmt.type === Oe) return false;
+    if (stmt.type === Jt) return true;
+    if (stmt.type === Ut) return tryDepth === 0;
+    if (stmt.type === It) return stmt.label?.name ? !labels.has(stmt.label.name) : loopDepth === 0 && switchDepth === 0;
+    if (stmt.type === Wt) {
+      return forUpdateMode
+        ? !!(stmt.label?.name && stmt.label.name !== ownLabel && !labels.has(stmt.label.name))
+        : stmt.label?.name
+          ? !labels.has(stmt.label.name)
+          : loopDepth === 0;
+    }
+    if (stmt.type === at) {
+      const next = new Set(labels);
+      if (stmt.label?.name) next.add(stmt.label.name);
+      return mayJumpOut(stmt.body, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, next);
+    }
+    if (stmt.type === ht && stmt.test?.type === le) {
+      return mayJumpOut(stmt.test.value ? stmt.consequent : stmt.alternate, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, labels);
+    }
+    if (stmt.type === yt) {
+      return (
+        mayJumpOut(stmt.block, forUpdateMode, ownLabel, loopDepth, switchDepth, stmt.handler ? tryDepth + 1 : tryDepth, labels) ||
+        mayJumpOut(stmt.handler, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, labels) ||
+        mayJumpOut(stmt.finalizer, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, labels)
+      );
+    }
+    if (stmt.type === Ve || stmt.type === Zt) {
+      return stmt.test?.type === le && !stmt.test.value
+        ? mayJumpOut(stmt.init, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, labels)
+        : mayJumpOut(stmt.init, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, labels) ||
+            mayJumpOut(stmt.body, forUpdateMode, ownLabel, loopDepth + 1, switchDepth, tryDepth, labels);
+    }
+    if (stmt.type === Ht || stmt.type === Ge || stmt.type === Ke) {
+      return mayJumpOut(stmt.body, forUpdateMode, ownLabel, loopDepth + 1, switchDepth, tryDepth, labels);
+    }
+    if (stmt.type === Bt) {
+      for (const cs of stmt.cases ?? []) {
+        for (const q of cs.consequent ?? []) {
+          if (mayJumpOut(q, forUpdateMode, ownLabel, loopDepth, switchDepth + 1, tryDepth, labels)) return true;
+        }
+      }
+      return false;
+    }
+    for (const k of Object.keys(stmt)) {
+      if (k === 'loc' || k === 'range' || k === 'start' || k === 'end' || k === '__retVal') continue;
+      const child = stmt[k];
+      if (Array.isArray(child)) {
+        for (const item of child) {
+          if (mayJumpOut(item, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, labels)) return true;
+        }
+      } else if (child && typeof child.type === 'string' && mayJumpOut(child, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, labels)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function collectHoistedVars(root, out) {
+    if (!root || typeof root !== 'object') return;
+    for (const raw of Array.isArray(root.body) ? root.body : []) {
+      const p = unwrapExportDecl(raw);
+      if (p?.type === be && p.id?.name) out.add(p.id.name);
+    }
+    const visit = (node) => {
+      if (!node || typeof node !== 'object' || node.type === be || node.type === je || node.type === Oe) return;
+      if (node.type === Ae && node.kind === 'var') {
+        for (const decl of node.declarations ?? []) collectPatternNames(decl.id, out);
+      }
+      for (const k of Object.keys(node)) {
+        if (k === 'loc' || k === 'range' || k === 'start' || k === 'end' || k === '__retVal') continue;
+        const d = node[k];
+        if (Array.isArray(d)) {
+          for (const g of d) if (g && typeof g.type === 'string') visit(g);
+        } else if (d && typeof d.type === 'string') {
+          visit(d);
+        }
+      }
+    };
+    visit(root);
+  }
+
+  function collectLexicalDecls(stmts, out) {
+    for (const raw of stmts ?? []) {
+      const r = unwrapExportDecl(raw);
+      if (!r || typeof r !== 'object') continue;
+      if (r.type === Ae && r.kind !== 'var') {
+        for (const p of r.declarations ?? []) collectPatternNames(p.id, out);
+      } else if ((r.type === 'ClassDeclaration' || r.type === be) && r.id?.name) {
+        out.add(r.id.name);
+      }
+    }
+  }
+
+  function hoistFunctionDecls(stmts, env) {
+    for (const raw of stmts ?? []) {
+      const r = unwrapExportDecl(raw);
+      if (r?.type === be && r.id?.name) {
+        env.m.set(r.id.name, { k: 'fn', node: r, env });
+      }
+    }
+  }
+
+  function analyzeAst(ast, mode, moduleFilePath, resolveLocalImportedVal = null) {
+    const isModule = mode === 'module';
+    const isCjs = mode === 'cjs';
+    const modPath = moduleFilePath ? A.resolve(moduleFilePath) : null;
+    const modDir = modPath ? A.dirname(modPath) : null;
+    const modHref = modPath ? ge(modPath).href : null;
+    const modCtx = { modPath, modDir, modHref, errors: [] };
+
+    const esmSpecs = [];
+    const cjsRequireSpecs = [];
+    const cjsResolveSpecs = [];
+    const builtinProbes = [];
+    const importBindings = new Map();
+    const localExportMap = new Map();
+    const reExportMap = new Map();
+    const starExports = [];
+    const requiredImports = [];
+    const preboundImports = new Map();
+    let hasTopLevelAwait = false;
+
+    if (isModule) {
+      const checkTla = (node) => {
+        if (!node || typeof node !== 'object' || hasTopLevelAwait || node.type === be || node.type === je || node.type === Oe) {
+          return;
+        }
+        if (node.type === In || (node.type === Ke && node.await === true)) {
+          hasTopLevelAwait = true;
+          return;
+        }
+        for (const k of Object.keys(node)) {
+          if (k === 'loc' || k === 'range' || k === 'start' || k === 'end') continue;
+          const child = node[k];
+          if (Array.isArray(child)) {
+            for (const item of child) if (item && typeof item.type === 'string') checkTla(item);
+          } else if (child && typeof child.type === 'string') {
+            checkTla(child);
+          }
+        }
+      };
+      checkTla(ast);
+
+      for (const stmt of ast.body ?? []) {
+        if (!stmt || typeof stmt !== 'object') continue;
+        if (stmt.type === Rn && typeof stmt.source?.value === 'string') {
+          const spec = stmt.source.value;
+          const { importType, badAttr } = parseStaticImportAttributes(stmt.attributes);
+          const bns = builtinNamespaceForSpec(spec);
+          esmSpecs.push({ spec, importType, badAttr, isStatic: true });
+          for (const sp of stmt.specifiers ?? []) {
+            if (sp.type === qn) {
+              if (sp.local?.name) {
+                importBindings.set(sp.local.name, { spec, importedName: 'default' });
+                if (bns) preboundImports.set(sp.local.name, bns);
+                else if (resolveLocalImportedVal) {
+                  const rv = resolveLocalImportedVal(modHref, spec, 'default');
+                  if (rv) preboundImports.set(sp.local.name, rv);
+                }
+              }
+              requiredImports.push({ spec, importedName: 'default' });
+            } else if (sp.type === An) {
+              if (sp.local?.name) {
+                importBindings.set(sp.local.name, { spec, importedName: '*ns*' });
+                if (bns) preboundImports.set(sp.local.name, bns);
+              }
+            } else if (sp.type === On) {
+              const imported = propKeyName(sp.imported);
+              if (imported !== null) {
+                if (sp.local?.name) {
+                  importBindings.set(sp.local.name, { spec, importedName: imported });
+                  if (bns) {
+                    const pv = propVal(bns, imported, modCtx);
+                    if (pv.k !== 'dyn') preboundImports.set(sp.local.name, pv);
+                  } else if (resolveLocalImportedVal) {
+                    const rv = resolveLocalImportedVal(modHref, spec, imported);
+                    if (rv) preboundImports.set(sp.local.name, rv);
+                  }
+                }
+                requiredImports.push({ spec, importedName: imported });
+              }
+            }
+          }
+        } else if (stmt.type === Cn) {
+          const decl = stmt.declaration;
+          if ((decl?.type === be || decl?.type === 'ClassDeclaration') && decl.id?.name) {
+            localExportMap.set('default', decl.id.name);
+          } else {
+            localExportMap.set('default', '*default*');
+          }
+        } else if (stmt.type === Tn) {
+          if (typeof stmt.source?.value === 'string') {
+            const spec = stmt.source.value;
+            const { importType, badAttr } = parseStaticImportAttributes(stmt.attributes);
+            esmSpecs.push({ spec, importType, badAttr, isStatic: true });
+            for (const sp of stmt.specifiers ?? []) {
+              if (sp.type === Ot) {
+                const localName = propKeyName(sp.local);
+                const exportedName = propKeyName(sp.exported);
+                if (localName !== null && exportedName !== null) {
+                  reExportMap.set(exportedName, { spec, importedName: localName });
+                  requiredImports.push({ spec, importedName: localName });
+                }
+              }
+            }
+          } else {
+            for (const sp of stmt.specifiers ?? []) {
+              if (sp.type === Ot) {
+                const localName = propKeyName(sp.local);
+                const exportedName = propKeyName(sp.exported);
+                if (localName !== null && exportedName !== null) {
+                  localExportMap.set(exportedName, localName);
+                }
+              }
+            }
+            const decl = stmt.declaration;
+            if (decl) {
+              if ((decl.type === be || decl.type === 'ClassDeclaration') && decl.id?.name) {
+                localExportMap.set(decl.id.name, decl.id.name);
+              } else if (decl.type === Ae) {
+                const names = new Set();
+                for (const d of decl.declarations ?? []) collectPatternNames(d.id, names);
+                for (const nm of names) localExportMap.set(nm, nm);
+              }
+            }
+          }
+        } else if (stmt.type === En && typeof stmt.source?.value === 'string') {
+          const spec = stmt.source.value;
+          const { importType, badAttr } = parseStaticImportAttributes(stmt.attributes);
+          esmSpecs.push({ spec, importType, badAttr, isStatic: true });
+          if (stmt.exported) {
+            const exportedName = propKeyName(stmt.exported);
+            if (exportedName !== null) localExportMap.set(exportedName, `*ns*:${exportedName}`);
+          } else {
+            starExports.push(spec);
+          }
+        }
+      }
+    }
+
+    const cjsWrapperBody = isCjs ? ast.body?.[0]?.expression?.body : null;
+    let fnSeq = 0;
+    let inUncalledPass = false;
+    let activeReturnBucket = null;
+    let topModuleEnv = null;
+    const allFns = [];
+    const calledFnNodes = new Set();
+
+    const walkStmts = (stmts, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth) => {
+      let curDepth = condDepth;
+      let isDead = dead;
+      for (const s of stmts ?? []) {
+        const rawDecl = unwrapExportDecl(s);
+        walkNode(s, fnOwner, curDepth, lexEnv, varEnv, rawDecl?.type === be ? false : isDead, callDepth);
+        if (!isDead) {
+          if (mustTerminate(s)) isDead = true;
+          else if (mayJumpOut(s, 0)) curDepth += 1;
+        }
+      }
+    };
+
+    const invokeInlineFn = (fnVal, argNodes, callerEnv, callerFnOwner, callerCondDepth, nextCallDepth) => {
+      const fnNode = fnVal.node;
+      calledFnNodes.add(fnNode);
+      const paramEnv = { m: new Map(), p: fnVal.env, f: callerFnOwner, d: callerCondDepth };
+      if (fnNode.type === je && fnNode.id?.name) paramEnv.m.set(fnNode.id.name, fnVal);
+      const params = fnNode.params ?? [];
+      for (let idx = 0; idx < params.length; idx += 1) {
+        const param = params[idx];
+        if (param?.type === Gt) {
+          const restElems = [];
+          let dyn = false;
+          for (let aIdx = idx; aIdx < argNodes.length; aIdx += 1) {
+            const an = argNodes[aIdx];
+            if (an?.type === Xt) dyn = true;
+            else restElems.push(evalExpr(an, callerEnv, modCtx));
+          }
+          bindPattern(param.argument, { k: 'arr', elems: restElems, dyn }, paramEnv, modCtx, (nm, vl) =>
+            paramEnv.m.set(nm, vl)
+          );
+          break;
+        }
+        const argVal =
+          idx < argNodes.length
+            ? argNodes[idx]?.type === Xt
+              ? { k: 'dyn' }
+              : evalExpr(argNodes[idx], callerEnv, modCtx)
+            : { k: 'undef' };
+        if (param?.type === pt && argVal.k === 'undef' && param.right) {
+          walkNode(param.right, callerFnOwner, callerCondDepth, paramEnv, paramEnv, false, nextCallDepth);
+        }
+        bindPattern(param, argVal, paramEnv, modCtx, (nm, vl) => paramEnv.m.set(nm, vl));
+      }
+      if (!fnNode.body) return { k: 'undef' };
+      const bodyEnv = { m: new Map(), p: paramEnv, f: callerFnOwner, d: callerCondDepth };
+      const hoisted = new Set();
+      collectHoistedVars(fnNode.body, hoisted);
+      if (fnNode.body.type === Ce) collectLexicalDecls(fnNode.body.body, hoisted);
+      for (const nm of hoisted) bodyEnv.m.set(nm, { k: 'dyn' });
+
+      const prevBucket = activeReturnBucket;
+      const retVals = [];
+      activeReturnBucket = retVals;
+      try {
+        if (fnNode.body.type === Ce) {
+          hoistFunctionDecls(fnNode.body.body, bodyEnv);
+          walkStmts(fnNode.body.body, callerFnOwner, callerCondDepth, bodyEnv, bodyEnv, false, nextCallDepth);
+        } else {
+          walkNode(fnNode.body, callerFnOwner, callerCondDepth, bodyEnv, bodyEnv, false, nextCallDepth);
+          retVals.push(evalExpr(fnNode.body, bodyEnv, modCtx));
+        }
+      } finally {
+        activeReturnBucket = prevBucket;
+      }
+      if (retVals.length === 0) return { k: 'undef' };
+      if (retVals.length === 1) return retVals[0];
+      const first = retVals[0];
+      if (retVals.every((rv) => valEquals(first, rv))) return first;
+      const cap = retVals.find((rv) => isCap(rv));
+      return cap ?? { k: 'dyn' };
+    };
+
+    const handleRequireCall = (reqVal, specStr) => {
+      if (specStr === null) return;
+      cjsRequireSpecs.push({ spec: specStr, base: reqVal.base ?? modPath, dynBase: !!reqVal.dynBase });
+    };
+
+    const handleResolveCall = (resVal, specStr) => {
+      if (specStr === null) return;
+      cjsResolveSpecs.push({ spec: specStr, base: resVal.base ?? modPath, dynBase: !!resVal.dynBase });
+    };
+
+    const dispatchCallee = (calVal, argNodes, env, fnOwner, condDepth, callDepth, callAstNode) => {
+      if (!calVal) return;
+      if (calVal.k === 'call_m' && calVal.target) {
+        dispatchCallee(calVal.target, argNodes.slice(1), env, fnOwner, condDepth, callDepth, callAstNode);
+        return;
+      }
+      if (calVal.k === 'apply_m' && calVal.target) {
+        const arrVal = argNodes[1] ? evalExpr(argNodes[1], env, modCtx) : null;
+        if (arrVal?.k === 'arr' && arrVal.elems.length >= 1 && arrVal.elems[0]?.k === 'str') {
+          const synthLit = { type: le, value: arrVal.elems[0].v };
+          dispatchCallee(calVal.target, [synthLit], env, fnOwner, condDepth, callDepth, callAstNode);
+        }
+        return;
+      }
+      if (calVal.k === 'creq') {
+        const argVal = calVal.boundArg0 ?? (argNodes[0] ? evalExpr(argNodes[0], env, modCtx) : null);
+        const rv = resolveCreateRequireVal(argVal, modCtx, true);
+        if (callAstNode) callAstNode.__retVal = rv;
+        return;
+      }
+      if (calVal.k === 'get_builtin' && argNodes.length >= 1) {
+        const sp = evalStr(argNodes[0], env, modCtx);
+        if (sp !== null) builtinProbes.push(sp);
+        return;
+      }
+      if (calVal.k === 'req') {
+        const sp = calVal.boundArg0?.k === 'str'
+          ? calVal.boundArg0.v
+          : argNodes.length >= 1
+            ? evalStr(argNodes[0], env, modCtx)
+            : null;
+        handleRequireCall(calVal, sp);
+        return;
+      }
+      if (calVal.k === 'reqres') {
+        const sp = calVal.boundArg0?.k === 'str'
+          ? calVal.boundArg0.v
+          : argNodes.length >= 1
+            ? evalStr(argNodes[0], env, modCtx)
+            : null;
+        handleResolveCall(calVal, sp);
+        return;
+      }
+      if (calVal.k === 'gen_next' && calVal.gen?.fn) {
+        const g = calVal.gen;
+        const maxD = inUncalledPass ? 2 : 6;
+        const maxBytes = inUncalledPass ? 2048 : 16384;
+        const maxCalls = inUncalledPass ? 2 : 32;
+        if (
+          callDepth < maxD &&
+          g.fn.node.end - g.fn.node.start <= maxBytes &&
+          (g.fn.c = (g.fn.c ?? 0) + 1) <= maxCalls
+        ) {
+          invokeInlineFn(g.fn, g.args, g.callEnv, fnOwner, condDepth, callDepth + 1);
+        } else {
+          calledFnNodes.delete(g.fn.node);
+        }
+        return;
+      }
+      if (calVal.k === 'prom_then' && argNodes.length >= 1) {
+        const cb = evalExpr(argNodes[0], env, modCtx);
+        if (cb?.k === 'fn' && !cb.node.generator) {
+          const maxD = inUncalledPass ? 2 : 6;
+          if (callDepth < maxD) {
+            const ret = invokeInlineFn(cb, [{ type: '__Val', __retVal: calVal.val }], env, fnOwner, condDepth, callDepth + 1);
+            if (callAstNode) callAstNode.__retVal = { k: 'prom', val: ret };
+          }
+        }
+        return;
+      }
+      if (calVal.k === 'obj_assign' && argNodes.length >= 1) {
+        const dst = evalExpr(argNodes[0], env, modCtx);
+        if (dst?.k === 'obj' && dst.fn === fnOwner) {
+          for (let ai = 1; ai < argNodes.length; ai += 1) {
+            const sv = evalExpr(argNodes[ai], env, modCtx);
+            if (sv?.k === 'obj') {
+              const snap = materializeObj(sv);
+              if (snap.dyn) dst.props.push({ dyn: true });
+              for (const [qk, qv] of snap.m) dst.props.push({ key: qk, val: qv });
+            } else if (sv?.k !== 'undef' && sv?.k !== 'prim') {
+              dst.props.push({ dyn: true });
+            }
+          }
+        }
+        if (callAstNode) callAstNode.__retVal = dst;
+        return;
+      }
+      if (calVal.k === 'fn' && !calVal.node.generator) {
+        const maxD = inUncalledPass ? 2 : 6;
+        const maxBytes = inUncalledPass ? 2048 : 16384;
+        const maxCalls = inUncalledPass ? 2 : 32;
+        if (
+          callDepth < maxD &&
+          calVal.node.end - calVal.node.start <= maxBytes &&
+          (calVal.c = (calVal.c ?? 0) + 1) <= maxCalls
+        ) {
+          const ret = invokeInlineFn(calVal, argNodes, env, fnOwner, condDepth, callDepth + 1);
+          if (callAstNode) callAstNode.__retVal = ret;
+        }
+      }
+    };
+
+    const walkNode = (node, fnOwner, condDepth, lexEnv, varEnv, dead = false, callDepth = 0) => {
+      if (!node || typeof node !== 'object') return;
+      let v = fnOwner;
+      let y = lexEnv;
+      let T = varEnv;
+
+      if (node.type === Tn && !node.source && node.declaration) {
+        walkNode(node.declaration, v, condDepth, y, T, dead, callDepth);
+        return;
+      }
+      if (node.type === Cn && node.declaration) {
+        walkNode(node.declaration, v, condDepth, y, T, dead, callDepth);
+        return;
+      }
+
+      if (node === ast) {
+        y = { m: new Map(), p: null, f: 0, d: 0 };
+        T = y;
+        topModuleEnv = y;
+        const hoisted = new Set();
+        collectHoistedVars(ast, hoisted);
+        collectLexicalDecls(ast.body, hoisted);
+        for (const nm of hoisted) y.m.set(nm, { k: 'dyn' });
+        for (const [nm, val] of preboundImports) y.m.set(nm, val);
+        hoistFunctionDecls(ast.body, y);
+        walkStmts(ast.body, 0, 0, y, T, dead, callDepth);
+        return;
+      }
+      if (node === cjsWrapperBody) {
+        y = { m: new Map(), p: null, f: 0, d: 0 };
+        T = y;
+        if (isCjs) {
+          y.m.set('require', { k: 'req', base: modPath, dynBase: !modPath });
+          y.m.set('module', { k: 'cjsmod', base: modPath, dynBase: !modPath });
+          if (modPath) y.m.set('__filename', { k: 'str', v: modPath });
+          if (modDir) y.m.set('__dirname', { k: 'str', v: modDir });
+        }
+        const hoisted = new Set();
+        collectHoistedVars(cjsWrapperBody, hoisted);
+        for (const nm of hoisted) {
+          if (nm !== 'require' && nm !== 'module' && nm !== '__filename' && nm !== '__dirname') {
+            y.m.set(nm, { k: 'dyn' });
+          }
+        }
+        const lex = new Set();
+        collectLexicalDecls(cjsWrapperBody.body, lex);
+        for (const nm of lex) y.m.set(nm, { k: 'dyn' });
+        hoistFunctionDecls(cjsWrapperBody.body, y);
+        walkStmts(cjsWrapperBody.body, 0, 0, y, T, dead, callDepth);
+        return;
+      }
+
+      if (node.type === be || node.type === je || node.type === Oe) {
+        allFns.push({ node, declEnv: y, dead });
+        return;
+      }
+
+      if (node.type === Bt) {
+        if (node.discriminant) walkNode(node.discriminant, v, condDepth, y, T, dead, callDepth);
+        const lex = new Set();
+        for (const cs of node.cases ?? []) collectLexicalDecls(cs.consequent, lex);
+        if (lex.size) {
+          y = { m: new Map(), p: y, f: v, d: condDepth + 1 };
+          for (const nm of lex) y.m.set(nm, { k: 'dyn' });
+          for (const cs of node.cases ?? []) hoistFunctionDecls(cs.consequent, y);
+        }
+        for (const cs of node.cases ?? []) {
+          if (cs.test) walkNode(cs.test, v, condDepth + 1, y, T, dead, callDepth);
+          walkStmts(cs.consequent, v, condDepth + 1, y, T, dead, callDepth);
+        }
+        return;
+      }
+
+      if (node.type === Ce) {
+        const lex = new Set();
+        collectLexicalDecls(node.body, lex);
+        if (lex.size) {
+          y = { m: new Map(), p: y, f: v, d: condDepth };
+          for (const nm of lex) y.m.set(nm, { k: 'dyn' });
+        }
+        hoistFunctionDecls(node.body, y);
+        walkStmts(node.body, v, condDepth, y, T, dead, callDepth);
+        return;
+      }
+
+      if (node.type === Jt) {
+        if (node.argument) walkNode(node.argument, v, condDepth, y, T, dead, callDepth);
+        if (!dead && activeReturnBucket) {
+          activeReturnBucket.push(node.argument ? evalExpr(node.argument, y, modCtx) : { k: 'undef' });
+        }
+        return;
+      }
+
+      if (node.type === Ve || node.type === Ge || node.type === Ke) {
+        const hd = node.init ?? node.left;
+        if (hd?.type === Ae && hd.kind !== 'var') {
+          const lex = new Set();
+          for (const decl of hd.declarations ?? []) collectPatternNames(decl.id, lex);
+          if (lex.size) {
+            y = { m: new Map(), p: y, f: v, d: condDepth };
+            for (const nm of lex) y.m.set(nm, { k: 'dyn' });
+          }
+        }
+      } else if (node.type === Zn && node.param) {
+        const lex = new Set();
+        collectPatternNames(node.param, lex);
+        if (lex.size) {
+          y = { m: new Map(), p: y, f: v, d: condDepth };
+          for (const nm of lex) y.m.set(nm, { k: 'dyn' });
+        }
+      }
+
+      if (node.type === pt) {
+        if (node.left) walkNode(node.left, v, condDepth, y, T, dead, callDepth);
+        if (node.right) walkNode(node.right, v, condDepth + 1, y, T, dead, callDepth);
+        return;
+      }
+      if (node.type === yt) {
+        if (node.block) walkNode(node.block, v, condDepth, y, T, dead, callDepth);
+        if (node.handler) walkNode(node.handler, v, condDepth + 1, y, T, dead, callDepth);
+        if (node.finalizer) walkNode(node.finalizer, v, condDepth, y, T, dead, callDepth);
+        return;
+      }
+      if (node.type === Ae) {
+        const targetScope = node.kind === 'var' ? T : y;
+        for (const decl of node.declarations ?? []) {
+          if (decl.init) walkNode(decl.init, v, condDepth, y, T, dead, callDepth);
+          const initVal = decl.init ? evalExpr(decl.init, y, modCtx) : { k: 'undef' };
+          if (decl.id) walkNode(decl.id, v, condDepth, y, T, dead, callDepth);
+          if (!dead && targetScope) {
+            if (decl.init === null) {
+              if (node.kind !== 'var' && decl.id?.type === P) {
+                targetScope.m.set(decl.id.name, { k: 'undef' });
+              }
+            } else {
+              bindPattern(decl.id, initVal, y, modCtx, (nm, boundVal) => {
+                if (node.kind !== 'var' || condDepth <= (targetScope.d ?? 0) || isCap(boundVal)) {
+                  targetScope.m.set(nm, boundVal);
+                } else if (!isCap(targetScope.m.get(nm))) {
+                  targetScope.m.set(nm, { k: 'dyn' });
+                }
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (node.type === ht) {
+        walkNode(node.test, v, condDepth, y, T, dead, callDepth);
+        if (node.test?.type === le) {
+          if (node.test.value) {
+            walkNode(node.consequent, v, condDepth, y, T, dead, callDepth);
+            if (node.alternate) walkNode(node.alternate, v, condDepth, y, T, true, callDepth);
+          } else {
+            walkNode(node.consequent, v, condDepth, y, T, true, callDepth);
+            if (node.alternate) walkNode(node.alternate, v, condDepth, y, T, dead, callDepth);
+          }
+        } else if (dead) {
+          walkNode(node.consequent, v, condDepth, y, T, true, callDepth);
+          if (node.alternate) walkNode(node.alternate, v, condDepth, y, T, true, callDepth);
+        } else {
+          const snapshot = () => {
+            const vars = [];
+            const objs = new Map();
+            const visitObj = (ov) => {
+              if (!ov || ov.k !== 'obj' || ov.fn !== v || objs.has(ov)) return;
+              objs.set(ov, ov.props.slice());
+              for (const pr of ov.props) if (pr.val?.k === 'obj') visitObj(pr.val);
+            };
+            for (let sc = y; sc && sc.f === v; sc = sc.p) {
+              const copy = new Map(sc.m);
+              vars.push([sc, copy]);
+              for (const vl of copy.values()) visitObj(vl);
+            }
+            return { vars, objs };
+          };
+          const restore = (snap) => {
+            for (const [sc, mp] of snap.vars) {
+              sc.m.clear();
+              for (const [k, vl] of mp) sc.m.set(k, vl);
+            }
+            for (const [ov, pr] of snap.objs) {
+              ov.props.length = 0;
+              ov.props.push(...pr);
+            }
+          };
+          const baseSnap = snapshot();
+          walkNode(node.consequent, v, condDepth, y, T, false, callDepth);
+          const consSnap = snapshot();
+          const consTerm = mustTerminate(node.consequent);
+          restore(baseSnap);
+          if (node.alternate) walkNode(node.alternate, v, condDepth, y, T, false, callDepth);
+          const altSnap = snapshot();
+          const altTerm = node.alternate ? mustTerminate(node.alternate) : false;
+          if (altTerm && !consTerm) {
+            restore(consSnap);
+          } else if (!consTerm && !altTerm) {
+            for (let idx = 0; idx < baseSnap.vars.length; idx += 1) {
+              const [sc] = baseSnap.vars[idx];
+              const mCons = consSnap.vars[idx][1];
+              const mAlt = altSnap.vars[idx][1];
+              sc.m.clear();
+              for (const k of new Set([...mCons.keys(), ...mAlt.keys()])) {
+                const vc = mCons.get(k);
+                const va = mAlt.get(k);
+                if (vc && va && valEquals(vc, va)) sc.m.set(k, vc);
+                else if (isCap(vc)) sc.m.set(k, vc);
+                else if (isCap(va)) sc.m.set(k, va);
+                else sc.m.set(k, { k: 'dyn' });
+              }
+            }
+            for (const ov of new Set([...consSnap.objs.keys(), ...altSnap.objs.keys()])) {
+              const pCons = consSnap.objs.get(ov);
+              const pAlt = altSnap.objs.get(ov);
+              ov.props.length = 0;
+              if (pCons && pAlt && valEquals({ k: 'obj', id: ov.id, props: pCons }, { k: 'obj', id: ov.id, props: pAlt })) {
+                ov.props.push(...pCons);
+              } else {
+                ov.props.push({ dyn: true });
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (node.type === Mn) {
+        walkNode(node.test, v, condDepth, y, T, dead, callDepth);
+        if (node.test?.type === le) {
+          walkNode(node.consequent, v, condDepth, y, T, dead || !node.test.value, callDepth);
+          walkNode(node.alternate, v, condDepth, y, T, dead || !!node.test.value, callDepth);
+        } else {
+          walkNode(node.consequent, v, condDepth + 1, y, T, dead, callDepth);
+          walkNode(node.alternate, v, condDepth + 1, y, T, dead, callDepth);
+        }
+        return;
+      }
+
+      if (node.type === Fn) {
+        walkNode(node.left, v, condDepth, y, T, dead, callDepth);
+        const isLit = node.left?.type === le;
+        const rightDead =
+          dead ||
+          (isLit &&
+            ((node.operator === '&&' && !node.left.value) ||
+              (node.operator === '||' && !!node.left.value) ||
+              (node.operator === '??' && node.left.value !== null && node.left.value !== undefined)));
+        walkNode(node.right, v, isLit ? condDepth : condDepth + 1, y, T, rightDead, callDepth);
+        return;
+      }
+
+      if (node.type === at) {
+        if (node.body) {
+          if (node.body.type === Ve) node.body.__lbl = node.label?.name ?? null;
+          walkNode(node.body, v, condDepth, y, T, dead, callDepth);
+        }
+        return;
+      }
+
+      if (node.type === Ve) {
+        if (node.init) walkNode(node.init, v, condDepth, y, T, dead, callDepth);
+        if (node.test) walkNode(node.test, v, condDepth, y, T, dead, callDepth);
+        const neverRuns = node.test?.type === le && !node.test.value;
+        const bodyDepth = node.test === null || (node.test?.type === le && !!node.test.value) ? condDepth : condDepth + 1;
+        walkNode(node.body, v, bodyDepth, y, T, dead || neverRuns, callDepth);
+        const updateDepth = bodyDepth > (y.d ?? 0) || mayJumpOut(node.body, 1, node.__lbl ?? null) ? condDepth + 1 : condDepth;
+        if (node.update) walkNode(node.update, v, updateDepth, y, T, dead || neverRuns, callDepth);
+        return;
+      }
+
+      if (node.type === Zt) {
+        walkNode(node.test, v, condDepth, y, T, dead, callDepth);
+        const neverRuns = node.test?.type === le && !node.test.value;
+        const alwaysEnters = node.test?.type === le && !!node.test.value;
+        walkNode(node.body, v, alwaysEnters ? condDepth : condDepth + 1, y, T, dead || neverRuns, callDepth);
+        return;
+      }
+
+      if (node.type === Ht) {
+        walkNode(node.body, v, condDepth, y, T, dead, callDepth);
+        if (node.test) {
+          walkNode(node.test, v, mayJumpOut(node.body, 0) ? condDepth + 1 : condDepth, y, T, dead || mustTerminate(node.body, 1), callDepth);
+        }
+        return;
+      }
+
+      if (node.type === Ge || node.type === Ke) {
+        walkNode(node.right, v, condDepth, y, T, dead, callDepth);
+        if (!dead && node.type === Ke) {
+          const rv = evalExpr(node.right, y, modCtx);
+          if (rv?.k === 'gen' && rv.fn) {
+            dispatchCallee({ k: 'gen_next', gen: rv }, [], y, v, condDepth, callDepth, null);
+          }
+        }
+        const rhs = node.right;
+        const emptyIter =
+          (rhs?.type === mt && rhs.elements.length === 0) ||
+          (node.type === Ge && rhs?.type === Ft && rhs.properties.length === 0) ||
+          (rhs?.type === le && (rhs.value === '' || rhs.value === null));
+        const nonEmptyIter =
+          (rhs?.type === mt && rhs.elements.length > 0) ||
+          (rhs?.type === le && typeof rhs.value === 'string' && rhs.value.length > 0);
+        walkNode(node.left, v, emptyIter ? condDepth + 1 : condDepth, y, T, dead || emptyIter, callDepth);
+        const bound = new Set();
+        if (node.left?.type === Ae) {
+          for (const decl of node.left.declarations ?? []) collectPatternNames(decl.id, bound);
+        } else {
+          collectPatternNames(node.left, bound);
+        }
+        if (!emptyIter) {
+          for (const nm of bound) assignVar(y, nm, { k: 'dyn' }, v, nonEmptyIter ? condDepth : condDepth + 1, dead);
+        }
+        walkNode(node.body, v, nonEmptyIter ? condDepth : condDepth + 1, y, T, dead || emptyIter, callDepth);
+        return;
+      }
+
+      if (node.type === Nt) {
+        if (node.right) walkNode(node.right, v, condDepth, y, T, dead, callDepth);
+        const rhsVal = node.operator === '=' ? evalExpr(node.right, y, modCtx) : null;
+        if (node.left) walkNode(node.left, v, condDepth, y, T, dead, callDepth);
+        if (node.left?.type === Be) {
+          if (node.operator === '=') mutateMemberProp(node.left, rhsVal, y, v, condDepth, dead, modCtx);
+          else mutateMemberProp(node.left, { k: 'dyn' }, y, v, condDepth + 1, dead, modCtx);
+          return;
+        }
+        if (node.operator === '=') {
+          bindPattern(node.left, rhsVal, y, modCtx, (nm, vl) => assignVar(y, nm, vl, v, condDepth, dead));
+        } else {
+          const names = new Set();
+          collectPatternNames(node.left, names);
+          if (node.operator === '||=' || node.operator === '??=') {
+            for (const nm of names) {
+              if (!isCap(lookupEnv(y, nm))) assignVar(y, nm, { k: 'dyn' }, v, condDepth + 1, dead);
+            }
+          } else {
+            for (const nm of names) assignVar(y, nm, { k: 'dyn' }, v, condDepth, dead);
+          }
+        }
+        return;
+      }
+
+      if (node.type === zt) {
+        if (node.argument?.type === P) assignVar(y, node.argument.name, { k: 'dyn' }, v, condDepth, dead);
+        else if (node.argument?.type === Be) mutateMemberProp(node.argument, { k: 'dyn' }, y, v, condDepth + 1, dead, modCtx);
+        return;
+      }
+
+      if (node.type === dt && node.operator === 'delete' && node.argument?.type === Be) {
+        mutateMemberProp(node.argument, { k: 'del' }, y, v, condDepth, dead, modCtx);
+        return;
+      }
+
+      if (node.type === Xt) {
+        if (node.argument) walkNode(node.argument, v, condDepth, y, T, dead, callDepth);
+        if (!dead && node.argument) {
+          const sv = evalExpr(node.argument, y, modCtx);
+          if (sv?.k === 'gen' && sv.fn) {
+            dispatchCallee({ k: 'gen_next', gen: sv }, [], y, v, condDepth, callDepth, null);
+          }
+        }
+        return;
+      }
+
+      if (node.type === zn) {
+        if (node.source) walkNode(node.source, v, condDepth, y, T, dead, callDepth);
+        if (node.options) walkNode(node.options, v, condDepth, y, T, dead, callDepth);
+        if (!dead && node.source) {
+          const sp = evalStr(node.source, y, modCtx);
+          if (sp !== null) {
+            const { importType, badAttr } = parseDynamicImportOptions(node.options, y, modCtx);
+            esmSpecs.push({ spec: sp, importType, badAttr, isStatic: false });
+          }
+        }
+        return;
+      }
+
+      if (node.type === Qt) {
+        if (node.callee) walkNode(node.callee, v, condDepth, y, T, dead, callDepth);
+        for (const arg of node.arguments ?? []) {
+          if (arg) walkNode(arg, v, condDepth, y, T, dead, callDepth);
+        }
+        if (!dead) {
+          const calVal = evalExpr(node.callee, y, modCtx);
+          dispatchCallee(calVal, node.arguments ?? [], y, v, condDepth, callDepth, node);
+        }
+        return;
+      }
+
+      for (const k of Object.keys(node)) {
+        if (k === 'loc' || k === 'range' || k === 'start' || k === 'end' || k === '__retVal') continue;
+        const child = node[k];
+        if (Array.isArray(child)) {
+          for (const item of child) if (item && typeof item.type === 'string') walkNode(item, v, condDepth, y, T, dead, callDepth);
+        } else if (child && typeof child.type === 'string') {
+          walkNode(child, v, condDepth, y, T, dead, callDepth);
+        }
+      }
+    };
+
+    const rootDummy = { m: new Map(), p: null, f: 0, d: 0 };
+    walkNode(cjsWrapperBody ?? ast, 0, 0, rootDummy, rootDummy, false, 0);
+
+    // Pass 2: analyze uncalled functions with isolated function owner so unexecuted closures
+    // cannot mutate outer import-attribute objects, while still collecting all dependencies inside them.
+    inUncalledPass = true;
+    for (let idx = 0; idx < allFns.length; idx += 1) {
+      const { node: fnNode, declEnv, dead: declDead } = allFns[idx];
+      if (calledFnNodes.has(fnNode)) continue;
+      const fnId = ++fnSeq;
+      const pEnv = { m: new Map(), p: declEnv, f: fnId, d: 0 };
+      if (fnNode.type === je && fnNode.id?.name) pEnv.m.set(fnNode.id.name, { k: 'fn', node: fnNode, env: declEnv });
+      const pNames = new Set();
+      for (const param of fnNode.params ?? []) collectPatternNames(param, pNames);
+      for (const nm of pNames) pEnv.m.set(nm, { k: 'dyn' });
+      for (const param of fnNode.params ?? []) walkNode(param, fnId, 0, pEnv, pEnv, declDead, 0);
+      if (fnNode.body) {
+        const bEnv = { m: new Map(), p: pEnv, f: fnId, d: 0 };
+        const hoisted = new Set();
+        collectHoistedVars(fnNode.body, hoisted);
+        if (fnNode.body.type === Ce) collectLexicalDecls(fnNode.body.body, hoisted);
+        for (const nm of hoisted) bEnv.m.set(nm, { k: 'dyn' });
+        if (fnNode.body.type === Ce) {
+          hoistFunctionDecls(fnNode.body.body, bEnv);
+          walkStmts(fnNode.body.body, fnId, 0, bEnv, bEnv, declDead, 0);
+        } else {
+          walkNode(fnNode.body, fnId, 0, bEnv, bEnv, declDead, 0);
+        }
+      }
+    }
+
+    const exportedValMap = new Map();
+    if (isModule && topModuleEnv) {
+      for (const [expName, locName] of localExportMap) {
+        if (topModuleEnv.m.has(locName)) {
+          exportedValMap.set(expName, topModuleEnv.m.get(locName));
+        } else if (preboundImports.has(locName)) {
+          exportedValMap.set(expName, preboundImports.get(locName));
+        }
+      }
+      for (const [expName, { spec: reSpec, importedName: reImp }] of reExportMap) {
+        const bns = builtinNamespaceForSpec(reSpec);
+        if (bns) {
+          const pv = reImp === 'default' ? bns : propVal(bns, reImp, modCtx);
+          if (pv.k !== 'dyn') exportedValMap.set(expName, pv);
+        } else if (resolveLocalImportedVal) {
+          const rv = resolveLocalImportedVal(modHref, reSpec, reImp);
+          if (rv) exportedValMap.set(expName, rv);
+        }
+      }
+      for (const starSpec of starExports) {
+        const bns = builtinNamespaceForSpec(starSpec);
+        if (bns?.k === 'nmod') {
+          if (!exportedValMap.has('createRequire')) exportedValMap.set('createRequire', { k: 'creq' });
+          if (!exportedValMap.has('Module')) exportedValMap.set('Module', { k: 'nmod' });
+        } else if (resolveLocalImportedVal) {
+          const starMod = resolveLocalImportedVal(modHref, starSpec, '*');
+          if (starMod instanceof Map) {
+            for (const [sk, sv] of starMod) {
+              if (sk !== 'default' && !exportedValMap.has(sk)) exportedValMap.set(sk, sv);
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      esmSpecs,
+      cjsRequireSpecs,
+      cjsResolveSpecs,
+      builtinProbes,
+      importBindings,
+      localExportMap,
+      reExportMap,
+      starExports,
+      requiredImports,
+      hasTopLevelAwait,
+      modErrors: modCtx.errors,
+      exportedValMap,
+    };
+  }
+
+  function xe(code, mode, moduleFilePath = null, resolveLocalImportedVal = null) {
+    const cacheKey = `${mode}:${moduleFilePath ?? ''}:${code}`;
+    const cached = jsCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    let valid = false;
+    let details = {
+      esmSpecs: [],
+      cjsRequireSpecs: [],
+      cjsResolveSpecs: [],
+      builtinProbes: [],
+      importBindings: new Map(),
+      localExportMap: new Map(),
+      reExportMap: new Map(),
+      starExports: [],
+      requiredImports: [],
+      hasTopLevelAwait: false,
+      modErrors: [],
+    };
+    try {
+      if (mode === 'cjs') {
+        const stripped = code.startsWith('#!') ? code.replace(/^#![^\r\n]*/, '') : code;
+        const ast = Vt.parse(
+          `(function (exports, require, module, __filename, __dirname) {${stripped}\n})`,
+          { ecmaVersion: 'latest', sourceType: 'script' }
+        );
+        et.compileFunction(stripped, ['exports', 'require', 'module', '__filename', '__dirname']);
+        details = analyzeAst(ast, 'cjs', moduleFilePath);
+      } else {
+        const ast = Vt.parse(code, {
+          ecmaVersion: 'latest',
+          sourceType: mode === 'module' ? 'module' : 'script',
+          allowHashBang: true,
+        });
+        if (mode === 'classic') new et.Script(code);
+        else if (typeof et.SourceTextModule === 'function') new et.SourceTextModule(code);
+        details = analyzeAst(ast, mode, moduleFilePath, resolveLocalImportedVal);
+      }
+      valid = true;
+    } catch {
+      valid = false;
+      const rx = /(?:^|[^.\w$])(import|from|require(?:\s*\.\s*resolve)?)\s*\(?\s*(['"])([^'"]+)\2/g;
+      let m;
+      while ((m = rx.exec(code)) !== null) {
+        if (mode === 'cjs' && m[1].startsWith('require')) {
+          const entry = { spec: m[3], base: moduleFilePath, dynBase: !moduleFilePath };
+          if (m[1].includes('resolve')) details.cjsResolveSpecs.push(entry);
+          else details.cjsRequireSpecs.push(entry);
+        } else {
+          details.esmSpecs.push({ spec: m[3], importType: null, badAttr: false });
+        }
+      }
+    }
+    const res = { valid, ...details };
+    if (jsCache.size > 512) jsCache.clear();
+    jsCache.set(cacheKey, res);
+    return res;
+  }
+
+  function Pe(moduleId, exportName, moduleGraph, resolveSpecFn, visited = new Set()) {
+    const key = `${moduleId}::${exportName}`;
+    if (visited.has(key)) return { status: 'circular' };
+    visited.add(key);
+    const mod = moduleGraph.get(moduleId);
+    if (!mod || !mod.valid) return { status: 'opaque' };
+
+    if (mod.localExportMap.has(exportName)) {
+      const localName = mod.localExportMap.get(exportName);
+      if (mod.importBindings.has(localName)) {
+        const imp = mod.importBindings.get(localName);
+        if (imp.importedName === '*ns*') {
+          return { status: 'found', binding: `${moduleId}::ns::${localName}` };
+        }
+        const target = resolveSpecFn(moduleId, imp.spec);
+        if (target.kind === 'opaque') return { status: 'opaque' };
+        if (target.kind === 'json') {
+          return imp.importedName === 'default'
+            ? { status: 'found', binding: `${target.moduleId}::json::default` }
+            : { status: 'not_found' };
+        }
+        if (target.kind === 'pkg') {
+          return target.exports.has(imp.importedName)
+            ? { status: 'found', binding: `${target.moduleId}::pkg::${imp.importedName}`, pkgSpec: imp.spec, pkgExport: imp.importedName }
+            : { status: 'not_found' };
+        }
+        return Pe(target.moduleId, imp.importedName, moduleGraph, resolveSpecFn, visited);
+      }
+      return { status: 'found', binding: `${moduleId}::local::${localName}` };
+    }
+
+    if (mod.reExportMap.has(exportName)) {
+      const { spec, importedName } = mod.reExportMap.get(exportName);
+      const target = resolveSpecFn(moduleId, spec);
+      if (target.kind === 'opaque') return { status: 'opaque' };
+      if (target.kind === 'json') {
+        return importedName === 'default'
+          ? { status: 'found', binding: `${target.moduleId}::json::default` }
+          : { status: 'not_found' };
+      }
+      if (target.kind === 'pkg') {
+        return target.exports.has(importedName)
+          ? { status: 'found', binding: `${target.moduleId}::pkg::${importedName}`, pkgSpec: spec, pkgExport: importedName }
+          : { status: 'not_found' };
+      }
+      return Pe(target.moduleId, importedName, moduleGraph, resolveSpecFn, visited);
+    }
+
+    if (exportName === 'default') return { status: 'not_found' };
+
+    let foundBinding = null;
+    let foundMeta = null;
+    let sawOpaque = false;
+    for (const starSpec of mod.starExports) {
+      const target = resolveSpecFn(moduleId, starSpec);
+      if (target.kind === 'json') continue;
+      if (target.kind === 'opaque') {
+        sawOpaque = true;
+        continue;
+      }
+      let sub;
+      if (target.kind === 'pkg') {
+        sub = target.exports.has(exportName)
+          ? { status: 'found', binding: `${target.moduleId}::pkg::${exportName}`, pkgSpec: starSpec, pkgExport: exportName }
+          : { status: 'not_found' };
+      } else {
+        sub = Pe(target.moduleId, exportName, moduleGraph, resolveSpecFn, new Set(visited));
+      }
+      if (sub.status === 'ambiguous') return sub;
+      if (sub.status === 'opaque') {
+        sawOpaque = true;
+        continue;
+      }
+      if (sub.status === 'found') {
+        if (foundBinding !== null && foundBinding !== sub.binding) return { status: 'ambiguous' };
+        foundBinding = sub.binding;
+        foundMeta = sub;
+      }
+    }
+    if (foundBinding !== null) return foundMeta ?? { status: 'found', binding: foundBinding };
+    return sawOpaque ? { status: 'opaque' } : { status: 'not_found' };
+  }
+
+  function nearestPackageType(absFile) {
+    let dir = A.dirname(ce(absFile));
+    let detected = null;
+    while (dir === K || dir.startsWith(K + A.sep)) {
+      const pkgFile = A.join(dir, 'package.json');
+      if (ve(pkgFile)) {
+        const rel = A.relative(K, pkgFile).split(A.sep).join('/');
+        try {
+          const parsed = JSON.parse(stripBom(G.readFileSync(pkgFile, 'utf8')));
+          if (detected === null) {
+            detected = parsed?.type === 'module' ? 'module' : parsed?.type === 'commonjs' ? 'cjs' : 'auto';
+          }
+        } catch {
+          C.push(`${rel} (invalid package.json)`);
+          return 'invalid';
+        }
+      }
+      const parent = A.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return detected ?? 'auto';
+  }
+
+  function nodeModuleFormatForRealTarget(realFile) {
+    if (/\.cjs$/i.test(realFile)) return 'cjs';
+    if (/\.mjs$/i.test(realFile)) return 'module';
+    if (/\.js$/i.test(realFile)) return nearestPackageType(realFile);
+    return 'cjs';
+  }
+
+  const distElectronRoot = A.resolve(K, 'dist-electron');
+  const distRoot = A.resolve(K, 'dist');
+  const guardMjsPath = A.resolve(K, 'src/dsh-plugin/zero-tool-guard.mjs');
+  const rootPkgPath = A.resolve(K, 'package.json');
+  const inAppPayload = (p) =>
+    p === distElectronRoot ||
+    p.startsWith(distElectronRoot + A.sep) ||
+    p === distRoot ||
+    p.startsWith(distRoot + A.sep) ||
+    p === guardMjsPath ||
+    p === rootPkgPath;
+
+  const visitedBackend = new Map();
+  const esmBareSet = new Set();
+  const cjsBareSet = new Set();
+  const esmLinkDetails = [];
+  const backendEsmGraph = new Map();
+  const backendEsmCheckList = [];
+  const cjsToEsmSyncImports = [];
+
+  let rootPkg = null;
+  const prodAllowedPackages = (() => {
+    const allowed = new Set();
+    try {
+      rootPkg = JSON.parse(stripBom(G.readFileSync(rootPkgPath, 'utf8')));
+      const queue = Object.keys(rootPkg?.dependencies ?? {});
+      while (queue.length) {
+        const pkgName = queue.pop();
+        if (!pkgName || allowed.has(pkgName)) continue;
+        allowed.add(pkgName);
+        const depPkgPath = A.join(K, 'node_modules', pkgName, 'package.json');
+        if (ve(depPkgPath)) {
+          try {
+            const depPkg = JSON.parse(stripBom(G.readFileSync(depPkgPath, 'utf8')));
+            for (const d of Object.keys(depPkg?.dependencies ?? {})) if (!allowed.has(d)) queue.push(d);
+            for (const d of Object.keys(depPkg?.optionalDependencies ?? {})) if (!allowed.has(d)) queue.push(d);
+          } catch {}
+        }
+      }
+    } catch {
+      C.push('package.json (invalid or missing)');
+    }
+    return allowed;
+  })();
+
+  const recordBareDependency = (callerRel, callerBaseFile, spec, isEsm, importType = null, requiredImps = []) => {
+    if (!spec) return;
+    if (isElectron40Builtin(spec)) {
+      if (isEsm && importType === 'json') {
+        C.push(`${callerRel} (invalid type: "json" import attribute for builtin '${spec}')`);
+      } else if (isEsm) {
+        const names = requiredImps.filter((q) => q.spec === spec).map((q) => q.importedName);
+        if (names.length > 0 && spec !== 'electron' && !spec.startsWith('electron/')) {
+          esmLinkDetails.push({ callerRel, callerFile: callerBaseFile, spec, importType, importedNames: names, isBuiltin: true });
+        }
+      }
+      return;
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(spec)) {
+      C.push(`${callerRel} (unsupported Electron 40 ${isEsm ? 'ESM' : 'CJS'} specifier: '${spec}')`);
+      return;
+    }
+    const pkgName = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0];
+    if (!prodAllowedPackages.has(pkgName)) {
+      C.push(`${callerRel} (unshipped or non-production dependency: '${spec}')`);
+      return;
+    }
+    if (isEsm) {
+      esmBareSet.add(spec);
+      const names = requiredImps.filter((q) => q.spec === spec).map((q) => q.importedName);
+      esmLinkDetails.push({ callerRel, callerFile: callerBaseFile, spec, importType, importedNames: names });
+    } else {
+      cjsBareSet.add(spec);
+      try {
+        const nmPrefix = ce(A.join(K, 'node_modules')) + A.sep;
+        const resolved = ce(Dn.createRequire(callerBaseFile).resolve(spec));
+        if (!resolved.startsWith(nmPrefix) || !ve(resolved)) {
+          C.push(`${callerRel} (escaped CJS dependency: '${spec}')`);
+        }
+      } catch {
+        C.push(`${callerRel} (unresolved CJS dependency: '${spec}')`);
+      }
+    }
+  };
+
+  function resolveLocalEsmSpec(baseUrlHref, spec) {
+    if (!spec) return null;
+    if (spec.startsWith('/')) {
+      const p = A.resolve(spec);
+      if (!inAppPayload(p)) return { absTarget: null, urlHref: ge(p).href, outOfApp: true };
+      const c = G.existsSync(p) ? ce(p) : p;
+      return inAppPayload(c)
+        ? { absTarget: c, urlHref: ge(c).href }
+        : { absTarget: null, urlHref: ge(p).href, outOfApp: true };
+    }
+    if (!/^(?:\.\.?\/|file:)/i.test(spec)) return null;
+    try {
+      const u = new URL(spec, baseUrlHref);
+      if (u.protocol !== 'file:') return null;
+      if (u.pathname.endsWith('/')) return { absTarget: null, urlHref: u.href, dirImport: true };
+      const p = A.resolve(ut(u));
+      if (!inAppPayload(p)) return { absTarget: null, urlHref: u.href, outOfApp: true };
+      const c = G.existsSync(p) ? ce(p) : p;
+      return inAppPayload(c)
+        ? { absTarget: c, urlHref: ge(c).href }
+        : { absTarget: null, urlHref: u.href, outOfApp: true };
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveLocalCjsSpec(baseFile, spec, callerRel = 'dist-electron') {
+    if (!spec || !/^\.\.?(?:\/|$)/.test(spec)) return null;
+    const candidate = A.resolve(A.dirname(baseFile), spec);
+    if (!inAppPayload(candidate)) {
+      C.push(`${callerRel} (require outside packaged app payload: '${spec}')`);
+      return null;
+    }
+    nearestPackageType(candidate);
+    const tryFile = (base) => {
+      if (ve(base)) return base;
+      for (const ext of ['.js', '.json', '.node']) {
+        if (ve(base + ext)) return base + ext;
+      }
+      return null;
+    };
+    const tryDirIndex = (dir) => {
+      for (const idx of ['index.js', 'index.json', 'index.node']) {
+        const full = A.join(dir, idx);
+        if (ve(full)) return full;
+      }
+      return null;
+    };
+    const tryDir = (dir) => {
+      const pkgFile = A.join(dir, 'package.json');
+      if (ve(pkgFile)) {
+        try {
+          const parsed = JSON.parse(stripBom(G.readFileSync(pkgFile, 'utf8')));
+          if (typeof parsed?.main === 'string' && parsed.main.trim()) {
+            const sub = A.resolve(dir, parsed.main);
+            if (inAppPayload(sub)) {
+              const found = tryFile(sub) ?? tryDirIndex(sub);
+              if (found) return found;
+            }
+          }
+        } catch {
+          C.push(`${A.relative(K, pkgFile).split(A.sep).join('/')} (invalid package.json)`);
+          return null;
+        }
+      }
+      return tryDirIndex(dir);
+    };
+    let resolved;
+    if (spec.endsWith('/')) {
+      resolved = tryDir(candidate);
+      if (!resolved) {
+        C.push(`${A.relative(K, candidate).split(A.sep).join('/')}/`);
+        return null;
+      }
+    } else {
+      resolved = tryFile(candidate) ?? tryDir(candidate) ?? candidate;
+    }
+    if (G.existsSync(resolved)) {
+      const real = ce(resolved);
+      if (!inAppPayload(real)) {
+        C.push(`${callerRel} (require symlink escaped packaged app payload: '${spec}')`);
+        return null;
+      }
+      return real;
+    }
+    return resolved;
+  }
+
+  function handleResolvedEsmLocalTarget(callerRel, specInfo, absTarget, targetHref, outOfApp = false) {
+    if (outOfApp) {
+      C.push(`${callerRel} (import outside packaged app payload: '${specInfo.spec}')`);
+      return;
+    }
+    if (!absTarget) {
+      C.push(`${callerRel} (ERR_UNSUPPORTED_DIR_IMPORT: '${specInfo.spec}')`);
+      return;
+    }
+    const rel = A.relative(K, absTarget).split(A.sep).join('/');
+    if (specInfo.badAttr) {
+      C.push(`${callerRel} (unsupported import attribute for '${specInfo.spec}')`);
+      return;
+    }
+    if (/\.json$/i.test(absTarget)) {
+      if (specInfo.importType !== 'json' && specInfo.importType !== 'dynamic') {
+        C.push(`${callerRel} (missing type: "json" import attribute for '${specInfo.spec}')`);
+        return;
+      }
+      jt(rel);
+      return;
+    }
+    if (specInfo.importType === 'json') {
+      C.push(`${callerRel} (invalid type: "json" import attribute for '${specInfo.spec}')`);
+      return;
+    }
+    if (/\.(?:[mc]?js)$/i.test(absTarget)) {
+      ee(rel);
+    } else {
+      C.push(`${callerRel} (unsupported ESM file extension: '${specInfo.spec}')`);
+    }
+  }
+
+  function handleResolvedCjsLocalTarget(callerRel, realTarget) {
+    const rel = A.relative(K, realTarget).split(A.sep).join('/');
+    if (/\.json$/i.test(realTarget)) {
+      jt(rel);
+    } else if (/\.node$/i.test(realTarget)) {
+      We(rel);
+    } else if (/\.mjs$/i.test(realTarget)) {
+      ee(rel, 'module');
+      cjsToEsmSyncImports.push({ callerRel, targetUrlHref: ge(ce(realTarget)).href });
+    } else if (/\.cjs$/i.test(realTarget)) {
+      ee(rel, 'cjs');
+    } else if (/\.js$/i.test(realTarget)) {
+      ee(rel);
+      cjsToEsmSyncImports.push({ callerRel, targetUrlHref: ge(ce(realTarget)).href });
+    } else {
+      ee(rel, 'cjs');
+    }
+  }
+
+  function ee(relPath, fallbackMode = null) {
+    if (fallbackMode === 'invalid' || !We(relPath)) return false;
+    const rawAbs = A.resolve(K, relPath);
+    const realTarget = ce(rawAbs);
+    if (!inAppPayload(realTarget)) {
+      C.push(`${relPath} (symlink target outside packaged app payload)`);
+      return false;
+    }
+    const realRel = A.relative(K, realTarget).split(A.sep).join('/');
+    const realHref = ge(realTarget).href;
+    // Always determine Node/Electron module format from the canonical realpath target
+    const fmt = /\.(?:[mc]?js)$/i.test(realTarget)
+      ? nodeModuleFormatForRealTarget(realTarget)
+      : (fallbackMode ?? 'cjs');
+    if (fmt === 'invalid') return false;
+
+    const visitKey = `${fmt}:${realHref}`;
+    if (visitedBackend.has(visitKey)) return visitedBackend.get(visitKey);
+    visitedBackend.set(visitKey, true);
+
+    let source;
+    try {
+      source = G.readFileSync(realTarget, 'utf8');
+    } catch {
+      C.push(realRel);
+      visitedBackend.set(visitKey, false);
+      return false;
+    }
+
+    let effectiveMode = fmt;
+    let analysis;
+    const resolveLocalImportedVal = (callerHref, spec, importedName) => {
+      if (!callerHref) return null;
+      const loc = resolveLocalEsmSpec(callerHref, spec);
+      if (!loc?.absTarget || !/\.(?:m?js)$/i.test(loc.absTarget)) return null;
+      const depRel = A.relative(K, loc.absTarget).split(A.sep).join('/');
+      ee(depRel);
+      const depMod = backendEsmGraph.get(loc.urlHref);
+      if (!depMod?.exportedValMap) return null;
+      if (importedName === '*') return depMod.exportedValMap;
+      const v = depMod.exportedValMap.get(importedName);
+      return isCap(v) || v?.k === 'str' || v?.k === 'url' ? v : null;
+    };
+    if (fmt === 'auto') {
+      const asCjs = xe(source, 'cjs', realTarget);
+      if (asCjs.valid) {
+        effectiveMode = 'cjs';
+        analysis = asCjs;
+      } else {
+        const asEsm = xe(source, 'module', realTarget, resolveLocalImportedVal);
+        if (asEsm.valid) {
+          effectiveMode = 'module';
+          analysis = asEsm;
+        } else {
+          effectiveMode = 'cjs';
+          analysis = asCjs;
+        }
+      }
+    } else {
+      analysis = xe(source, fmt, realTarget, fmt === 'module' ? resolveLocalImportedVal : null);
+    }
+
+    const {
+      valid,
+      esmSpecs,
+      cjsRequireSpecs,
+      cjsResolveSpecs,
+      builtinProbes,
+      requiredImports,
+      modErrors,
+    } = analysis;
+
+    if (!valid) {
+      C.push(`${realRel} (JavaScript syntax error)`);
+      visitedBackend.set(visitKey, false);
+    }
+    for (const me of modErrors ?? []) {
+      C.push(`${realRel} (${me})`);
+    }
+    for (const bp of builtinProbes ?? []) {
+      if (!isElectron40Builtin(bp)) {
+        C.push(`${realRel} (unsupported Electron 40 builtin module: '${bp}')`);
+      }
+    }
+
+    if (effectiveMode === 'module' && inAppPayload(realTarget)) {
+      backendEsmGraph.set(realHref, analysis);
+    }
+
+    if (inAppPayload(realTarget)) {
+      for (const specInfo of esmSpecs) {
+        const local = resolveLocalEsmSpec(realHref, specInfo.spec);
+        if (local) {
+          handleResolvedEsmLocalTarget(realRel, specInfo, local.absTarget, local.urlHref, !!local.outOfApp);
+        } else if (specInfo.spec?.startsWith('data:')) {
+          if (specInfo.badAttr) C.push(`${realRel} (unsupported import attribute for '${specInfo.spec}')`);
+        } else if (specInfo.spec) {
+          if (specInfo.badAttr) C.push(`${realRel} (unsupported import attribute for '${specInfo.spec}')`);
+          else recordBareDependency(realRel, realTarget, specInfo.spec, true, specInfo.importType, requiredImports);
+        }
+      }
+
+      for (const reqEntry of cjsRequireSpecs) {
+        const spec = typeof reqEntry === 'string' ? reqEntry : reqEntry.spec;
+        const baseFile = (typeof reqEntry === 'object' && reqEntry.base) || realTarget;
+        const dynBase = typeof reqEntry === 'object' && !!reqEntry.dynBase;
+        if (/^\.\.?(?:\/|$)/.test(spec)) {
+          if (!dynBase) {
+            const target = resolveLocalCjsSpec(baseFile, spec, realRel);
+            if (target) handleResolvedCjsLocalTarget(realRel, target);
+          }
+        } else if (spec?.startsWith('/')) {
+          const target = ce(A.resolve(spec));
+          if (inAppPayload(target)) handleResolvedCjsLocalTarget(realRel, target);
+          else C.push(`${realRel} (require outside packaged app payload: '${spec}')`);
+        } else {
+          recordBareDependency(realRel, baseFile, spec, false);
+        }
+      }
+
+      for (const resEntry of cjsResolveSpecs) {
+        const spec = typeof resEntry === 'string' ? resEntry : resEntry.spec;
+        const baseFile = (typeof resEntry === 'object' && resEntry.base) || realTarget;
+        const dynBase = typeof resEntry === 'object' && !!resEntry.dynBase;
+        if (/^\.\.?(?:\/|$)/.test(spec)) {
+          if (!dynBase) {
+            const target = resolveLocalCjsSpec(baseFile, spec, realRel);
+            if (target && !ve(target)) C.push(A.relative(K, target).split(A.sep).join('/'));
+          }
+        } else if (spec?.startsWith('/')) {
+          const target = ce(A.resolve(spec));
+          if (!inAppPayload(target) || !ve(target)) {
+            C.push(`${realRel} (require.resolve outside packaged app payload: '${spec}')`);
+          }
+        } else {
+          recordBareDependency(realRel, baseFile, spec, false);
+        }
+      }
+
+      if (effectiveMode === 'module' && valid) {
+        backendEsmCheckList.push({ relPath: realRel, moduleUrlHref: realHref, requiredImports });
+      }
+    }
+    return valid;
+  }
+
+  We('dist/index.html');
+  if (typeof rootPkg?.main === 'string' && rootPkg.main.trim()) {
+    let mainAbs = A.resolve(K, rootPkg.main);
+    if (!G.existsSync(mainAbs) || !ve(mainAbs)) {
+      try {
+        mainAbs = Dn.createRequire(rootPkgPath).resolve('./');
+      } catch {
+        // keep mainAbs so We(mainRel) reports the missing entry path
+      }
+    }
+    if (!inAppPayload(mainAbs)) {
+      C.push(`package.json (main outside packaged app payload: '${rootPkg.main}')`);
+    } else {
+      const mainRel = A.relative(K, mainAbs).split(A.sep).join('/');
+      ee(mainRel);
+    }
+  } else {
+    C.push('package.json (missing main entry)');
+  }
+
+  ee('dist-electron/electron/main.js');
+  ee('dist-electron/electron/preload.cjs');
+  ee('dist-electron/core/ledger-worker.js');
+  ee('dist-electron/core/dsh-runner.js');
+  ee('src/dsh-plugin/zero-tool-guard.mjs');
+
+  function verifyCompiledFromSrc(srcRelDir) {
+    const absDir = A.resolve(K, srcRelDir);
+    if (!G.existsSync(absDir)) return;
+    for (const ent of G.readdirSync(absDir, { withFileTypes: true })) {
+      const rel = A.posix.join(srcRelDir, ent.name);
+      if (ent.isDirectory()) {
+        verifyCompiledFromSrc(rel);
+      } else if (
+        ent.isFile() &&
+        !ent.name.endsWith('.d.ts') &&
+        !ent.name.endsWith('.d.mts') &&
+        !ent.name.endsWith('.d.cts')
+      ) {
+        if (ent.name.endsWith('.cts')) {
+          ee(rel.replace(/^src\//, 'dist-electron/').replace(/\.cts$/, '.cjs'));
+        } else if (ent.name.endsWith('.mts')) {
+          ee(rel.replace(/^src\//, 'dist-electron/').replace(/\.mts$/, '.mjs'));
+        } else if (ent.name.endsWith('.ts')) {
+          ee(rel.replace(/^src\//, 'dist-electron/').replace(/\.ts$/, '.js'));
+        }
+      }
+    }
+  }
+  for (const d of ['src/electron', 'src/core', 'src/bridges', 'src/shared']) {
+    verifyCompiledFromSrc(d);
+  }
+
+  function walkBuiltDistElectron(relDir) {
+    const absDir = A.resolve(K, relDir);
+    if (!G.existsSync(absDir)) return;
+    for (const ent of G.readdirSync(absDir, { withFileTypes: true })) {
+      const rel = A.posix.join(relDir, ent.name);
+      const full = A.join(absDir, ent.name);
+      const lst = G.lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        if (/\.(?:[mc]?js)$/i.test(ent.name)) ee(rel);
+      } else if (lst.isDirectory()) {
+        walkBuiltDistElectron(rel);
+      } else if (lst.isFile() && /\.(?:[mc]?js)$/i.test(ent.name)) {
+        ee(rel);
+      }
+    }
+  }
+  walkBuiltDistElectron('dist-electron');
+
+  // Build bare ESM resolver (direct function if target root === current script root, else batch subprocess in K)
+  let esmResolve = typeof options.esmResolve === 'function' ? options.esmResolve : null;
+  if (!esmResolve && esmBareSet.size > 0) {
+    const selfRoot = ce(A.resolve(A.dirname(ut(import.meta.url)), '..'));
+    if (K === selfRoot) {
+      esmResolve = (s) => import.meta.resolve(s);
+    } else {
+      const probeRes = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          'const s=JSON.parse(process.argv[1]),o={};for(const x of s){try{o[x]={h:import.meta.resolve(x)}}catch(e){o[x]={e:e.message}}}process.stdout.write(JSON.stringify(o));',
+          JSON.stringify([...esmBareSet]),
+        ],
+        { cwd: K, encoding: 'utf8', timeout: 15000 }
+      );
+      if (probeRes.status === 0 && probeRes.stdout) {
+        const table = JSON.parse(probeRes.stdout);
+        esmResolve = (s) => {
+          const row = table[s];
+          if (!row || row.e) throw new Error(row?.e ?? `Cannot resolve '${s}'`);
+          return row.h;
+        };
+      }
+    }
+  }
+
+  // Populate bareExportMap for all referenced bare packages & builtins (supports direct imports AND export * barrels)
+  const bareExportMap = new Map();
+  const loadBareExportSurface = async (spec) => {
+    if (bareExportMap.has(spec)) return bareExportMap.get(spec);
+    if (spec === 'electron' || spec.startsWith('electron/')) {
+      const entry = { kind: 'opaque' };
+      bareExportMap.set(spec, entry);
+      return entry;
+    }
+    if (isElectron40Builtin(spec)) {
+      try {
+        const bUrl = spec.startsWith('node:') ? spec : `node:${spec}`;
+        const ns = await import(bUrl);
+        const entry = {
+          kind: 'pkg',
+          moduleId: bUrl,
+          exports: new Set(Reflect.ownKeys(ns).filter((k) => typeof k === 'string')),
+        };
+        bareExportMap.set(spec, entry);
+        return entry;
+      } catch {
+        const entry = { kind: 'opaque' };
+        bareExportMap.set(spec, entry);
+        return entry;
+      }
+    }
+    if (!esmResolve) {
+      const entry = { kind: 'opaque' };
+      bareExportMap.set(spec, entry);
+      return entry;
+    }
+    const nmPrefix = ce(A.join(K, 'node_modules')) + A.sep;
+    let resolvedHref;
+    try {
+      resolvedHref = esmResolve(spec);
+    } catch (err) {
+      const entry = { kind: 'error', err: `unresolved ESM dependency '${spec}': ${err.message}` };
+      bareExportMap.set(spec, entry);
+      return entry;
+    }
+    let resolvedPath;
+    try {
+      resolvedPath = ce(ut(resolvedHref));
+    } catch {
+      const entry = { kind: 'error', err: `invalid resolved ESM URL for '${spec}': ${resolvedHref}` };
+      bareExportMap.set(spec, entry);
+      return entry;
+    }
+    if (!resolvedPath.startsWith(nmPrefix) || !ve(resolvedPath)) {
+      const entry = { kind: 'error', err: `escaped ESM dependency '${spec}': ${resolvedPath}` };
+      bareExportMap.set(spec, entry);
+      return entry;
+    }
+    const canonicalHref = ge(resolvedPath).href;
+    if (/\.json$/i.test(resolvedPath)) {
+      let jsonOk = true;
+      try {
+        JSON.parse(stripBom(G.readFileSync(resolvedPath, 'utf8')));
+      } catch {
+        jsonOk = false;
+      }
+      const entry = jsonOk
+        ? { kind: 'json', moduleId: canonicalHref, resolvedPath }
+        : { kind: 'error', err: `invalid JSON in '${spec}'` };
+      bareExportMap.set(spec, entry);
+      return entry;
+    }
+    try {
+      const ns = await import(canonicalHref);
+      const entry = {
+        kind: 'pkg',
+        moduleId: canonicalHref,
+        resolvedPath,
+        exports: new Set(Reflect.ownKeys(ns).filter((k) => typeof k === 'string')),
+      };
+      bareExportMap.set(spec, entry);
+      return entry;
+    } catch (err) {
+      const entry = { kind: 'error', err: `ESM load error for '${spec}': ${String(err?.message ?? err).split('\n')[0]}` };
+      bareExportMap.set(spec, entry);
+      return entry;
+    }
+  };
+
+  for (const spec of esmBareSet) {
+    await loadBareExportSurface(spec);
+  }
+  for (const detail of esmLinkDetails) {
+    if (detail.isBuiltin) await loadBareExportSurface(detail.spec);
+  }
+
+  for (const detail of esmLinkDetails) {
+    const surf = await loadBareExportSurface(detail.spec);
+    if (surf.kind === 'error') {
+      C.push(`${detail.callerRel} (${surf.err})`);
+      continue;
+    }
+    if (surf.kind === 'json') {
+      if (detail.importType !== 'json' && detail.importType !== 'dynamic') {
+        C.push(`${detail.callerRel} (missing type: "json" import attribute for '${detail.spec}')`);
+        continue;
+      }
+      for (const imp of detail.importedNames) {
+        if (imp !== 'default') {
+          C.push(`${detail.callerRel} (ESM link error: JSON module '${detail.spec}' has no named export '${imp}')`);
+        }
+      }
+    } else if (surf.kind === 'pkg') {
+      if (detail.importType === 'json') {
+        C.push(`${detail.callerRel} (invalid type: "json" import attribute for '${detail.spec}')`);
+        continue;
+      }
+      for (const imp of detail.importedNames) {
+        if (!surf.exports.has(imp)) {
+          C.push(`${detail.callerRel} (ESM link error for '${detail.spec}': Named export '${imp}' not found)`);
+        }
+      }
+    }
+  }
+
+  function resolveBackendGraphTarget(callerUrlHref, spec) {
+    const local = resolveLocalEsmSpec(callerUrlHref, spec);
+    if (local) {
+      if (!local.absTarget) return { kind: 'opaque' };
+      if (/\.json$/i.test(local.absTarget)) {
+        return wt(local.absTarget) ? { kind: 'json', moduleId: local.urlHref } : { kind: 'opaque' };
+      }
+      if (!/\.(?:m?js)$/i.test(local.absTarget)) return { kind: 'opaque' };
+      const parsed = backendEsmGraph.get(local.urlHref);
+      return !parsed || !parsed.valid ? { kind: 'opaque' } : { kind: 'esm', moduleId: local.urlHref };
+    }
+    if (bareExportMap.has(spec)) {
+      const surf = bareExportMap.get(spec);
+      if (surf.kind === 'json' || surf.kind === 'pkg') return surf;
+    }
+    return { kind: 'opaque' };
+  }
+
+  for (const { relPath, moduleUrlHref, requiredImports } of backendEsmCheckList) {
+    for (const imp of requiredImports) {
+      const target = resolveBackendGraphTarget(moduleUrlHref, imp.spec);
+      if (target.kind === 'json' && imp.importedName !== 'default') {
+        C.push(`${relPath} (ESM link error: '${imp.spec}' does not provide export '${imp.importedName}')`);
+      } else if (target.kind === 'esm') {
+        const res = Pe(target.moduleId, imp.importedName, backendEsmGraph, resolveBackendGraphTarget);
+        if (res.status === 'not_found' || res.status === 'ambiguous' || res.status === 'circular') {
+          C.push(`${relPath} (ESM link error: '${imp.spec}' does not provide export '${imp.importedName}')`);
+        } else if (res.status === 'found' && res.pkgSpec && res.pkgExport && !isElectron40Builtin(res.pkgSpec)) {
+          // Record indirect star-reexported bare bindings so isolated staging verifies them under Electron 40 too
+          esmLinkDetails.push({
+            callerRel: relPath,
+            callerFile: ut(moduleUrlHref),
+            spec: res.pkgSpec,
+            importType: null,
+            importedNames: [res.pkgExport],
+          });
+        }
+      }
+    }
+  }
+
+  const hasSyncTla = (urlHref, seen = new Set()) => {
+    if (seen.has(urlHref)) return false;
+    seen.add(urlHref);
+    const mod = backendEsmGraph.get(urlHref);
+    if (!mod || !mod.valid) return false;
+    if (mod.hasTopLevelAwait) return true;
+    for (const sp of mod.esmSpecs) {
+      if (!sp.isStatic) continue;
+      const loc = resolveLocalEsmSpec(urlHref, sp.spec);
+      if (loc?.urlHref && hasSyncTla(loc.urlHref, seen)) return true;
+    }
+    return false;
+  };
+  for (const { callerRel, targetUrlHref } of cjsToEsmSyncImports) {
+    if (hasSyncTla(targetUrlHref)) {
+      C.push(`${callerRel} (ERR_REQUIRE_ASYNC_MODULE: cannot require() ES module with top-level await)`);
+    }
+  }
+
+  function verifyRendererDist() {
+  const bn = parseInt, ur = "http://www.w3.org/1999/xhtml", Ue = A.resolve(Mt, "dist"), $t = A.join(Ue, "index.html");
+  if (G.existsSync($t)) {
+    let Ze = function(t) {
+      if (!t || typeof t != "object") return null;
+      if (t.type === "Number") return {};
+      if (t.type === Yn) return { P: 1 };
+      if (t.type === P) {
+        const l = W(t.name).toLowerCase();
+        return l === "pi" || l === "e" || l === "infinity" || l === "-infinity" || l === "nan" ? {} : null;
+      }
+      if (t.type === bt) {
+        const l = W(t.unit).toLowerCase();
+        return v.has(l) ? { L: 1 } : y.has(l) ? { R: 1 } : T.has(l) ? { T: 1 } : Te.has(l) ? { A: 1 } : b.has(l) ? { F: 1 } : j.has(l) ? { X: 1 } : null;
+      }
+      if (t.type === Xn) return Q(t.children);
+      if (t.type === _e) {
+        const l = W(t.name).toLowerCase();
+        if (l === "calc") return Q(t.children);
+        const s = te(t.children ?? []);
+        if (s.some((n) => n.length === 0)) return null;
+        if (l === "min" || l === "max" || l === "hypot") {
+          let n = null, f = null;
+          for (const a of s) {
+            const u = Q(a);
+            if (!u) return null;
+            const h = S(u);
+            if (f !== null && f !== h) return null;
+            n = u, f = h;
+          }
+          return n;
+        }
+        if (l === "clamp") {
+          if (s.length !== 3) return null;
+          let n = null, f = null;
+          for (let a = 0; a < 3; a += 1) {
+            const u = s[a];
+            if ((a === 0 || a === 2) && u.length === 1 && u[0].type === P && W(u[0].name).toLowerCase() === "none") continue;
+            const h = Q(u);
+            if (!h) return null;
+            const k = S(h);
+            if (f !== null && f !== k) return null;
+            n = h, f = k;
+          }
+          return n;
+        }
+        if (l === "abs" || l === "sign") {
+          if (s.length !== 1) return null;
+          const n = Q(s[0]);
+          return n ? l === "sign" ? {} : n : null;
+        }
+        if (l === "sqrt" || l === "exp") return s.length !== 1 ? null : S(Q(s[0])) === "" ? {} : null;
+        if (l === "pow") return s.length !== 2 ? null : S(Q(s[0])) === "" && S(Q(s[1])) === "" ? {} : null;
+        if (l === "log") return s.length !== 1 && s.length !== 2 ? null : s.every((n) => S(Q(n)) === "") ? {} : null;
+        if (l === "sin" || l === "cos" || l === "tan") {
+          if (s.length !== 1) return null;
+          const n = S(Q(s[0]));
+          return n === "" || n === "A:1" ? {} : null;
+        }
+        if (l === "asin" || l === "acos" || l === "atan") return s.length !== 1 ? null : S(Q(s[0])) === "" ? {
+          A: 1
+        } : null;
+        if (l === "atan2") {
+          if (s.length !== 2) return null;
+          const n = S(Q(s[0])), f = S(Q(s[1]));
+          return n !== null && n === f ? { A: 1 } : null;
+        }
+        if (l === "mod" || l === "rem") {
+          if (s.length !== 2) return null;
+          const n = Q(s[0]), f = Q(s[1]);
+          return n && f && S(n) === S(f) ? n : null;
+        }
+        if (l === "round") {
+          let n = 0;
+          s.length >= 2 && s[0].length === 1 && s[0][0].type === P && /^(?:nearest|up|down|to-zero)$/i.test(W(s[0][0].name)) && (n = 1);
+          const f = s.slice(n);
+          if (f.length !== 1 && f.length !== 2) return null;
+          const a = Q(f[0]);
+          if (!a) return null;
+          if (f.length === 2) {
+            const u = Q(f[1]);
+            if (!u || S(a) !== S(u)) return null;
+          } else if (S(a) !== "") return null;
+          return a;
+        }
+      }
+      return null;
+    }, ft = function(t, l = ge(t).href) {
+      if (Xe.has(l)) return Xe.get(l);
+      Xe.set(l, true);
+      const s = A.posix.join("dist", A.relative(Ue, t).split(A.sep).join("/"));
+      let n;
+      try {
+        n = G.readFileSync(t, "utf8");
+      } catch {
+        return C.push(s), Xe.set(l, false), false;
+      }
+      const f = xe(n, "module", ce(t)), { valid: a, esmSpecs: u, requiredImports: h } = f;
+      return Ct.set(l, f), a || (C.push(`${s} (JavaScript syntax error)`), Xe.set(l, false)), lt(u, new URL(l), s), a && xn(s, l, h), a;
+    }, $n = function(t) {
+      if (Ye.has(t)) return Ye.get(t);
+      Ye.set(t, true);
+      const l = A.posix.join("dist", A.relative(Ue, t).split(A.sep).join("/"));
+      let s;
+      try {
+        s = G.readFileSync(t, "utf8");
+      } catch {
+        return C.push(l), Ye.set(t, false), false;
+      }
+      const { valid: n, esmSpecs: f } = xe(s, "classic", ce(t));
+      return n || (C.push(`${l} (JavaScript syntax error)`), Ye.set(t, false)), lt(f, ge(t), l), n;
+    };
+    const e = G.readFileSync($t, "utf8"), o = er.parse(e, {
+      scriptingEnabled: true
+    }), r = (t) => String(t ?? "").replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ""), p = (t, l) => {
+      for (const s of t.attrs ?? []) if (!s.prefix && s.name === l) return s.value;
+      return null;
+    }, c = (t, l) => p(t, l) !== null, d = [], g = (t, l, s, n) => {
+      const f = !!(t && t.tagName), a = !!(f && t.namespaceURI === ur);
+      let u = l, h = s, k = n;
+      a ? (t.__parentHtmlEl = l, t.__inHead = s || t.tagName === "head", t.__inMediaFallback = n, d.push(t), u = t, t.tagName === "head" && (h = true), (t.tagName === "video" || t.tagName === "audio" || t.tagName === "canvas") && (k = true)) : f && (u = null, h = false);
+      for (const M of t?.childNodes ?? []) g(M, u, h, k);
+    };
+    g(o, null, false, false);
+    const $ = ge($t), q = [], R = [];
+    let E = false, N = $;
+    const se = (t) => {
+      for (const l of q) {
+        if (l.length === 0 || l.includes("'none'")) return false;
+        let s = false;
+        for (const n of l) {
+          if (n === "*") {
+            s = true;
+            break;
+          }
+          if (n === "'self'" && t.protocol === "file:") {
+            s = true;
+            break;
+          }
+          if (/^[a-z][a-z0-9+.-]*:$/.test(n) && t.protocol.toLowerCase() === n) {
+            s = true;
+            break;
+          }
+        }
+        if (!s) return false;
+      }
+      return true;
+    }, ke = (t, l) => {
+      const s = c(t, "nonce") ? p(t, "nonce") : "";
+      for (const n of R) {
+        const f = n.map((h) => h.toLowerCase());
+        if (f.length === 0 || f.includes("'none'")) return false;
+        let a = false, u = false;
+        for (const h of n) {
+          if (h.toLowerCase() === "'strict-dynamic'") {
+            u = true;
+            continue;
+          }
+          const M = /^'nonce-([^']+)'$/i.exec(h);
+          if (M) {
+            u = true, s && s === M[1] && (a = true);
+            continue;
+          }
+          const H = /^'(sha256|sha384|sha512)-([^']+)'$/i.exec(h);
+          if (H) {
+            u = true;
+            const F = H[1].toLowerCase();
+            Vn.createHash(F).update(l, "utf8").digest("base64") === H[2] && (a = true);
+          }
+        }
+        if (!a && !(!u && f.includes("'unsafe-inline'"))) return false;
+      }
+      return true;
+    }, ye = () => N, Fe = (t) => t === 0 || t > 1114111 || t >= 55296 && t <= 57343 ? "\uFFFD" : String.fromCodePoint(t), W = (t) => {
+      const l = String(t ?? "");
+      if (!l.includes("\\")) return l;
+      let s = "", n = 0;
+      const f = l.length;
+      for (; n < f; ) {
+        if (l[n] !== "\\") {
+          s += l[n], n += 1;
+          continue;
+        }
+        if (n + 1 >= f) {
+          s += "\uFFFD";
+          break;
+        }
+        const a = l[n + 1];
+        if (a === `
+` || a === "\r" || a === "\f") {
+          s += l[n], n += 1;
+          continue;
+        }
+        const u = /^[0-9a-fA-F]{1,6}/.exec(l.slice(n + 1, n + 7));
+        if (u) {
+          const h = bn(u[0], 16);
+          s += Fe(h), n += 1 + u[0].length, l[n] === "\r" && l[n + 1] === `
+` ? n += 2 : n < f && /[\t\n\f\r ]/.test(l[n]) && (n += 1);
+          continue;
+        }
+        s += a, n += 2;
+      }
+      return s;
+    }, z = (t, l = false) => {
+      const s = String(t ?? "");
+      let n = "", f = 0;
+      const a = s.length;
+      for (; f < a; ) {
+        const u = s[f];
+        if (u === '"' || u === "'") {
+          const h = u;
+          for (n += u, f += 1; f < a; ) {
+            if (s[f] === "\\" && f + 1 < a) {
+              n += s[f] + s[f + 1], f += 2;
+              continue;
+            }
+            if (n += s[f], s[f] === h) {
+              f += 1;
+              break;
+            }
+            f += 1;
+          }
+          continue;
+        }
+        if (u === "/" && s[f + 1] === "*") {
+          const h = s.indexOf("*/", f + 2);
+          f = h >= 0 ? h + 2 : a, n += " ";
+          continue;
+        }
+        if (u === "\\") {
+          if (f + 1 >= a) {
+            n += "\uFFFD";
+            break;
+          }
+          const h = s[f + 1];
+          if (h === `
+` || h === "\r" || h === "\f") {
+            n += u, f += 1;
+            continue;
+          }
+          const k = /^[0-9a-fA-F]{1,6}/.exec(s.slice(f + 1, f + 7));
+          if (k) {
+            const M = bn(k[0], 16), H = Fe(M);
+            l ? /^[a-zA-Z_\u0080-\u{10ffff}]$/u.test(H) || /^[0-9-]$/.test(H) && /[a-zA-Z0-9_]$/.test(n) ? n += H : M <= 31 || M === 127 || /^[0-9-]$/.test(H) ? n += "\\" + k[0] + " " : n += "\\" + H : n += H, f += 1 + k[0].length, s[f] === "\r" && s[f + 1] === `
+` ? f += 2 : f < a && /[\t\n\f\r ]/.test(s[f]) && (f += 1);
+            continue;
+          }
+          l && !/[a-zA-Z0-9_-]/.test(h) ? n += "\\" + h : n += h, f += 2;
+          continue;
+        }
+        n += u, f += 1;
+      }
+      return n;
+    }, x = /* @__PURE__ */ new Set(["only", "not", "and", "or", "layer"]), he = "length", i = "integer", L = Z("0 1"), m = Z("no-preference reduce"), B = Z("standard high"), J = Z("none coarse fine"), _ = Z("none hover"), w = /* @__PURE__ */ new Map([["width", he], ["height", he], ["device-width", he], ["device-height", he], ["aspect-ratio", "ratio"], ["device-aspect-ratio", "ratio"], ["resolution", "resolution"], ["device-pixel-ratio", "number"], ["-webkit-device-pixel-ratio", "number"], ["color", i], ["color-index", i], ["monochrome", i], ["horizontal-viewport-segments", i], ["vertical-viewport-segments", i], ["grid", L], ["-webkit-transform-3d", L], ["transform-3d", L], ["orientation", Z("portrait landscape")], ["scan", Z("interlace progressive")], ["update", Z("none slow fast")], ["overflow-block", Z("none scroll optional-paged paged")], ["overflow-inline", Z("none scroll")], ["color-gamut", Z("srgb p3 rec2020")], ["dynamic-range", B], ["video-dynamic-range", B], ["pointer", J], ["any-pointer", J], ["hover", _], ["any-hover", _], ["prefers-color-scheme", Z("light dark")], ["prefers-contrast", Z("no-preference more less custom")], ["prefers-reduced-motion", m], ["prefers-reduced-transparency", m], ["prefers-reduced-data", m], ["forced-colors", Z("none active")], ["inverted-colors", Z("none inverted")], ["scripting", Z("none initial-only enabled")], ["display-mode", Z("fullscreen standalone minimal-ui browser window-controls-overlay picture-in-picture")], ["nav-controls", Z("none back")]]), v = Z("px em rem ex rex cap rcap ch rch ic ric lh rlh vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax cm mm q in pt pc"), y = /* @__PURE__ */ new Set(["dpi", "dpcm", "dppx", "x"]), T = /* @__PURE__ */ new Set(["s", "ms"]), Te = /* @__PURE__ */ new Set(["deg", "grad", "rad", "turn"]), b = /* @__PURE__ */ new Set(["hz", "khz"]), j = /* @__PURE__ */ new Set(["fr"]), S = (t) => {
+      if (!t) return null;
+      const l = [];
+      for (const s of ["L", "R", "T", "A", "F", "X", "P"]) {
+        const n = t[s] || 0;
+        n !== 0 && l.push(`${s}:${n}`);
+      }
+      return l.join(",");
+    }, U = (t, l, s) => {
+      const n = {};
+      for (const f of ["L", "R", "T", "A", "F", "X", "P"]) n[f] = (t[f] || 0) + s * (l[f] || 0);
+      return n;
+    }, te = (t) => {
+      const l = [[]];
+      for (const s of t) s.type === De && r(s.value) === "," ? l.push([]) : s.type !== gt && l[l.length - 1].push(s);
+      return l;
+    }, Q = (t) => {
+      const l = (t ?? []).filter((a) => a && a.type !== gt);
+      if (l.length === 0) return null;
+      const s = [[]];
+      for (let a = 0; a < l.length; a += 1) {
+        const u = l[a];
+        if (u.type === De && (r(u.value) === "+" || r(u.value) === "-")) {
+          if (s[s.length - 1].length === 0) return null;
+          s.push([]);
+        } else s[s.length - 1].push(u);
+      }
+      let n = null, f = null;
+      for (const a of s) {
+        if (a.length === 0) return null;
+        let u = Ze(a[0]);
+        if (!u) return null;
+        for (let k = 1; k < a.length; k += 2) {
+          const M = a[k], H = a[k + 1];
+          if (!M || !H || M.type !== De) return null;
+          const F = r(M.value), O = Ze(H);
+          if (!O) return null;
+          if (F === "*") u = U(u, O, 1);
+          else if (F === "/") u = U(u, O, -1);
+          else return null;
+        }
+        const h = S(u);
+        if (f === null) n = u, f = h;
+        else if (f !== h) return null;
+      }
+      return n;
+    }, X = (t) => {
+      try {
+        const l = re.toPlainObject(re.parse(t, { context: "value" }));
+        return S(Q(l?.children));
+      } catch {
+        return null;
+      }
+    }, Y = (t, l, s) => {
+      if (!l || typeof l != "object") return false;
+      const n = l.loc ? r(s.slice(l.loc.start.offset, l.loc.end.offset)) : "";
+      if (!n) return false;
+      if (t === "length") return re.lexer.matchType("length", n).error !== null ? false : l.type === "Number" ? Number(l.value) === 0 : l.type === bt ? v.has(W(l.unit).toLowerCase()) : X(n) === "L:1";
+      if (t === "resolution") return re.lexer.matchType("resolution", n).error !== null ? false : l.type === bt ? Number(l.value) >= 0 && y.has(W(l.unit).toLowerCase()) : X(n) === "R:1";
+      if (t === "number") return re.lexer.matchType("number", n).error !== null ? false : l.type === "Number" ? Number(l.value) >= 0 : X(n) === "";
+      if (t === "integer") return re.lexer.matchType("integer", n).error !== null ? false : l.type === "Number" ? /^[+-]?\d+$/.test(String(l.value)) && Number(l.value) >= 0 : X(n) === "";
+      if (t === "ratio") return !(/%/.test(n) || re.lexer.matchType("ratio", n).error !== null);
+      if (t instanceof Set) {
+        if (l.type === P) return t.has(W(l.name).toLowerCase());
+        if (l.type === "Number") return t.has(String(l.value));
+      }
+      return false;
+    }, pe = (t) => t === "true" ? "false" : t === "false" ? "true" : "unknown", V = (t, l) => t === "false" || l === "false" ? "false" : t === "true" && l === "true" ? "true" : "unknown", ie = (t, l) => t === "true" || l === "true" ? "true" : t === "false" && l === "false" ? "false" : "unknown", we = (t) => {
+      const l = /* @__PURE__ */ new Set();
+      for (const s of t) l.add(pe(s));
+      return l;
+    }, qe = (t, l, s) => {
+      const n = /* @__PURE__ */ new Set();
+      for (const f of t) for (const a of l) n.add(s(f, a));
+      return n;
+    }, it = (t, l, s) => {
+      if (!t || typeof t != "object" || t.type === "Raw") return null;
+      if (t.type === Pt) {
+        if (t.function === null && Array.isArray(t.children) && t.children.length === 1 && t.children[0]?.type === "Raw") {
+          const n = r(t.children[0].value ?? "");
+          if (n.includes("=") && !/[<>]/.test(n)) {
+            const f = n.split("=");
+            if (f.length === 2 && r(f[0]) && r(f[1])) {
+              const a = `(${r(f[0])} <= ${r(f[1])})`;
+              try {
+                const h = re.toPlainObject(re.parse(a, { context: "mediaQuery", positions: true }))?.condition?.children?.[0];
+                if (h?.type === Yt) return it(h, false, a);
+              } catch {
+                return null;
+              }
+            }
+            return null;
+          }
+          return /^[a-zA-Z_-][a-zA-Z0-9_-]*\s*:\s*$/.test(n) ? null : /^[a-zA-Z_-][a-zA-Z0-9_-]*(?:[\t\n\f\r :]|$)/.test(n) && !/[<>]/.test(n) ? /* @__PURE__ */ new Set(["unknown"]) : null;
+        }
+        return typeof t.function == "string" && t.function.length > 0 ? /* @__PURE__ */ new Set(["unknown"]) : null;
+      }
+      if (t.type === Kt) {
+        const n = t.children ?? [];
+        if (n.length === 2 && n[0]?.type === P && W(n[0].name).toLowerCase() === "not") {
+          const u = it(n[1], true, s);
+          return u ? we(u) : null;
+        }
+        if (n.length < 1 || n.length % 2 !== 1) return null;
+        let f = null, a = null;
+        for (let u = 0; u < n.length; u += 1) if (u % 2 === 0) {
+          const h = it(n[u], true, s);
+          if (!h) return null;
+          a = a === null ? h : qe(a, h, f === "or" ? ie : V);
+        } else {
+          if (n[u]?.type !== P) return null;
+          const h = W(n[u].name).toLowerCase();
+          if (h !== "and" && h !== "or" || h === "or" && !l || f !== null && f !== h) return null;
+          f = h;
+        }
+        return a;
+      }
+      if (t.type === Kn) {
+        const n = W(t.name).toLowerCase();
+        if (t.value === null) return /^(?:-webkit-)?(?:min|max)-/.test(n) ? /* @__PURE__ */ new Set(["unknown"]) : w.has(n) ? /* @__PURE__ */ new Set(["true", "false"]) : /* @__PURE__ */ new Set(["unknown"]);
+        if (t.value.type === "Raw" && r(t.value.value ?? "") === "") return null;
+        let f = n, a = false;
+        f.startsWith("-webkit-min-") || f.startsWith("-webkit-max-") ? (f = "-webkit-" + f.slice(12), a = true) : (f.startsWith("min-") || f.startsWith("max-")) && (f = f.slice(4), a = true);
+        const u = w.get(f);
+        return !u || a && u instanceof Set ? /* @__PURE__ */ new Set(["unknown"]) : Y(u, t.value, s) ? /* @__PURE__ */ new Set(["true", "false"]) : /* @__PURE__ */ new Set(["unknown"]);
+      }
+      if (t.type === Yt) {
+        if (t.right === null) {
+          const k = t.left?.type === P, M = t.middle?.type === P;
+          if (k === M) return null;
+          const H = k ? t.left : t.middle, F = k ? t.middle : t.left, O = w.get(W(H.name).toLowerCase());
+          return !O || O instanceof Set ? /* @__PURE__ */ new Set(["unknown"]) : Y(O, F, s) ? /* @__PURE__ */ new Set(["true", "false"]) : /* @__PURE__ */ new Set(["unknown"]);
+        }
+        if (t.middle?.type !== P || t.left?.type === P || t.right?.type === P) return null;
+        const n = t.leftComparison, f = t.rightComparison;
+        if (!((n === "<" || n === "<=") && (f === "<" || f === "<=")) && !((n === ">" || n === ">=") && (f === ">" || f === ">="))) return null;
+        const h = w.get(W(t.middle.name).toLowerCase());
+        return !h || h instanceof Set ? /* @__PURE__ */ new Set(["unknown"]) : Y(h, t.left, s) && Y(h, t.right, s) ? /* @__PURE__ */ new Set(["true", "false"]) : /* @__PURE__ */ new Set(["unknown"]);
+      }
+      return null;
+    }, pr = (t) => {
+      const l = r(z(t, false));
+      if (l === "" || re.lexer.matchType("media-query", l).error !== null) return "never";
+      let s;
+      try {
+        s = re.toPlainObject(re.parse(l, { context: "mediaQuery", positions: true }));
+      } catch {
+        return "never";
+      }
+      if (!s || s.type !== "MediaQuery") return "never";
+      const n = s.modifier ? W(s.modifier).toLowerCase() : "", f = s.mediaType ? W(s.mediaType).toLowerCase() : null;
+      if (f !== null && x.has(f)) return "never";
+      const a = s.condition !== null ? it(s.condition, f === null, l) : /* @__PURE__ */ new Set(["true"]);
+      if (!a) return "never";
+      let h = qe(f === null || f === "all" || f === "screen" ? /* @__PURE__ */ new Set(["true"]) : /* @__PURE__ */ new Set(["false"]), a, V);
+      return n === "not" && (h = we(h)), h.has("true") ? h.size === 1 ? "always" : "conditional" : "never";
+    }, ze = (t) => {
+      if (t == null) return "always";
+      const l = r(z(String(t), false));
+      if (l === "") return "always";
+      const s = [];
+      let n = "", f = 0;
+      for (let u = 0; u < l.length; u += 1) {
+        const h = l[u];
+        if (h === '"' || h === "'") {
+          const k = h;
+          for (n += h, u += 1; u < l.length; ) {
+            if (l[u] === "\\" && u + 1 < l.length) {
+              n += l[u] + l[u + 1], u += 2;
+              continue;
+            }
+            if (n += l[u], l[u] === k) break;
+            u += 1;
+          }
+          continue;
+        }
+        if (h === "(") f += 1;
+        else if (h === ")") f -= 1;
+        else if (h === "," && f === 0) {
+          s.push(n), n = "";
+          continue;
+        }
+        n += h;
+      }
+      s.push(n);
+      let a = false;
+      for (const u of s) {
+        const h = pr(u);
+        if (h === "always") return "always";
+        h === "conditional" && (a = true);
+      }
+      return a ? "conditional" : "never";
+    }, ar = Z("active after any-link autofill backdrop before checked default defined dir disabled empty enabled file-selector-button first-child first-letter first-line first-of-type focus focus-visible focus-within fullscreen future grammar-error has host host-context hover in-range indeterminate invalid is lang last-child last-of-type link marker modal not nth-child nth-last-child nth-last-of-type nth-of-type only-child only-of-type open optional out-of-range part past paused picture-in-picture placeholder placeholder-shown playing popover-open read-only read-write required root scope selection slotted spelling-error state target target-text user-invalid user-valid valid visited where"), dr = /* @__PURE__ */ new Set(["woff2", "woff", "truetype", "opentype", "collection"]), mr = /* @__PURE__ */ new Set(["color-colrv0", "color-colrv1", "color-sbix", "color-cbdt", "features-opentype", "features-aat", "variations", "palettes"]), Tt = (t) => {
+      if (!t || typeof t != "object" || t.type === "Raw") return false;
+      if (t.type === Wn || t.type === Nn) {
+        const l = W(t.name).toLowerCase();
+        if (!l.startsWith("-webkit-") && !ar.has(l)) return false;
+      }
+      for (const l of Object.keys(t)) {
+        if (l === "loc") continue;
+        const s = t[l];
+        if (Array.isArray(s)) {
+          for (const n of s) if (n && typeof n == "object" && !Tt(n)) return false;
+        } else if (s && typeof s == "object" && !Tt(s)) return false;
+      }
+      return true;
+    }, yr = (t) => {
+      let l = false, s = false;
+      const n = (f) => {
+        if (!(!f || typeof f != "object" || s)) {
+          if (f.type === _e) {
+            const a = W(f.name).toLowerCase();
+            if (a === "var") {
+              l = true;
+              const u = f.children ?? [];
+              if (u.length === 0 || u[0]?.type !== P || !W(u[0].name).startsWith("--") || W(u[0].name).length < 3 || u.length >= 2 && (u[1]?.type !== De || u[1]?.value !== ",")) {
+                s = true;
+                return;
+              }
+            } else if (a === "env") {
+              l = true;
+              const u = f.children ?? [];
+              if (u.length === 0 || u[0]?.type !== P) {
+                s = true;
+                return;
+              }
+            }
+          }
+          if (Array.isArray(f.children)) for (const a of f.children) n(a);
+        }
+      };
+      return n(t), { sawVar: l, invalidVar: s };
+    }, Qe = (t, l) => {
+      if (!t || typeof t != "object") return null;
+      if (t.type === Ln) return Qe(t.declaration, l);
+      if (t.type === Qn) {
+        const s = W(t.property);
+        if (!s || !t.value) return false;
+        if (s.startsWith("--") && s.length >= 3) return true;
+        if (!t.value.loc) return false;
+        const n = l.slice(t.value.loc.start.offset, t.value.loc.end.offset), f = r(z(n, false));
+        if (!f) return false;
+        const a = s.toLowerCase();
+        if (!re.lexer.properties[a]) return false;
+        const u = yr(t.value);
+        return u.invalidVar ? false : u.sawVar ? true : re.lexer.matchProperty(a, f).error === null;
+      }
+      if (t.type === Bn) {
+        if (W(t.feature).toLowerCase() === "selector" && t.value?.loc) {
+          const n = l.slice(t.value.loc.start.offset, t.value.loc.end.offset), f = r(z(n, true));
+          return !f || re.lexer.matchType("complex-real-selector-list", f).error !== null ? false : Tt(t.value);
+        }
+        return false;
+      }
+      if (t.type === Kt) {
+        const s = t.children ?? [];
+        if (s.length === 2 && s[0]?.type === P && W(s[0].name).toLowerCase() === "not") {
+          const a = Qe(s[1], l);
+          return a === null ? null : !a;
+        }
+        if (s.length < 1 || s.length % 2 !== 1) return null;
+        let n = null;
+        const f = [];
+        for (let a = 0; a < s.length; a += 1) if (a % 2 === 0) {
+          const u = Qe(s[a], l);
+          if (u === null) return null;
+          f.push(u);
+        } else {
+          if (s[a]?.type !== P) return null;
+          const u = W(s[a].name).toLowerCase();
+          if (u !== "and" && u !== "or" || n !== null && n !== u) return null;
+          n = u;
+        }
+        return n === "or" ? f.some(Boolean) : f.every(Boolean);
+      }
+      if (t.type === Pt) {
+        if (typeof t.function == "string") {
+          const s = W(t.function).toLowerCase(), n = (t.children ?? []).filter((f) => f && f.type !== gt);
+          if (n.length === 1 && n[0].type === P) {
+            const f = W(n[0].name).toLowerCase();
+            if (s === "font-format") return dr.has(f);
+            if (s === "font-tech") return mr.has(f);
+          }
+        }
+        return false;
+      }
+      return null;
+    }, qt = (t, l) => {
+      if (typeof t != "string") return null;
+      const s = r(t);
+      if (!s || s.startsWith("#") || /^(?:https?:|data:|blob:|mailto:|javascript:|about:)/i.test(s)) return null;
+      if (s.startsWith("//")) return {
+        invalid: s
+      };
+      let n;
+      try {
+        n = new URL(s, l);
+      } catch {
+        return { invalid: s };
+      }
+      if (n.protocol !== "file:" || n.pathname.endsWith("/")) return { invalid: s };
+      let f;
+      try {
+        f = A.resolve(ut(n));
+      } catch {
+        return { invalid: s };
+      }
+      return f.startsWith(Ue + A.sep) ? { absTarget: f, urlHref: n.href, relPath: A.posix.join("dist", A.relative(Ue, f).split(A.sep).join("/")) } : { invalid: s };
+    }, vn = (t) => {
+      if (typeof t != "string") return [];
+      const l = [];
+      let s = 0;
+      const n = t.length;
+      for (; s < n; ) {
+        for (; s < n && /[\t\n\f\r ,]/.test(t[s]); ) s += 1;
+        if (s >= n) break;
+        const f = s;
+        for (; s < n && !/[\t\n\f\r ]/.test(t[s]); ) s += 1;
+        let a = t.slice(f, s);
+        const u = [], h = a.replace(/,+$/, "");
+        if (h.length !== a.length) a = h;
+        else {
+          let O = "", I = false;
+          for (; s < n; ) {
+            const D = t[s];
+            if (!I && D === ",") {
+              s += 1, O && u.push(O), O = "";
+              break;
+            }
+            if (!I && /[\t\n\f\r ]/.test(D)) {
+              O && (u.push(O), O = ""), s += 1;
+              continue;
+            }
+            D === "(" ? I = true : D === ")" && I && (I = false), O += D, s += 1;
+          }
+          O && u.push(O);
+        }
+        if (!a) continue;
+        let k = null, M = null, H = null, F = false;
+        for (const O of u) if (/^[+-]?\d+w$/.test(O)) {
+          const I = Number(O.slice(0, -1));
+          k !== null || M !== null || !Number.isInteger(I) || I <= 0 || O.startsWith("+") ? F = true : k = I;
+        } else if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?x$/.test(O)) {
+          const I = Number(O.slice(0, -1));
+          k !== null || M !== null || H !== null || !Number.isFinite(I) || I < 0 || O.startsWith("+") ? F = true : M = I;
+        } else if (/^[+-]?\d+h$/.test(O)) {
+          const I = Number(O.slice(0, -1));
+          H !== null || M !== null || !Number.isInteger(I) || I <= 0 || O.startsWith("+") ? F = true : H = I;
+        } else F = true;
+        H !== null && k === null && (F = true), !F && l.push({ url: a, hasW: k !== null, density: k === null ? M ?? 1 : null });
+      }
+      return l;
+    }, kn = (t, l) => {
+      const s = t !== null ? vn(t) : [], n = s.map((a) => a.url);
+      return !s.some((a) => a.hasW || a.density === 1) && l !== null && n.push(l), n;
+    }, ne = (t, l, s) => {
+      const n = qt(t, s);
+      return n ? "invalid" in n ? (C.push(`dist/index.html (invalid ${l}: ${n.invalid})`), null) : (We(n.relPath), n) : null;
+    }, wn = /* @__PURE__ */ new Set(), At = (t, l, s = false) => {
+      const n = z(t, true);
+      let f;
+      try {
+        f = re.toPlainObject(re.parse(n, { context: s ? "declarationList" : "stylesheet", positions: true, parseCustomProperty: true }));
+      } catch {
+        return;
+      }
+      const a = (u) => {
+        if (!(!u || typeof u != "object")) {
+          if (u.type === "Atrule") {
+            const h = W(u.name).toLowerCase();
+            if (h === "import") {
+              if (u.block !== null || !u.prelude?.loc) return;
+              const k = u.prelude.children ?? [];
+              if (k.length === 0) return;
+              const M = k[0];
+              let H = null;
+              if ((M.type === "String" || M.type === "Url") && typeof M.value == "string") H = M.value;
+              else if (M.type === _e && W(M.name).toLowerCase() === "url" && M.children?.[0]?.type === "String" && typeof M.children[0].value == "string") H = M.children[0].value;
+              else return;
+              let F = 1;
+              if (k[F]?.type === P && W(k[F].name).toLowerCase() === "layer") F += 1;
+              else if (k[F]?.type === _e && W(k[F].name).toLowerCase() === "layer") {
+                if ((k[F].children ?? []).length === 0) return;
+                F += 1;
+              }
+              if (k[F]?.type === _e && W(k[F].name).toLowerCase() === "supports") {
+                const He = k[F].children ?? [];
+                if (He.length !== 1 || Qe(He[0], n) !== true) return;
+                F += 1;
+              }
+              const O = k[F - 1], I = O?.loc ? n.slice(O.loc.end.offset, u.prelude.loc.end.offset) : "";
+              if (ze(I) === "never") return;
+              const D = ne(H, "css @import", l);
+              D && /\.css$/i.test(D.absTarget) && jn(D.absTarget);
+              return;
+            }
+            if (h === "media") {
+              if (!u.block) return;
+              const k = u.prelude?.loc ? n.slice(u.prelude.loc.start.offset, u.prelude.loc.end.offset) : "";
+              ze(k) !== "never" && a(u.block);
+              return;
+            }
+            if (h === "supports") {
+              if (!u.block || !u.prelude) return;
+              const k = u.prelude.children ?? [];
+              k.length === 1 && Qe(k[0], n) === true && a(u.block);
+              return;
+            }
+            u.block && a(u.block);
+            return;
+          }
+          if (u.type === "Url") {
+            typeof u.value == "string" && ne(u.value, "css url()", l);
+            return;
+          }
+          if (u.type === _e) {
+            const h = W(u.name).toLowerCase();
+            if (h === "url") {
+              const k = u.children?.[0];
+              if (k?.type === "String" && typeof k.value == "string") ne(k.value, "css url()", l);
+              else if (k?.loc) {
+                const M = r(W(n.slice(k.loc.start.offset, u.loc ? u.loc.end.offset - 1 : k.loc.end.offset)));
+                M && ne(M, "css url()", l);
+              }
+              return;
+            }
+            if (h === "image-set" || h === "-webkit-image-set") {
+              for (const k of u.children ?? []) if (!(!k || typeof k != "object")) if (k.type === "String" && typeof k.value == "string") ne(k.value, "css image-set()", l);
+              else {
+                if (k.type === _e && W(k.name).toLowerCase() === "type") continue;
+                a(k);
+              }
+              return;
+            }
+          }
+          if (Array.isArray(u.children)) for (const h of u.children) a(h);
+          u.block && typeof u.block == "object" && a(u.block), u.value && typeof u.value == "object" && a(u.value);
+        }
+      };
+      a(f);
+    }, jn = (t) => {
+      if (wn.has(t)) return;
+      wn.add(t);
+      let l;
+      try {
+        l = G.readFileSync(t, "utf8");
+      } catch {
+        return;
+      }
+      At(l, ge(t), false);
+    }, Xe = /* @__PURE__ */ new Map(), Ct = /* @__PURE__ */ new Map(), Ye = /* @__PURE__ */ new Map(), _n = (t, l) => {
+      if (!l || !/^(?:\.\.?\/|\/|file:)/i.test(l)) return {
+        kind: "opaque"
+      };
+      const s = t instanceof URL ? t : new URL(t), n = qt(l, s);
+      if (!n || "invalid" in n) return { kind: "opaque" };
+      if (/\.json$/i.test(n.absTarget)) return wt(n.absTarget) ? {
+        kind: "json",
+        moduleId: n.urlHref
+      } : { kind: "opaque" };
+      if (!/\.(?:m?js)$/i.test(n.absTarget)) return { kind: "opaque" };
+      const f = Ct.get(n.urlHref);
+      return !f || !f.valid ? { kind: "opaque" } : {
+        kind: "esm",
+        moduleId: n.urlHref
+      };
+    }, Sn = [], xn = (t, l, s) => {
+      Sn.push({ ownerLabel: t, baseUrlOrHref: l, requiredImports: s });
+    }, hr = () => {
+      for (const { ownerLabel: t, baseUrlOrHref: l, requiredImports: s } of Sn) for (const n of s) {
+        const f = _n(l, n.spec);
+        if (f.kind === "json" && n.importedName !== "default") C.push(`${t} (ESM link error: '${n.spec}' does not provide export '${n.importedName}')`);
+        else if (f.kind === "esm") {
+          const a = Pe(f.moduleId, n.importedName, Ct, _n);
+          (a.status === "not_found" || a.status === "ambiguous" || a.status === "circular") && C.push(`${t} (ESM link error: '${n.spec}' does not provide export '${n.importedName}')`);
+        }
+      }
+    }, lt = (t, l, s = "dist/index.html") => {
+      let n = 0;
+      for (const f of t) {
+        const a = typeof f == "string" ? { spec: f, importType: null, badAttr: false } : f, u = a?.spec;
+        if (!u) continue;
+        if (!/^(?:\.\.?\/|\/|file:|data:)/i.test(u)) {
+          C.push(`${s} (unresolved bare specifier in renderer module: '${u}')`);
+          continue;
+        }
+        if (u.startsWith("data:")) continue;
+        const h = ne(u, "esm import", l);
+        if (h) {
+          if (a.badAttr) {
+            C.push(`${s} (unsupported import attribute for '${u}')`);
+            continue;
+          }
+          if (/\.json$/i.test(h.absTarget)) a.importType !== "json" && a.importType !== "dynamic" ? C.push(`${s} (missing type: "json" import attribute for '${u}')`) : jt(h.relPath) && (n += 1);
+          else {
+            if (a.importType === "json") {
+              C.push(`${s} (invalid type: "json" import attribute for '${u}')`);
+              continue;
+            }
+            /\.(?:m?js)$/i.test(h.absTarget) ? ft(h.absTarget, h.urlHref) && (n += 1) : /\.cjs$/i.test(h.absTarget) ? ee(h.relPath, "cjs") && (n += 1) : C.push(`${s} (unsupported ESM file extension: '${u}')`);
+          }
+        }
+      }
+      return n;
+    }, gr = Z("application/ecmascript application/javascript application/x-ecmascript application/x-javascript text/ecmascript text/javascript text/javascript1.0 text/javascript1.1 text/javascript1.2 text/javascript1.3 text/javascript1.4 text/javascript1.5 text/jscript text/livescript text/x-ecmascript text/x-javascript"), br = Z("stylesheet modulepreload preload prefetch icon apple-touch-icon apple-touch-startup-image manifest mask-icon"), vr = /* @__PURE__ */ new Set(["", ..."image/png image/jpeg image/jpg image/gif image/webp image/avif image/svg+xml image/apng image/bmp image/x-icon image/vnd.microsoft.icon".split(" ")]);
+    for (const t of d) t.__parentHtmlEl && (t.__parentHtmlEl.__htmlChildren || (t.__parentHtmlEl.__htmlChildren = []), t.__parentHtmlEl.__htmlChildren.push(t));
+    let ct = 0;
+    for (const t of d) {
+      const l = t.tagName;
+      if (!t.__inMediaFallback && c(t, "style") && At(p(t, "style"), ye(), true), l === "style" && !t.__inMediaFallback) {
+        const n = c(t, "type") ? r(p(t, "type")).toLowerCase() : "";
+        if ((n === "" || n === "text/css") && ze(c(t, "media") ? p(t, "media") : null) !== "never") {
+          const f = (t.childNodes ?? []).map((a) => a.value ?? "").join("");
+          f && At(f, ye(), false);
+        }
+        continue;
+      }
+      if (l === "meta" && t.__inHead && !t.__inMediaFallback) {
+        if (r(p(t, "http-equiv")).toLowerCase() === "content-security-policy") {
+          const f = p(t, "content");
+          if (f !== null) for (const a of f.split(",")) {
+            let u = false;
+            const h = /* @__PURE__ */ new Map();
+            for (const M of a.split(";")) {
+              const H = r(M).split(/[\t\n\f\r ]+/).filter(Boolean);
+              if (H.length === 0) continue;
+              const F = H[0].toLowerCase();
+              h.has(F) || h.set(F, H.slice(1)), !u && F === "base-uri" && (u = true, q.push(H.slice(1).map((O) => O.toLowerCase())));
+            }
+            const k = h.get("script-src-elem") ?? h.get("script-src") ?? h.get("default-src");
+            k !== void 0 && R.push(k);
+          }
+        }
+        continue;
+      }
+      if (l === "base" && !t.__inMediaFallback) {
+        if (!E && c(t, "href")) {
+          E = true;
+          const n = r(p(t, "href"));
+          try {
+            const f = new URL(n, $);
+            se(f) && (N = f);
+          } catch {
+          }
+        }
+        continue;
+      }
+      const s = ye();
+      if (l === "script") {
+        const n = c(t, "type"), f = p(t, "type"), a = c(t, "language"), u = p(t, "language");
+        let h;
+        n && f === "" || !n && a && u === "" || !n && !a ? h = "text/javascript" : n ? h = r(f) : h = `text/${u}`;
+        const k = h.toLowerCase();
+        let M = null;
+        if (k === "module") M = "module";
+        else if (gr.has(k)) M = "classic";
+        else continue;
+        if (M === "classic" && c(t, "nomodule")) continue;
+        if (M === "classic" && c(t, "event") && c(t, "for")) {
+          const I = r(p(t, "for")).toLowerCase(), D = r(p(t, "event")).toLowerCase();
+          if (I !== "window" || D !== "onload" && D !== "onload()") continue;
+        }
+        if (!c(t, "src")) {
+          const I = (t.childNodes ?? []).map((D) => D.value ?? "").join("");
+          if (r(I).length === 0 || !ke(t, I)) continue;
+          if (M === "module") {
+            const { valid: D, esmSpecs: He, requiredImports: Et } = xe(I, "module");
+            D || C.push("dist/index.html (inline module script syntax error)");
+            const kr = lt(He, s);
+            D && xn("dist/index.html (inline module)", s, Et), D && kr > 0 && (ct += 1);
+          } else {
+            const { valid: D, esmSpecs: He } = xe(I, "classic");
+            D || C.push("dist/index.html (inline classic script syntax error)");
+            const Et = lt(He, s);
+            D && Et > 0 && (ct += 1);
+          }
+          continue;
+        }
+        const H = p(t, "src");
+        if (r(H).length === 0) {
+          C.push("dist/index.html (empty executable script src)");
+          continue;
+        }
+        const F = qt(H, s);
+        if (!F) continue;
+        if ("invalid" in F) {
+          C.push(`dist/index.html (invalid script src: ${F.invalid})`);
+          continue;
+        }
+        const O = We(F.relPath);
+        /\.(?:m?js)$/i.test(F.absTarget) ? O && (ct += 1, M === "module" ? ft(F.absTarget, F.urlHref) : $n(F.absTarget)) : C.push(`dist/index.html (non-JavaScript executable script src: ${F.relPath})`);
+        continue;
+      }
+      if (l === "link") {
+        if (t.__inMediaFallback) continue;
+        const n = r(p(t, "rel")).toLowerCase().split(/[\t\n\f\r ]+/).filter(Boolean);
+        if (!n.some((k) => br.has(k))) continue;
+        if (n.includes("stylesheet") && n.every((k) => k === "stylesheet" || k === "alternate")) {
+          if (c(t, "disabled")) continue;
+          if (c(t, "type")) {
+            const k = r(p(t, "type")).split(";", 1)[0].trim().toLowerCase();
+            if (k !== "" && k !== "text/css") continue;
+          }
+        }
+        if (ze(c(t, "media") ? p(t, "media") : null) === "never") continue;
+        const u = r(p(t, "as")).toLowerCase();
+        if (n.includes("preload") && u === "image") {
+          const k = kn(c(t, "imagesrcset") ? p(t, "imagesrcset") : null, c(t, "href") ? p(t, "href") : null);
+          for (const M of k) ne(M, "link preload image", s);
+        } else if (c(t, "href")) {
+          const k = ne(p(t, "href"), "link href", s);
+          k && (n.includes("stylesheet") && /\.css$/i.test(k.absTarget) && jn(k.absTarget), n.includes("modulepreload") && /\.(?:m?js)$/i.test(k.absTarget) ? ft(k.absTarget, k.urlHref) : (n.includes("preload") || n.includes("prefetch")) && u === "script" && /\.(?:m?js|cjs)$/i.test(k.absTarget) && (r(p(t, "type")).toLowerCase() === "module" ? ft(k.absTarget, k.urlHref) : $n(k.absTarget)));
+        }
+      } else if (l === "source") {
+        const n = t.__parentHtmlEl, f = n?.tagName ?? "";
+        if (!n || n.__inMediaFallback) continue;
+        if ((f === "video" || f === "audio") && !c(n, "src")) {
+          if (ze(c(t, "media") ? p(t, "media") : null) === "never") continue;
+          c(t, "src") && ne(p(t, "src"), `${f} source src`, s);
+        }
+      } else if (l === "track") {
+        const n = t.__parentHtmlEl, f = n?.tagName ?? "";
+        if (!n || n.__inMediaFallback) continue;
+        (f === "video" || f === "audio") && c(t, "src") && ne(p(t, "src"), "track src", s);
+      } else {
+        if (t.__inMediaFallback) continue;
+        if (l === "img") {
+          const n = t.__parentHtmlEl;
+          let f = false;
+          if (n?.tagName === "picture") for (const u of n.__htmlChildren ?? []) {
+            if (u === t) break;
+            if (u.tagName !== "source") continue;
+            const h = r(p(u, "type")).split(";", 1)[0].trim().toLowerCase();
+            if (c(u, "type") && !vr.has(h)) continue;
+            const k = ze(c(u, "media") ? p(u, "media") : null);
+            if (k === "never") continue;
+            const M = c(u, "srcset") ? vn(p(u, "srcset")) : [];
+            if (M.length !== 0) {
+              for (const H of M) ne(H.url, "picture source srcset", s);
+              if (k === "always") {
+                f = true;
+                break;
+              }
+            }
+          }
+          if (f) continue;
+          const a = kn(c(t, "srcset") ? p(t, "srcset") : null, c(t, "src") ? p(t, "src") : null);
+          for (const u of a) ne(u, "img", s);
+        } else l === "video" ? (c(t, "src") && ne(p(t, "src"), "video src", s), c(t, "poster") && ne(p(t, "poster"), "video poster", s)) : l === "audio" || l === "embed" ? c(t, "src") && ne(p(t, "src"), `${l} src`, s) : l === "iframe" ? !c(t, "srcdoc") && c(t, "src") && ne(p(t, "src"), "iframe src", s) : l === "object" ? c(t, "data") && ne(p(t, "data"), "object data", s) : l === "input" && r(p(t, "type")).toLowerCase() === "image" && c(t, "src") && ne(p(t, "src"), "input[type=image] src", s);
+      }
+    }
+    hr(), ct === 0 && C.push("dist/index.html (missing executable local JavaScript <script src> entry)");
+  }
+}
+
+  verifyRendererDist();
+
+  const specs = {
+    esm: [...esmBareSet],
+    cjs: [...cjsBareSet],
+    esmDetails: esmLinkDetails
+      .filter((d) => !d.isBuiltin)
+      .map(({ callerRel, spec, importType, importedNames }) => ({
+        callerRel,
+        spec,
+        importType,
+        importedNames,
+      })),
+  };
+  globalThis.__meridianBackendBareSpecs = specs;
+  return { missing: Array.from(new Set(C)), specs };
+}
+
+const isCliEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return G.realpathSync(ut(import.meta.url)) === G.realpathSync(A.resolve(process.argv[1]));
+  } catch {
+    return false;
+  }
+})();
+
+if (isCliEntry) {
+  const targetDir = process.argv[2] ? A.resolve(process.argv[2]) : process.cwd();
+  const { missing } = await verifyProductionBundles(targetDir);
+  if (missing.length > 0) {
+    process.stderr.write(
+      `[Meridian] Incomplete production build (${missing.length} missing): ${missing.slice(0, 6).join(', ')}\n`
+    );
+    process.exit(1);
+  }
+}
