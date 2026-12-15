@@ -158,15 +158,93 @@ function resolveSymlinkTargetCanonicalPath(symlinkPath: string): string | null {
   return resolveCanonicalPathAllowingNonExistentLeaf(symlinkPath);
 }
 
-const verifiedProtectedRootRegistry = new Set<string>();
+const verifiedRawDurableRootRegistry = new Set<string>();
+const verifiedExactProtectedDirRegistry = new Set<string>();
+const verifiedProtectedInodeRegistry = new Map<string, { dev: number; ino: number }>();
 const activeDurableRootScopes: Array<readonly string[]> = [];
 
-function registerVerifiedProtectedRoots(dirs: readonly string[]): void {
+function anchorToCurrentCwdWithoutCollapse(raw: string): string {
+  const trimmedCheck = raw.trim();
+  if (trimmedCheck.length === 0) return '';
+  if (raw.startsWith('/')) {
+    return raw.replace(/\/+$/, '') || '/';
+  }
+  let cwd = process.cwd();
+  try {
+    cwd =
+      typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native(cwd)
+        : fs.realpathSync(cwd);
+  } catch {
+    // keep lexical cwd if realpath fails
+  }
+  const cwdPrefix = cwd === '/' ? '' : cwd.replace(/\/+$/, '');
+  const joined = `${cwdPrefix}/${raw}`;
+  return joined.replace(/\/+$/, '') || '/';
+}
+
+function recordProtectedPathInodes(p: string): void {
+  try {
+    const st = fs.statSync(p);
+    verifiedProtectedInodeRegistry.set(`${st.dev}:${st.ino}`, { dev: st.dev, ino: st.ino });
+  } catch {
+    // ignore ENOENT / broken target
+  }
+  try {
+    const lst = fs.lstatSync(p);
+    if (!lst.isSymbolicLink()) {
+      verifiedProtectedInodeRegistry.set(`${lst.dev}:${lst.ino}`, { dev: lst.dev, ino: lst.ino });
+    }
+  } catch {
+    // ignore ENOENT
+  }
+}
+
+function registerVerifiedTopLevelDurableRoots(roots: readonly string[]): void {
+  for (const raw of roots) {
+    if (typeof raw !== 'string' || raw.trim().length === 0) continue;
+    const clean = anchorToCurrentCwdWithoutCollapse(raw);
+    if (!clean) continue;
+    verifiedRawDurableRootRegistry.add(clean);
+    recordProtectedPathInodes(clean);
+    const rp = resolveCanonicalPathAllowingNonExistentLeaf(clean);
+    if (rp) {
+      const rpClean = rp.replace(/\/+$/, '') || '/';
+      verifiedExactProtectedDirRegistry.add(rpClean);
+      recordProtectedPathInodes(rpClean);
+      const rpLedger = resolveCanonicalPathAllowingNonExistentLeaf(
+        `${rpClean === '/' ? '' : rpClean}/ledger`
+      );
+      if (rpLedger) {
+        const rpLedgerClean = rpLedger.replace(/\/+$/, '') || '/';
+        verifiedExactProtectedDirRegistry.add(rpLedgerClean);
+        recordProtectedPathInodes(rpLedgerClean);
+        const rpPdfs = resolveCanonicalPathAllowingNonExistentLeaf(
+          `${rpLedgerClean === '/' ? '' : rpLedgerClean}/pdfs`
+        );
+        if (rpPdfs) {
+          const rpPdfsClean = rpPdfs.replace(/\/+$/, '') || '/';
+          verifiedExactProtectedDirRegistry.add(rpPdfsClean);
+          recordProtectedPathInodes(rpPdfsClean);
+        }
+      }
+    }
+  }
+}
+
+function registerVerifiedExactProtectedDirs(dirs: readonly string[]): void {
   for (const raw of dirs) {
     if (typeof raw !== 'string' || raw.trim().length === 0) continue;
-    const clean = raw === '/' ? '/' : raw.replace(/\/+$/, '');
-    if (clean === '/' || clean === '/dev/shm' || clean === '/tmp') continue;
-    verifiedProtectedRootRegistry.add(clean);
+    const clean = anchorToCurrentCwdWithoutCollapse(raw);
+    if (!clean) continue;
+    verifiedExactProtectedDirRegistry.add(clean);
+    recordProtectedPathInodes(clean);
+    const rp = resolveCanonicalPathAllowingNonExistentLeaf(clean);
+    if (rp) {
+      const rpClean = rp.replace(/\/+$/, '') || '/';
+      verifiedExactProtectedDirRegistry.add(rpClean);
+      recordProtectedPathInodes(rpClean);
+    }
   }
 }
 
@@ -198,8 +276,7 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
 
   // Strip trailing slashes (preserving '/') WITHOUT calling lexical `path.resolve` so intermediate symlinks
   // preceding `..` are traversed by the OS kernel in true POSIX lookup order (`P1-01`).
-  const untrimmedCandidateNoTrailingSlash =
-    rawCandidate === '/' ? '/' : rawCandidate.replace(/\/+$/, '');
+  const untrimmedCandidateNoTrailingSlash = rawCandidate.replace(/\/+$/, '') || '/';
   let candLstat: fs.Stats;
   try {
     candLstat = fs.lstatSync(untrimmedCandidateNoTrailingSlash);
@@ -403,25 +480,113 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     return null;
   };
 
-  const verifiedProtectedDirs: string[] = [];
-  for (const rawDurable of options.durableRoots ?? []) {
+  // Check candidate & all its canonical ancestors against previously verified durable storage inodes (protects renamed/moved durable directories):
+  if (
+    candidateInodes.some((id) => verifiedProtectedInodeRegistry.has(`${id.dev}:${id.ino}`))
+  ) {
+    return {
+      ok: false,
+      canonicalDir: null,
+      reason: 'candidate directory shares inode with previously verified durable storage',
+    };
+  }
+  {
+    let ancCur = canonicalDir;
+    for (let step = 0; step < 4096; step += 1) {
+      try {
+        const ast = fs.lstatSync(ancCur);
+        if (verifiedProtectedInodeRegistry.has(`${ast.dev}:${ast.ino}`)) {
+          return {
+            ok: false,
+            canonicalDir: null,
+            reason: 'candidate directory overlaps previously verified durable storage inode',
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          canonicalDir: null,
+          reason: 'unable to inspect candidate ancestor directory',
+        };
+      }
+      if (ancCur === '/') break;
+      const nxt = path.dirname(ancCur);
+      if (nxt === ancCur) break;
+      ancCur = nxt;
+    }
+  }
+
+  for (const exactHist of verifiedExactProtectedDirRegistry) {
+    if (pathsOverlapOrContain(canonicalDir, exactHist)) {
+      return {
+        ok: false,
+        canonicalDir: null,
+        reason: 'candidate directory overlaps previously verified durable storage path',
+      };
+    }
+  }
+
+  const explicitDurableInputs = [
+    ...(options.durableRoots ?? []),
+    ...activeDurableRootScopes.flat(),
+  ];
+  const hasExplicitRoots = options.durableRoots !== undefined;
+  const durableCheckEntries: Array<{
+    raw: string;
+    strictRequired: boolean;
+    recordOnSuccess: boolean;
+  }> = [];
+  const seenDurableInputs = new Set<string>();
+  for (const raw of explicitDurableInputs) {
+    if (typeof raw !== 'string' || raw.trim().length === 0) continue;
+    const key = `req:${raw}`;
+    if (seenDurableInputs.has(key)) continue;
+    seenDurableInputs.add(key);
+    durableCheckEntries.push({ raw, strictRequired: true, recordOnSuccess: true });
+  }
+  for (const hist of verifiedRawDurableRootRegistry) {
+    const key = `hist:${hist}`;
+    if (seenDurableInputs.has(key) || seenDurableInputs.has(`req:${hist}`)) continue;
+    seenDurableInputs.add(key);
+    let existsNow = false;
+    try {
+      fs.lstatSync(hist);
+      existsNow = true;
+    } catch {
+      existsNow = false;
+    }
+    if (!existsNow) continue;
+    durableCheckEntries.push({
+      raw: hist,
+      strictRequired: !hasExplicitRoots,
+      recordOnSuccess: false,
+    });
+  }
+
+  const newlyVerifiedTopRoots: string[] = [];
+  for (const { raw: rawDurable, strictRequired, recordOnSuccess } of durableCheckEntries) {
     // Use `.trim()` strictly to detect blank strings; preserve exact path characters (including trailing spaces)
     // and avoid pre-symlink lexical `path.resolve` so `sym_dir/..` follows POSIX kernel order (`P1-01`)!
     if (typeof rawDurable !== 'string' || rawDurable.trim().length === 0) continue;
-    const rawDurableNoTrailingSlash =
-      rawDurable === '/' ? '/' : rawDurable.replace(/\/+$/, '');
+    const rawDurableNoTrailingSlash = anchorToCurrentCwdWithoutCollapse(rawDurable);
     const rawSelfAliasErr = inspectDurableEntryForAlias(rawDurableNoTrailingSlash);
     if (rawSelfAliasErr) {
-      return { ok: false, canonicalDir: null, reason: rawSelfAliasErr };
+      if (strictRequired || rawSelfAliasErr.includes('disposable')) {
+        return { ok: false, canonicalDir: null, reason: rawSelfAliasErr };
+      }
+      continue;
     }
 
     const canonicalDurable = resolveCanonicalPathAllowingNonExistentLeaf(rawDurableNoTrailingSlash);
     if (!canonicalDurable) {
-      return {
-        ok: false,
-        canonicalDir: null,
-        reason: 'unable to resolve canonical durable storage path',
-      };
+      if (strictRequired) {
+        return {
+          ok: false,
+          canonicalDir: null,
+          reason: 'unable to resolve canonical durable storage path',
+        };
+      }
+      continue;
     }
     if (pathsOverlapOrContain(canonicalDir, canonicalDurable)) {
       return {
@@ -432,18 +597,24 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     }
 
     const durableDirsToInspect = [canonicalDurable];
-    const nestedLedgerRaw = path.join(canonicalDurable, 'ledger');
+    const nestedLedgerRaw = `${canonicalDurable === '/' ? '' : canonicalDurable}/ledger`;
     const nestedLedgerSelfErr = inspectDurableEntryForAlias(nestedLedgerRaw);
     if (nestedLedgerSelfErr) {
-      return { ok: false, canonicalDir: null, reason: nestedLedgerSelfErr };
+      if (strictRequired || nestedLedgerSelfErr.includes('disposable')) {
+        return { ok: false, canonicalDir: null, reason: nestedLedgerSelfErr };
+      }
+      continue;
     }
     const canonicalNestedLedger = resolveCanonicalPathAllowingNonExistentLeaf(nestedLedgerRaw);
     if (!canonicalNestedLedger) {
-      return {
-        ok: false,
-        canonicalDir: null,
-        reason: 'unable to resolve canonical durable ledger subdirectory',
-      };
+      if (strictRequired) {
+        return {
+          ok: false,
+          canonicalDir: null,
+          reason: 'unable to resolve canonical durable ledger subdirectory',
+        };
+      }
+      continue;
     }
     if (pathsOverlapOrContain(canonicalDir, canonicalNestedLedger)) {
       return {
@@ -472,7 +643,10 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     for (const durDir of durableDirsToInspect) {
       const dirSelfAliasErr = inspectDurableEntryForAlias(durDir);
       if (dirSelfAliasErr) {
-        return { ok: false, canonicalDir: null, reason: dirSelfAliasErr };
+        if (strictRequired || dirSelfAliasErr.includes('disposable')) {
+          return { ok: false, canonicalDir: null, reason: dirSelfAliasErr };
+        }
+        continue;
       }
 
       const namesToInspect = new Set<string>(standardDurableDbNames);
@@ -485,24 +659,28 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
         }
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-          return { ok: false, canonicalDir: null, reason: 'failed to inspect durable storage directory' };
+          if (strictRequired) {
+            return { ok: false, canonicalDir: null, reason: 'failed to inspect durable storage directory' };
+          }
+          continue;
         }
       }
 
       for (const dName of namesToInspect) {
-        const aliasErr = inspectDurableEntryForAlias(path.join(durDir, dName));
+        const aliasErr = inspectDurableEntryForAlias(`${durDir === '/' ? '' : durDir}/${dName}`);
         if (aliasErr) {
-          return { ok: false, canonicalDir: null, reason: aliasErr };
+          if (strictRequired || aliasErr.includes('disposable')) {
+            return { ok: false, canonicalDir: null, reason: aliasErr };
+          }
         }
       }
     }
-    verifiedProtectedDirs.push(rawDurableNoTrailingSlash, canonicalDurable, canonicalNestedLedger);
-    if (nestedDurablePdfs) {
-      verifiedProtectedDirs.push(nestedDurablePdfs);
+    if (recordOnSuccess) {
+      newlyVerifiedTopRoots.push(rawDurableNoTrailingSlash);
     }
   }
 
-  registerVerifiedProtectedRoots(verifiedProtectedDirs);
+  registerVerifiedTopLevelDurableRoots(newlyVerifiedTopRoots);
   return { ok: true, canonicalDir };
 }
 
@@ -1744,9 +1922,17 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '      return None',
   '    cur_segs.append(seg)',
   '  return "/" + "/".join(cur_segs)',
-  'def build_forbid_sets(req_hex_csv, def_hex_csv):',
+  'def build_forbid_sets(req_hex_csv, def_hex_csv, inodes_csv):',
   '  f_paths = set()',
   '  f_inodes = set()',
+  '  if inodes_csv and inodes_csv != "-":',
+  '    for pair_s in inodes_csv.split(","):',
+  '      if ":" in pair_s:',
+  '        ds, is_ = pair_s.split(":", 1)',
+  '        try:',
+  '          f_inodes.add((int(ds), int(is_)))',
+  '        except ValueError:',
+  '          pass',
   '  for is_req, csv_s in ((True, req_hex_csv), (False, def_hex_csv)):',
   '    if not csv_s or csv_s == "-":',
   '      continue',
@@ -1759,9 +1945,9 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        if is_req:',
   '          return None, None',
   '        continue',
-  '      raw_clean = "/" if raw_s == "/" else raw_s.rstrip("/")',
-  '      if not raw_clean:',
+  '      if not raw_s:',
   '        continue',
+  '      raw_clean = raw_s.rstrip("/") or "/"',
   '      rp_dur = resolve_posix_canonical(raw_clean)',
   '      if rp_dur is None:',
   '        if is_req:',
@@ -1774,7 +1960,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        return None, None',
   '      derived = [p for p in (rp_dur, rp_ledger, rp_pdfs) if p]',
   '      for dp in derived:',
-  '        f_paths.add("/" if dp == "/" else dp.rstrip("/"))',
+  '        f_paths.add(dp.rstrip("/") or "/")',
   '      for cand_p in [raw_clean] + derived:',
   '        try:',
   '          st = os.stat(cand_p)',
@@ -1804,39 +1990,61 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '    rst = os.stat(rp)',
   '    if rst.st_dev != cst.st_dev or rst.st_ino != cst.st_ino:',
   '      return False',
+  '    root_st = os.stat("/")',
   '  except OSError:',
   '    return False',
   '  segs = [g for g in rp.split("/") if g]',
   '  if any(g.startswith("meridian-visual-gate-ledger-") for g in segs):',
   '    return False',
-  '  cur = rp',
+  '  walk_fd = -1',
   '  reached_root = False',
-  '  for _ in range(4096):',
-  '    if os.path.lexists(os.path.join(cur, ".meridian-disposable-visual-gate")):',
-  '      return False',
-  '    try:',
-  '      ast = os.lstat(cur)',
-  '      if (ast.st_dev, ast.st_ino) in f_inodes:',
+  '  try:',
+  '    walk_fd = os.dup(cand_fd)',
+  '    for _ in range(4096):',
+  '      wst = os.fstat(walk_fd)',
+  '      if (wst.st_dev, wst.st_ino) in f_inodes:',
   '        return False',
-  '    except OSError:',
-  '      return False',
-  '    if cur == "/":',
-  '      reached_root = True',
-  '      break',
-  '    nxt = os.path.dirname(cur)',
-  '    if nxt == cur:',
-  '      break',
-  '    cur = nxt',
+  '      try:',
+  '        os.lstat(".meridian-disposable-visual-gate", dir_fd=walk_fd)',
+  '        return False',
+  '      except OSError as ex:',
+  '        if ex.errno != errno.ENOENT:',
+  '          return False',
+  '      if wst.st_dev == root_st.st_dev and wst.st_ino == root_st.st_ino:',
+  '        reached_root = True',
+  '        break',
+  '      nxt_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=walk_fd)',
+  '      os.close(walk_fd)',
+  '      walk_fd = nxt_fd',
+  '      nst = os.fstat(walk_fd)',
+  '      if nst.st_dev == wst.st_dev and nst.st_ino == wst.st_ino:',
+  '        if (nst.st_dev, nst.st_ino) in f_inodes:',
+  '          return False',
+  '        try:',
+  '          os.lstat(".meridian-disposable-visual-gate", dir_fd=walk_fd)',
+  '          return False',
+  '        except OSError as ex:',
+  '          if ex.errno != errno.ENOENT:',
+  '            return False',
+  '        if nst.st_dev == root_st.st_dev and nst.st_ino == root_st.st_ino:',
+  '          reached_root = True',
+  '        break',
+  '  except OSError:',
+  '    return False',
+  '  finally:',
+  '    if walk_fd >= 0:',
+  '      try: os.close(walk_fd)',
+  '      except OSError: pass',
   '  if not reached_root:',
   '    return False',
   '  for fp in f_paths:',
   '    if not fp:',
   '      continue',
-  '    fp_clean = "/" if fp == "/" else fp.rstrip("/")',
+  '    fp_clean = fp.rstrip("/") or "/"',
   '    if fp_clean == "/" or rp == fp_clean or rp.startswith(fp_clean + "/"):',
   '      return False',
   '  return True',
-  'def get_sink(exp_dev, pfd, f_paths, f_inodes):',
+  'def get_sink(exp_dev, pfd, f_paths, f_inodes, env_tmp_s):',
   '  if f_paths is None or f_inodes is None:',
   '    return None',
   '  cur_entry = sinks.get(exp_dev)',
@@ -1855,7 +2063,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '      sinks.pop(exp_dev, None)',
   '      seal_and_retire_tainted_sink(cur_entry)',
   '  cands = []',
-  '  env_tmp = os.environ.get("MERIDIAN_TMP_DIR", "")',
+  '  env_tmp = env_tmp_s if env_tmp_s else os.environ.get("MERIDIAN_TMP_DIR", "")',
   '  if env_tmp:',
   '    cands.append(env_tmp)',
   '  for std_c in ("/dev/shm", "/tmp"):',
@@ -2014,14 +2222,14 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '          except OSError: pass',
   '        continue',
   '  return None',
-  'def handle_retire(pfd, leaf, exp_dev, exp_ino, f_paths, f_inodes):',
+  'def handle_retire(pfd, leaf, exp_dev, exp_ino, f_paths, f_inodes, env_tmp_s):',
   '  try:',
   '    st0 = os.lstat(leaf, dir_fd=pfd)',
   '  except OSError:',
   '    return b"SKIP\\n"',
   '  if (st0.st_mode & 0o170000) != 0o040000 or st0.st_dev != exp_dev or st0.st_ino != exp_ino:',
   '    return b"SKIP\\n"',
-  '  entry = get_sink(exp_dev, pfd, f_paths, f_inodes)',
+  '  entry = get_sink(exp_dev, pfd, f_paths, f_inodes, env_tmp_s)',
   '  if entry is None:',
   '    return b"SKIP\\n"',
   '  sink_fd = entry["sink_fd"]',
@@ -2087,7 +2295,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        in_buf = b""',
   '        raise SystemExit(0)',
   '      parts = line_s.split(" ")',
-  '      if len(parts) != 10 or parts[0] != "RET":',
+  '      if len(parts) != 12 or parts[0] != "RET":',
   '        os.write(1, b"ERR\\n")',
   '        continue',
   '      pfd = -1',
@@ -2099,7 +2307,8 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        leaf_b = bytes.fromhex(parts[5])',
   '        e_dev = int(parts[6])',
   '        e_ino = int(parts[7])',
-  '        f_paths, f_inodes = build_forbid_sets(parts[8], parts[9])',
+  '        f_paths, f_inodes = build_forbid_sets(parts[8], parts[9], parts[10])',
+  '        env_tmp_s = "" if parts[11] == "-" else bytes.fromhex(parts[11]).decode("utf-8", "surrogateescape")',
   '        try:',
   '          pfd = os.open(f"/proc/{parent_pid}/fd/{pfd_num}", os.O_RDONLY | os.O_DIRECTORY)',
   '        except OSError:',
@@ -2119,7 +2328,7 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '        if pfd < 0:',
   '          os.write(1, b"SKIP\\n")',
   '          continue',
-  '        verdict = handle_retire(pfd, leaf_b, e_dev, e_ino, f_paths, f_inodes)',
+  '        verdict = handle_retire(pfd, leaf_b, e_dev, e_ino, f_paths, f_inodes, env_tmp_s)',
   '        os.write(1, verdict)',
   '      except Exception:',
   '        try: os.write(1, b"SKIP\\n")',
@@ -2301,29 +2510,32 @@ function ensurePersistentRetireDaemonSync(): PersistentRetireDaemonHandle | null
 
 function buildForbiddenDurableRootsHexPair(
   durableRootsOrOptions?: readonly string[] | { durableRoots?: readonly string[] }
-): { reqHexCsv: string; defHexCsv: string } {
+): { reqHexCsv: string; defHexCsv: string; inodesCsv: string; envTmpHex: string } {
   const explicit = Array.isArray(durableRootsOrOptions)
     ? durableRootsOrOptions
     : (durableRootsOrOptions as { durableRoots?: readonly string[] } | undefined)?.durableRoots ??
       [];
-  const requiredRaw = [
-    ...explicit,
-    ...activeDurableRootScopes.flat(),
-  ];
-  const home = os.homedir();
+  const requiredRaw = [...explicit, ...activeDurableRootScopes.flat()]
+    .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+    .map(anchorToCurrentCwdWithoutCollapse);
+  const home = anchorToCurrentCwdWithoutCollapse(os.homedir());
+  const homePrefix = home === '/' ? '' : home;
   const defaultsRaw: string[] = [
-    ...verifiedProtectedRootRegistry,
-    path.join(home, '.config', 'meridian-workbench'),
-    path.join(home, '.config', 'Meridian Workbench'),
+    ...verifiedRawDurableRootRegistry,
+    ...verifiedExactProtectedDirRegistry,
+    `${homePrefix}/.config/meridian-workbench`,
+    `${homePrefix}/.config/Meridian Workbench`,
   ];
   if (process.env.XDG_CONFIG_HOME && process.env.XDG_CONFIG_HOME.trim().length > 0) {
+    const xdgAnchored = anchorToCurrentCwdWithoutCollapse(process.env.XDG_CONFIG_HOME);
+    const xdgPrefix = xdgAnchored === '/' ? '' : xdgAnchored;
     defaultsRaw.push(
-      path.join(process.env.XDG_CONFIG_HOME, 'meridian-workbench'),
-      path.join(process.env.XDG_CONFIG_HOME, 'Meridian Workbench')
+      `${xdgPrefix}/meridian-workbench`,
+      `${xdgPrefix}/Meridian Workbench`
     );
   }
   if (process.env.MERIDIAN_USER_DATA_DIR && process.env.MERIDIAN_USER_DATA_DIR.trim().length > 0) {
-    defaultsRaw.push(process.env.MERIDIAN_USER_DATA_DIR);
+    defaultsRaw.push(anchorToCurrentCwdWithoutCollapse(process.env.MERIDIAN_USER_DATA_DIR));
   }
   const encodeCsv = (items: readonly string[]): string => {
     const uniqueHex = new Set<string>();
@@ -2333,9 +2545,22 @@ function buildForbiddenDurableRootsHexPair(
     }
     return uniqueHex.size > 0 ? Array.from(uniqueHex).join(',') : '-';
   };
+  const inodesCsv =
+    verifiedProtectedInodeRegistry.size > 0
+      ? Array.from(verifiedProtectedInodeRegistry.keys()).join(',')
+      : '-';
+  const rawEnvTmp = process.env.MERIDIAN_TMP_DIR;
+  const envTmpAnchored =
+    typeof rawEnvTmp === 'string' && rawEnvTmp.trim().length > 0
+      ? anchorToCurrentCwdWithoutCollapse(rawEnvTmp)
+      : '';
+  const envTmpHex =
+    envTmpAnchored.length > 0 ? Buffer.from(envTmpAnchored, 'utf8').toString('hex') : '-';
   return {
     reqHexCsv: encodeCsv(requiredRaw),
     defHexCsv: encodeCsv(defaultsRaw),
+    inodesCsv,
+    envTmpHex,
   };
 }
 
@@ -2399,8 +2624,9 @@ export function retireOwnedEmptyDirectorySync(
   if (leafHex.length === 0) {
     return 'skipped';
   }
-  const { reqHexCsv, defHexCsv } = buildForbiddenDurableRootsHexPair(durableRootsOrOptions);
-  const req = `RET ${parentDirFd} ${parentPathHex} ${parentSt.dev} ${parentSt.ino} ${leafHex} ${expectedDev} ${expectedIno} ${reqHexCsv} ${defHexCsv}\n`;
+  const { reqHexCsv, defHexCsv, inodesCsv, envTmpHex } =
+    buildForbiddenDurableRootsHexPair(durableRootsOrOptions);
+  const req = `RET ${parentDirFd} ${parentPathHex} ${parentSt.dev} ${parentSt.ino} ${leafHex} ${expectedDev} ${expectedIno} ${reqHexCsv} ${defHexCsv} ${inodesCsv} ${envTmpHex}\n`;
   if (!writePipeRawSync(daemon.inFd, req)) {
     shutdownPersistentRetireDaemonSync();
     return 'skipped';
@@ -5198,8 +5424,7 @@ export function resolveWorkbenchLedgerDataDir(options: {
   autoAllocatedVisualGateDir: string | null;
   activeVisualGateOutDir: string | null;
 } {
-  const rawUserDataNoSlash =
-    options.userDataDir === '/' ? '/' : options.userDataDir.replace(/\/+$/, '');
+  const rawUserDataNoSlash = anchorToCurrentCwdWithoutCollapse(options.userDataDir) || '/';
   const rawDurableLedgerDir =
     rawUserDataNoSlash === '/' ? '/ledger' : `${rawUserDataNoSlash}/ledger`;
   const canonicalUserDataRoot =
@@ -5219,7 +5444,8 @@ export function resolveWorkbenchLedgerDataDir(options: {
     durableLedgerDir,
     durablePdfsDir,
   ];
-  registerVerifiedProtectedRoots(durableRoots);
+  registerVerifiedTopLevelDurableRoots([rawUserDataNoSlash, canonicalUserDataRoot]);
+  registerVerifiedExactProtectedDirs([rawDurableLedgerDir, durableLedgerDir, durablePdfsDir]);
   const activeVisualGateOutDir = resolveActiveVisualGateOutDir(options.visualGateOutDir);
 
   if (activeVisualGateOutDir !== null) {
@@ -5273,10 +5499,11 @@ export function resolveWorkbenchLedgerDataDir(options: {
 
   const resolvedNonGateDataDir =
     options.envDataDir && options.envDataDir.trim().length > 0
-      ? (resolveCanonicalPathAllowingNonExistentLeaf(options.envDataDir) ??
-          path.resolve(options.envDataDir))
+      ? (resolveCanonicalPathAllowingNonExistentLeaf(
+          anchorToCurrentCwdWithoutCollapse(options.envDataDir)
+        ) ?? path.resolve(options.envDataDir))
       : durableLedgerDir;
-  registerVerifiedProtectedRoots([
+  registerVerifiedExactProtectedDirs([
     resolvedNonGateDataDir,
     resolveCanonicalPathAllowingNonExistentLeaf(
       `${resolvedNonGateDataDir === '/' ? '' : resolvedNonGateDataDir}/pdfs`

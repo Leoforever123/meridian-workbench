@@ -18388,12 +18388,135 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     const deepPosixSinks = pol.shutdownPersistentRetireDaemonSync();
                     const deep35PosixDurableClean = !hasAnySinkInSubtree(posixRealDurable);
 
+                    // (f) Omitted-durableRoots fixture write/remove protection, >4096 PATH_MAX descriptor sentinel walk,
+                    //     XDG_CONFIG_HOME POSIX jump/.., post-chdir relative durableRoots, renamed durable inodes, and '//' root:
+                    let omittedBoundsProtected = true;
+                    for (const bKind of ['inside-user', 'inside-pdfs', 'pdfs-now-disp']) {
+                      const bRoot = fs.mkdtempSync(path.join(root, 'bcheck-'));
+                      const bUser = path.join(bRoot, 'user');
+                      const bDisp = path.join(bRoot, 'meridian-visual-gate-ledger-clean');
+                      const bLedger = path.join(bRoot, 'ext-ledger');
+                      const bPdfs = path.join(bRoot, 'ext-pdfs');
+                      for (const md of [bUser, bDisp, bLedger, bPdfs]) fs.mkdirSync(md, { mode: 0o700 });
+                      fs.symlinkSync(bLedger, path.join(bUser, 'ledger'));
+                      fs.symlinkSync(bPdfs, path.join(bLedger, 'pdfs'));
+                      fs.writeFileSync(path.join(bDisp, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
+                      pol.resolveWorkbenchLedgerDataDir({ userDataDir: bUser, envDataDir: bDisp, visualGateOutDir: path.join(bRoot, 'out') });
+                      let bCand = bDisp;
+                      if (bKind === 'inside-user' || bKind === 'inside-pdfs') {
+                        bCand = path.join(bKind === 'inside-user' ? bUser : bPdfs, 'meridian-visual-gate-ledger-old');
+                        fs.mkdirSync(bCand, { mode: 0o700 });
+                        fs.writeFileSync(path.join(bCand, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
+                      } else {
+                        fs.unlinkSync(path.join(bLedger, 'pdfs'));
+                        fs.symlinkSync(bDisp, path.join(bLedger, 'pdfs'));
+                      }
+                      const bTarget = path.join(bCand, 'example.pdf');
+                      fs.writeFileSync(bTarget, 'retained');
+                      let wRefused = false;
+                      let rmRefused = false;
+                      try {
+                        pol.writeDisposableVisualGateFixtureFileSync({ targetPath: bTarget, disposableRootDir: bCand, content: 'overwrite' });
+                      } catch {
+                        wRefused = true;
+                      }
+                      try {
+                        pol.removeDisposableVisualGateFixtureFileSync({ targetPath: bTarget, disposableRootDir: bCand });
+                      } catch {
+                        rmRefused = true;
+                      }
+                      if (!wRefused || !rmRefused || fs.readFileSync(bTarget, 'utf8') !== 'retained') {
+                        omittedBoundsProtected = false;
+                      }
+                    }
+
+                    const longRoot = fs.mkdtempSync(path.join(root, 'long4088-'));
+                    const longWork = path.join(longRoot, 'work');
+                    fs.mkdirSync(longWork, { mode: 0o700 });
+                    let curLong = longRoot;
+                    const longChain = [];
+                    while (curLong.length < 4088) {
+                      const seg = 'a'.repeat(Math.min(4088 - curLong.length - 1, 242));
+                      curLong = curLong + '/' + seg;
+                      fs.mkdirSync(curLong, { mode: 0o700 });
+                      longChain.push(curLong);
+                    }
+                    const longPfd = fs.openSync(curLong, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+                    const longVia = '/proc/self/fd/' + longPfd;
+                    fs.writeFileSync(longVia + '/.meridian-disposable-visual-gate', 'disposable-visual-gate\\n', { mode: 0o600 });
+                    fs.mkdirSync(longVia + '/sub', { mode: 0o700 });
+                    const longSubFd = fs.openSync(longVia + '/sub', fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+                    process.env.MERIDIAN_TMP_DIR = curLong + '/sub';
+                    fs.mkdirSync(path.join(longWork, 'lt'), { mode: 0o700 });
+                    const ltSt = fs.lstatSync(path.join(longWork, 'lt'));
+                    const lwFd = fs.openSync(longWork, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+                    const longVerdict = pol.retireOwnedEmptyDirectorySync(lwFd, 'lt', ltSt.dev, ltSt.ino);
+                    fs.closeSync(lwFd);
+                    const longSinks = pol.shutdownPersistentRetireDaemonSync();
+                    const long4088SentinelClean =
+                      longVerdict === 'retired' &&
+                      fs.readdirSync('/proc/self/fd/' + longSubFd).length === 0;
+                    fs.closeSync(longSubFd);
+                    fs.rmdirSync(longVia + '/sub');
+                    fs.unlinkSync(longVia + '/.meridian-disposable-visual-gate');
+                    fs.closeSync(longPfd);
+                    for (const lp of longChain.reverse()) fs.rmdirSync(lp);
+
+                    const altRoot = fs.mkdtempSync(path.join(root, 'alt-cases-'));
+                    const savedCwd = process.cwd();
+                    const savedXdg = process.env.XDG_CONFIG_HOME;
+                    const altUser = path.join(altRoot, 'real', 'config', 'meridian-workbench');
+                    const altLedger = path.join(altRoot, 'ext-ledger');
+                    const altPdfs = path.join(altRoot, 'ext-pdfs');
+                    const altWork = path.join(altRoot, 'work');
+                    const altDisp = path.join(altRoot, 'meridian-visual-gate-ledger-alt');
+                    for (const md of [altUser, altLedger, altPdfs, altWork, altDisp, path.join(altRoot, 'real', 'sub')]) {
+                      fs.mkdirSync(md, { recursive: true, mode: 0o700 });
+                    }
+                    fs.writeFileSync(path.join(altDisp, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
+                    fs.symlinkSync(altLedger, path.join(altUser, 'ledger'));
+                    fs.symlinkSync(altPdfs, path.join(altLedger, 'pdfs'));
+                    fs.symlinkSync(path.join(altRoot, 'real', 'sub'), path.join(altRoot, 'jump'));
+                    process.env.XDG_CONFIG_HOME = altRoot + '/jump/../config';
+                    process.env.MERIDIAN_TMP_DIR = altPdfs;
+                    fs.mkdirSync(path.join(altWork, 'a1'), { mode: 0o700 });
+                    const a1St = fs.lstatSync(path.join(altWork, 'a1'));
+                    const awFd = fs.openSync(altWork, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+                    const xdgVerdict = pol.retireOwnedEmptyDirectorySync(awFd, 'a1', a1St.dev, a1St.ino);
+                    if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+                    else process.env.XDG_CONFIG_HOME = savedXdg;
+                    process.chdir(altRoot);
+                    fs.mkdirSync(path.join(altWork, 'a2'), { mode: 0o700 });
+                    const a2St = fs.lstatSync(path.join(altWork, 'a2'));
+                    const relVerdict = pol.retireOwnedEmptyDirectorySync(awFd, 'a2', a2St.dev, a2St.ino, ['real/config/meridian-workbench']);
+                    process.chdir(savedCwd);
+                    fs.mkdirSync(path.join(altWork, 'a3'), { mode: 0o700 });
+                    const a3St = fs.lstatSync(path.join(altWork, 'a3'));
+                    const doubleSlashVerdict = pol.retireOwnedEmptyDirectorySync(awFd, 'a3', a3St.dev, a3St.ino, ['//']);
+                    fs.closeSync(awFd);
+                    pol.resolveWorkbenchLedgerDataDir({ userDataDir: altUser, envDataDir: altDisp, visualGateOutDir: path.join(altRoot, 'out') });
+                    const movedPdfs = altPdfs + '-moved';
+                    fs.renameSync(altPdfs, movedPdfs);
+                    fs.mkdirSync(altPdfs, { mode: 0o700 });
+                    process.env.MERIDIAN_TMP_DIR = movedPdfs;
+                    pol.writeDisposableVisualGateFixtureFileSync({ targetPath: path.join(altDisp, 's.pdf'), disposableRootDir: altDisp, content: 'x' });
+                    pol.removeDisposableVisualGateFixtureFileSync({ targetPath: path.join(altDisp, 's.pdf'), disposableRootDir: altDisp });
+                    const altSinks = pol.shutdownPersistentRetireDaemonSync();
+                    const xdgPosixAndRelCwdAndMovedClean =
+                      xdgVerdict === 'retired' &&
+                      relVerdict === 'retired' &&
+                      doubleSlashVerdict === 'skipped' &&
+                      fs.readdirSync(altPdfs).length === 0 &&
+                      fs.readdirSync(movedPdfs).length === 0;
+
                     const extraR47SysSinks = [
                       ...symDurFreshSinks,
                       ...cacheReuseRecs,
                       ...omitDurSinks,
                       ...deepSentSinks,
                       ...deepPosixSinks,
+                      ...longSinks,
+                      ...altSinks,
                     ];
                     process.env.MERIDIAN_TMP_DIR = sinkRoot;
 
@@ -18626,6 +18749,9 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                         deep35SentinelClean,
                         deepPosixVerdict,
                         deep35PosixDurableClean,
+                        omittedBoundsProtected,
+                        long4088SentinelClean,
+                        xdgPosixAndRelCwdAndMovedClean,
                         outerCleanSubInjected,
                         innerCleanSubInjected,
                         cleanOuterSubMode,
@@ -18902,6 +19028,9 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     deep35SentinelClean: true,
                     deepPosixVerdict: 'retired',
                     deep35PosixDurableClean: true,
+                    omittedBoundsProtected: true,
+                    long4088SentinelClean: true,
+                    xdgPosixAndRelCwdAndMovedClean: true,
                     outerCleanSubInjected: true,
                     innerCleanSubInjected: true,
                     cleanOuterSubMode: '750',
@@ -20050,5 +20179,5 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       unlockTreeSync(tmpRoot);
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
-  }, 90_000);
+  }, 150_000);
 });
