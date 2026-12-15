@@ -128,57 +128,44 @@ if (fs.existsSync(indexHtmlPath)) {
   };
   const hasAttr = (el, nameLower) => getAttr(el, nameLower) !== null;
 
-  // Traverse active HTML-namespace document tree (parse5 keeps <template> content in node.content, not childNodes,
-  // and parses iframe/noembed/noframes/noscript/style/xmp/textarea/title/plaintext as rawtext/RCDATA text nodes)
+  // Traverse document tree in exact tree order (parse5 keeps <template> content in node.content, not childNodes,
+  // parses iframe/noembed/noframes/noscript/style/xmp/textarea/title/plaintext as rawtext/RCDATA text nodes,
+  // and assigns HTML_NS to HTML descendants inside SVG <foreignObject> and MathML <annotation-xml> integration points).
   const htmlElements = [];
-  const walkDom = (node, parentEl, inHead, inMediaFallback) => {
-    const isHtmlEl = Boolean(node && node.tagName && node.namespaceURI === HTML_NS);
+  const walkDom = (node, parentHtmlEl, inHead, inMediaFallback) => {
+    const isElement = Boolean(node && node.tagName);
+    const isHtmlEl = Boolean(isElement && node.namespaceURI === HTML_NS);
+    let nextParentHtmlEl = parentHtmlEl;
     let nextInHead = inHead;
     let nextInFallback = inMediaFallback;
     if (isHtmlEl) {
-      node.__parentHtmlEl = parentEl;
+      node.__parentHtmlEl = parentHtmlEl;
       node.__inHead = inHead || node.tagName === 'head';
       node.__inMediaFallback = inMediaFallback;
       htmlElements.push(node);
+      nextParentHtmlEl = node;
       if (node.tagName === 'head') nextInHead = true;
       if (node.tagName === 'video' || node.tagName === 'audio' || node.tagName === 'canvas') {
         nextInFallback = true;
       }
-      // Do not descend into foreign namespaces; only descend into HTML elements
-      for (const child of node.childNodes ?? []) {
-        walkDom(child, node, nextInHead, nextInFallback);
-      }
-      return;
+    } else if (isElement) {
+      // Foreign element (SVG / MathML): not a top-level <head> or HTML parent, but recurse to reach HTML integration points
+      nextParentHtmlEl = null;
+      nextInHead = false;
     }
-    if (node && !node.tagName) {
-      for (const child of node.childNodes ?? []) {
-        walkDom(child, parentEl, nextInHead, nextInFallback);
-      }
+    for (const child of node?.childNodes ?? []) {
+      walkDom(child, nextParentHtmlEl, nextInHead, nextInFallback);
     }
   };
   walkDom(doc, null, false, false);
 
-  // Extract active <meta http-equiv="Content-Security-Policy" content="..."> policies inside <head>
-  const cspBaseUriDirectives = [];
-  for (const el of htmlElements) {
-    if (el.tagName !== 'meta' || !el.__inHead) continue;
-    const httpEquiv = trimAscii(getAttr(el, 'http-equiv')).toLowerCase();
-    if (httpEquiv !== 'content-security-policy') continue;
-    const content = getAttr(el, 'content');
-    if (content === null) continue;
-    for (const policy of content.split(',')) {
-      for (const rawDir of policy.split(';')) {
-        const parts = trimAscii(rawDir).split(/[\t\n\f\r ]+/).filter(Boolean);
-        if (parts.length > 0 && parts[0].toLowerCase() === 'base-uri') {
-          cspBaseUriDirectives.push(parts.slice(1).map((t) => t.toLowerCase()));
-          break; // CSP3: first base-uri directive per policy wins
-        }
-      }
-    }
-  }
+  const fallbackBaseUrl = pathToFileURL(indexHtmlPath);
+  const activeCspBaseUriDirectives = [];
+  let firstBaseHrefSeen = false;
+  let firstParsedBaseUrl = null;
 
-  const isBaseUrlAllowedByCsp = (candidateUrl) => {
-    for (const tokens of cspBaseUriDirectives) {
+  const isBaseUrlAllowedByActiveCsp = (candidateUrl) => {
+    for (const tokens of activeCspBaseUriDirectives) {
       if (tokens.length === 0 || tokens.includes("'none'")) return false;
       let matched = false;
       for (const tok of tokens) {
@@ -200,25 +187,14 @@ if (fs.existsSync(indexHtmlPath)) {
     return true;
   };
 
-  // WHATWG HTML5 §2.5.2 Document base URL: first <base href> in tree order, subject to CSP base-uri
-  const fallbackBaseUrl = pathToFileURL(indexHtmlPath);
-  let baseFileUrl = fallbackBaseUrl;
-  for (const el of htmlElements) {
-    if (el.tagName !== 'base') continue;
-    if (!hasAttr(el, 'href')) continue;
-    const rawBaseHref = trimAscii(getAttr(el, 'href'));
-    try {
-      const parsedBase = new URL(rawBaseHref, fallbackBaseUrl);
-      if (isBaseUrlAllowedByCsp(parsedBase)) {
-        baseFileUrl = parsedBase;
-      }
-    } catch {
-      // Invalid <base href> falls back to document fallbackBaseUrl per WHATWG HTML5 §2.5.2
+  const getCurrentBaseUrl = () => {
+    if (firstParsedBaseUrl && isBaseUrlAllowedByActiveCsp(firstParsedBaseUrl)) {
+      return firstParsedBaseUrl;
     }
-    break;
-  }
+    return fallbackBaseUrl;
+  };
 
-  const resolveDistAsset = (rawUrl) => {
+  const resolveDistAsset = (rawUrl, currentBaseUrl) => {
     if (typeof rawUrl !== 'string') return null;
     const trimmed = trimAscii(rawUrl);
     if (!trimmed || trimmed.startsWith('#') || /^(?:https?:|data:|blob:|mailto:|javascript:|about:)/i.test(trimmed)) {
@@ -229,7 +205,7 @@ if (fs.existsSync(indexHtmlPath)) {
     }
     let parsedUrl;
     try {
-      parsedUrl = new URL(trimmed, baseFileUrl);
+      parsedUrl = new URL(trimmed, currentBaseUrl);
     } catch {
       return { invalid: trimmed };
     }
@@ -251,40 +227,103 @@ if (fs.existsSync(indexHtmlPath)) {
     };
   };
 
-  const extractSrcsetUrls = (rawSrcset) => {
+  // WHATWG HTML5 §4.8.4.3.7 "Parse a srcset attribute" -> Array<{ url, hasW, density }>
+  const parseSrcsetCandidates = (rawSrcset) => {
     if (typeof rawSrcset !== 'string') return [];
-    const urls = [];
+    const candidates = [];
     let i = 0;
     const n = rawSrcset.length;
     while (i < n) {
       while (i < n && /[\t\n\f\r ,]/.test(rawSrcset[i])) i += 1;
       if (i >= n) break;
       const start = i;
-      while (i < n && !/[\t\n\f\r ]/.test(rawSrcset[i])) {
-        if (rawSrcset[i] === ',' && (i + 1 >= n || /[\t\n\f\r ]/.test(rawSrcset[i + 1]))) {
-          break;
-        }
-        i += 1;
-      }
-      const urlToken = rawSrcset.slice(start, i).replace(/,+$/, '');
-      if (urlToken) urls.push(urlToken);
-      let parenDepth = 0;
-      while (i < n) {
-        const ch = rawSrcset[i];
-        if (ch === '(') parenDepth += 1;
-        else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
-        else if (ch === ',' && parenDepth === 0) {
+      while (i < n && !/[\t\n\f\r ]/.test(rawSrcset[i])) i += 1;
+      let urlToken = rawSrcset.slice(start, i);
+      const rawDescriptors = [];
+      if (urlToken.endsWith(',')) {
+        urlToken = urlToken.slice(0, -1);
+      } else {
+        let curDesc = '';
+        let inParens = false;
+        while (i < n) {
+          const ch = rawSrcset[i];
+          if (!inParens && ch === ',') {
+            i += 1;
+            if (curDesc) rawDescriptors.push(curDesc);
+            curDesc = '';
+            break;
+          }
+          if (!inParens && /[\t\n\f\r ]/.test(ch)) {
+            if (curDesc) {
+              rawDescriptors.push(curDesc);
+              curDesc = '';
+            }
+            i += 1;
+            continue;
+          }
+          if (ch === '(') inParens = true;
+          else if (ch === ')' && inParens) inParens = false;
+          curDesc += ch;
           i += 1;
-          break;
         }
-        i += 1;
+        if (curDesc) rawDescriptors.push(curDesc);
       }
+      if (!urlToken) continue;
+
+      let width = null;
+      let density = null;
+      let height = null;
+      let descError = false;
+      for (const d of rawDescriptors) {
+        if (/^[+-]?\d+w$/.test(d)) {
+          const val = Number(d.slice(0, -1));
+          if (width !== null || density !== null || !Number.isInteger(val) || val <= 0 || d.startsWith('+')) {
+            descError = true;
+          } else {
+            width = val;
+          }
+        } else if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?x$/.test(d)) {
+          const val = Number(d.slice(0, -1));
+          if (width !== null || density !== null || height !== null || !Number.isFinite(val) || val <= 0 || d.startsWith('+')) {
+            descError = true;
+          } else {
+            density = val;
+          }
+        } else if (/^[+-]?\d+h$/.test(d)) {
+          const val = Number(d.slice(0, -1));
+          if (height !== null || density !== null || !Number.isInteger(val) || val <= 0 || d.startsWith('+')) {
+            descError = true;
+          } else {
+            height = val;
+          }
+        } else {
+          descError = true;
+        }
+      }
+      if (height !== null && width === null) descError = true;
+      if (descError) continue;
+      candidates.push({
+        url: urlToken,
+        hasW: width !== null,
+        density: width === null ? (density ?? 1.0) : null,
+      });
+    }
+    return candidates;
+  };
+
+  // WHATWG HTML5 §4.8.4.3.6 "Create a source set": fallback src/href is included iff srcset has NO w descriptor and NO 1x candidate
+  const selectResponsiveImageUrls = (rawSrcset, fallbackUrl) => {
+    const cands = rawSrcset !== null ? parseSrcsetCandidates(rawSrcset) : [];
+    const urls = cands.map((c) => c.url);
+    const supersedesFallback = cands.some((c) => c.hasW || c.density === 1);
+    if (!supersedesFallback && fallbackUrl !== null) {
+      urls.push(fallbackUrl);
     }
     return urls;
   };
 
-  const validateAttrUrl = (rawVal, label) => {
-    const resolved = resolveDistAsset(rawVal);
+  const validateAttrUrl = (rawVal, label, currentBaseUrl) => {
+    const resolved = resolveDistAsset(rawVal, currentBaseUrl);
     if (!resolved) return;
     if ('invalid' in resolved) {
       missing.push(`dist/index.html (invalid ${label}: ${resolved.invalid})`);
@@ -313,76 +352,6 @@ if (fs.existsSync(indexHtmlPath)) {
     'text/x-javascript',
   ]);
 
-  // WHATWG HTML5 §4.12.1.1 Prepare a script
-  let validExecutableEntryScripts = 0;
-  for (const scriptEl of htmlElements) {
-    if (scriptEl.tagName !== 'script') continue;
-    const hasType = hasAttr(scriptEl, 'type');
-    const typeVal = getAttr(scriptEl, 'type');
-    const hasLang = hasAttr(scriptEl, 'language');
-    const langVal = getAttr(scriptEl, 'language');
-
-    let scriptBlockTypeString;
-    if ((hasType && typeVal === '') || (!hasType && hasLang && langVal === '') || (!hasType && !hasLang)) {
-      scriptBlockTypeString = 'text/javascript';
-    } else if (hasType) {
-      scriptBlockTypeString = trimAscii(typeVal);
-    } else {
-      scriptBlockTypeString = `text/${langVal}`;
-    }
-
-    const lowerType = scriptBlockTypeString.toLowerCase();
-    let scriptKind = null;
-    if (lowerType === 'module') {
-      scriptKind = 'module';
-    } else if (jsMimeEssences.has(lowerType)) {
-      scriptKind = 'classic';
-    } else {
-      continue;
-    }
-
-    if (scriptKind === 'classic' && hasAttr(scriptEl, 'nomodule')) {
-      continue;
-    }
-    if (scriptKind === 'classic' && hasAttr(scriptEl, 'event') && hasAttr(scriptEl, 'for')) {
-      const forVal = trimAscii(getAttr(scriptEl, 'for')).toLowerCase();
-      const evVal = trimAscii(getAttr(scriptEl, 'event')).toLowerCase();
-      if (forVal !== 'window' || (evVal !== 'onload' && evVal !== 'onload()')) {
-        continue;
-      }
-    }
-
-    if (!hasAttr(scriptEl, 'src')) continue;
-    const rawSrc = getAttr(scriptEl, 'src');
-    if (trimAscii(rawSrc).length === 0) {
-      missing.push('dist/index.html (empty executable script src)');
-      continue;
-    }
-    const resolved = resolveDistAsset(rawSrc);
-    if (!resolved) continue;
-    if ('invalid' in resolved) {
-      missing.push(`dist/index.html (invalid script src: ${resolved.invalid})`);
-      continue;
-    }
-    checkNonEmptyFile(resolved.relPath);
-    if (!/\.(?:m?js)$/i.test(resolved.absTarget)) {
-      missing.push(`dist/index.html (non-JavaScript executable script src: ${resolved.relPath})`);
-    } else {
-      try {
-        const st = fs.statSync(resolved.absTarget);
-        if (st.isFile() && st.size > 0) {
-          validExecutableEntryScripts += 1;
-        }
-      } catch {
-        // already recorded by checkNonEmptyFile
-      }
-    }
-  }
-
-  if (validExecutableEntryScripts === 0) {
-    missing.push('dist/index.html (missing executable local JavaScript <script src> entry)');
-  }
-
   const subresourceLinkRels = new Set([
     'stylesheet',
     'modulepreload',
@@ -395,66 +364,210 @@ if (fs.existsSync(indexHtmlPath)) {
     'mask-icon',
   ]);
 
+  const supportedPictureImageMimes = new Set([
+    '',
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/gif',
+    'image/webp',
+    'image/avif',
+    'image/svg+xml',
+    'image/apng',
+    'image/bmp',
+    'image/x-icon',
+    'image/vnd.microsoft.icon',
+  ]);
+
+  const matchedPictures = new WeakSet();
+  let validExecutableEntryScripts = 0;
+
+  // Single-pass tree-order evaluation so <meta CSP> and <base href> only affect subsequent elements
   for (const el of htmlElements) {
     const tag = el.tagName;
+
+    if (tag === 'meta' && el.__inHead && !el.__inMediaFallback) {
+      const httpEquiv = trimAscii(getAttr(el, 'http-equiv')).toLowerCase();
+      if (httpEquiv === 'content-security-policy') {
+        const content = getAttr(el, 'content');
+        if (content !== null) {
+          for (const policy of content.split(',')) {
+            for (const rawDir of policy.split(';')) {
+              const parts = trimAscii(rawDir).split(/[\t\n\f\r ]+/).filter(Boolean);
+              if (parts.length > 0 && parts[0].toLowerCase() === 'base-uri') {
+                activeCspBaseUriDirectives.push(parts.slice(1).map((t) => t.toLowerCase()));
+                break;
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (tag === 'base' && !el.__inMediaFallback) {
+      if (!firstBaseHrefSeen && hasAttr(el, 'href')) {
+        firstBaseHrefSeen = true;
+        const rawBaseHref = trimAscii(getAttr(el, 'href'));
+        try {
+          const parsedBase = new URL(rawBaseHref, fallbackBaseUrl);
+          if (isBaseUrlAllowedByActiveCsp(parsedBase)) {
+            firstParsedBaseUrl = parsedBase;
+          }
+        } catch {
+          firstParsedBaseUrl = null;
+        }
+      }
+      continue;
+    }
+
+    const curBaseUrl = getCurrentBaseUrl();
+
+    if (tag === 'script') {
+      const hasType = hasAttr(el, 'type');
+      const typeVal = getAttr(el, 'type');
+      const hasLang = hasAttr(el, 'language');
+      const langVal = getAttr(el, 'language');
+
+      let scriptBlockTypeString;
+      if ((hasType && typeVal === '') || (!hasType && hasLang && langVal === '') || (!hasType && !hasLang)) {
+        scriptBlockTypeString = 'text/javascript';
+      } else if (hasType) {
+        scriptBlockTypeString = trimAscii(typeVal);
+      } else {
+        scriptBlockTypeString = `text/${langVal}`;
+      }
+
+      const lowerType = scriptBlockTypeString.toLowerCase();
+      let scriptKind = null;
+      if (lowerType === 'module') {
+        scriptKind = 'module';
+      } else if (jsMimeEssences.has(lowerType)) {
+        scriptKind = 'classic';
+      } else {
+        continue;
+      }
+
+      if (scriptKind === 'classic' && hasAttr(el, 'nomodule')) {
+        continue;
+      }
+      if (scriptKind === 'classic' && hasAttr(el, 'event') && hasAttr(el, 'for')) {
+        const forVal = trimAscii(getAttr(el, 'for')).toLowerCase();
+        const evVal = trimAscii(getAttr(el, 'event')).toLowerCase();
+        if (forVal !== 'window' || (evVal !== 'onload' && evVal !== 'onload()')) {
+          continue;
+        }
+      }
+
+      if (!hasAttr(el, 'src')) continue;
+      const rawSrc = getAttr(el, 'src');
+      if (trimAscii(rawSrc).length === 0) {
+        missing.push('dist/index.html (empty executable script src)');
+        continue;
+      }
+      const resolved = resolveDistAsset(rawSrc, curBaseUrl);
+      if (!resolved) continue;
+      if ('invalid' in resolved) {
+        missing.push(`dist/index.html (invalid script src: ${resolved.invalid})`);
+        continue;
+      }
+      checkNonEmptyFile(resolved.relPath);
+      if (!/\.(?:m?js)$/i.test(resolved.absTarget)) {
+        missing.push(`dist/index.html (non-JavaScript executable script src: ${resolved.relPath})`);
+      } else {
+        try {
+          const st = fs.statSync(resolved.absTarget);
+          if (st.isFile() && st.size > 0) {
+            validExecutableEntryScripts += 1;
+          }
+        } catch {
+          // already recorded by checkNonEmptyFile
+        }
+      }
+      continue;
+    }
+
     if (tag === 'link') {
+      if (el.__inMediaFallback) continue;
       const relTokens = trimAscii(getAttr(el, 'rel')).toLowerCase().split(/[\t\n\f\r ]+/).filter(Boolean);
       if (!relTokens.some((t) => subresourceLinkRels.has(t))) continue;
       if (hasAttr(el, 'disabled') && relTokens.includes('stylesheet') && relTokens.every((t) => t === 'stylesheet' || t === 'alternate')) {
         continue;
       }
-      const isImagePreloadWithSrcset =
+      const isImagePreload =
         relTokens.includes('preload') &&
-        trimAscii(getAttr(el, 'as')).toLowerCase() === 'image' &&
-        hasAttr(el, 'imagesrcset') &&
-        extractSrcsetUrls(getAttr(el, 'imagesrcset')).length > 0;
-      if (isImagePreloadWithSrcset) {
-        for (const u of extractSrcsetUrls(getAttr(el, 'imagesrcset'))) {
-          validateAttrUrl(u, 'link imagesrcset');
+        trimAscii(getAttr(el, 'as')).toLowerCase() === 'image';
+      if (isImagePreload) {
+        const urls = selectResponsiveImageUrls(
+          hasAttr(el, 'imagesrcset') ? getAttr(el, 'imagesrcset') : null,
+          hasAttr(el, 'href') ? getAttr(el, 'href') : null
+        );
+        for (const u of urls) {
+          validateAttrUrl(u, 'link preload image', curBaseUrl);
         }
       } else if (hasAttr(el, 'href')) {
-        validateAttrUrl(getAttr(el, 'href'), 'link href');
+        validateAttrUrl(getAttr(el, 'href'), 'link href', curBaseUrl);
       }
     } else if (tag === 'source') {
-      const parentTag = el.__parentHtmlEl?.tagName ?? '';
+      const parentEl = el.__parentHtmlEl;
+      const parentTag = parentEl?.tagName ?? '';
+      if (!parentEl || parentEl.__inMediaFallback) continue;
       if (parentTag === 'picture') {
-        if (hasAttr(el, 'srcset')) {
-          for (const u of extractSrcsetUrls(getAttr(el, 'srcset'))) {
-            validateAttrUrl(u, 'picture source srcset');
-          }
+        if (matchedPictures.has(parentEl)) continue;
+        const mimeEssence = trimAscii(getAttr(el, 'type')).split(';', 1)[0].trim().toLowerCase();
+        if (hasAttr(el, 'type') && !supportedPictureImageMimes.has(mimeEssence)) continue;
+        const cands = hasAttr(el, 'srcset') ? parseSrcsetCandidates(getAttr(el, 'srcset')) : [];
+        if (cands.length === 0) continue;
+        for (const c of cands) {
+          validateAttrUrl(c.url, 'picture source srcset', curBaseUrl);
         }
-      } else if ((parentTag === 'video' || parentTag === 'audio') && !hasAttr(el.__parentHtmlEl, 'src')) {
-        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), `${parentTag} source src`);
+        const mediaAttr = trimAscii(getAttr(el, 'media')).toLowerCase();
+        if (!hasAttr(el, 'media') || mediaAttr === '' || mediaAttr === 'all') {
+          matchedPictures.add(parentEl);
+        }
+      } else if ((parentTag === 'video' || parentTag === 'audio') && !hasAttr(parentEl, 'src')) {
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), `${parentTag} source src`, curBaseUrl);
       }
     } else if (tag === 'track') {
-      const parentTag = el.__parentHtmlEl?.tagName ?? '';
+      const parentEl = el.__parentHtmlEl;
+      const parentTag = parentEl?.tagName ?? '';
+      if (!parentEl || parentEl.__inMediaFallback) continue;
       if (parentTag === 'video' || parentTag === 'audio') {
-        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'track src');
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'track src', curBaseUrl);
       }
     } else {
       if (el.__inMediaFallback) continue;
       if (tag === 'img') {
-        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'img src');
-        if (hasAttr(el, 'srcset')) {
-          for (const u of extractSrcsetUrls(getAttr(el, 'srcset'))) {
-            validateAttrUrl(u, 'img srcset');
-          }
+        const parentEl = el.__parentHtmlEl;
+        if (parentEl?.tagName === 'picture' && matchedPictures.has(parentEl)) {
+          continue;
+        }
+        const urls = selectResponsiveImageUrls(
+          hasAttr(el, 'srcset') ? getAttr(el, 'srcset') : null,
+          hasAttr(el, 'src') ? getAttr(el, 'src') : null
+        );
+        for (const u of urls) {
+          validateAttrUrl(u, 'img', curBaseUrl);
         }
       } else if (tag === 'video') {
-        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'video src');
-        if (hasAttr(el, 'poster')) validateAttrUrl(getAttr(el, 'poster'), 'video poster');
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'video src', curBaseUrl);
+        if (hasAttr(el, 'poster')) validateAttrUrl(getAttr(el, 'poster'), 'video poster', curBaseUrl);
       } else if (tag === 'audio' || tag === 'embed') {
-        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), `${tag} src`);
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), `${tag} src`, curBaseUrl);
       } else if (tag === 'iframe') {
         if (!hasAttr(el, 'srcdoc') && hasAttr(el, 'src')) {
-          validateAttrUrl(getAttr(el, 'src'), 'iframe src');
+          validateAttrUrl(getAttr(el, 'src'), 'iframe src', curBaseUrl);
         }
       } else if (tag === 'object') {
-        if (hasAttr(el, 'data')) validateAttrUrl(getAttr(el, 'data'), 'object data');
+        if (hasAttr(el, 'data')) validateAttrUrl(getAttr(el, 'data'), 'object data', curBaseUrl);
       } else if (tag === 'input' && trimAscii(getAttr(el, 'type')).toLowerCase() === 'image') {
-        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'input[type=image] src');
+        if (hasAttr(el, 'src')) validateAttrUrl(getAttr(el, 'src'), 'input[type=image] src', curBaseUrl);
       }
     }
+  }
+
+  if (validExecutableEntryScripts === 0) {
+    missing.push('dist/index.html (missing executable local JavaScript <script src> entry)');
   }
 }
 
