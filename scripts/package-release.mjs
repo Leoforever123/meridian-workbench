@@ -75,6 +75,34 @@ function resolveScratchTmpRoot() {
   return os.tmpdir();
 }
 
+function hasAncestorNodeModules(dirPath) {
+  let cur = path.resolve(dirPath);
+  try {
+    cur = fs.realpathSync(cur);
+  } catch {
+    // non-existent leaf; walk resolved path
+  }
+  for (;;) {
+    if (fs.existsSync(path.join(cur, 'node_modules'))) return true;
+    const parent = path.dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
+function resolveIsolatedStageTmpRoot() {
+  for (const cand of [process.env.MERIDIAN_TMP_DIR, process.env.TMPDIR, '/dev/shm', os.tmpdir(), '/tmp']) {
+    if (!cand) continue;
+    try {
+      fs.accessSync(cand, fs.constants.W_OK);
+      if (!hasAncestorNodeModules(cand)) return cand;
+    } catch {
+      // try next
+    }
+  }
+  throw new Error('Unable to locate a writable scratch directory without ancestor node_modules for isolated staging');
+}
+
 function runChecked(cmd, args, options = {}) {
   const scratchDir = fs.mkdtempSync(path.join(resolveScratchTmpRoot(), 'meridian-cmd-'));
   const outLog = path.join(scratchDir, 'out.log');
@@ -176,9 +204,10 @@ function writeDeterministicTarGz(cwdDir, topEntries, outTarGzPath, epochSec, tmp
   writeDeterministicGzipFile(rawTar, outTarGzPath);
 }
 
-let bundlesVerifiedOnce = false;
-async function verifyBuiltArtifactsComplete() {
-  if (bundlesVerifiedOnce) return;
+const verifiedBundleRoots = new Set();
+async function verifyBuiltArtifactsComplete(targetDir = rootDir) {
+  const normDir = path.resolve(targetDir);
+  if (verifiedBundleRoots.has(normDir)) return;
   const startShPath = path.join(rootDir, 'start.sh');
   // Normalize CRLF -> LF so Windows git autocrlf checkouts extract the embedded verifier cleanly
   const startSh = fs.readFileSync(startShPath, 'utf8').replace(/\r\n/g, '\n');
@@ -203,13 +232,13 @@ async function verifyBuiltArtifactsComplete() {
     'rootDir',
     `${body}\nreturn Array.from(new Set(missing));`
   );
-  const missing = await runVerifier(fs, path, url.fileURLToPath, url.pathToFileURL, rootDir);
+  const missing = await runVerifier(fs, path, url.fileURLToPath, url.pathToFileURL, normDir);
   if (missing.length > 0) {
     throw new Error(
       `[Meridian] Incomplete production build (${missing.length} missing): ${missing.slice(0, 6).join(', ')}`
     );
   }
-  bundlesVerifiedOnce = true;
+  verifiedBundleRoots.add(normDir);
 }
 
 function stripUtf8Bom(s) {
@@ -243,19 +272,13 @@ function readAndValidatePackageJson(pkgJsonPath, label) {
 
 async function collectExternalBareSpecifiersAst(dirPath) {
   const acorn = await import('acorn');
-  const bareSpecs = new Set();
-  const builtins = new Set([
-    'electron', 'fs', 'path', 'os', 'url', 'util', 'crypto', 'http', 'https',
-    'net', 'tls', 'dns', 'stream', 'zlib', 'events', 'buffer', 'child_process',
-    'worker_threads', 'sqlite', 'assert', 'module', 'vm', 'timers', 'process',
-    'diagnostics_channel', 'perf_hooks', 'readline', 'string_decoder', 'tty', 'v8'
-  ]);
-  const addSpec = (s) => {
+  const esmSpecs = new Set();
+  const cjsSpecs = new Set();
+  const addSpec = (set, s) => {
     if (typeof s !== 'string' || !s) return;
-    if (s.startsWith('.') || s.startsWith('/') || s.startsWith('node:') || s.startsWith('file:') || s.startsWith('data:')) return;
-    const pkgName = s.startsWith('@') ? s.split('/').slice(0, 2).join('/') : s.split('/')[0];
-    if (builtins.has(pkgName)) return;
-    bareSpecs.add(s);
+    if (s.startsWith('.') || s.startsWith('/') || s.startsWith('file:') || s.startsWith('data:')) return;
+    if (s === 'electron' || s.startsWith('electron/')) return;
+    set.add(s);
   };
   const strLit = (n) => {
     if (!n) return null;
@@ -273,9 +296,9 @@ async function collectExternalBareSpecifiersAst(dirPath) {
         node.type === 'ExportAllDeclaration') &&
       typeof node.source?.value === 'string'
     ) {
-      addSpec(node.source.value);
+      addSpec(esmSpecs, node.source.value);
     } else if (node.type === 'ImportExpression' && node.source) {
-      addSpec(strLit(node.source));
+      addSpec(esmSpecs, strLit(node.source));
     } else if (node.type === 'CallExpression' && Array.isArray(node.arguments) && node.arguments.length >= 1) {
       const c = node.callee;
       if (
@@ -287,7 +310,7 @@ async function collectExternalBareSpecifiersAst(dirPath) {
           c.property?.type === 'Identifier' &&
           c.property.name === 'resolve')
       ) {
-        addSpec(strLit(node.arguments[0]));
+        addSpec(cjsSpecs, strLit(node.arguments[0]));
       }
     }
     for (const k of Object.keys(node)) {
@@ -326,52 +349,42 @@ async function collectExternalBareSpecifiersAst(dirPath) {
     }
   };
   walkDir(dirPath);
-  return Array.from(bareSpecs).sort();
+  return {
+    esmBareSpecs: Array.from(esmSpecs).sort(),
+    cjsBareSpecs: Array.from(cjsSpecs).sort(),
+  };
 }
 
-async function verifyStagedAppRuntimeDependencies(destAppDir, expectedDeps, mainRelPath) {
-  const astBareSpecs = await collectExternalBareSpecifiersAst(path.join(destAppDir, 'dist-electron'));
-  const appRootUrl = url.pathToFileURL(path.resolve(destAppDir) + path.sep).href;
-  const loaderSrc = [
-    'export async function resolve(specifier, context, nextResolve) {',
-    '  const res = await nextResolve(specifier, context);',
-    `  if (res.url.startsWith('file:') && !res.url.startsWith(${JSON.stringify(appRootUrl)})) {`,
-    '    const err = new Error(`ERR_MODULE_NOT_FOUND: \'${specifier}\' escaped staged app directory (${res.url})`);',
-    "    err.code = 'ERR_MODULE_NOT_FOUND';",
-    '    throw err;',
-    '  }',
-    '  return res;',
-    '}',
-  ].join('\n');
-  const regHookDataUrl = `data:text/javascript,${encodeURIComponent(
-    `import { register } from 'node:module'; register(${JSON.stringify(
-      `data:text/javascript,${encodeURIComponent(loaderSrc)}`
-    )}, import.meta.url);`
-  )}`;
+async function verifyStagedAppRuntimeDependencies(isolatedAppDir, expectedDeps, mainRelPath) {
+  const canonicalAppDir = fs.realpathSync(isolatedAppDir);
+  const { esmBareSpecs, cjsBareSpecs } = await collectExternalBareSpecifiersAst(
+    path.join(canonicalAppDir, 'dist-electron')
+  );
 
   const probeScript = `
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
+import { createRequire, isBuiltin } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
-const appDir = process.cwd();
+const appDir = fs.realpathSync(process.cwd());
 const appRootHref = pathToFileURL(appDir + path.sep).href;
-const nmRootUrl = pathToFileURL(path.join(appDir, 'node_modules') + path.sep).href;
-const { directDeps, astBareSpecs, mainRelPath, regHookDataUrl } = JSON.parse(process.argv[1]);
+const nmRootPath = path.join(appDir, 'node_modules') + path.sep;
+const nmRootUrl = pathToFileURL(nmRootPath).href;
+const { directDeps, esmBareSpecs, cjsBareSpecs, mainRelPath } = JSON.parse(process.argv[1]);
 
 const reqFromApp = createRequire(path.join(appDir, 'package.json'));
-const resolvedMain = reqFromApp.resolve('./');
+const resolvedMain = fs.realpathSync(reqFromApp.resolve('./'));
 if (!resolvedMain.startsWith(appDir + path.sep) || !fs.statSync(resolvedMain).isFile()) {
   throw new Error(\`Invalid staged package main entry: \${mainRelPath}\`);
 }
-const resolvedMainEsm = fileURLToPath(import.meta.resolve('./' + mainRelPath.replace(/^\\/+/, '')));
+const resolvedMainEsm = fs.realpathSync(fileURLToPath(import.meta.resolve('./' + mainRelPath.replace(/^\\/+/, ''))));
 if (!resolvedMainEsm.startsWith(appDir + path.sep) || !fs.statSync(resolvedMainEsm).isFile()) {
   throw new Error(\`Missing staged ESM main entry: \${mainRelPath}\`);
 }
 
-const bareSpecs = new Set(astBareSpecs);
+const esmSet = new Set(esmBareSpecs);
 for (const dep of directDeps) {
   if (dep.startsWith('@types/') || dep.startsWith('@fontsource')) continue;
   const dp = JSON.parse(fs.readFileSync(path.join(appDir, 'node_modules', dep, 'package.json'), 'utf8'));
@@ -379,29 +392,49 @@ for (const dep of directDeps) {
     typeof dp.exports === 'string' ||
     (dp.exports && typeof dp.exports === 'object' && ('.' in dp.exports || 'import' in dp.exports || 'default' in dp.exports || 'node' in dp.exports));
   if (hasDotExport || (typeof dp.main === 'string' && /\\.(?:[mc]?js)$/i.test(dp.main)) || fs.existsSync(path.join(appDir, 'node_modules', dep, 'index.js'))) {
-    bareSpecs.add(dep);
+    esmSet.add(dep);
   }
 }
 
-for (const spec of bareSpecs) {
+for (const spec of esmSet) {
+  if (isBuiltin(spec)) continue;
+  if (spec.startsWith('node:')) {
+    throw new Error(\`ERR_UNKNOWN_BUILTIN_MODULE: Invalid Node builtin specifier '\${spec}'\`);
+  }
   let resolvedHref;
   try {
     resolvedHref = import.meta.resolve(spec);
   } catch (err) {
-    throw new Error(\`Staged dependency resolution failed for '\${spec}': \${err.message}\`);
+    throw new Error(\`Staged ESM dependency resolution failed for '\${spec}': \${err.message}\`);
   }
   if (!resolvedHref.startsWith(nmRootUrl) || !resolvedHref.startsWith(appRootHref)) {
     throw new Error(\`Staged dependency '\${spec}' escaped staged node_modules: \${resolvedHref}\`);
   }
-  const resolvedPath = fileURLToPath(resolvedHref);
-  if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+  const resolvedPath = fs.realpathSync(fileURLToPath(resolvedHref));
+  if (!resolvedPath.startsWith(nmRootPath) || !fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
     throw new Error(\`ERR_MODULE_NOT_FOUND: Missing entry file for '\${spec}' at \${resolvedPath}\`);
+  }
+}
+
+for (const spec of cjsBareSpecs) {
+  if (isBuiltin(spec)) continue;
+  if (spec.startsWith('node:')) {
+    throw new Error(\`ERR_UNKNOWN_BUILTIN_MODULE: Invalid Node builtin specifier '\${spec}'\`);
+  }
+  let resolvedCjs;
+  try {
+    resolvedCjs = fs.realpathSync(reqFromApp.resolve(spec));
+  } catch (err) {
+    throw new Error(\`Staged CJS dependency resolution failed for '\${spec}': \${err.message}\`);
+  }
+  if (!resolvedCjs.startsWith(nmRootPath) || !fs.existsSync(resolvedCjs) || !fs.statSync(resolvedCjs).isFile()) {
+    throw new Error(\`Staged CJS dependency '\${spec}' escaped staged node_modules: \${resolvedCjs}\`);
   }
 }
 
 await new Promise((resolve, reject) => {
   const w = new Worker(path.join(appDir, 'dist-electron/core/ledger-worker.js'), {
-    execArgv: ['--import', regHookDataUrl],
+    execArgv: [],
     workerData: { dataDir: process.env.TMPDIR || '/tmp', dbFilename: ':memory:' },
   });
   let settled = false;
@@ -422,15 +455,13 @@ await new Promise((resolve, reject) => {
   runChecked(
     process.execPath,
     [
-      '--import',
-      regHookDataUrl,
       '--input-type=module',
       '-e',
       probeScript,
-      JSON.stringify({ directDeps: expectedDeps, astBareSpecs, mainRelPath, regHookDataUrl }),
+      JSON.stringify({ directDeps: expectedDeps, esmBareSpecs, cjsBareSpecs, mainRelPath }),
     ],
     {
-      cwd: destAppDir,
+      cwd: canonicalAppDir,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_PATH: '' },
     }
   );
@@ -450,113 +481,131 @@ async function stageProductionAppPayload(destAppDir) {
   ) {
     throw new Error(`Missing root package.json "main" build artifact: ${livePkgJson.main}`);
   }
-  await verifyBuiltArtifactsComplete();
-  fs.mkdirSync(destAppDir, { recursive: true });
+  await verifyBuiltArtifactsComplete(rootDir);
 
-  fs.cpSync(path.join(rootDir, 'dist'), path.join(destAppDir, 'dist'), { recursive: true });
-  fs.cpSync(path.join(rootDir, 'dist-electron'), path.join(destAppDir, 'dist-electron'), {
-    recursive: true,
-  });
+  // Stage and verify inside a clean scratch directory with ZERO ancestor node_modules
+  // (preventing both ESM and CommonJS resolution from leaking into <repo>/node_modules,
+  // and preserving compatibility when destAppDir traverses symlinks).
+  const isoParent = fs.mkdtempSync(path.join(resolveIsolatedStageTmpRoot(), 'meridian-iso-stage-'));
+  const isoAppDir = path.join(isoParent, 'app');
+  try {
+    fs.mkdirSync(isoAppDir, { recursive: true });
 
-  const guardDstDir = path.join(destAppDir, 'src/dsh-plugin');
-  fs.mkdirSync(guardDstDir, { recursive: true });
-  fs.copyFileSync(
-    path.join(rootDir, 'src/dsh-plugin/zero-tool-guard.mjs'),
-    path.join(guardDstDir, 'zero-tool-guard.mjs')
-  );
-
-  const prodManifest = {
-    name: livePkgJson.name,
-    productName: 'Meridian Workbench',
-    version: livePkgJson.version,
-    private: true,
-    description: livePkgJson.description,
-    type: livePkgJson.type,
-    main: livePkgJson.main,
-    dependencies: livePkgJson.dependencies,
-  };
-  fs.writeFileSync(
-    path.join(destAppDir, 'package.json'),
-    `${JSON.stringify(prodManifest, null, 2)}\n`
-  );
-
-  const lockPackages = liveLockJson.packages ?? {};
-  const directDepNames = Object.keys(livePkgJson.dependencies ?? {}).sort();
-  for (const depName of directDepNames) {
-    const lockEntry = lockPackages[`node_modules/${depName}`];
-    if (!lockEntry || lockEntry.dev === true) {
-      throw new Error(
-        `Inconsistent package-lock.json: missing production lock entry for 'node_modules/${depName}'`
-      );
-    }
-    readAndValidatePackageJson(
-      path.join(rootDir, 'node_modules', depName, 'package.json'),
-      `node_modules/${depName}`
-    );
-  }
-
-  const stagedModManifests = new Map();
-  for (const lockKey of Object.keys(lockPackages).sort()) {
-    const meta = lockPackages[lockKey];
-    if (!lockKey.startsWith('node_modules/') || meta?.dev === true) continue;
-    const srcModDir = path.join(rootDir, lockKey);
-    const srcModPkg = path.join(srcModDir, 'package.json');
-    if (!fs.existsSync(srcModDir) || !fs.existsSync(srcModPkg)) {
-      if (meta?.optional === true && !fs.existsSync(srcModDir)) continue;
-      throw new Error(`Missing required production package in node_modules: ${lockKey}`);
-    }
-    const modPkg = readAndValidatePackageJson(srcModPkg, lockKey);
-    if (typeof modPkg.main === 'string' && modPkg.main.trim()) {
-      const mainBase = path.resolve(srcModDir, modPkg.main);
-      const mainCandidates = [
-        mainBase,
-        `${mainBase}.js`,
-        `${mainBase}.cjs`,
-        `${mainBase}.mjs`,
-        `${mainBase}.json`,
-        path.join(mainBase, 'index.js'),
-        path.join(mainBase, 'index.cjs'),
-        path.join(mainBase, 'index.json'),
-      ];
-      if (!mainCandidates.some((c) => fs.existsSync(c) && fs.statSync(c).isFile())) {
-        throw new Error(`ERR_MODULE_NOT_FOUND: Missing package main '${modPkg.main}' in ${lockKey}`);
-      }
-    }
-    const dstModDir = path.join(destAppDir, lockKey);
-    fs.mkdirSync(path.dirname(dstModDir), { recursive: true });
-    fs.cpSync(srcModDir, dstModDir, {
+    fs.cpSync(path.join(rootDir, 'dist'), path.join(isoAppDir, 'dist'), { recursive: true });
+    fs.cpSync(path.join(rootDir, 'dist-electron'), path.join(isoAppDir, 'dist-electron'), {
       recursive: true,
-      dereference: false,
-      filter: (srcPath) => path.basename(srcPath) !== 'node_modules',
     });
-    stagedModManifests.set(lockKey, { dstModDir, modPkg });
-  }
 
-  // Enforce complete transitive dependency closure strictly inside destAppDir/node_modules
-  for (const [lockKey, { dstModDir, modPkg }] of stagedModManifests.entries()) {
-    const optDeps = modPkg.optionalDependencies ?? {};
-    for (const transDep of Object.keys(modPkg.dependencies ?? {})) {
-      if (Object.prototype.hasOwnProperty.call(optDeps, transDep)) continue;
-      let foundInStaged = false;
-      let curDir = dstModDir;
-      while (curDir === destAppDir || curDir.startsWith(destAppDir + path.sep)) {
-        const candPkg = path.join(curDir, 'node_modules', transDep, 'package.json');
-        if (fs.existsSync(candPkg) && fs.statSync(candPkg).isFile()) {
-          foundInStaged = true;
-          break;
-        }
-        if (curDir === destAppDir) break;
-        curDir = path.dirname(curDir);
-      }
-      if (!foundInStaged) {
+    const guardDstDir = path.join(isoAppDir, 'src/dsh-plugin');
+    fs.mkdirSync(guardDstDir, { recursive: true });
+    fs.copyFileSync(
+      path.join(rootDir, 'src/dsh-plugin/zero-tool-guard.mjs'),
+      path.join(guardDstDir, 'zero-tool-guard.mjs')
+    );
+
+    const prodManifest = {
+      name: livePkgJson.name,
+      productName: 'Meridian Workbench',
+      version: livePkgJson.version,
+      private: true,
+      description: livePkgJson.description,
+      type: livePkgJson.type,
+      main: livePkgJson.main,
+      dependencies: livePkgJson.dependencies,
+    };
+    fs.writeFileSync(
+      path.join(isoAppDir, 'package.json'),
+      `${JSON.stringify(prodManifest, null, 2)}\n`
+    );
+
+    const lockPackages = liveLockJson.packages ?? {};
+    const directDepNames = Object.keys(livePkgJson.dependencies ?? {}).sort();
+    for (const depName of directDepNames) {
+      const lockEntry = lockPackages[`node_modules/${depName}`];
+      if (!lockEntry || lockEntry.dev === true) {
         throw new Error(
-          `Inconsistent package-lock.json / incomplete staging: missing transitive dependency '${transDep}' required by '${lockKey}'`
+          `Inconsistent package-lock.json: missing production lock entry for 'node_modules/${depName}'`
         );
       }
+      readAndValidatePackageJson(
+        path.join(rootDir, 'node_modules', depName, 'package.json'),
+        `node_modules/${depName}`
+      );
     }
-  }
 
-  await verifyStagedAppRuntimeDependencies(destAppDir, directDepNames, livePkgJson.main);
+    const stagedModManifests = new Map();
+    for (const lockKey of Object.keys(lockPackages).sort()) {
+      const meta = lockPackages[lockKey];
+      if (!lockKey.startsWith('node_modules/') || meta?.dev === true) continue;
+      const srcModDir = path.join(rootDir, lockKey);
+      const srcModPkg = path.join(srcModDir, 'package.json');
+      if (!fs.existsSync(srcModDir) || !fs.existsSync(srcModPkg)) {
+        if (meta?.optional === true && !fs.existsSync(srcModDir)) continue;
+        throw new Error(`Missing required production package in node_modules: ${lockKey}`);
+      }
+      const modPkg = readAndValidatePackageJson(srcModPkg, lockKey);
+      if (typeof modPkg.main === 'string' && modPkg.main.trim()) {
+        const mainBase = path.resolve(srcModDir, modPkg.main);
+        const mainCandidates = [
+          mainBase,
+          `${mainBase}.js`,
+          `${mainBase}.cjs`,
+          `${mainBase}.mjs`,
+          `${mainBase}.json`,
+          path.join(mainBase, 'index.js'),
+          path.join(mainBase, 'index.cjs'),
+          path.join(mainBase, 'index.json'),
+        ];
+        if (!mainCandidates.some((c) => fs.existsSync(c) && fs.statSync(c).isFile())) {
+          throw new Error(`ERR_MODULE_NOT_FOUND: Missing package main '${modPkg.main}' in ${lockKey}`);
+        }
+      }
+      const dstModDir = path.join(isoAppDir, lockKey);
+      fs.mkdirSync(path.dirname(dstModDir), { recursive: true });
+      fs.cpSync(srcModDir, dstModDir, {
+        recursive: true,
+        dereference: false,
+        filter: (srcPath) => path.basename(srcPath) !== 'node_modules',
+      });
+      stagedModManifests.set(lockKey, { dstModDir, modPkg });
+    }
+
+    for (const [lockKey, { dstModDir, modPkg }] of stagedModManifests.entries()) {
+      const optDeps = modPkg.optionalDependencies ?? {};
+      for (const transDep of Object.keys(modPkg.dependencies ?? {})) {
+        if (Object.prototype.hasOwnProperty.call(optDeps, transDep)) continue;
+        let foundInStaged = false;
+        let curDir = dstModDir;
+        while (curDir === isoAppDir || curDir.startsWith(isoAppDir + path.sep)) {
+          const candPkg = path.join(curDir, 'node_modules', transDep, 'package.json');
+          if (fs.existsSync(candPkg) && fs.statSync(candPkg).isFile()) {
+            foundInStaged = true;
+            break;
+          }
+          if (curDir === isoAppDir) break;
+          curDir = path.dirname(curDir);
+        }
+        if (!foundInStaged) {
+          throw new Error(
+            `Inconsistent package-lock.json / incomplete staging: missing transitive dependency '${transDep}' required by '${lockKey}'`
+          );
+        }
+      }
+    }
+
+    await verifyBuiltArtifactsComplete(isoAppDir);
+    await verifyStagedAppRuntimeDependencies(isoAppDir, directDepNames, livePkgJson.main);
+
+    fs.mkdirSync(destAppDir, { recursive: true });
+    for (const entryName of fs.readdirSync(isoAppDir).sort()) {
+      fs.cpSync(path.join(isoAppDir, entryName), path.join(destAppDir, entryName), {
+        recursive: true,
+        dereference: false,
+      });
+    }
+  } finally {
+    fs.rmSync(isoParent, { recursive: true, force: true });
+  }
 }
 
 async function stageArchPkgDir(pkgDir, epochSec) {
@@ -855,12 +904,9 @@ function detectBinaryArch(binPath, platform) {
     const head = Buffer.alloc(64);
     if (readLen > 0) fs.readSync(fd, head, 0, readLen, 0);
 
-    const hasElfMagic =
-      readLen >= 4 &&
-      head[0] === 0x7f &&
-      head[1] === 0x45 &&
-      head[2] === 0x4c &&
-      head[3] === 0x46;
+    const hasElfPrefix =
+      (readLen >= 4 && head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) ||
+      (readLen >= 1 && readLen < 4 && head[0] === 0x7f);
     const hasMzMagic = readLen >= 2 && head[0] === 0x4d && head[1] === 0x5a;
     const magicLE = readLen >= 4 ? head.readUInt32LE(0) : 0;
     const magicBE = readLen >= 4 ? head.readUInt32BE(0) : 0;
@@ -872,21 +918,22 @@ function detectBinaryArch(binPath, platform) {
         magicBE === 0xfeedface ||
         magicBE === 0xcafebabe);
 
-    // ELF (\x7fELF)
-    if (hasElfMagic) {
+    if (hasElfPrefix) {
       if (platform !== 'linux') {
         throw new Error(`Invalid Electron ${platform} executable '${binPath}': unexpected ELF binary`);
       }
-      if (st.size < 64) {
+      if (st.size < 64 || head[1] !== 0x45 || head[2] !== 0x4c || head[3] !== 0x46) {
         throw new Error(`Corrupt or truncated ELF executable header in '${binPath}' (${st.size} bytes)`);
+      }
+      if ((head[4] !== 1 && head[4] !== 2) || (head[5] !== 1 && head[5] !== 2)) {
+        throw new Error(`Corrupt ELF class/endianness in '${binPath}'`);
       }
       const eMachine = head[5] === 2 ? head.readUInt16BE(18) : head.readUInt16LE(18);
       if (eMachine === 62) return { format: 'elf', arch: 'x64' };
       if (eMachine === 183) return { format: 'elf', arch: 'arm64' };
-      return { format: 'elf', arch: `elf-${eMachine}` };
+      throw new Error(`Unsupported ELF machine type (${eMachine}) in '${binPath}'`);
     }
 
-    // Windows PE (MZ)
     if (hasMzMagic) {
       if (platform !== 'win32') {
         throw new Error(`Invalid Electron ${platform} executable '${binPath}': unexpected Windows PE binary`);
@@ -895,21 +942,21 @@ function detectBinaryArch(binPath, platform) {
         throw new Error(`Corrupt or truncated Windows PE executable in '${binPath}' (${st.size} bytes)`);
       }
       const peOff = head.readUInt32LE(0x3c);
-      if (peOff <= 0 || peOff + 6 > st.size) {
-        throw new Error(`Corrupt Windows PE e_lfanew offset (${peOff}) in '${binPath}'`);
+      // Require full 4-byte PE\0\0 signature + 20-byte COFF IMAGE_FILE_HEADER (24 bytes total)
+      if (peOff < 0x40 || peOff + 24 > st.size) {
+        throw new Error(`Corrupt or truncated Windows PE COFF header at offset ${peOff} in '${binPath}'`);
       }
-      const peBuf = Buffer.alloc(6);
-      fs.readSync(fd, peBuf, 0, 6, peOff);
+      const peBuf = Buffer.alloc(24);
+      fs.readSync(fd, peBuf, 0, 24, peOff);
       if (peBuf[0] !== 0x50 || peBuf[1] !== 0x45 || peBuf[2] !== 0 || peBuf[3] !== 0) {
         throw new Error(`Missing PE\\0\\0 signature in Windows executable '${binPath}'`);
       }
       const machine = peBuf.readUInt16LE(4);
       if (machine === 0x8664) return { format: 'pe', arch: 'x64' };
       if (machine === 0xaa64) return { format: 'pe', arch: 'arm64' };
-      return { format: 'pe', arch: `pe-0x${machine.toString(16)}` };
+      throw new Error(`Unsupported Windows PE machine (0x${machine.toString(16)}) in '${binPath}'`);
     }
 
-    // macOS Mach-O 64-bit / Universal
     if (hasMachOMagic) {
       if (platform !== 'darwin') {
         throw new Error(`Invalid Electron ${platform} executable '${binPath}': unexpected Mach-O binary`);
@@ -921,15 +968,44 @@ function detectBinaryArch(binPath, platform) {
         const cpu = head.readUInt32LE(4);
         if (cpu === 0x01000007) return { format: 'macho', arch: 'x64' };
         if (cpu === 0x0100000c) return { format: 'macho', arch: 'arm64' };
-        return { format: 'macho', arch: `macho-0x${cpu.toString(16)}` };
+        throw new Error(`Unsupported Mach-O CPU type (0x${cpu.toString(16)}) in '${binPath}'`);
       }
       if (magicBE === 0xcafebabe) {
-        return { format: 'macho', arch: 'universal' };
+        const nfat = head.readUInt32BE(4);
+        if (nfat < 1 || nfat > 16 || st.size < 8 + nfat * 20) {
+          throw new Error(`Corrupt or empty Universal Mach-O fat_header (nfat_arch=${nfat}) in '${binPath}'`);
+        }
+        const fatTable = Buffer.alloc(nfat * 20);
+        fs.readSync(fd, fatTable, 0, fatTable.length, 8);
+        const sliceArchs = new Set();
+        for (let i = 0; i < nfat; i += 1) {
+          const base = i * 20;
+          const cpu = fatTable.readUInt32BE(base);
+          const off = fatTable.readUInt32BE(base + 8);
+          const sz = fatTable.readUInt32BE(base + 12);
+          if (sz < 32 || off < 8 + nfat * 20 || off + sz > st.size) {
+            throw new Error(`Corrupt Universal Mach-O slice ${i} bounds in '${binPath}'`);
+          }
+          if (cpu === 0x01000007 || cpu === 0x0100000c) {
+            const sliceHead = Buffer.alloc(8);
+            fs.readSync(fd, sliceHead, 0, 8, off);
+            if (sliceHead.readUInt32LE(0) !== 0xfeedfacf || sliceHead.readUInt32LE(4) !== cpu) {
+              throw new Error(`Corrupt Universal Mach-O slice ${i} mach_header_64 at offset ${off} in '${binPath}'`);
+            }
+            sliceArchs.add(cpu === 0x01000007 ? 'x64' : 'arm64');
+          }
+        }
+        if (sliceArchs.size === 0) {
+          throw new Error(`Universal Mach-O binary '${binPath}' contains no supported x64/arm64 slices`);
+        }
+        return { format: 'macho', arch: 'universal', sliceArchs };
       }
       throw new Error(`Unsupported 32-bit or big-endian Mach-O header in '${binPath}'`);
     }
 
-    return null;
+    throw new Error(
+      `Invalid or unrecognized ${platform} executable header in '${binPath}' (${st.size} bytes)`
+    );
   } finally {
     fs.closeSync(fd);
   }
@@ -979,12 +1055,14 @@ function verifyElectronRuntimeLayout(runtimeDir, platform, targetArch) {
 
   const mainExeFull = path.join(runtimeDir, mainExeRel);
   const binInfo = detectBinaryArch(mainExeFull, platform);
-  if (binInfo) {
-    if (binInfo.arch !== 'universal' && binInfo.arch !== wantArch) {
-      throw new Error(
-        `Electron runtime architecture mismatch in ${runtimeDir}: binary is '${binInfo.arch}' (${binInfo.format}) but requested --arch is '${targetArch}'`
-      );
-    }
+  if (
+    (binInfo.arch === 'universal' && !binInfo.sliceArchs?.has(wantArch)) ||
+    (binInfo.arch !== 'universal' && binInfo.arch !== wantArch)
+  ) {
+    throw new Error(
+      `Electron runtime architecture mismatch in ${runtimeDir}: binary is '${binInfo.arch}' (${binInfo.format}) but requested --arch is '${targetArch}'`
+    );
+  }
     const companionFiles =
       platform === 'linux'
         ? [
@@ -1038,7 +1116,6 @@ function verifyElectronRuntimeLayout(runtimeDir, platform, targetArch) {
         env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
       });
     }
-  }
 }
 
 async function packageFromElectronZip(opts, tmpBase, epochSec) {
