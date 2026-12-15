@@ -400,6 +400,8 @@ async function verifyStagedAppRuntimeDependencies(
   const guardCjsPath = path.join(isoParent, 'cjs-containment-guard.cjs');
   const probeScriptPath = path.join(isoParent, 'meridian-stage-probe.mjs');
   const probeConfigPath = path.join(isoParent, 'meridian-stage-probe.json');
+  const probeDoneFile = path.join(isoParent, 'meridian-stage-probe.done');
+  const probeDoneToken = crypto.randomBytes(16).toString('hex');
   fs.writeFileSync(
     guardCjsPath,
     `'use strict';
@@ -437,16 +439,45 @@ if (!process.versions.electron) {
     } catch {}
   }
   const fnWrapMap = new WeakMap();
+  const protoRemap = new WeakMap();
   const fnInternalKeys = new Set(['length', 'name', 'prototype', 'arguments', 'caller']);
+  const remapFsResult = (val) => {
+    if (!val || (typeof val !== 'object' && typeof val !== 'function')) return val;
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i += 1) remapFsResult(val[i]);
+      return val;
+    }
+    if (typeof val.then === 'function') {
+      return val.then((resolved) => remapFsResult(resolved));
+    }
+    try {
+      const curProto = Object.getPrototypeOf(val);
+      const mappedProto = curProto ? protoRemap.get(curProto) : null;
+      if (mappedProto) {
+        Object.setPrototypeOf(val, mappedProto);
+      }
+    } catch {}
+    return val;
+  };
   const wrapOrigFn = (origFn, srcReceiver = null, cloneReceiver = null) => {
     const cached = fnWrapMap.get(origFn);
     if (cached) return cached;
     const wrapped = function (...fnArgs) {
       if (new.target) {
-        return Reflect.construct(origFn, fnArgs, new.target === wrapped ? origFn : new.target);
+        return remapFsResult(
+          Reflect.construct(origFn, fnArgs, new.target === wrapped ? wrapped : new.target)
+        );
+      }
+      const adjArgs = fnArgs.slice();
+      if (adjArgs.length > 0 && typeof adjArgs[adjArgs.length - 1] === 'function') {
+        const userCb = adjArgs[adjArgs.length - 1];
+        adjArgs[adjArgs.length - 1] = function (...cbArgs) {
+          for (let ci = 1; ci < cbArgs.length; ci += 1) remapFsResult(cbArgs[ci]);
+          return Reflect.apply(userCb, this, cbArgs);
+        };
       }
       const recv = cloneReceiver && this === cloneReceiver ? srcReceiver : this;
-      return Reflect.apply(origFn, recv, fnArgs);
+      return remapFsResult(Reflect.apply(origFn, recv, adjArgs));
     };
     fnWrapMap.set(origFn, wrapped);
     try {
@@ -454,7 +485,28 @@ if (!process.versions.electron) {
       for (const sk of Reflect.ownKeys(subDescs)) {
         const sDesc = subDescs[sk];
         if (!sDesc) continue;
-        if (!fnInternalKeys.has(sk) && 'value' in sDesc && typeof sDesc.value === 'function') {
+        if (sk === 'prototype' && 'value' in sDesc && sDesc.value && typeof sDesc.value === 'object') {
+          const origProto = sDesc.value;
+          let protoClone = protoRemap.get(origProto);
+          if (!protoClone) {
+            protoClone = Object.create(
+              Object.getPrototypeOf(origProto),
+              Object.getOwnPropertyDescriptors(origProto)
+            );
+            try {
+              Object.defineProperty(protoClone, 'constructor', {
+                value: wrapped,
+                writable: true,
+                enumerable: false,
+                configurable: true,
+              });
+            } catch {}
+            protoRemap.set(origProto, protoClone);
+          }
+          try {
+            Object.defineProperty(wrapped, 'prototype', { ...sDesc, value: protoClone });
+          } catch {}
+        } else if (!fnInternalKeys.has(sk) && 'value' in sDesc && typeof sDesc.value === 'function') {
           Object.defineProperty(wrapped, sk, { ...sDesc, value: wrapOrigFn(sDesc.value) });
         } else {
           try {
@@ -529,6 +581,9 @@ if (!process.versions.electron) {
   const rawFsPromises = origGetBuiltin('node:fs/promises');
   const origFsPromisesClone = cloneOriginalFsNamespace(rawFsPromises);
   const origFsClone = cloneOriginalFsNamespace(rawFs, { promises: origFsPromisesClone });
+  for (const ctorName of ['Stats', 'Dirent', 'Dir', 'ReadStream', 'WriteStream']) {
+    try { void origFsClone[ctorName]; } catch {}
+  }
   globalThis.__meridianOrigFs = origFsClone;
   globalThis.__meridianOrigFsPromises = origFsPromisesClone;
   Module.isBuiltin = function (id) {
@@ -623,9 +678,22 @@ const appDir = fs.realpathSync(process.cwd());
 const appRootHref = pathToFileURL(appDir + path.sep).href;
 const nmRootPath = path.join(appDir, 'node_modules') + path.sep;
 const nmRootUrl = pathToFileURL(nmRootPath).href;
-const { directDeps, esmBareSpecs, cjsBareSpecs, esmDetails, mainRelPath, guardCjsPath } = JSON.parse(
-  fs.readFileSync(process.argv[process.argv.length - 1], 'utf8')
-);
+const __probeWriteFileSync = fs.writeFileSync.bind(fs);
+const __probeRmSync = fs.rmSync.bind(fs);
+const __probeCfgFile = process.argv[process.argv.length - 1];
+const {
+  directDeps,
+  esmBareSpecs,
+  cjsBareSpecs,
+  esmDetails,
+  mainRelPath,
+  guardCjsPath,
+  probeDoneFile,
+  probeDoneToken,
+} = JSON.parse(fs.readFileSync(__probeCfgFile, 'utf8'));
+try {
+  __probeRmSync(__probeCfgFile, { force: true });
+} catch {}
 
 const reqFromApp = createRequire(path.join(appDir, 'package.json'));
 const resolvedMain = fs.realpathSync(reqFromApp.resolve('./'));
@@ -803,7 +871,10 @@ await new Promise((resolve, reject) => {
   globalThis.__meridianElectronStub = stubObj;
   globalThis.__meridianE40Builtins = Object.create(null);
   globalThis.__meridianE40BuiltinDefaults = Object.create(null);
-  globalThis.__meridianPendingEsm = new Set();
+  const loadedEsmUrls = new Set();
+  const settledEsmUrls = new Set();
+  const settledProbePrefix = 'meridian-probe-settled:' + probeDoneToken + ':';
+  let allEntryTargetsFinished = false;
   const rawProbeIsBuiltin = Module.isBuiltin.bind(Module);
   const electronStubCode =
     eNames.map((n) => \`export const \${n} = globalThis.__meridianElectronStub[\${JSON.stringify(n)}];\`).join('\\n') +
@@ -812,6 +883,10 @@ await new Promise((resolve, reject) => {
   if (typeof Module.registerHooks === 'function') {
     Module.registerHooks({
       resolve(specifier, context, nextResolve) {
+        if (typeof specifier === 'string' && specifier.startsWith(settledProbePrefix)) {
+          settledEsmUrls.add(specifier.slice(settledProbePrefix.length));
+          return { url: 'meridian-probe:noop', shortCircuit: true };
+        }
         if (specifier === 'electron' || specifier === 'electron/main' || specifier === 'electron/renderer' || specifier === 'electron/common') {
           return { url: 'meridian-stub:electron', shortCircuit: true };
         }
@@ -864,6 +939,9 @@ await new Promise((resolve, reject) => {
         return res;
       },
       load(url, context, nextLoad) {
+        if (url === 'meridian-probe:noop') {
+          return { format: 'module', source: 'export default 0;\\n', shortCircuit: true };
+        }
         if (url === 'meridian-stub:electron') {
           return { format: 'module', source: electronStubCode, shortCircuit: true };
         }
@@ -902,7 +980,17 @@ await new Promise((resolve, reject) => {
         }
         const loaded = nextLoad(url, context);
         if (loaded && loaded.format === 'module' && url.startsWith('file:')) {
-          globalThis.__meridianPendingEsm.add(url);
+          const rawText =
+            loaded.source != null
+              ? typeof loaded.source === 'string'
+                ? loaded.source
+                : Buffer.from(loaded.source).toString('utf8')
+              : fs.readFileSync(fileURLToPath(url), 'utf8');
+          loadedEsmUrls.add(url);
+          return {
+            ...loaded,
+            source: \`\${rawText}\\n;void import(\${JSON.stringify(settledProbePrefix + url)});\\n\`,
+          };
         }
         return loaded;
       },
@@ -948,52 +1036,80 @@ await new Promise((resolve, reject) => {
   process.env.MERIDIAN_IMPORT_ONLY = '1';
   process.argv = [process.execPath, resolvedMain];
 
+  const __origProcessExit = process.exit.bind(process);
+  let explicitProcessExitCalled = false;
+  process.exit = function (code) {
+    explicitProcessExitCalled = true;
+    return __origProcessExit(code);
+  };
+
   process.on('unhandledRejection', (reason) => {
     process.exitCode = 1;
     const e = reason instanceof Error ? reason : new Error(String(reason));
     console.error(e);
-    process.exit(1);
+    __origProcessExit(1);
   });
   process.on('uncaughtException', (err) => {
     process.exitCode = 1;
     console.error(err);
-    process.exit(1);
+    __origProcessExit(1);
   });
   let settlementAuditRunning = false;
   process.on('beforeExit', async () => {
-    if (settlementAuditRunning || globalThis.__meridianPendingEsm.size === 0) return;
-    settlementAuditRunning = true;
-    const settledUrls = new Set();
-    const probedUrls = new Set();
-    while (probedUrls.size < globalThis.__meridianPendingEsm.size) {
-      for (const u of globalThis.__meridianPendingEsm) {
-        if (probedUrls.has(u)) continue;
-        probedUrls.add(u);
-        import(u).then(
-          () => {
-            settledUrls.add(u);
-          },
-          () => {
-            settledUrls.add(u);
-          }
+    if (settlementAuditRunning) return;
+    if (!allEntryTargetsFinished) {
+      console.error(new Error('Staged entrypoint probe exited before completing all entryTargets'));
+      __origProcessExit(1);
+    }
+    const candidates = Array.from(loadedEsmUrls).filter((u) => !settledEsmUrls.has(u));
+    if (candidates.length > 0) {
+      settlementAuditRunning = true;
+      const probed = new Set();
+      while (true) {
+        const nextWave = Array.from(loadedEsmUrls).filter(
+          (u) => !settledEsmUrls.has(u) && !probed.has(u)
         );
+        if (nextWave.length === 0) break;
+        for (const u of nextWave) {
+          probed.add(u);
+          import(u).then(
+            () => {
+              settledEsmUrls.add(u);
+            },
+            () => {
+              settledEsmUrls.add(u);
+            }
+          );
+        }
+        await new Promise((r) => setImmediate(r));
       }
-      await new Promise((r) => setImmediate(r));
+      settlementAuditRunning = false;
+      const unsettled = Array.from(loadedEsmUrls).filter((u) => !settledEsmUrls.has(u));
+      if (unsettled.length > 0) {
+        console.error(
+          new Error(\`Unsettled staged ESM module evaluation: \${unsettled.join(', ')}\`)
+        );
+        __origProcessExit(1);
+      }
     }
-    const unsettled = Array.from(globalThis.__meridianPendingEsm).filter((u) => !settledUrls.has(u));
-    if (unsettled.length > 0) {
-      console.error(
-        new Error(\`Unsettled staged ESM module evaluation: \${unsettled.join(', ')}\`)
-      );
-      process.exit(1);
+  });
+  process.on('exit', (code) => {
+    if (
+      code === 0 &&
+      !explicitProcessExitCalled &&
+      allEntryTargetsFinished &&
+      !settlementAuditRunning &&
+      Array.from(loadedEsmUrls).every((u) => settledEsmUrls.has(u))
+    ) {
+      try {
+        __probeWriteFileSync(probeDoneFile, probeDoneToken);
+      } catch {}
     }
-    globalThis.__meridianPendingEsm.clear();
-    settlementAuditRunning = false;
   });
 
   setTimeout(() => {
     console.error(new Error('Timed out waiting for staged entrypoint module-graph probe to settle'));
-    process.exit(1);
+    __origProcessExit(1);
   }, 4000).unref();
 
   const entryTargets = [resolvedMain];
@@ -1005,6 +1121,7 @@ await new Promise((resolve, reject) => {
   for (const targetFile of entryTargets) {
     await import(pathToFileURL(targetFile).href);
   }
+  allEntryTargetsFinished = true;
 }
 `;
   fs.writeFileSync(probeScriptPath, probeScript);
@@ -1017,6 +1134,8 @@ await new Promise((resolve, reject) => {
       esmDetails,
       mainRelPath,
       guardCjsPath,
+      probeDoneFile,
+      probeDoneToken,
     })
   );
   const probeRuntime = resolveHostElectronProbeBin(preferredElectronBin);
@@ -1038,6 +1157,15 @@ await new Promise((resolve, reject) => {
       },
     }
   );
+  let actualDoneToken = '';
+  try {
+    actualDoneToken = fs.readFileSync(probeDoneFile, 'utf8');
+  } catch {}
+  if (actualDoneToken !== probeDoneToken) {
+    throw new Error(
+      'Staged entrypoint probe exited prematurely before completing all entrypoint and module-settlement checks'
+    );
+  }
 }
 
 async function stageProductionAppPayload(destAppDir, preferredElectronBin = null) {

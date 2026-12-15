@@ -521,6 +521,78 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             )
           ).some((m: string) => m.includes('absent-destructured.mjs'))
         ).toBe(true);
+
+        // Round 26 regressions: identical-source __filename cache isolation, array self-spread & post-sparse push, Promise throw/new-Promise-reject/finally-reject, late yield* & sparse yield* count, and multi-row tuple for-of destructuring
+        {
+          const fa = path.join(d, 'dist-electron/electron/same-a.cjs');
+          const fb = path.join(d, 'dist-electron/electron/same-b.cjs');
+          const sameCode =
+            "const specs = { [__dirname + '/same-b.cjs']: './absent-same-cache.cjs' };\nconst spec = specs[__filename];\nif (spec) require(spec);\n";
+          fs.writeFileSync(fa, sameCode);
+          fs.writeFileSync(fb, sameCode);
+          try {
+            expect(
+              (await verifyProductionBundles(d)).missing.some((m: string) =>
+                m.includes('absent-same-cache.cjs')
+              )
+            ).toBe(true);
+          } finally {
+            fs.rmSync(fa, { force: true });
+            fs.rmSync(fb, { force: true });
+          }
+        }
+
+        expect(
+          (
+            await checkCode(
+              'arr-self-spread-and-post-sparse.mjs',
+              "import { createRequire } from 'node:module';\nconst req = createRequire(import.meta.url);\nconst loaders = ['foo'];\nloaders.push(...loaders, req);\nconst src = [];\nsrc[128] = 'x';\nconst dest = [];\ndest.push(...src);\ndest.push(req);\nexport function load() { return [loaders[2]('./absent-self-spread.cjs'), dest[129]('./absent-after-sparse.cjs')]; }"
+            )
+          ).filter(
+            (m: string) => m.includes('absent-self-spread.cjs') || m.includes('absent-after-sparse.cjs')
+          ).length
+        ).toBe(2);
+
+        expect(
+          (
+            await checkCode(
+              'promise-throw-exec-finally.mjs',
+              "const s1 = await Promise.resolve().then(() => { throw new Error('offline'); }).catch(() => './absent-prom-throw.mjs');\nawait import(s1);\nexport function f2() { return new Promise((resolve) => resolve(Promise.reject('./absent-prom-assimilate.mjs'))).catch((s) => import(s)); }\nexport function f3() { return Promise.resolve('ok').finally(() => Promise.reject('./absent-prom-finally.mjs')).catch((s) => import(s)); }"
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-prom-throw.mjs') ||
+              m.includes('absent-prom-assimilate.mjs') ||
+              m.includes('absent-prom-finally.mjs')
+          ).length
+        ).toBe(3);
+
+        expect(
+          (
+            await checkCode(
+              'late-yield-star.mjs',
+              "function* gen() { yield 'node:path'; const more = ['./absent-late-yield-star.mjs']; yield* more; }\nfor (const spec of gen()) await import(spec);"
+            )
+          ).some((m: string) => m.includes('absent-late-yield-star.mjs'))
+        ).toBe(true);
+
+        expect(
+          (
+            await checkCode(
+              'sparse-yield-star-cleanup.mjs',
+              "let opts = {};\nfunction* gen() { const s = []; s[128] = 1; try { yield* s; } finally { opts = { with: { type: 'json' } }; } }\nconst it = gen();\nit.next();\nit.next();\nawait import('./data.json', opts);"
+            )
+          ).length
+        ).toBeGreaterThan(0);
+
+        expect(
+          (
+            await checkCode(
+              'tuple-forof-destructure.mjs',
+              "const rows = [['ok', 'node:path'], ['bad', './absent-tuple-row2.mjs']];\nfor (const [, spec] of rows) await import(spec);"
+            )
+          ).some((m: string) => m.includes('absent-tuple-row2.mjs'))
+        ).toBe(true);
       }
     },
     60000
@@ -573,9 +645,36 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         expect(resHang.status).not.toBe(0);
         expect(Date.now() - t0).toBeLessThan(12000);
         await yieldLoop();
+
+        // Explicit process.exit(0) in main.js MUST NOT skip preload.cjs failure or unsettled module evaluation
+        const dEarlyExit = cloneBuiltWorkspace(tmp, 'early-exit-zero');
+        fs.appendFileSync(
+          path.join(dEarlyExit, 'dist-electron/electron/main.js'),
+          '\nprocess.exit(0);\n'
+        );
+        fs.appendFileSync(
+          path.join(dEarlyExit, 'dist-electron/electron/preload.cjs'),
+          "\nthrow new Error('R26 preload failed');\n"
+        );
+        expect(runStage(dEarlyExit).status).not.toBe(0);
+        await yieldLoop();
+        expect(runStage(dEarlyExit, { MERIDIAN_ELECTRON_BIN: process.execPath }).status).not.toBe(0);
+        await yieldLoop();
+
+        const dDelayedExitHung = cloneBuiltWorkspace(tmp, 'delayed-exit-hung');
+        fs.writeFileSync(
+          path.join(dDelayedExitHung, 'dist-electron/electron/sub-hung.mjs'),
+          'await new Promise(() => {});\n'
+        );
+        fs.appendFileSync(
+          path.join(dDelayedExitHung, 'dist-electron/electron/main.js'),
+          "\nvoid import('./sub-hung.mjs');\nsetTimeout(() => process.exit(0), 50);\n"
+        );
+        expect(runStage(dDelayedExitHung).status).not.toBe(0);
+        await yieldLoop();
       }
 
-      // 3. Node fallback & zero-instrumentation probe: caught failed imports + shadowed globalThis + original-fs lazy stream/realpath.native parity
+      // 3. Node fallback & probe: caught failed imports + shadowed globalThis + exported thenable + original-fs createReadStream prototype parity
       {
         const dOfs = cloneBuiltWorkspace(tmp, 'ofs-roundtrip');
         fs.writeFileSync(
@@ -583,8 +682,12 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
           'const globalThis = { ok: true };\nexport default globalThis;\n'
         );
         fs.writeFileSync(
+          path.join(dOfs, 'dist-electron/electron/thenable-mod.mjs'),
+          'export function then() {}\nexport const ok = 1;\n'
+        );
+        fs.writeFileSync(
           path.join(dOfs, 'dist-electron/electron/caught-boom.mjs'),
-          "const globalThis = 123;\nthrow new Error('expected caught module evaluation error');\n"
+          "const globalThis = 123;\nexport function then() {}\nthrow new Error('expected caught module evaluation error');\n"
         );
         fs.appendFileSync(
           path.join(dOfs, 'dist-electron/electron/main.js'),
@@ -593,7 +696,8 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             "import __fs from 'node:fs';",
             "import __Mod, { createRequire as __cr } from 'node:module';",
             "import __shadowed from './shadow-global.mjs';",
-            "if (!__shadowed?.ok) throw new Error('shadow-global import failed');",
+            "import * as __thenMod from './thenable-mod.mjs';",
+            "if (!__shadowed?.ok || __thenMod.ok !== 1) throw new Error('shadow-global or thenable-mod import failed');",
             "try { await import('./caught-boom.mjs'); } catch {}",
             'const __req = __cr(import.meta.url);',
             "if (__req.resolve('original-fs') !== 'original-fs') throw new Error('unexpected original-fs resolve: ' + __req.resolve('original-fs'));",
@@ -610,6 +714,12 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             "if (__ofs.FileWriteStream !== __ofs.WriteStream) throw new Error('original-fs.FileWriteStream must alias original-fs.WriteStream');",
             "if (__ofs.realpath.native === __fs.realpath.native) throw new Error('original-fs.realpath.native must be distinct');",
             "if (__ofs.realpathSync.native === __fs.realpathSync.native) throw new Error('original-fs.realpathSync.native must be distinct');",
+            "const __rs = __ofs.createReadStream(import.meta.filename);",
+            "__rs.on('error', () => {});",
+            '__rs.destroy();',
+            "if (__rs.constructor !== __ofs.ReadStream || !(__rs instanceof __ofs.ReadStream) || (__rs instanceof __fs.ReadStream)) throw new Error('original-fs.createReadStream prototype mismatch');",
+            "const __st = __ofs.statSync(import.meta.filename);",
+            "if (!(__st instanceof __ofs.Stats) || (__st instanceof __fs.Stats)) throw new Error('original-fs.statSync prototype mismatch');",
             "if (__ofs.constants !== __fs.constants) throw new Error('original-fs.constants should match fs.constants');",
             '',
           ].join('\n')
