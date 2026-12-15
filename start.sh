@@ -66,10 +66,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const rootDir = process.argv[2];
 const missing = [];
 const vm=await import('node:vm');
-const crypto=await import('node:crypto');
-const acorn=await import('acorn');
+const _fL=await import('node:crypto');
+const _fM=await import('acorn');
 const _ay=await import('css-tree');
-const parse5=await import('parse5');
+const _fN=await import('parse5');
 const _aK=(globalThis.__meridianJsAnalysisCache??=new Map());
 function _aL(pat,_bH){
 if(!pat||typeof pat!=='object')return;
@@ -100,75 +100,92 @@ const v=_co(a?.value);
 if(k==='type'){if(v==='json')importType='json';else badAttr=true;}
 else badAttr=true;}
 return{importType,badAttr};}
-function _cI(p){
+function _f3(sc,k){for(let c=sc;c;c=c.p)if(c.m.has(k))return c.m.get(k);return undefined;}
+function _fZ(sc,k,v){for(let c=sc;c;c=c.p)if(c.m.has(k)){c.m.set(k,v);return;}if(sc)sc.m.set(k,v);}
+function _fs(n,sc){
+let cur=n;const _fH=new Set();
+while(cur?.type==='Identifier'&&!_fH.has(cur.name)){
+const v=_f3(sc,cur.name);if(v===undefined)break;
+if(v==='dyn')return null;_fH.add(cur.name);cur=v;}
+return cur;}
+function _sEx(n,sc){
+const r=_fs(n,sc);return r?_co(r):null;}
+function _cI(p,sc){
 if(!p||p.type!=='Property')return null;
-return p.computed?_co(p.key):_aU(p.key);}
+return p.computed?_sEx(p.key,sc):_aU(p.key);}
 function _bJ(n){
 return(n?.type==='Identifier'&&n.name==='undefined')||(n?.type==='UnaryExpression'&&n.operator==='void');}
 function _bx(n){
 return n?.type==='Literal'||n?.type==='TemplateLiteral'||(n?.type==='UnaryExpression'&&n.operator!=='void')||n?.type==='BinaryExpression'||n?.type==='UpdateExpression';}
+function _eQ(obj,sc,d=0){
+const out=[];if(d>6)return[{dyn:true}];
+for(const p of obj.properties??[]){
+if(p?.type==='SpreadElement'){
+const sr=_fs(p.argument,sc);
+if(!sr)out.push({dyn:true});
+else if(sr.type==='ObjectExpression')out.push(..._eQ(sr,sc,d+1));
+else if(_bJ(sr)||(_bx(sr)&&typeof sr.value!=='string'))continue;
+else out.push({dyn:true});
+}else if(p?.type==='Property'){
+const k=_cI(p,sc);
+if(k===null)out.push({dyn:true});
+else out.push({k,v:p.value});}}
+return out;}
 function _ec(_ej,_a9){
 if(!_ej)return{importType:null,badAttr:false};
-let root=_ej;
-const _ek=new Set();
-while(root?.type==='Identifier'&&_a9?.has(root.name)&&!_ek.has(root.name)){_ek.add(root.name);root=_a9.get(root.name);}
-if(!root||_bJ(root))return{importType:null,badAttr:false};
-if(_bx(root))return{importType:null,badAttr:true};
-if(root.type==='ArrayExpression'||root.type==='FunctionExpression'||root.type==='ArrowFunctionExpression')return{importType:null,badAttr:false};
-if(root.type!=='ObjectExpression')return{importType:'dynamic',badAttr:false};
+const _fa=_fs(_ej,_a9);
+if(!_fa){return _ej.type==='Identifier'&&_f3(_a9,_ej.name)===undefined&&_ej.name==='undefined'?{importType:null,badAttr:false}:{importType:'dynamic',badAttr:false};}
+if(_bJ(_fa))return{importType:null,badAttr:false};
+if(_bx(_fa))return{importType:null,badAttr:true};
+if(_fa.type==='ArrayExpression'||_fa.type==='FunctionExpression'||_fa.type==='ArrowFunctionExpression')return{importType:null,badAttr:false};
+if(_fa.type!=='ObjectExpression')return{importType:'dynamic',badAttr:false};
 let _cb=undefined,_de=false;
-for(const p of root.properties??[]){
-if(p?.type==='SpreadElement'){_de=true;_cb=undefined;continue;}
-if(p?.type!=='Property')continue;
-const k=_cI(p);
-if(k===null){_de=true;_cb=undefined;}
-else if(k==='with'){_cb=p.value;_de=false;}}
+for(const it of _eQ(_fa,_a9)){
+if(it.dyn){_de=true;_cb=undefined;}
+else if(it.k==='with'){_cb=it.v;_de=false;}}
 if(_cb===undefined)return{importType:_de?'dynamic':null,badAttr:false};
-let wObj=_cb;
-const seenW=new Set();
-while(wObj?.type==='Identifier'&&_a9?.has(wObj.name)&&!seenW.has(wObj.name)){seenW.add(wObj.name);wObj=_a9.get(wObj.name);}
-if(!wObj||_bJ(wObj))return{importType:null,badAttr:false};
-if(_bx(wObj))return{importType:null,badAttr:true};
-if(wObj.type==='ArrayExpression'||wObj.type==='FunctionExpression'||wObj.type==='ArrowFunctionExpression')return{importType:null,badAttr:false};
-if(wObj.type!=='ObjectExpression')return{importType:'dynamic',badAttr:false};
+const _fb=_fs(_cb,_a9);
+if(!_fb){return _cb?.type==='Identifier'&&_f3(_a9,_cb.name)===undefined&&_cb.name==='undefined'?{importType:null,badAttr:false}:{importType:'dynamic',badAttr:false};}
+if(_bJ(_fb))return{importType:null,badAttr:false};
+if(_bx(_fb))return{importType:null,badAttr:true};
+if(_fb.type==='ArrayExpression'||_fb.type==='FunctionExpression'||_fb.type==='ArrowFunctionExpression')return{importType:null,badAttr:false};
+if(_fb.type!=='ObjectExpression')return{importType:'dynamic',badAttr:false};
 let importType=null,_df=false,_dX=false,_dE=false;
-for(const wp of wObj.properties??[]){
-if(wp?.type==='SpreadElement'){_dE=true;continue;}
-if(wp?.type!=='Property')continue;
-const wk=_cI(wp);
-if(wk===null){_dE=true;continue;}
-if(wk==='type'){
-const wv=_co(wp.value);
-if(_bJ(wp.value)||_bx(wp.value)&&wv===null){importType=null;_df=true;}
+for(const it of _eQ(_fb,_a9)){
+if(it.dyn){_dE=true;importType=null;_df=false;continue;}
+if(it.k==='type'){
+const vr=_fs(it.v,_a9);
+const wv=vr?_co(vr):null;
+if(vr&&(_bJ(vr)||(_bx(vr)&&wv===null))){importType=null;_df=true;}
 else if(wv===null){importType='dynamic';_df=false;}
 else{importType=wv;_df=wv!=='json';}
 }else _dX=true;}
 return{importType:importType??(_dE?'dynamic':null),badAttr:_dX||_df};}
 function _cc(_bR,_bH){
 if(!_bR||typeof _bR!=='object')return;
-for(const _dF of _bR.body??[]){
+for(const _dF of Array.isArray(_bR.body)?_bR.body:[]){
 if(_dF?.type==='FunctionDeclaration'&&_dF.id?.name)_bH.add(_dF.id.name);}
-const _dG=(node)=>{
-if(!node||typeof node!=='object')return;
-if(node.type==='FunctionDeclaration'||node.type==='FunctionExpression'||node.type==='ArrowFunctionExpression')return;
-if(node.type==='VariableDeclaration'&&node.kind==='var'){
-for(const d of node.declarations??[])_aL(d.id,_bH);}
-for(const k of Object.keys(node)){
+const _dG=(_ek)=>{
+if(!_ek||typeof _ek!=='object')return;
+if(_ek.type==='FunctionDeclaration'||_ek.type==='FunctionExpression'||_ek.type==='ArrowFunctionExpression')return;
+if(_ek.type==='VariableDeclaration'&&_ek.kind==='var'){
+for(const d of _ek.declarations??[])_aL(d.id,_bH);}
+for(const k of Object.keys(_ek)){
 if(k==='loc'||k==='range'||k==='start'||k==='end')continue;
-const v=node[k];
+const v=_ek[k];
 if(Array.isArray(v)){for(const c of v)if(c&&typeof c.type==='string')_dG(c);}
 else if(v&&typeof v.type==='string')_dG(v);}};
 _dG(_bR);}
-function _aG(stmts,_bH){
-for(const s of stmts??[]){
+function _aG(_ft,_bH){
+for(const s of _ft??[]){
 if(!s||typeof s!=='object')continue;
 if(s.type==='VariableDeclaration'&&s.kind!=='var'){
 for(const d of s.declarations??[])_aL(d.id,_bH);
 }else if((s.type==='ClassDeclaration'||s.type==='FunctionDeclaration')&&s.id?.name){
 _bH.add(s.id.name);}}}
-function _dY(ast,mode){
-const isModule=mode==='module';
-const _dt=mode==='cjs';
+function _dY(ast,_eO){
+const _eU=_eO==='module';
+const _dt=_eO==='cjs';
 const esmSpecs=[];
 const cjsRequireSpecs=[];
 const cjsResolveSpecs=[];
@@ -178,7 +195,7 @@ const reExportMap=new Map();
 const starExports=[];
 const requiredImports=[];
 let hasTopLevelAwait=false;
-if(isModule){
+if(_eU){
 const _dg=(n)=>{
 if(!n||typeof n!=='object'||hasTopLevelAwait)return;
 if(n.type==='FunctionDeclaration'||n.type==='FunctionExpression'||n.type==='ArrowFunctionExpression')return;
@@ -189,13 +206,13 @@ const v=n[k];
 if(Array.isArray(v)){for(const c of v)if(c&&typeof c.type==='string')_dg(c);}
 else if(v&&typeof v.type==='string')_dg(v);}};
 _dg(ast);
-for(const stmt of ast.body??[]){
-if(!stmt||typeof stmt!=='object')continue;
-if(stmt.type==='ImportDeclaration'&&typeof stmt.source?.value==='string'){
-const spec=stmt.source.value;
-const{importType,badAttr}=_cp(stmt.attributes);
+for(const _eN of ast.body??[]){
+if(!_eN||typeof _eN!=='object')continue;
+if(_eN.type==='ImportDeclaration'&&typeof _eN.source?.value==='string'){
+const spec=_eN.source.value;
+const{importType,badAttr}=_cp(_eN.attributes);
 esmSpecs.push({spec,importType,badAttr,isStatic:true});
-for(const sp of stmt.specifiers??[]){
+for(const sp of _eN.specifiers??[]){
 if(sp.type==='ImportDefaultSpecifier'){
 if(sp.local?.name)importBindings.set(sp.local.name,{spec,importedName:'default'});
 requiredImports.push({spec,importedName:'default'});
@@ -204,16 +221,16 @@ const _b1=_aU(sp.imported);
 if(_b1!==null){
 if(sp.local?.name)importBindings.set(sp.local.name,{spec,importedName:_b1});
 requiredImports.push({spec,importedName:_b1});}}}
-}else if(stmt.type==='ExportDefaultDeclaration'){
-const d=stmt.declaration;
+}else if(_eN.type==='ExportDefaultDeclaration'){
+const d=_eN.declaration;
 if((d?.type==='FunctionDeclaration'||d?.type==='ClassDeclaration')&&d.id?.name)localExportMap.set('default',d.id.name);
 else localExportMap.set('default','*default*');
-}else if(stmt.type==='ExportNamedDeclaration'){
-if(typeof stmt.source?.value==='string'){
-const spec=stmt.source.value;
-const{importType,badAttr}=_cp(stmt.attributes);
+}else if(_eN.type==='ExportNamedDeclaration'){
+if(typeof _eN.source?.value==='string'){
+const spec=_eN.source.value;
+const{importType,badAttr}=_cp(_eN.attributes);
 esmSpecs.push({spec,importType,badAttr,isStatic:true});
-for(const sp of stmt.specifiers??[]){
+for(const sp of _eN.specifiers??[]){
 if(sp.type==='ExportSpecifier'){
 const _b1=_aU(sp.local);
 const _by=_aU(sp.exported);
@@ -221,120 +238,176 @@ if(_b1!==null&&_by!==null){
 reExportMap.set(_by,{spec,importedName:_b1});
 requiredImports.push({spec,importedName:_b1});}}}
 }else{
-for(const sp of stmt.specifiers??[]){
+for(const sp of _eN.specifiers??[]){
 if(sp.type==='ExportSpecifier'){
 const _el=_aU(sp.local);
 const _by=_aU(sp.exported);
 if(_el!==null&&_by!==null)localExportMap.set(_by,_el);}}
-const decl=stmt.declaration;
-if(decl){
-if((decl.type==='FunctionDeclaration'||decl.type==='ClassDeclaration')&&decl.id?.name){
-localExportMap.set(decl.id.name,decl.id.name);
-}else if(decl.type==='VariableDeclaration'){
-const bound=new Set();
-for(const d of decl.declarations??[])_aL(d.id,bound);
-for(const n of bound)localExportMap.set(n,n);}}}
-}else if(stmt.type==='ExportAllDeclaration'&&typeof stmt.source?.value==='string'){
-const spec=stmt.source.value;
-const{importType,badAttr}=_cp(stmt.attributes);
+const _fc=_eN.declaration;
+if(_fc){
+if((_fc.type==='FunctionDeclaration'||_fc.type==='ClassDeclaration')&&_fc.id?.name){
+localExportMap.set(_fc.id.name,_fc.id.name);
+}else if(_fc.type==='VariableDeclaration'){
+const _fO=new Set();
+for(const d of _fc.declarations??[])_aL(d.id,_fO);
+for(const n of _fO)localExportMap.set(n,n);}}}
+}else if(_eN.type==='ExportAllDeclaration'&&typeof _eN.source?.value==='string'){
+const spec=_eN.source.value;
+const{importType,badAttr}=_cp(_eN.attributes);
 esmSpecs.push({spec,importType,badAttr,isStatic:true});
-if(stmt.exported){
-const _by=_aU(stmt.exported);
+if(_eN.exported){
+const _by=_aU(_eN.exported);
 if(_by!==null)localExportMap.set(_by,`*ns*:${_by}`);
 }else{
 starExports.push(spec);}}}}
-const _a9=new Map();
 const _bK=_dt?ast.body?.[0]?.expression?.body:null;
 let _ao=false;
-const _aV=(node,_dh,_em)=>{
-if(!node||typeof node!=='object')return;
-if(node.type==='VariableDeclaration'&&node.kind==='const'){
-for(const d of node.declarations??[]){
-if(d.id?.type==='Identifier'&&d.init?.type==='ObjectExpression')_a9.set(d.id.name,d.init);}}
-let _ad=_dh;
-let _al=_em;
-if(node===_bK){
-const _aM=new Set();
-_aG(_bK.body,_aM);
-if(_aM.has('require'))_ad=true;
-}else if(node.type==='FunctionDeclaration'||node.type==='FunctionExpression'||node.type==='ArrowFunctionExpression'){
-_al=_em+1;
-if(_dt&&!_ad){
-const _aM=new Set();
-if(node.id?.name)_aM.add(node.id.name);
-for(const p of node.params??[])_aL(p,_aM);
-if(node.body)_cc(node.body,_aM);
-if(_aM.has('require'))_ad=true;}
-}else if(_dt&&!_ad){
-if(node.type==='BlockStatement'){
-const _aM=new Set();
-_aG(node.body,_aM);
-if(_aM.has('require'))_ad=true;
-}else if(node.type==='SwitchStatement'){
-const _aM=new Set();
-for(const sc of node.cases??[])_aG(sc.consequent,_aM);
-if(_aM.has('require'))_ad=true;
-}else if(node.type==='ForStatement'||node.type==='ForInStatement'||node.type==='ForOfStatement'){
-const init=node.init??node.left;
+const _aV=(_ek,_dh,_em,_eK,sc,fSc)=>{
+if(!_ek||typeof _ek!=='object')return;
+let _ad=_dh,_al=_em,nSc=sc,_eL=fSc;
+const _fu=(_ft)=>{
+const s=new Set();_aG(_ft,s);
+if(s.size){nSc={m:new Map(),p:nSc};for(const x of s)nSc.m.set(x,'dyn');}
+return s;};
+if(_ek===ast){
+nSc={m:new Map(),p:null};_eL=nSc;
+const vs=new Set();_cc(ast,vs);_aG(ast.body,vs);
+for(const x of vs)nSc.m.set(x,'dyn');
+}else if(_ek===_bK){
+nSc={m:new Map(),p:null};_eL=nSc;
+const vs=new Set();_cc(_bK,vs);for(const x of vs)nSc.m.set(x,'dyn');
+const ls=new Set();_aG(_bK.body,ls);for(const x of ls)nSc.m.set(x,'dyn');
+if(_dt&&ls.has('require'))_ad=true;
+}else if(_ek.type==='FunctionDeclaration'||_ek.type==='FunctionExpression'||_ek.type==='ArrowFunctionExpression'){
+_al=_em+1;nSc={m:new Map(),p:nSc};_eL=nSc;
+const s=new Set();
+if(_ek.id?.name)s.add(_ek.id.name);
+for(const p of _ek.params??[])_aL(p,s);
+if(_ek.body)_cc(_ek.body,s);
+if(_ek.body?.type==='BlockStatement')_aG(_ek.body.body,s);
+for(const x of s)nSc.m.set(x,'dyn');
+if(_dt&&!_ad&&s.has('require'))_ad=true;
+}else if(_ek.type==='BlockStatement'){
+const s=_fu(_ek.body);
+if(_dt&&!_ad&&s.has('require'))_ad=true;
+}else if(_ek.type==='SwitchStatement'){
+const s=new Set();
+for(const sc0 of _ek.cases??[])_aG(sc0.consequent,s);
+if(s.size){nSc={m:new Map(),p:nSc};for(const x of s)nSc.m.set(x,'dyn');}
+if(_dt&&!_ad&&s.has('require'))_ad=true;
+}else if(_ek.type==='ForStatement'||_ek.type==='ForInStatement'||_ek.type==='ForOfStatement'){
+const init=_ek.init??_ek.left;
 if(init?.type==='VariableDeclaration'&&init.kind!=='var'){
-const _aM=new Set();
-for(const d of init.declarations??[])_aL(d.id,_aM);
-if(_aM.has('require'))_ad=true;}
-}else if(node.type==='CatchClause'&&node.param){
-const _aM=new Set();
-_aL(node.param,_aM);
-if(_aM.has('require'))_ad=true;}}
-if(node.type==='VariableDeclarator'){
-if(node.init)_aV(node.init,_ad,_al);
-if(_dt&&_al===0&&!_ad&&node.init!==null){
-const _aM=new Set();_aL(node.id,_aM);
-if(_aM.has('require'))_ao=true;}
+const s=new Set();for(const d of init.declarations??[])_aL(d.id,s);
+if(s.size){nSc={m:new Map(),p:nSc};for(const x of s)nSc.m.set(x,'dyn');}
+if(_dt&&!_ad&&s.has('require'))_ad=true;}
+}else if(_ek.type==='CatchClause'&&_ek.param){
+const s=new Set();_aL(_ek.param,s);
+if(s.size){nSc={m:new Map(),p:nSc};for(const x of s)nSc.m.set(x,'dyn');}
+if(_dt&&!_ad&&s.has('require'))_ad=true;}
+if(_ek.type==='VariableDeclaration'){
+const _fv=_ek.kind==='var'?_eL:nSc;
+for(const d of _ek.declarations??[]){
+if(d.init)_aV(d.init,_ad,_al,_eK,nSc,_eL);
+if(d.id)_aV(d.id,_ad,_al,_eK,nSc,_eL);
+if(d.id?.type==='Identifier'&&_fv){
+if(d.init){const rv=_fs(d.init,nSc);_fv.m.set(d.id.name,_eK===0?(rv??'dyn'):'dyn');}
+else if(_ek.kind!=='var')_fv.m.set(d.id.name,{type:'Identifier',name:'undefined'});}
+if(_dt&&_al===0&&_eK===0&&!_ad&&d.init!==null){
+const _aM=new Set();_aL(d.id,_aM);
+if(_aM.has('require'))_ao=true;}}
 return;}
-if(node.type==='AssignmentExpression'){
-if(node.right)_aV(node.right,_ad,_al);
-if(node.left)_aV(node.left,_ad,_al);
-if(_dt&&_al===0&&!_ad){
-const _aM=new Set();_aL(node.left,_aM);
-if(_aM.has('require'))_ao=true;}
+if(_ek.type==='IfStatement'){
+_aV(_ek.test,_ad,_al,_eK,nSc,_eL);
+if(_ek.test?.type==='Literal'){
+if(_ek.test.value){_aV(_ek.consequent,_ad,_al,_eK,nSc,_eL);if(_ek.alternate)_aV(_ek.alternate,_ad,_al,_eK+1,nSc,_eL);}
+else{_aV(_ek.consequent,_ad,_al,_eK+1,nSc,_eL);if(_ek.alternate)_aV(_ek.alternate,_ad,_al,_eK,nSc,_eL);}
+}else{
+const _fd=_ao;
+_aV(_ek.consequent,_ad,_al,_eK,nSc,_eL);const ow1=_ao;
+_ao=_fd;
+if(_ek.alternate){_aV(_ek.alternate,_ad,_al,_eK,nSc,_eL);_ao=ow1&&_ao;}
+else _ao=_fd;}
 return;}
-if(node.type==='UpdateExpression'&&_dt&&_al===0&&!_ad&&node.argument?.type==='Identifier'&&node.argument.name==='require'){
-_ao=true;return;}
-if((node.type==='ForInStatement'||node.type==='ForOfStatement')&&_dt&&_al===0&&!_ad){
-_aV(node.right,_ad,_al);
+if(_ek.type==='ConditionalExpression'){
+_aV(_ek.test,_ad,_al,_eK,nSc,_eL);
+_aV(_ek.consequent,_ad,_al,_eK+1,nSc,_eL);
+_aV(_ek.alternate,_ad,_al,_eK+1,nSc,_eL);
+return;}
+if(_ek.type==='LogicalExpression'){
+_aV(_ek.left,_ad,_al,_eK,nSc,_eL);
+_aV(_ek.right,_ad,_al,_eK+1,nSc,_eL);
+return;}
+if(_ek.type==='ForStatement'){
+if(_ek.init)_aV(_ek.init,_ad,_al,_eK,nSc,_eL);
+if(_ek.test)_aV(_ek.test,_ad,_al,_eK,nSc,_eL);
+const dead=_ek.test?.type==='Literal'&&!_ek.test.value;
+const _f0=_ek.test===null||(_ek.test?.type==='Literal'&&Boolean(_ek.test.value));
+_aV(_ek.body,_ad,_al,dead?_eK+1:(_f0?_eK:_eK+1),nSc,_eL);
+if(_ek.update)_aV(_ek.update,_ad,_al,dead?_eK+1:(_f0?_eK:_eK+1),nSc,_eL);
+return;}
+if(_ek.type==='WhileStatement'){
+_aV(_ek.test,_ad,_al,_eK,nSc,_eL);
+const _f0=_ek.test?.type==='Literal'&&Boolean(_ek.test.value);
+_aV(_ek.body,_ad,_al,_f0?_eK:_eK+1,nSc,_eL);
+return;}
+if(_ek.type==='ForInStatement'||_ek.type==='ForOfStatement'){
+_aV(_ek.right,_ad,_al,_eK,nSc,_eL);
+const r=_ek.right;
+const _fP=(r?.type==='ArrayExpression'&&r.elements.length===0)||(_ek.type==='ForInStatement'&&r?.type==='ObjectExpression'&&r.properties.length===0)||(r?.type==='Literal'&&(r.value===''||r.value===null));
+const _eP=(r?.type==='ArrayExpression'&&r.elements.length>0)||(r?.type==='Literal'&&typeof r.value==='string'&&r.value.length>0);
+_aV(_ek.left,_ad,_al,_fP?_eK+1:_eK,nSc,_eL);
 const _aM=new Set();
-if(node.left?.type==='VariableDeclaration'){for(const d of node.left.declarations??[])_aL(d.id,_aM);}
-else _aL(node.left,_aM);
-if(_aM.has('require'))_ao=true;
-_aV(node.body,_ad,_al);
+if(_ek.left?.type==='VariableDeclaration'){for(const d of _ek.left.declarations??[])_aL(d.id,_aM);}
+else _aL(_ek.left,_aM);
+if(!_fP)for(const x of _aM)_fZ(nSc,x,'dyn');
+if(_dt&&_al===0&&_eK===0&&!_ad&&_eP&&_aM.has('require'))_ao=true;
+_aV(_ek.body,_ad,_al,_eP?_eK:_eK+1,nSc,_eL);
 return;}
-if(node.type==='ImportExpression'&&node.source){
-const lit=_co(node.source);
+if(_ek.type==='AssignmentExpression'){
+if(_ek.right)_aV(_ek.right,_ad,_al,_eK,nSc,_eL);
+if(_ek.left)_aV(_ek.left,_ad,_al,_eK,nSc,_eL);
+const _aM=new Set();_aL(_ek.left,_aM);
+if(_ek.operator==='='&&_ek.left?.type==='Identifier'){
+const rv=_eK===0?(_fs(_ek.right,nSc)??'dyn'):'dyn';
+_fZ(nSc,_ek.left.name,rv);
+}else{for(const x of _aM)_fZ(nSc,x,'dyn');}
+const _fw=_ek.operator==='='&&_ek.left?.type==='Identifier'&&_ek.right?.type==='Identifier'&&_ek.left.name==='require'&&_ek.right.name==='require';
+if(_dt&&_al===0&&_eK===0&&!_ad&&!_fw&&(_ek.operator==='='||_ek.operator==='&&=')&&_aM.has('require'))_ao=true;
+return;}
+if(_ek.type==='UpdateExpression'){
+if(_ek.argument?.type==='Identifier')_fZ(nSc,_ek.argument.name,'dyn');
+if(_dt&&_al===0&&_eK===0&&!_ad&&_ek.argument?.type==='Identifier'&&_ek.argument.name==='require')_ao=true;
+return;}
+if(_ek.type==='ImportExpression'&&_ek.source){
+const lit=_sEx(_ek.source,nSc);
 if(lit!==null){
-const{importType,badAttr}=_ec(node.options,_a9);
+const{importType,badAttr}=_ec(_ek.options,nSc);
 esmSpecs.push({spec:lit,importType,badAttr,isStatic:false});}
-}else if(_dt&&!_ad&&!_ao&&node.type==='CallExpression'&&Array.isArray(node.arguments)&&node.arguments.length>=1){
-const callee=node.callee;
+}else if(_dt&&!_ad&&!_ao&&_ek.type==='CallExpression'&&Array.isArray(_ek.arguments)&&_ek.arguments.length>=1){
+const callee=_ek.callee;
 if(callee?.type==='Identifier'&&callee.name==='require'){
-const lit=_co(node.arguments[0]);
+const lit=_co(_ek.arguments[0]);
 if(lit!==null)cjsRequireSpecs.push(lit);
 }else if(callee?.type==='MemberExpression'&&!callee.computed&&callee.object?.type==='Identifier'&&callee.object.name==='require'&&callee.property?.type==='Identifier'&&callee.property.name==='resolve'){
-const lit=_co(node.arguments[0]);
+const lit=_co(_ek.arguments[0]);
 if(lit!==null)cjsResolveSpecs.push(lit);}}
-for(const key of Object.keys(node)){
+for(const key of Object.keys(_ek)){
 if(key==='loc'||key==='range'||key==='start'||key==='end')continue;
-const val=node[key];
+const val=_ek[key];
 if(Array.isArray(val)){
-for(const c of val)if(c&&typeof c.type==='string')_aV(c,_ad,_al);
+for(const c of val)if(c&&typeof c.type==='string')_aV(c,_ad,_al,_eK,nSc,_eL);
 }else if(val&&typeof val.type==='string'){
-_aV(val,_ad,_al);}}};
-_aV(_bK??ast,false,0);
+_aV(val,_ad,_al,_eK,nSc,_eL);}}};
+const _rSc={m:new Map(),p:null};
+_aV(_bK??ast,false,0,0,_rSc,_rSc);
 return{esmSpecs,cjsRequireSpecs,cjsResolveSpecs,importBindings,localExportMap,reExportMap,starExports,requiredImports,hasTopLevelAwait};}
-function _ap(_ax,mode){
-const _dZ=`${mode}:${_ax}`;
-const cached=_aK.get(_dZ);
-if(cached!==undefined)return cached;
+function _ap(_ax,_eO){
+const _dZ=`${_eO}:${_ax}`;
+const _fe=_aK.get(_dZ);
+if(_fe!==undefined)return _fe;
 let valid=false;
-let meta={
+let _fI={
 esmSpecs:[],
 cjsRequireSpecs:[],
 cjsResolveSpecs:[],
@@ -344,34 +417,34 @@ reExportMap:new Map(),
 starExports:[],
 requiredImports:[],hasTopLevelAwait:false,};
 try{
-if(mode==='cjs'){
+if(_eO==='cjs'){
 const _en=_ax.startsWith('#!')?_ax.replace(/^#![^\r\n]*/,''):_ax;
-const ast=acorn.parse(`(function (exports, require, module, __filename, __dirname) {${_en}\n})`,{
+const ast=_fM.parse(`(function (exports, require, module, __filename, __dirname) {${_en}\n})`,{
 ecmaVersion:'latest',
 sourceType:'script',
 });
 vm.compileFunction(_en,['exports','require','module','__filename','__dirname']);
-meta=_dY(ast,'cjs');
+_fI=_dY(ast,'cjs');
 }else{
-const ast=acorn.parse(_ax,{
+const ast=_fM.parse(_ax,{
 ecmaVersion:'latest',
-sourceType:mode==='module'?'module':'script',
+sourceType:_eO==='module'?'module':'script',
 allowHashBang:true,
 });
-if(mode==='classic')new vm.Script(_ax);
+if(_eO==='classic')new vm.Script(_ax);
 else if(typeof vm.SourceTextModule==='function')new vm.SourceTextModule(_ax);
-meta=_dY(ast,mode);}
+_fI=_dY(ast,_eO);}
 valid=true;
 }catch{
 valid=false;
 const _ed=/(?:^|[^.\w$])(import|from|require(?:\s*\.\s*resolve)?)\s*\(?\s*(['"])([^'"]+)\2/g;
 let m;
 while((m=_ed.exec(_ax))!==null){
-if(mode==='cjs'&&m[1].startsWith('require')){
-if(m[1].includes('resolve'))meta.cjsResolveSpecs.push(m[3]);
-else meta.cjsRequireSpecs.push(m[3]);
-}else meta.esmSpecs.push({spec:m[3],importType:null,badAttr:false});}}
-const res={valid,...meta};
+if(_eO==='cjs'&&m[1].startsWith('require')){
+if(m[1].includes('resolve'))_fI.cjsResolveSpecs.push(m[3]);
+else _fI.cjsRequireSpecs.push(m[3]);
+}else _fI.esmSpecs.push({spec:m[3],importType:null,badAttr:false});}}
+const res={valid,..._fI};
 if(_aK.size>512)_aK.clear();
 _aK.set(_dZ,res);
 return res;}
@@ -399,8 +472,8 @@ return _bn(_aH.moduleId,importedName,_aI,_ak,_bo);}
 if(_aQ==='default')return{status:'not_found'};
 let _ba=null;
 let _bA=false;
-for(const starSpec of _bz.starExports){
-const _aH=_ak(moduleId,starSpec);
+for(const _eV of _bz.starExports){
+const _aH=_ak(moduleId,_eV);
 if(_aH.kind==='json')continue;
 if(_aH.kind==='opaque'){
 _bA=true;
@@ -425,16 +498,16 @@ return st.isFile()&&st.size>0;
 }catch{
 return false;}}
 function _bS(relPath){
-const full=path.resolve(rootDir,relPath);
-if(!_b2(full)){
+const _eS=path.resolve(rootDir,relPath);
+if(!_b2(_eS)){
 missing.push(relPath);
 return false;}
 return true;}
 function _di(relPath){
 if(!_bS(relPath))return false;
-const full=path.resolve(rootDir,relPath);
+const _eS=path.resolve(rootDir,relPath);
 try{
-JSON.parse(_bI(fs.readFileSync(full,'utf8')));
+JSON.parse(_bI(fs.readFileSync(_eS,'utf8')));
 return true;
 }catch{
 missing.push(`${relPath} (JSON syntax error)`);
@@ -446,19 +519,19 @@ let _bb=null;
 while(dir===_d0||dir.startsWith(_d0+path.sep)){
 const pj=path.join(dir,'package.json');
 if(_aF(pj)){
-const relPj=path.relative(rootDir,pj).split(path.sep).join('/');
+const _f4=path.relative(rootDir,pj).split(path.sep).join('/');
 try{
-const parsed=JSON.parse(_bI(fs.readFileSync(pj,'utf8')));
+const _ff=JSON.parse(_bI(fs.readFileSync(pj,'utf8')));
 if(_bb===null){
-if(parsed?.type==='module')_bb='module';
-else if(parsed?.type==='commonjs')_bb='cjs';
+if(_ff?.type==='module')_bb='module';
+else if(_ff?.type==='commonjs')_bb='cjs';
 else _bb='auto';}
 }catch{
-missing.push(`${relPj} (invalid package.json)`);
+missing.push(`${_f4} (invalid package.json)`);
 return'invalid';}}
-const parent=path.dirname(dir);
-if(parent===dir)break;
-dir=parent;}
+const _fg=path.dirname(dir);
+if(_fg===dir)break;
+dir=_fg;}
 return _bb??'auto';}
 const _az=path.resolve(rootDir,'dist-electron');
 const _bp=new Map();
@@ -470,6 +543,10 @@ if(!spec||!/^(?:\.\.?\/|file:)/i.test(spec))return null;
 try{
 const u=new URL(spec,_dJ);
 if(u.protocol!=='file:')return null;
+if(u.pathname.endsWith('/')){
+const _eW=path.resolve(fileURLToPath(u));
+if(!_eW.startsWith(_az+path.sep))return null;
+return{absTarget:null,urlHref:u.href,dirImport:true};}
 const absTarget=path.resolve(fileURLToPath(u));
 if(!absTarget.startsWith(_az+path.sep))return null;
 return{absTarget,urlHref:u.href};
@@ -480,17 +557,17 @@ if(!spec||!/^\.\.?(?:\/|$)/.test(spec))return null;
 const _ac=path.resolve(path.dirname(_dK),spec);
 if(!_ac.startsWith(_az+path.sep))return null;
 _dj(_ac);
-const _eo=(base)=>{
-if(_aF(base))return base;
+const _eo=(_f1)=>{
+if(_aF(_f1))return _f1;
 for(const ext of['.js','.json','.node']){
-if(_aF(base+ext))return base+ext;}
+if(_aF(_f1+ext))return _f1+ext;}
 return null;};
 const _d1=(dir)=>{
 for(const idx of['index.js','index.json','index.node']){
 const cand=path.join(dir,idx);
 if(_aF(cand))return cand;}
 return null;};
-const tryDir=(dir)=>{
+const _fh=(dir)=>{
 const _dL=path.join(dir,'package.json');
 if(_aF(_dL)){
 try{
@@ -505,19 +582,20 @@ missing.push(`${path.relative(rootDir,_dL).split(path.sep).join('/')} (invalid p
 return null;}}
 return _d1(dir);};
 if(spec.endsWith('/')){
-const dirHit=tryDir(_ac);
-if(!dirHit){missing.push(`${path.relative(rootDir,_ac).split(path.sep).join('/')}/`);return null;}
-return dirHit;}
-return _eo(_ac)??tryDir(_ac)??_ac;}
+const _fi=_fh(_ac);
+if(!_fi){missing.push(`${path.relative(rootDir,_ac).split(path.sep).join('/')}/`);return null;}
+return _fi;}
+return _eo(_ac)??_fh(_ac)??_ac;}
 function _cu(_cq,spec){
 const _ae=_b3(_cq,spec);
-if(!_ae)return{kind:'opaque'};
+if(!_ae||!_ae.absTarget)return{kind:'opaque'};
 if(/\.json$/i.test(_ae.absTarget))return _b2(_ae.absTarget)?{kind:'json',moduleId:_ae.urlHref}:{kind:'opaque'};
 if(!/\.(?:m?js)$/i.test(_ae.absTarget))return{kind:'opaque'};
-const info=_bB.get(_ae.urlHref);
-if(!info||!info.valid)return{kind:'opaque'};
+const _eT=_bB.get(_ae.urlHref);
+if(!_eT||!_eT.valid)return{kind:'opaque'};
 return{kind:'esm',moduleId:_ae.urlHref};}
 function _dM(_cC,_aA,_ac,targetUrlHref){
+if(!_ac){missing.push(`${_cC} (ERR_UNSUPPORTED_DIR_IMPORT: '${_aA.spec}')`);return;}
 const _aB=path.relative(rootDir,_ac).split(path.sep).join('/');
 if(_aA.badAttr){missing.push(`${_cC} (unsupported import attribute for '${_aA.spec}')`);return;}
 if(/\.json$/i.test(_ac)){
@@ -542,47 +620,47 @@ const pm=_dj(_ac);
 _a0(_aB,pm);
 _bc.push({callerRel,targetUrlHref:pathToFileURL(_ac).href});
 }else _a0(_aB,'cjs');}
-function _a0(relPath,mode,_cL){
-if(mode==='invalid')return false;
+function _a0(relPath,_eO,_cL){
+if(_eO==='invalid')return false;
 if(!_bS(relPath))return false;
-const full=path.resolve(rootDir,relPath);
-const moduleUrlHref=_cL??pathToFileURL(full).href;
-const _bf=`${mode}:${moduleUrlHref}`;
+const _eS=path.resolve(rootDir,relPath);
+const moduleUrlHref=_cL??pathToFileURL(_eS).href;
+const _bf=`${_eO}:${moduleUrlHref}`;
 if(_bp.has(_bf))return _bp.get(_bf);
 _bp.set(_bf,true);
 let src;
 try{
-src=fs.readFileSync(full,'utf8');
+src=fs.readFileSync(_eS,'utf8');
 }catch{
 missing.push(relPath);
 _bp.set(_bf,false);
 return false;}
-let _cM=mode;
+let _cM=_eO;
 let _a3;
-if(mode==='auto'){
+if(_eO==='auto'){
 const _ep=_ap(src,'cjs');
 if(_ep.valid){_cM='cjs';_a3=_ep;}
 else{
-const esmTry=_ap(src,'module');
-if(esmTry.valid){_cM='module';_a3=esmTry;}
+const _fj=_ap(src,'module');
+if(_fj.valid){_cM='module';_a3=_fj;}
 else{_cM='cjs';_a3=_ep;}}
 }else{
-_a3=_ap(src,mode);}
+_a3=_ap(src,_eO);}
 const{valid,esmSpecs,cjsRequireSpecs,cjsResolveSpecs,requiredImports}=_a3;
 if(!valid){
 missing.push(`${relPath} (JavaScript syntax error)`);
 _bp.set(_bf,false);}
-if(_cM==='module'&&full.startsWith(_az+path.sep)){
+if(_cM==='module'&&_eS.startsWith(_az+path.sep)){
 _bB.set(moduleUrlHref,_a3);}
-if(full.startsWith(_az+path.sep)){
+if(_eS.startsWith(_az+path.sep)){
 for(const _aA of esmSpecs){
 const _ae=_b3(moduleUrlHref,_aA.spec);
 if(_ae)_dM(relPath,_aA,_ae.absTarget,_ae.urlHref);}
 for(const spec of cjsRequireSpecs){
-const _ac=_cK(full,spec);
+const _ac=_cK(_eS,spec);
 if(_ac)_dN(relPath,_ac);}
 for(const spec of cjsResolveSpecs){
-const _ac=_cK(full,spec);
+const _ac=_cK(_eS,spec);
 if(_ac&&!_aF(_ac)){
 missing.push(path.relative(rootDir,_ac).split(path.sep).join('/'));}}
 if(_cM==='module'&&valid){
@@ -594,11 +672,11 @@ _a0('dist-electron/electron/preload.cjs','cjs');
 _a0('dist-electron/core/ledger-worker.js','module');
 _a0('dist-electron/core/dsh-runner.js','module');
 _a0('src/dsh-plugin/zero-tool-guard.mjs','module');
-function _ce(relDir){
-const absDir=path.resolve(rootDir,relDir);
-if(!fs.existsSync(absDir))return;
-for(const ent of fs.readdirSync(absDir,{withFileTypes:true})){
-const _cD=path.posix.join(relDir,ent.name);
+function _ce(_fk){
+const _fl=path.resolve(rootDir,_fk);
+if(!fs.existsSync(_fl))return;
+for(const ent of fs.readdirSync(_fl,{withFileTypes:true})){
+const _cD=path.posix.join(_fk,ent.name);
 if(ent.isDirectory())_ce(_cD);
 else if(ent.isFile()&&!ent.name.endsWith('.d.ts')&&!ent.name.endsWith('.d.mts')&&!ent.name.endsWith('.d.cts')){
 if(ent.name.endsWith('.cts'))_a0(_cD.replace(/^src\//,'dist-electron/').replace(/\.cts$/,'.cjs'),'cjs');
@@ -614,52 +692,52 @@ missing.push(`${relPath} (ESM link error: '${req.spec}' does not provide export 
 const _b4=_bn(_aH.moduleId,req.importedName,_bB,_cu);
 if(_b4.status==='not_found'||_b4.status==='ambiguous'||_b4.status==='circular'){
 missing.push(`${relPath} (ESM link error: '${req.spec}' does not provide export '${req.importedName}')`);}}}}
-const _bY=(_cE,seen=new Set())=>{
-if(seen.has(_cE))return false;
-seen.add(_cE);
-const info=_bB.get(_cE);
-if(!info||!info.valid)return false;
-if(info.hasTopLevelAwait)return true;
-for(const s of info.esmSpecs){
+const _bY=(_cE,_fH=new Set())=>{
+if(_fH.has(_cE))return false;
+_fH.add(_cE);
+const _eT=_bB.get(_cE);
+if(!_eT||!_eT.valid)return false;
+if(_eT.hasTopLevelAwait)return true;
+for(const s of _eT.esmSpecs){
 if(!s.isStatic)continue;
 const r=_b3(_cE,s.spec);
-if(r&&_bY(r.urlHref,seen))return true;}
+if(r&&_bY(r.urlHref,_fH))return true;}
 return false;};
 for(const{callerRel,targetUrlHref}of _bc){
 if(_bY(targetUrlHref)){
 missing.push(`${callerRel} (ERR_REQUIRE_ASYNC_MODULE: cannot require() ES module with top-level await)`);}}
-const HTML_NS='http://www.w3.org/1999/xhtml';
+const _fx='http://www.w3.org/1999/xhtml';
 const _cN=path.resolve(rootDir,'dist');
 const _bC=path.join(_cN,'index.html');
 if(fs.existsSync(_bC)){
 const html=fs.readFileSync(_bC,'utf8');
-const doc=parse5.parse(html,{scriptingEnabled:true});
+const doc=_fN.parse(html,{scriptingEnabled:true});
 const _ab=(s)=>String(s??'').replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g,'');
 const _ag=(el,_cO)=>{
-for(const attr of el.attrs??[]){
-if(!attr.prefix&&attr.name===_cO)return attr.value;}
+for(const _f5 of el.attrs??[]){
+if(!_f5.prefix&&_f5.name===_cO)return _f5.value;}
 return null;};
 const _ah=(el,_cO)=>_ag(el,_cO)!==null;
 const _bL=[];
-const _eq=(node,_cv,inHead,_bM)=>{
-const _du=Boolean(node&&node.tagName);
-const isHtmlEl=Boolean(_du&&node.namespaceURI===HTML_NS);
+const _eq=(_ek,_cv,_fm,_bM)=>{
+const _du=Boolean(_ek&&_ek.tagName);
+const _eX=Boolean(_du&&_ek.namespaceURI===_fx);
 let _aZ=_cv;
-let _cr=inHead;
+let _cr=_fm;
 let _bZ=_bM;
-if(isHtmlEl){
-node.__parentHtmlEl=_cv;
-node.__inHead=inHead||node.tagName==='head';
-node.__inMediaFallback=_bM;
-_bL.push(node);
-_aZ=node;
-if(node.tagName==='head')_cr=true;
-if(node.tagName==='video'||node.tagName==='audio'||node.tagName==='canvas'){
+if(_eX){
+_ek.__parentHtmlEl=_cv;
+_ek.__inHead=_fm||_ek.tagName==='head';
+_ek.__inMediaFallback=_bM;
+_bL.push(_ek);
+_aZ=_ek;
+if(_ek.tagName==='head')_cr=true;
+if(_ek.tagName==='video'||_ek.tagName==='audio'||_ek.tagName==='canvas'){
 _bZ=true;}
 }else if(_du){
 _aZ=null;
 _cr=false;}
-for(const _cB of node?.childNodes??[]){
+for(const _cB of _ek?.childNodes??[]){
 _eq(_cB,_aZ,_cr,_bZ);}};
 _eq(doc,null,false,false);
 const _bN=pathToFileURL(_bC);
@@ -691,8 +769,8 @@ if(_b5.length===0||_b5.includes("'none'"))return false;
 let _aN=false;
 let _ai=false;
 for(const tok of _dy){
-const lowerTok=tok.toLowerCase();
-if(lowerTok==="'strict-dynamic'"){
+const _eY=tok.toLowerCase();
+if(_eY==="'strict-dynamic'"){
 _ai=true;
 continue;}
 const _c8=/^'nonce-([^']+)'$/i.exec(tok);
@@ -705,7 +783,7 @@ const _cQ=/^'(sha256|sha384|sha512)-([^']+)'$/i.exec(tok);
 if(_cQ){
 _ai=true;
 const alg=_cQ[1].toLowerCase();
-const digest=crypto.createHash(alg).update(_a6,'utf8').digest('base64');
+const digest=_fL.createHash(alg).update(_a6,'utf8').digest('base64');
 if(digest===_cQ[2]){
 _aN=true;}}}
 if(_aN)continue;
@@ -731,20 +809,20 @@ continue;}
 if(i+1>=n){
 out+='\ufffd';
 break;}
-const next=s[i+1];
-if(next==='\n'||next==='\r'||next==='\f'){
+const _eR=s[i+1];
+if(_eR==='\n'||_eR==='\r'||_eR==='\f'){
 out+=s[i];
 i+=1;
 continue;}
 const _bh=/^[0-9a-fA-F]{1,6}/.exec(s.slice(i+1,i+7));
 if(_bh){
-const cp=parseInt(_bh[0],16);
+const cp=_eZ(_bh[0],16);
 out+=_er(cp);
 i+=1+_bh[0].length;
 if(s[i]==='\r'&&s[i+1]==='\n')i+=2;
 else if(i<n&&/[\t\n\f\r ]/.test(s[i]))i+=1;
 continue;}
-out+=next;
+out+=_eR;
 i+=2;}
 return out;};
 const _bO=(raw,_a1=false)=>{
@@ -778,14 +856,14 @@ if(c==='\\'){
 if(idx+1>=len){
 out+='\ufffd';
 break;}
-const next=s[idx+1];
-if(next==='\n'||next==='\r'||next==='\f'){
+const _eR=s[idx+1];
+if(_eR==='\n'||_eR==='\r'||_eR==='\f'){
 out+=c;
 idx+=1;
 continue;}
 const _bh=/^[0-9a-fA-F]{1,6}/.exec(s.slice(idx+1,idx+7));
 if(_bh){
-const cp=parseInt(_bh[0],16);
+const cp=_eZ(_bh[0],16);
 const _b6=_er(cp);
 if(_a1){
 if(/^[a-zA-Z_\u0080-\u{10ffff}]$/u.test(_b6))out+=_b6;
@@ -798,10 +876,10 @@ idx+=1+_bh[0].length;
 if(s[idx]==='\r'&&s[idx+1]==='\n')idx+=2;
 else if(idx<len&&/[\t\n\f\r ]/.test(s[idx]))idx+=1;
 continue;}
-if(_a1&&!/[a-zA-Z0-9_-]/.test(next)){
-out+='\\'+next;
+if(_a1&&!/[a-zA-Z0-9_-]/.test(_eR)){
+out+='\\'+_eR;
 }else{
-out+=next;}
+out+=_eR;}
 idx+=2;
 continue;}
 out+=c;
@@ -873,37 +951,35 @@ for(const t of _dw){
 if(t.type==='Operator'&&_ab(t.value)===',')_d4.push([]);
 else if(t.type!=='WhiteSpace')_d4[_d4.length-1].push(t);}
 return _d4;};
-const _aa=(rawNodes)=>{
-const toks=(rawNodes??[]).filter((t)=>t&&t.type!=='WhiteSpace');
-if(toks.length===0)return null;
+const _aa=(_e0)=>{
+const _f6=(_e0??[]).filter((t)=>t&&t.type!=='WhiteSpace');
+if(_f6.length===0)return null;
 const _bT=[[]];
-for(let i=0;i<toks.length;i+=1){
-const t=toks[i];
+for(let i=0;i<_f6.length;i+=1){
+const t=_f6[i];
 if(t.type==='Operator'&&(_ab(t.value)==='+'||_ab(t.value)==='-')){
 if(_bT[_bT.length-1].length===0)return null;
 _bT.push([]);
 }else{
 _bT[_bT.length-1].push(t);}}
-let sumMap=null,_et=null;
-for(const term of _bT){
-if(term.length===0)return null;
-let _cS=_br(term[0]);
+let _fn=null,_et=null;
+for(const _fQ of _bT){
+if(_fQ.length===0)return null;
+let _cS=_br(_fQ[0]);
 if(!_cS)return null;
-for(let j=1;j<term.length;j+=2){
-const opTok=term[j],_d5=term[j+1];
-if(!opTok||!_d5||opTok.type!=='Operator')return null;
-const op=_ab(opTok.value);
-const rMap=_br(_d5);
-if(!rMap)return null;
-if(op==='*')_cS=_es(_cS,rMap,1);
-else if(op==='/'){
-if(_d5.type==='Number'&&Number(_d5.value)===0)return null;
-_cS=_es(_cS,rMap,-1);
-}else return null;}
+for(let j=1;j<_fQ.length;j+=2){
+const _fy=_fQ[j],_d5=_fQ[j+1];
+if(!_fy||!_d5||_fy.type!=='Operator')return null;
+const op=_ab(_fy.value);
+const _f7=_br(_d5);
+if(!_f7)return null;
+if(op==='*')_cS=_es(_cS,_f7,1);
+else if(op==='/')_cS=_es(_cS,_f7,-1);
+else return null;}
 const sig=_a2(_cS);
-if(_et===null){sumMap=_cS;_et=sig;}
+if(_et===null){_fn=_cS;_et=sig;}
 else if(_et!==sig)return null;}
-return sumMap;};
+return _fn;};
 function _br(tok){
 if(!tok||typeof tok!=='object')return null;
 if(tok.type==='Number')return{};
@@ -925,11 +1001,11 @@ if(tok.type==='Parentheses')return _aa(tok.children);
 if(tok.type==='Function'){
 const fn=_af(tok.name).toLowerCase();
 if(fn==='calc')return _aa(tok.children);
-const args=_cf(tok.children??[]);
-if(args.some((a)=>a.length===0))return null;
+const _eM=_cf(tok.children??[]);
+if(_eM.some((a)=>a.length===0))return null;
 if(fn==='min'||fn==='max'||fn==='hypot'){
 let m=null,s=null;
-for(const a of args){
+for(const a of _eM){
 const am=_aa(a);
 if(!am)return null;
 const as=_a2(am);
@@ -937,10 +1013,10 @@ if(s!==null&&s!==as)return null;
 m=am;s=as;}
 return m;}
 if(fn==='clamp'){
-if(args.length!==3)return null;
+if(_eM.length!==3)return null;
 let m=null,s=null;
 for(let idx=0;idx<3;idx+=1){
-const a=args[idx];
+const a=_eM[idx];
 if((idx===0||idx===2)&&a.length===1&&a[0].type==='Identifier'&&_af(a[0].name).toLowerCase()==='none')continue;
 const am=_aa(a);
 if(!am)return null;
@@ -949,41 +1025,42 @@ if(s!==null&&s!==as)return null;
 m=am;s=as;}
 return m;}
 if(fn==='abs'||fn==='sign'){
-if(args.length!==1)return null;
-const am=_aa(args[0]);
+if(_eM.length!==1)return null;
+const am=_aa(_eM[0]);
 return am?(fn==='sign'?{}:am):null;}
 if(fn==='sqrt'||fn==='exp'){
-if(args.length!==1)return null;
-return _a2(_aa(args[0]))===''?{}:null;}
+if(_eM.length!==1)return null;
+return _a2(_aa(_eM[0]))===''?{}:null;}
 if(fn==='pow'){
-if(args.length!==2)return null;
-return _a2(_aa(args[0]))===''&&_a2(_aa(args[1]))===''?{}:null;}
+if(_eM.length!==2)return null;
+return _a2(_aa(_eM[0]))===''&&_a2(_aa(_eM[1]))===''?{}:null;}
 if(fn==='log'){
-if(args.length!==1&&args.length!==2)return null;
-return args.every((a)=>_a2(_aa(a))==='')?{}:null;}
+if(_eM.length!==1&&_eM.length!==2)return null;
+return _eM.every((a)=>_a2(_aa(a))==='')?{}:null;}
 if(fn==='sin'||fn==='cos'||fn==='tan'){
-if(args.length!==1)return null;
-const s=_a2(_aa(args[0]));
+if(_eM.length!==1)return null;
+const s=_a2(_aa(_eM[0]));
 return s===''||s==='A:1'?{}:null;}
 if(fn==='asin'||fn==='acos'||fn==='atan'){
-if(args.length!==1)return null;
-return _a2(_aa(args[0]))===''?{A:1}:null;}
+if(_eM.length!==1)return null;
+return _a2(_aa(_eM[0]))===''?{A:1}:null;}
 if(fn==='atan2'){
-if(args.length!==2)return null;
-const s0=_a2(_aa(args[0])),s1=_a2(_aa(args[1]));
+if(_eM.length!==2)return null;
+const s0=_a2(_aa(_eM[0])),s1=_a2(_aa(_eM[1]));
 return s0!==null&&s0===s1?{A:1}:null;}
 if(fn==='mod'||fn==='rem'){
-if(args.length!==2)return null;
-const m0=_aa(args[0]),m1=_aa(args[1]);
+if(_eM.length!==2)return null;
+const m0=_aa(_eM[0]),m1=_aa(_eM[1]);
 return m0&&m1&&_a2(m0)===_a2(m1)?m0:null;}
 if(fn==='round'){
 let start=0;
-if(args.length>=2&&args[0].length===1&&args[0][0].type==='Identifier'&&/^(?:nearest|up|down|to-zero)$/i.test(_af(args[0][0].name)))start=1;
-const _cT=args.slice(start);
+if(_eM.length>=2&&_eM[0].length===1&&_eM[0][0].type==='Identifier'&&/^(?:nearest|up|down|to-zero)$/i.test(_af(_eM[0][0].name)))start=1;
+const _cT=_eM.slice(start);
 if(_cT.length!==1&&_cT.length!==2)return null;
 const m0=_aa(_cT[0]);
 if(!m0)return null;
 if(_cT.length===2){const m1=_aa(_cT[1]);if(!m1||_a2(m0)!==_a2(m1))return null;}
+else if(_a2(m0)!=='')return null;
 return m0;}}
 return null;}
 const _cF=(_bs)=>{
@@ -1025,29 +1102,29 @@ const kAnd=(a,b)=>(a==='false'||b==='false'?'false':a==='true'&&b==='true'?'true
 const kOr=(a,b)=>(a==='true'||b==='true'?'true':a==='false'&&b==='false'?'false':'unknown');
 const _eu=(s)=>{const o=new Set();for(const v of s)o.add(kNot(v));return o;};
 const _ev=(s1,s2,fn)=>{const o=new Set();for(const a of s1)for(const b of s2)o.add(fn(a,b));return o;};
-const _cG=(node,allowOr,_aC)=>{
-if(!node||typeof node!=='object'||node.type==='Raw')return null;
-if(node.type==='GeneralEnclosed'){
-if(node.function===null&&Array.isArray(node.children)&&node.children.length===1&&node.children[0]?.type==='Raw'){
-const _bU=_ab(node.children[0].value??'');
+const _cG=(_ek,_fz,_aC)=>{
+if(!_ek||typeof _ek!=='object'||_ek.type==='Raw')return null;
+if(_ek.type==='GeneralEnclosed'){
+if(_ek.function===null&&Array.isArray(_ek.children)&&_ek.children.length===1&&_ek.children[0]?.type==='Raw'){
+const _bU=_ab(_ek.children[0].value??'');
 if(_bU.includes('=')&&!/[<>]/.test(_bU)){
 const _cU=_bU.split('=');
 if(_cU.length===2&&_ab(_cU[0])&&_ab(_cU[1])){
-const synth=`(${_ab(_cU[0])} <= ${_ab(_cU[1])})`;
+const _fR=`(${_ab(_cU[0])} <= ${_ab(_cU[1])})`;
 try{
-const synthAst=_ay.toPlainObject(_ay.parse(synth,{context:'mediaQuery',positions:true}));
-const _c9=synthAst?.condition?.children?.[0];
-if(_c9?.type==='FeatureRange')return _cG(_c9,false,synth);
+const _e1=_ay.toPlainObject(_ay.parse(_fR,{context:'mediaQuery',positions:true}));
+const _c9=_e1?.condition?.children?.[0];
+if(_c9?.type==='FeatureRange')return _cG(_c9,false,_fR);
 }catch{
 return null;}}
 return null;}
 if(/^[a-zA-Z_-][a-zA-Z0-9_-]*\s*:\s*$/.test(_bU))return null;
 if(/^[a-zA-Z_-][a-zA-Z0-9_-]*(?:[\t\n\f\r :]|$)/.test(_bU)&&!/[<>]/.test(_bU))return new Set(['unknown']);
 return null;}
-if(typeof node.function==='string'&&node.function.length>0)return new Set(['unknown']);
+if(typeof _ek.function==='string'&&_ek.function.length>0)return new Set(['unknown']);
 return null;}
-if(node.type==='Condition'){
-const ch=node.children??[];
+if(_ek.type==='Condition'){
+const ch=_ek.children??[];
 if(ch.length===2&&ch[0]?.type==='Identifier'&&_af(ch[0].name).toLowerCase()==='not'){
 const _ew=_cG(ch[1],true,_aC);
 return _ew?_eu(_ew):null;}
@@ -1062,40 +1139,40 @@ acc=acc===null?st:_ev(acc,st,_ch==='or'?kOr:kAnd);
 if(ch[idx]?.type!=='Identifier')return null;
 const op=_af(ch[idx].name).toLowerCase();
 if(op!=='and'&&op!=='or')return null;
-if(op==='or'&&!allowOr)return null;
+if(op==='or'&&!_fz)return null;
 if(_ch!==null&&_ch!==op)return null;
 _ch=op;}}
 return acc;}
-if(node.type==='Feature'){
-const _dP=_af(node.name).toLowerCase();
-if(node.value===null){
+if(_ek.type==='Feature'){
+const _dP=_af(_ek.name).toLowerCase();
+if(_ek.value===null){
 if(/^(?:-webkit-)?(?:min|max)-/.test(_dP))return new Set(['unknown']);
 return _at.has(_dP)?new Set(['true','false']):new Set(['unknown']);}
-if(node.value.type==='Raw'&&_ab(node.value.value??'')==='')return null;
+if(_ek.value.type==='Raw'&&_ab(_ek.value.value??'')==='')return null;
 let _a4=_dP,_cV=false;
 if(_a4.startsWith('-webkit-min-')||_a4.startsWith('-webkit-max-')){_a4='-webkit-'+_a4.slice(12);_cV=true;}
 else if(_a4.startsWith('min-')||_a4.startsWith('max-')){_a4=_a4.slice(4);_cV=true;}
 const kind=_at.get(_a4);
 if(!kind||(_cV&&kind instanceof Set))return new Set(['unknown']);
-return _cg(kind,node.value,_aC)?new Set(['true','false']):new Set(['unknown']);}
-if(node.type==='FeatureRange'){
-if(node.right===null){
-const _dl=node.left?.type==='Identifier',midIsId=node.middle?.type==='Identifier';
-if(_dl===midIsId)return null;
-const idNode=_dl?node.left:node.middle,_am=_dl?node.middle:node.left;
-const kind=_at.get(_af(idNode.name).toLowerCase());
+return _cg(kind,_ek.value,_aC)?new Set(['true','false']):new Set(['unknown']);}
+if(_ek.type==='FeatureRange'){
+if(_ek.right===null){
+const _dl=_ek.left?.type==='Identifier',_fA=_ek.middle?.type==='Identifier';
+if(_dl===_fA)return null;
+const _fS=_dl?_ek.left:_ek.middle,_am=_dl?_ek.middle:_ek.left;
+const kind=_at.get(_af(_fS.name).toLowerCase());
 if(!kind||kind instanceof Set)return new Set(['unknown']);
 return _cg(kind,_am,_aC)?new Set(['true','false']):new Set(['unknown']);}
-if(node.middle?.type!=='Identifier'||node.left?.type==='Identifier'||node.right?.type==='Identifier')return null;
-const c1=node.leftComparison,c2=node.rightComparison;
-const bothLess=(c1==='<'||c1==='<=')&&(c2==='<'||c2==='<=');
+if(_ek.middle?.type!=='Identifier'||_ek.left?.type==='Identifier'||_ek.right?.type==='Identifier')return null;
+const c1=_ek.leftComparison,c2=_ek.rightComparison;
+const _e2=(c1==='<'||c1==='<=')&&(c2==='<'||c2==='<=');
 const _dQ=(c1==='>'||c1==='>=')&&(c2==='>'||c2==='>=');
-if(!bothLess&&!_dQ)return null;
-const kind=_at.get(_af(node.middle.name).toLowerCase());
+if(!_e2&&!_dQ)return null;
+const kind=_at.get(_af(_ek.middle.name).toLowerCase());
 if(!kind||kind instanceof Set)return new Set(['unknown']);
-return _cg(kind,node.left,_aC)&&_cg(kind,node.right,_aC)?new Set(['true','false']):new Set(['unknown']);}
+return _cg(kind,_ek.left,_aC)&&_cg(kind,_ek.right,_aC)?new Set(['true','false']):new Set(['unknown']);}
 return null;};
-const _clsMq1=(rawQ)=>{
+const _fB=(rawQ)=>{
 const q=_ab(_bO(rawQ,false));
 if(q===''||_ay.lexer.matchType('media-query',q).error!==null)return'never';
 let _dm;
@@ -1106,8 +1183,8 @@ const mediaType=_dm.mediaType?_af(_dm.mediaType).toLowerCase():null;
 if(mediaType!==null&&_bW.has(mediaType))return'never';
 const _ex=_dm.condition!==null?_cG(_dm.condition,mediaType===null,q):new Set(['true']);
 if(!_ex)return'never';
-const typeSet=mediaType===null||mediaType==='all'||mediaType==='screen'?new Set(['true']):new Set(['false']);
-let _cH=_ev(typeSet,_ex,kAnd);
+const _fC=mediaType===null||mediaType==='all'||mediaType==='screen'?new Set(['true']):new Set(['false']);
+let _cH=_ev(_fC,_ex,kAnd);
 if(modifier==='not')_cH=_eu(_cH);
 if(!_cH.has('true'))return'never';
 return _cH.size===1?'always':'conditional';};
@@ -1117,7 +1194,7 @@ const _bk=_ab(_bO(String(_bP),false));
 if(_bk==='')return'always';
 const _cR=[];
 let cur='';
-let depth=0;
+let _fD=0;
 for(let i=0;i<_bk.length;i+=1){
 const ch=_bk[i];
 if(ch==='"'||ch==="'"){
@@ -1133,9 +1210,9 @@ cur+=_bk[i];
 if(_bk[i]===q)break;
 i+=1;}
 continue;}
-if(ch==='(')depth+=1;
-else if(ch===')')depth-=1;
-else if(ch===','&&depth===0){
+if(ch==='(')_fD+=1;
+else if(ch===')')_fD-=1;
+else if(ch===','&&_fD===0){
 _cR.push(cur);
 cur='';
 continue;}
@@ -1143,11 +1220,11 @@ cur+=ch;}
 _cR.push(cur);
 let _b0=false;
 for(const p of _cR){
-const cls=_clsMq1(p);
+const cls=_fB(p);
 if(cls==='always')return'always';
 if(cls==='conditional')_b0=true;}
 return _b0?'conditional':'never';};
-const _PSEUDOS=new Set([
+const _e3=new Set([
 'active','after','any-link','autofill','backdrop','before','checked','default',
 'defined','dir','disabled','empty','enabled','file-selector-button','first-child',
 'first-letter','first-line','first-of-type','focus','focus-visible','focus-within',
@@ -1167,19 +1244,19 @@ const _cs=(_bQ)=>{
 if(!_bQ||typeof _bQ!=='object')return false;
 if(_bQ.type==='Raw')return false;
 if(_bQ.type==='PseudoClassSelector'||_bQ.type==='PseudoElementSelector'){
-const pName=_af(_bQ.name).toLowerCase();
-if(!pName.startsWith('-webkit-')&&!_PSEUDOS.has(pName)){
+const _fT=_af(_bQ.name).toLowerCase();
+if(!_fT.startsWith('-webkit-')&&!_e3.has(_fT)){
 return false;}}
 for(const k of Object.keys(_bQ)){
 if(k==='loc')continue;
 const v=_bQ[k];
 if(Array.isArray(v)){
-for(const item of v){
-if(item&&typeof item==='object'&&!_cs(item))return false;}
+for(const _fE of v){
+if(_fE&&typeof _fE==='object'&&!_cs(_fE))return false;}
 }else if(v&&typeof v==='object'&&!_cs(v)){
 return false;}}
 return true;};
-const _inspVar=(_am)=>{
+const _e4=(_am)=>{
 let sawVar=false;
 let invalidVar=false;
 const _ey=(n)=>{
@@ -1208,66 +1285,66 @@ if(Array.isArray(n.children)){
 for(const c of n.children)_ey(c);}};
 _ey(_am);
 return{sawVar,invalidVar};};
-const _ci=(node,_aW)=>{
-if(!node||typeof node!=='object')return null;
-if(node.type==='SupportsDeclaration'){
-return _ci(node.declaration,_aW);}
-if(node.type==='Declaration'){
-const prop=_af(node.property);
-if(!prop||!node.value)return false;
-if(prop.startsWith('--')&&prop.length>=3)return true;
-if(!node.value.loc)return false;
-const _dR=_aW.slice(node.value.loc.start.offset,node.value.loc.end.offset);
+const _ci=(_ek,_aW)=>{
+if(!_ek||typeof _ek!=='object')return null;
+if(_ek.type==='SupportsDeclaration'){
+return _ci(_ek.declaration,_aW);}
+if(_ek.type==='Declaration'){
+const _f2=_af(_ek.property);
+if(!_f2||!_ek.value)return false;
+if(_f2.startsWith('--')&&_f2.length>=3)return true;
+if(!_ek.value.loc)return false;
+const _dR=_aW.slice(_ek.value.loc.start.offset,_ek.value.loc.end.offset);
 const _ez=_ab(_bO(_dR,false));
 if(!_ez)return false;
-const _dz=prop.toLowerCase();
+const _dz=_f2.toLowerCase();
 if(!_ay.lexer.properties[_dz])return false;
-const _d6=_inspVar(node.value);
+const _d6=_e4(_ek.value);
 if(_d6.invalidVar)return false;
 if(_d6.sawVar)return true;
 return _ay.lexer.matchProperty(_dz,_ez).error===null;}
-if(node.type==='FeatureFunction'){
-const featName=_af(node.feature).toLowerCase();
-if(featName==='selector'&&node.value?.loc){
-const _dS=_aW.slice(node.value.loc.start.offset,node.value.loc.end.offset);
+if(_ek.type==='FeatureFunction'){
+const _e5=_af(_ek.feature).toLowerCase();
+if(_e5==='selector'&&_ek.value?.loc){
+const _dS=_aW.slice(_ek.value.loc.start.offset,_ek.value.loc.end.offset);
 const _eA=_ab(_bO(_dS,true));
 if(!_eA||_ay.lexer.matchType('complex-real-selector-list',_eA).error!==null){
 return false;}
-return _cs(node.value);}
+return _cs(_ek.value);}
 return false;}
-if(node.type==='Condition'){
-const ch=node.children??[];
+if(_ek.type==='Condition'){
+const ch=_ek.children??[];
 if(ch.length===2&&ch[0]?.type==='Identifier'&&_af(ch[0].name).toLowerCase()==='not'){
 const _ew=_ci(ch[1],_aW);
 return _ew===null?null:!_ew;}
 if(ch.length<1||ch.length%2!==1)return null;
 let _ch=null;
-const vals=[];
+const _f8=[];
 for(let idx=0;idx<ch.length;idx+=1){
 if(idx%2===0){
 const v=_ci(ch[idx],_aW);
 if(v===null)return null;
-vals.push(v);
+_f8.push(v);
 }else{
 if(ch[idx]?.type!=='Identifier')return null;
 const op=_af(ch[idx].name).toLowerCase();
 if(op!=='and'&&op!=='or')return null;
 if(_ch!==null&&_ch!==op)return null;
 _ch=op;}}
-return _ch==='or'?vals.some(Boolean):vals.every(Boolean);}
-if(node.type==='GeneralEnclosed'){
-if(typeof node.function==='string'){
-const fn=_af(node.function).toLowerCase();
-const nonWs=(node.children??[]).filter((c)=>c&&c.type!=='WhiteSpace');
-if(nonWs.length===1&&nonWs[0].type==='Identifier'){
-const _d7=_af(nonWs[0].name).toLowerCase();
+return _ch==='or'?_f8.some(Boolean):_f8.every(Boolean);}
+if(_ek.type==='GeneralEnclosed'){
+if(typeof _ek.function==='string'){
+const fn=_af(_ek.function).toLowerCase();
+const _fF=(_ek.children??[]).filter((c)=>c&&c.type!=='WhiteSpace');
+if(_fF.length===1&&_fF[0].type==='Identifier'){
+const _d7=_af(_fF[0].name).toLowerCase();
 if(fn==='font-format')return _bG.has(_d7);
 if(fn==='font-tech')return _bX.has(_d7);}}
 return false;}
 return null;};
-const _dn=(rawUrl,_bl)=>{
-if(typeof rawUrl!=='string')return null;
-const _bm=_ab(rawUrl);
+const _dn=(_fo,_bl)=>{
+if(typeof _fo!=='string')return null;
+const _bm=_ab(_fo);
 if(!_bm||_bm.startsWith('#')||/^(?:https?:|data:|blob:|mailto:|javascript:|about:)/i.test(_bm)){
 return null;}
 if(_bm.startsWith('//')){
@@ -1277,7 +1354,7 @@ try{
 _cj=new URL(_bm,_bl);
 }catch{
 return{invalid:_bm};}
-if(_cj.protocol!=='file:'){
+if(_cj.protocol!=='file:'||_cj.pathname.endsWith('/')){
 return{invalid:_bm};}
 let absTarget;
 try{
@@ -1362,16 +1439,16 @@ density:_ei===null?(density??1.0):null,
 return _da;};
 const _cX=(_aO,_cY)=>{
 const _eB=_aO!==null?_cy(_aO):[];
-const urls=_eB.map((c)=>c.url);
+const _fJ=_eB.map((c)=>c.url);
 const _cm=_eB.some((c)=>c.hasW||c.density===1);
 if(!_cm&&_cY!==null){
-urls.push(_cY);}
-return urls;};
-const _aw=(rawVal,label,_bl)=>{
-const _ae=_dn(rawVal,_bl);
+_fJ.push(_cY);}
+return _fJ;};
+const _aw=(_fU,_f9,_bl)=>{
+const _ae=_dn(_fU,_bl);
 if(!_ae)return null;
 if('invalid'in _ae){
-missing.push(`dist/index.html (invalid ${label}: ${_ae.invalid})`);
+missing.push(`dist/index.html (invalid ${_f9}: ${_ae.invalid})`);
 return null;}
 _bS(_ae.relPath);
 return _ae;};
@@ -1388,13 +1465,13 @@ parseCustomProperty:true,
 }));
 }catch{
 return;}
-const _aD=(node)=>{
-if(!node||typeof node!=='object')return;
-if(node.type==='Atrule'){
-const _eC=_af(node.name).toLowerCase();
+const _aD=(_ek)=>{
+if(!_ek||typeof _ek!=='object')return;
+if(_ek.type==='Atrule'){
+const _eC=_af(_ek.name).toLowerCase();
 if(_eC==='import'){
-if(node.block!==null||!node.prelude?.loc)return;
-const _aE=node.prelude.children??[];
+if(_ek.block!==null||!_ek.prelude?.loc)return;
+const _aE=_ek.prelude.children??[];
 if(_aE.length===0)return;
 const _dq=_aE[0];
 let _cZ=null;
@@ -1422,7 +1499,7 @@ return;}
 idx+=1;}
 const _cz=_aE[idx-1];
 const _c3=_cz?.loc
-?_ct.slice(_cz.loc.end.offset,node.prelude.loc.end.offset)
+?_ct.slice(_cz.loc.end.offset,_ek.prelude.loc.end.offset)
 :'';
 if(_a7(_c3)==='never')return;
 const _b7=_aw(_cZ,'css @import',_bu);
@@ -1430,38 +1507,38 @@ if(_b7&&/\.css$/i.test(_b7.absTarget)){
 _c0(_b7.absTarget);}
 return;}
 if(_eC==='media'){
-if(!node.block)return;
-const rawMedia=node.prelude?.loc
-?_ct.slice(node.prelude.loc.start.offset,node.prelude.loc.end.offset)
+if(!_ek.block)return;
+const _e6=_ek.prelude?.loc
+?_ct.slice(_ek.prelude.loc.start.offset,_ek.prelude.loc.end.offset)
 :'';
-if(_a7(rawMedia)!=='never'){
-_aD(node.block);}
+if(_a7(_e6)!=='never'){
+_aD(_ek.block);}
 return;}
 if(_eC==='supports'){
-if(!node.block||!node.prelude)return;
-const _bd=node.prelude.children??[];
+if(!_ek.block||!_ek.prelude)return;
+const _bd=_ek.prelude.children??[];
 if(_bd.length===1&&_ci(_bd[0],_ct)===true){
-_aD(node.block);}
+_aD(_ek.block);}
 return;}
-if(node.block)_aD(node.block);
+if(_ek.block)_aD(_ek.block);
 return;}
-if(node.type==='Url'){
-if(typeof node.value==='string'){
-_aw(node.value,'css url()',_bu);}
+if(_ek.type==='Url'){
+if(typeof _ek.value==='string'){
+_aw(_ek.value,'css url()',_bu);}
 return;}
-if(node.type==='Function'){
-const _eD=_af(node.name).toLowerCase();
+if(_ek.type==='Function'){
+const _eD=_af(_ek.name).toLowerCase();
 if(_eD==='url'){
-const arg0=node.children?.[0];
-if(arg0?.type==='String'&&typeof arg0.value==='string'){
-_aw(arg0.value,'css url()',_bu);
-}else if(arg0?.loc){
-const rawArg=_ab(
-_af(_ct.slice(arg0.loc.start.offset,node.loc?node.loc.end.offset-1:arg0.loc.end.offset)));
-if(rawArg)_aw(rawArg,'css url()',_bu);}
+const _fK=_ek.children?.[0];
+if(_fK?.type==='String'&&typeof _fK.value==='string'){
+_aw(_fK.value,'css url()',_bu);
+}else if(_fK?.loc){
+const _fp=_ab(
+_af(_ct.slice(_fK.loc.start.offset,_ek.loc?_ek.loc.end.offset-1:_fK.loc.end.offset)));
+if(_fp)_aw(_fp,'css url()',_bu);}
 return;}
 if(_eD==='image-set'||_eD==='-webkit-image-set'){
-for(const _cB of node.children??[]){
+for(const _cB of _ek.children??[]){
 if(!_cB||typeof _cB!=='object')continue;
 if(_cB.type==='String'&&typeof _cB.value==='string'){
 _aw(_cB.value,'css image-set()',_bu);
@@ -1470,12 +1547,12 @@ continue;
 }else{
 _aD(_cB);}}
 return;}}
-if(Array.isArray(node.children)){
-for(const _cB of node.children)_aD(_cB);}
-if(node.block&&typeof node.block==='object'){
-_aD(node.block);}
-if(node.value&&typeof node.value==='object'){
-_aD(node.value);}};
+if(Array.isArray(_ek.children)){
+for(const _cB of _ek.children)_aD(_cB);}
+if(_ek.block&&typeof _ek.block==='object'){
+_aD(_ek.block);}
+if(_ek.value&&typeof _ek.value==='object'){
+_aD(_ek.value);}};
 _aD(_d9);};
 const _c0=(_bV)=>{
 if(_bi.has(_bV))return;
@@ -1491,13 +1568,13 @@ const _b8=new Map();
 const _be=new Map();
 const _cA=(_aS,spec)=>{
 if(!spec||!/^(?:\.\.?\/|\/|file:)/i.test(spec))return{kind:'opaque'};
-const baseUrl=_aS instanceof URL?_aS:new URL(_aS);
-const _ae=_dn(spec,baseUrl);
+const _fG=_aS instanceof URL?_aS:new URL(_aS);
+const _ae=_dn(spec,_fG);
 if(!_ae||'invalid'in _ae)return{kind:'opaque'};
 if(/\.json$/i.test(_ae.absTarget))return _b2(_ae.absTarget)?{kind:'json',moduleId:_ae.urlHref}:{kind:'opaque'};
 if(!/\.(?:m?js)$/i.test(_ae.absTarget))return{kind:'opaque'};
-const info=_b8.get(_ae.urlHref);
-if(!info||!info.valid)return{kind:'opaque'};
+const _eT=_b8.get(_ae.urlHref);
+if(!_eT||!_eT.valid)return{kind:'opaque'};
 return{kind:'esm',moduleId:_ae.urlHref};};
 const _cn=[];
 const _c1=(ownerLabel,baseUrlOrHref,requiredImports)=>{
@@ -1512,10 +1589,10 @@ missing.push(`${ownerLabel} (ESM link error: '${req.spec}' does not provide expo
 const _b4=_bn(_aH.moduleId,req.importedName,_b8,_cA);
 if(_b4.status==='not_found'||_b4.status==='ambiguous'||_b4.status==='circular'){
 missing.push(`${ownerLabel} (ESM link error: '${req.spec}' does not provide export '${req.importedName}')`);}}}}};
-const _bj=(specs,_dr,ownerLabel='dist/index.html')=>{
+const _bj=(_ga,_dr,ownerLabel='dist/index.html')=>{
 let _as=0;
-for(const item of specs){
-const _aA=typeof item==='string'?{spec:item,importType:null,badAttr:false}:item;
+for(const _fE of _ga){
+const _aA=typeof _fE==='string'?{spec:_fE,importType:null,badAttr:false}:_fE;
 const spec=_aA?.spec;
 if(!spec||!/^(?:\.\.?\/|\/|file:)/i.test(spec))continue;
 const _aq=_aw(spec,'esm import',_dr);
@@ -1633,11 +1710,11 @@ const _eF=_ab(_ag(el,'http-equiv')).toLowerCase();
 if(_eF==='content-security-policy'){
 const _eG=_ag(el,'content');
 if(_eG!==null){
-for(const policy of _eG.split(',')){
+for(const _fV of _eG.split(',')){
 let _dc=false;
 const _aX=new Map();
-for(const rawDir of policy.split(';')){
-const _cR=_ab(rawDir).split(/[\t\n\f\r ]+/).filter(Boolean);
+for(const _fW of _fV.split(';')){
+const _cR=_ab(_fW).split(/[\t\n\f\r ]+/).filter(Boolean);
 if(_cR.length===0)continue;
 const _dU=_cR[0].toLowerCase();
 if(!_aX.has(_dU)){
@@ -1686,9 +1763,9 @@ continue;}
 if(_a8==='classic'&&_ah(el,'nomodule')){
 continue;}
 if(_a8==='classic'&&_ah(el,'event')&&_ah(el,'for')){
-const forVal=_ab(_ag(el,'for')).toLowerCase();
-const evVal=_ab(_ag(el,'event')).toLowerCase();
-if(forVal!=='window'||(evVal!=='onload'&&evVal!=='onload()')){
+const _fX=_ab(_ag(el,'for')).toLowerCase();
+const _fY=_ab(_ag(el,'event')).toLowerCase();
+if(_fX!=='window'||(_fY!=='onload'&&_fY!=='onload()')){
 continue;}}
 if(!_ah(el,'src')){
 const _a6=(el.childNodes??[]).map((c)=>c.value??'').join('');
@@ -1711,19 +1788,19 @@ const _bE=_bj(esmSpecs,_aj);
 if(valid&&_bE>0){
 _a5+=1;}}
 continue;}
-const rawSrc=_ag(el,'src');
-if(_ab(rawSrc).length===0){
+const _fq=_ag(el,'src');
+if(_ab(_fq).length===0){
 missing.push('dist/index.html (empty executable script src)');
 continue;}
-const _ae=_dn(rawSrc,_aj);
+const _ae=_dn(_fq,_aj);
 if(!_ae)continue;
 if('invalid'in _ae){
 missing.push(`dist/index.html (invalid script src: ${_ae.invalid})`);
 continue;}
-const existsOk=_bS(_ae.relPath);
+const _e7=_bS(_ae.relPath);
 if(!/\.(?:m?js)$/i.test(_ae.absTarget)){
 missing.push(`dist/index.html (non-JavaScript executable script src: ${_ae.relPath})`);
-}else if(existsOk){
+}else if(_e7){
 _a5+=1;
 if(_a8==='module'){
 _au(_ae.absTarget,_ae.urlHref);
@@ -1744,13 +1821,13 @@ const _ea=_ab(_ag(el,'type')).split(';',1)[0].trim().toLowerCase();
 if(_ea!==''&&_ea!=='text/css')continue;}}
 const _c6=_a7(_ah(el,'media')?_ag(el,'media'):null);
 if(_c6==='never')continue;
-const asAttr=_ab(_ag(el,'as')).toLowerCase();
-const _c7=_aY.includes('preload')&&asAttr==='image';
+const _fr=_ab(_ag(el,'as')).toLowerCase();
+const _c7=_aY.includes('preload')&&_fr==='image';
 if(_c7){
-const urls=_cX(
+const _fJ=_cX(
 _ah(el,'imagesrcset')?_ag(el,'imagesrcset'):null,
 _ah(el,'href')?_ag(el,'href'):null);
-for(const u of urls){
+for(const u of _fJ){
 _aw(u,'link preload image',_aj);}
 }else if(_ah(el,'href')){
 const _an=_aw(_ag(el,'href'),'link href',_aj);
@@ -1761,11 +1838,11 @@ if(_aY.includes('modulepreload')&&/\.(?:m?js)$/i.test(_an.absTarget)){
 _au(_an.absTarget,_an.urlHref);
 }else if(
 (_aY.includes('preload')||_aY.includes('prefetch'))&&
-asAttr==='script'&&
+_fr==='script'&&
 /\.(?:m?js|cjs)$/i.test(_an.absTarget)
 ){
-const linkType=_ab(_ag(el,'type')).toLowerCase();
-if(linkType==='module'){
+const _e8=_ab(_ag(el,'type')).toLowerCase();
+if(_e8==='module'){
 _au(_an.absTarget,_an.urlHref);
 }else{
 _aJ(_an.absTarget);}}}}
@@ -1774,8 +1851,8 @@ const _aP=el.__parentHtmlEl;
 const _bw=_aP?.tagName??'';
 if(!_aP||_aP.__inMediaFallback)continue;
 if((_bw==='video'||_bw==='audio')&&!_ah(_aP,'src')){
-const srcMedia=_a7(_ah(el,'media')?_ag(el,'media'):null);
-if(srcMedia==='never')continue;
+const _e9=_a7(_ah(el,'media')?_ag(el,'media'):null);
+if(_e9==='never')continue;
 if(_ah(el,'src'))_aw(_ag(el,'src'),`${_bw} source src`,_aj);}
 }else if(tag==='track'){
 const _aP=el.__parentHtmlEl;
@@ -1805,10 +1882,10 @@ _c2=true;
 break;}}}
 if(_c2){
 continue;}
-const urls=_cX(
+const _fJ=_cX(
 _ah(el,'srcset')?_ag(el,'srcset'):null,
 _ah(el,'src')?_ag(el,'src'):null);
-for(const u of urls){
+for(const u of _fJ){
 _aw(u,'img',_aj);}
 }else if(tag==='video'){
 if(_ah(el,'src'))_aw(_ag(el,'src'),'video src',_aj);

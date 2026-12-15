@@ -15,8 +15,13 @@ optdepends=(
   'wl-clipboard: Wayland clipboard fallback for reply drafts'
 )
 options=('!strip')
-source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Leoforever123/meridian-workbench/archive/refs/tags/${_releasetag}.tar.gz")
-sha256sums=('SKIP')
+if [[ -n "${startdir:-}" && -f "${startdir}/../../package.json" && -f "${startdir}/../../scripts/package-release.mjs" ]]; then
+  source=()
+  sha256sums=()
+else
+  source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Leoforever123/meridian-workbench/archive/refs/tags/${_releasetag}.tar.gz")
+  sha256sums=('SKIP')
+fi
 
 _resolve_meridian_repo_root() {
   if [[ -n "${startdir:-}" && -f "${startdir}/../../package.json" && -f "${startdir}/../../scripts/package-release.mjs" ]]; then

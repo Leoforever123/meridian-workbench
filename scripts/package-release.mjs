@@ -212,8 +212,133 @@ async function verifyBuiltArtifactsComplete() {
   bundlesVerifiedOnce = true;
 }
 
+function stripUtf8Bom(s) {
+  return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
+}
+
+function readAndValidatePackageJson(pkgJsonPath, label) {
+  let raw;
+  try {
+    const st = fs.statSync(pkgJsonPath);
+    if (!st.isFile()) {
+      throw new Error(`Not a regular file: ${pkgJsonPath}`);
+    }
+    raw = fs.readFileSync(pkgJsonPath, 'utf8');
+  } catch (err) {
+    throw new Error(`Missing required package.json for ${label}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(stripUtf8Bom(raw));
+  } catch (err) {
+    throw new Error(
+      `ERR_INVALID_PACKAGE_CONFIG: Malformed package.json in ${label} (${pkgJsonPath}): ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`ERR_INVALID_PACKAGE_CONFIG: Non-object package.json in ${label} (${pkgJsonPath})`);
+  }
+  return parsed;
+}
+
+async function verifyStagedAppRuntimeDependencies(destAppDir, expectedDeps) {
+  const probeScript = `
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+
+const appDir = process.cwd();
+const nmRootUrl = pathToFileURL(path.join(appDir, 'node_modules') + path.sep).href;
+const directDeps = JSON.parse(process.argv[1]);
+
+const bareSpecs = new Set();
+for (const dep of directDeps) {
+  if (dep.startsWith('@types/') || dep.startsWith('@fontsource')) continue;
+  const dp = JSON.parse(fs.readFileSync(path.join(appDir, 'node_modules', dep, 'package.json'), 'utf8'));
+  const hasDotExport =
+    typeof dp.exports === 'string' ||
+    (dp.exports && typeof dp.exports === 'object' && ('.' in dp.exports || 'import' in dp.exports || 'default' in dp.exports || 'node' in dp.exports));
+  if (hasDotExport || (typeof dp.main === 'string' && /\\.(?:[mc]?js)$/i.test(dp.main)) || fs.existsSync(path.join(appDir, 'node_modules', dep, 'index.js'))) {
+    bareSpecs.add(dep);
+  }
+}
+const builtins = new Set([
+  'electron', 'fs', 'path', 'os', 'url', 'util', 'crypto', 'http', 'https',
+  'net', 'tls', 'dns', 'stream', 'zlib', 'events', 'buffer', 'child_process',
+  'worker_threads', 'sqlite', 'assert', 'module', 'vm', 'timers', 'process'
+]);
+
+const collectBareImports = (dir) => {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) collectBareImports(full);
+    else if (/\\.(?:[mc]?js)$/i.test(ent.name)) {
+      const src = fs.readFileSync(full, 'utf8');
+      const re = /(?:from\\s+|import\\s*\\(\\s*|require\\s*\\(\\s*)['"]([^'"]+)['"]/g;
+      let m;
+      while ((m = re.exec(src)) !== null) {
+        const s = m[1];
+        if (!s || s.startsWith('.') || s.startsWith('/') || s.startsWith('node:') || s.startsWith('file:')) continue;
+        const pkgName = s.startsWith('@') ? s.split('/').slice(0, 2).join('/') : s.split('/')[0];
+        if (builtins.has(pkgName)) continue;
+        bareSpecs.add(s);
+      }
+    }
+  }
+};
+collectBareImports(path.join(appDir, 'dist-electron'));
+
+for (const spec of bareSpecs) {
+  let resolvedHref;
+  try {
+    resolvedHref = import.meta.resolve(spec);
+  } catch (err) {
+    throw new Error(\`Staged dependency resolution failed for '\${spec}': \${err.message}\`);
+  }
+  if (!resolvedHref.startsWith(nmRootUrl)) {
+    throw new Error(\`Staged dependency '\${spec}' escaped staged node_modules: \${resolvedHref}\`);
+  }
+  const resolvedPath = fileURLToPath(resolvedHref);
+  if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+    throw new Error(\`ERR_MODULE_NOT_FOUND: Missing entry file for '\${spec}' at \${resolvedPath}\`);
+  }
+}
+
+await new Promise((resolve, reject) => {
+  const w = new Worker(path.join(appDir, 'dist-electron/core/ledger-worker.js'), {
+    execArgv: [],
+    workerData: { dataDir: process.env.TMPDIR || '/tmp', dbFilename: ':memory:' },
+  });
+  let settled = false;
+  w.on('message', (m) => {
+    settled = true;
+    w.terminate().then(() => (m && m.ok ? resolve() : reject(new Error('Ledger worker smoke failed'))), reject);
+  });
+  w.on('error', (err) => {
+    settled = true;
+    reject(err);
+  });
+  w.on('exit', (code) => {
+    if (!settled && code !== 0) reject(new Error(\`Ledger worker exited early with code \${code}\`));
+  });
+  w.postMessage({ id: 1, method: 'shutdown', params: {} });
+});
+`;
+  runChecked(
+    process.execPath,
+    ['--input-type=module', '-e', probeScript, JSON.stringify(expectedDeps)],
+    {
+      cwd: destAppDir,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_PATH: '' },
+    }
+  );
+}
+
 async function stageProductionAppPayload(destAppDir) {
   await verifyBuiltArtifactsComplete();
+  const livePkgJson = readAndValidatePackageJson(path.join(rootDir, 'package.json'), 'root package.json');
+  const liveLockJson = readAndValidatePackageJson(path.join(rootDir, 'package-lock.json'), 'root package-lock.json');
   fs.mkdirSync(destAppDir, { recursive: true });
 
   fs.cpSync(path.join(rootDir, 'dist'), path.join(destAppDir, 'dist'), { recursive: true });
@@ -229,35 +354,61 @@ async function stageProductionAppPayload(destAppDir) {
   );
 
   const prodManifest = {
-    name: pkgJson.name,
+    name: livePkgJson.name,
     productName: 'Meridian Workbench',
-    version: pkgJson.version,
+    version: livePkgJson.version,
     private: true,
-    description: pkgJson.description,
-    type: pkgJson.type,
-    main: pkgJson.main,
-    dependencies: pkgJson.dependencies,
+    description: livePkgJson.description,
+    type: livePkgJson.type,
+    main: livePkgJson.main,
+    dependencies: livePkgJson.dependencies,
   };
   fs.writeFileSync(
     path.join(destAppDir, 'package.json'),
     `${JSON.stringify(prodManifest, null, 2)}\n`
   );
 
-  const lockPackages = lockJson.packages ?? {};
-  for (const depName of Object.keys(pkgJson.dependencies ?? {}).sort()) {
-    const depPkgJson = path.join(rootDir, 'node_modules', depName, 'package.json');
-    if (!fs.existsSync(depPkgJson) || !fs.statSync(depPkgJson).isFile()) {
-      throw new Error(`Missing required production dependency in node_modules: ${depName}`);
+  const lockPackages = liveLockJson.packages ?? {};
+  const directDepNames = Object.keys(livePkgJson.dependencies ?? {}).sort();
+  for (const depName of directDepNames) {
+    const lockEntry = lockPackages[`node_modules/${depName}`];
+    if (!lockEntry || lockEntry.dev === true) {
+      throw new Error(
+        `Inconsistent package-lock.json: missing production lock entry for 'node_modules/${depName}'`
+      );
     }
+    readAndValidatePackageJson(
+      path.join(rootDir, 'node_modules', depName, 'package.json'),
+      `node_modules/${depName}`
+    );
   }
+
+  const stagedKeys = new Set();
   for (const lockKey of Object.keys(lockPackages).sort()) {
     const meta = lockPackages[lockKey];
     if (!lockKey.startsWith('node_modules/') || meta?.dev === true) continue;
     const srcModDir = path.join(rootDir, lockKey);
     const srcModPkg = path.join(srcModDir, 'package.json');
     if (!fs.existsSync(srcModDir) || !fs.existsSync(srcModPkg)) {
-      if (meta?.optional === true) continue;
+      if (meta?.optional === true && !fs.existsSync(srcModDir)) continue;
       throw new Error(`Missing required production package in node_modules: ${lockKey}`);
+    }
+    const modPkg = readAndValidatePackageJson(srcModPkg, lockKey);
+    if (typeof modPkg.main === 'string' && modPkg.main.trim()) {
+      const mainBase = path.resolve(srcModDir, modPkg.main);
+      const mainCandidates = [
+        mainBase,
+        `${mainBase}.js`,
+        `${mainBase}.cjs`,
+        `${mainBase}.mjs`,
+        `${mainBase}.json`,
+        path.join(mainBase, 'index.js'),
+        path.join(mainBase, 'index.cjs'),
+        path.join(mainBase, 'index.json'),
+      ];
+      if (!mainCandidates.some((c) => fs.existsSync(c) && fs.statSync(c).isFile())) {
+        throw new Error(`ERR_MODULE_NOT_FOUND: Missing package main '${modPkg.main}' in ${lockKey}`);
+      }
     }
     const dstModDir = path.join(destAppDir, lockKey);
     fs.mkdirSync(path.dirname(dstModDir), { recursive: true });
@@ -266,7 +417,10 @@ async function stageProductionAppPayload(destAppDir) {
       dereference: false,
       filter: (srcPath) => path.basename(srcPath) !== 'node_modules',
     });
+    stagedKeys.add(lockKey);
   }
+
+  await verifyStagedAppRuntimeDependencies(destAppDir, directDepNames);
 }
 
 async function stageArchPkgDir(pkgDir, epochSec) {
@@ -551,13 +705,76 @@ async function buildArchPacmanPackage(arch, releaseTag, outDir, tmpBase, epochSe
   return outPkg;
 }
 
-function verifyElectronRuntimeLayout(runtimeDir, platform) {
-  const mustExistFiles =
+function normalizeArchName(rawArch) {
+  if (rawArch === 'arm64' || rawArch === 'aarch64') return 'arm64';
+  if (rawArch === 'x64' || rawArch === 'x86_64' || rawArch === 'amd64') return 'x64';
+  return rawArch;
+}
+
+function detectBinaryArch(binPath, platform) {
+  const fd = fs.openSync(binPath, 'r');
+  try {
+    const st = fs.fstatSync(fd);
+    if (st.size < 64) return null;
+    const head = Buffer.alloc(64);
+    fs.readSync(fd, head, 0, 64, 0);
+    // ELF (\x7fELF)
+    if (
+      platform === 'linux' &&
+      head[0] === 0x7f &&
+      head[1] === 0x45 &&
+      head[2] === 0x4c &&
+      head[3] === 0x46
+    ) {
+      const eMachine = head[5] === 2 ? head.readUInt16BE(18) : head.readUInt16LE(18);
+      if (eMachine === 62) return { format: 'elf', arch: 'x64' };
+      if (eMachine === 183) return { format: 'elf', arch: 'arm64' };
+      return { format: 'elf', arch: `elf-${eMachine}` };
+    }
+    // Windows PE (MZ)
+    if (platform === 'win32' && head[0] === 0x4d && head[1] === 0x5a && st.size >= 256) {
+      const peOff = head.readUInt32LE(0x3c);
+      if (peOff > 0 && peOff + 6 <= st.size) {
+        const peBuf = Buffer.alloc(6);
+        fs.readSync(fd, peBuf, 0, 6, peOff);
+        if (peBuf[0] === 0x50 && peBuf[1] === 0x45 && peBuf[2] === 0 && peBuf[3] === 0) {
+          const machine = peBuf.readUInt16LE(4);
+          if (machine === 0x8664) return { format: 'pe', arch: 'x64' };
+          if (machine === 0xaa64) return { format: 'pe', arch: 'arm64' };
+          return { format: 'pe', arch: `pe-0x${machine.toString(16)}` };
+        }
+      }
+    }
+    // macOS Mach-O 64-bit / Universal
+    if (platform === 'darwin') {
+      const magicLE = head.readUInt32LE(0);
+      const magicBE = head.readUInt32BE(0);
+      if (magicLE === 0xfeedfacf) {
+        const cpu = head.readUInt32LE(4);
+        if (cpu === 0x01000007) return { format: 'macho', arch: 'x64' };
+        if (cpu === 0x0100000c) return { format: 'macho', arch: 'arm64' };
+      } else if (magicBE === 0xcafebabe) {
+        return { format: 'macho', arch: 'universal' };
+      }
+    }
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function verifyElectronRuntimeLayout(runtimeDir, platform, targetArch) {
+  const wantArch = normalizeArchName(targetArch);
+  const mainExeRel =
     platform === 'win32'
-      ? ['electron.exe']
+      ? 'electron.exe'
       : platform === 'darwin'
-        ? ['Electron.app/Contents/MacOS/Electron', 'Electron.app/Contents/Info.plist']
-        : ['electron'];
+        ? 'Electron.app/Contents/MacOS/Electron'
+        : 'electron';
+  const mustExistFiles =
+    platform === 'darwin'
+      ? [mainExeRel, 'Electron.app/Contents/Info.plist']
+      : [mainExeRel];
   for (const rel of mustExistFiles) {
     const full = path.join(runtimeDir, rel);
     let ok = false;
@@ -587,12 +804,75 @@ function verifyElectronRuntimeLayout(runtimeDir, platform) {
       `Incomplete Electron ${platform} runtime in ${runtimeDir}: missing required directory '${resourcesRel}'`
     );
   }
+
+  const mainExeFull = path.join(runtimeDir, mainExeRel);
+  const binInfo = detectBinaryArch(mainExeFull, platform);
+  if (binInfo) {
+    if (binInfo.arch !== 'universal' && binInfo.arch !== wantArch) {
+      throw new Error(
+        `Electron runtime architecture mismatch in ${runtimeDir}: binary is '${binInfo.arch}' (${binInfo.format}) but requested --arch is '${targetArch}'`
+      );
+    }
+    const companionFiles =
+      platform === 'linux'
+        ? [
+            'libffmpeg.so',
+            'libEGL.so',
+            'libGLESv2.so',
+            'resources.pak',
+            'chrome_100_percent.pak',
+            'v8_context_snapshot.bin',
+          ]
+        : platform === 'win32'
+          ? ['ffmpeg.dll', 'libEGL.dll', 'libGLESv2.dll', 'resources.pak', 'icudtl.dat']
+          : [];
+    for (const comp of companionFiles) {
+      const compPath = path.join(runtimeDir, comp);
+      let compOk = false;
+      try {
+        const st = fs.statSync(compPath);
+        compOk = st.isFile() && st.size > 0;
+      } catch {
+        compOk = false;
+      }
+      if (!compOk) {
+        throw new Error(
+          `Incomplete Electron ${platform} runtime in ${runtimeDir}: missing required runtime library/asset '${comp}'`
+        );
+      }
+    }
+    if (platform === 'darwin') {
+      const fwPath = path.join(
+        runtimeDir,
+        'Electron.app/Contents/Frameworks/Electron Framework.framework'
+      );
+      if (!fs.existsSync(fwPath)) {
+        throw new Error(
+          `Incomplete Electron darwin runtime in ${runtimeDir}: missing 'Electron Framework.framework'`
+        );
+      }
+    }
+    if (
+      platform === 'linux' &&
+      process.platform === 'linux' &&
+      binInfo.arch === normalizeArchName(process.arch)
+    ) {
+      try {
+        fs.accessSync(mainExeFull, fs.constants.X_OK);
+      } catch {
+        fs.chmodSync(mainExeFull, 0o755);
+      }
+      runChecked(mainExeFull, ['--version'], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      });
+    }
+  }
 }
 
 async function packageFromElectronZip(opts, tmpBase, epochSec) {
   const extractDir = path.join(tmpBase, `electron-${opts.platform}-${opts.arch}`);
   extractZipPreservingLinks(opts.electronZip, extractDir);
-  verifyElectronRuntimeLayout(extractDir, opts.platform);
+  verifyElectronRuntimeLayout(extractDir, opts.platform, opts.arch);
   const created = [];
 
   if (opts.platform === 'linux') {
@@ -756,7 +1036,7 @@ try {
       );
     }
   } else if (opts.target === 'linux-local') {
-    verifyElectronRuntimeLayout(opts.electronDir, 'linux');
+    verifyElectronRuntimeLayout(opts.electronDir, 'linux', opts.arch);
     built.push(
       await buildArchPacmanPackage(opts.arch, opts.releaseTag, opts.outDir, tmpBase, sourceEpoch)
     );
