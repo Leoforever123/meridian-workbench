@@ -16368,16 +16368,21 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               }
             }
 
-            // Round 40 regressions:
+            // Round 40 & Round 41 regressions:
             // (k) Python `renameat2` fallback provenance across lost status / lost result (`fallbackReplacementSuccess`,
-            //     `fallbackReplacementLostStatus`, `fallbackReplacementLostResult`, `fallbackOwnedLostStatus`, `fallbackOwnedLostResult`,
-            //     `fallbackCollisionLostStatus`);
-            // (l) Continued identity after successful quarantine rename (`subAfterMoveInside`, `subAfterMoveOutside`,
-            //     `subAfterMoveLostStatus`, `subAfterMoveLostResult`, `subAfterMoveStdoutNull`,
-            //     `subAfterMoveReplacementInside`, `subAfterMoveReplacementOutside`, `subBeforeRestoreVault`);
-            // (m) Inner-creation via pinned outer descriptor (`replaceBeforeInnerCreate`) and final outer-removal
-            //     ownership (`replaceDuringFinalOuterUnlock`, `replaceBeforeFinalRetireMove`) across `new`, `existing`, and `remove`;
-            // (n) Subprocess event-loop continuation under Node 26 & Electron 40 when asynchronous watcher startup fails (`ENOENT`).
+            //     `fallbackReplacementLostStatus`, `fallbackReplacementLostResult`, `fallbackOwnedLostStatus`,
+            //     `fallbackOwnedLostResult`, `fallbackCollisionLostStatus` with collision injected at Python boundary);
+            // (l) Multi-query kernel provenance preventing unnecessary Python retries after intra-directory relocation
+            //     and newer publication (`relocatedAndNewerLostStatus`, `relocatedAndNewerLostResult`,
+            //     `relocatedNoNewerLostStatus`, `relocatedNoNewerLostResult`);
+            // (m) Continued identity after successful quarantine rename & exceptional owned-target restoration
+            //     (`subAfterMoveInside`, `subAfterMoveOutside`, `subAfterMoveLostStatus`, `subAfterMoveLostResult`,
+            //     `subAfterMoveStdoutNull`, `subAfterMoveReplacementInside`, `subAfterMoveReplacementOutside`,
+            //     `subBeforeRestoreVault`, `vaultBlockedSubBeforeOwnedRestore`);
+            // (n) Inner-creation via pinned outer descriptor (`replaceBeforeInnerCreate`) and atomic final
+            //     outer-removal ownership (`replaceDuringFinalOuterUnlock`, `replaceBeforeFinalRetireReaddir`);
+            // (o) File-backed subprocess event-loop continuation under Node 26 & Electron 40 across repeated
+            //     `ENOENT` & `EACCES` watcher startup failures + unavailable-watcher substitution inside/outside quarantine.
             const runR40Scenario = (
               r40Op: 'new' | 'existing' | 'remove',
               r40Sc:
@@ -16387,6 +16392,10 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 | 'fallbackOwnedLostStatus'
                 | 'fallbackOwnedLostResult'
                 | 'fallbackCollisionLostStatus'
+                | 'relocatedAndNewerLostStatus'
+                | 'relocatedAndNewerLostResult'
+                | 'relocatedNoNewerLostStatus'
+                | 'relocatedNoNewerLostResult'
                 | 'subAfterMoveInside'
                 | 'subAfterMoveOutside'
                 | 'subAfterMoveLostStatus'
@@ -16395,9 +16404,10 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 | 'subAfterMoveReplacementInside'
                 | 'subAfterMoveReplacementOutside'
                 | 'subBeforeRestoreVault'
+                | 'vaultBlockedSubBeforeOwnedRestore'
                 | 'replaceBeforeInnerCreate'
                 | 'replaceDuringFinalOuterUnlock'
-                | 'replaceBeforeFinalRetireMove'
+                | 'replaceBeforeFinalRetireReaddir'
             ) => {
               const base = fs.mkdtempSync(path.join(tmpRoot, `r40-${r40Op}-`));
               const dir = fs.mkdtempSync(path.join(base, 'meridian-visual-gate-ledger-'));
@@ -16422,13 +16432,16 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
 
               let outer = -1;
               let inner = -1;
+              let outerUnlockedOnce = false;
               const allInners: number[] = [];
               let foreignOuterFd = -1;
               let foreignOuterPath = '';
               let old = -1;
               let repFd = -1;
+              let newerFd = -1;
               const indepFds: number[] = [];
               let injections = 0;
+              let pyFallbackCalls = 0;
               let errHead = 'ok';
               const events: string[] = [];
 
@@ -16440,6 +16453,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               const origMk40 = fs.mkdirSync.bind(fs);
               const origFc40 = fs.fchmodSync.bind(fs);
               const origCh40 = fs.chmodSync.bind(fs);
+              const origRd40 = fs.readdirSync.bind(fs);
 
               const sample = () => {
                 if (inner >= 0 && outer >= 0) {
@@ -16494,15 +16508,39 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 origFc40(fd, m);
                 sample();
                 if (
-                  r40Sc === 'replaceDuringFinalOuterUnlock' &&
-                  injections === 0 &&
                   m === 0o700 &&
                   /\.vg-(airlock|qair|newclean)-[^/]+$/.test(nm) &&
                   path.dirname(nm) === dir
                 ) {
-                  swapOuterWithEmptyForeign(nm);
+                  outerUnlockedOnce = true;
+                  if (r40Sc === 'replaceDuringFinalOuterUnlock' && injections === 0) {
+                    swapOuterWithEmptyForeign(nm);
+                  }
                 }
               }) as typeof fs.fchmodSync);
+
+              const rd40 = vi.spyOn(fs, 'readdirSync').mockImplementation(((
+                p: fs.PathLike,
+                ...rest: unknown[]
+              ) => {
+                const out = (origRd40 as (...a: unknown[]) => unknown)(p, ...rest);
+                if (
+                  r40Sc === 'replaceBeforeFinalRetireReaddir' &&
+                  outerUnlockedOnce &&
+                  injections === 0
+                ) {
+                  const pStr = String(p);
+                  const nm = /^\/proc\/self\/fd\/\d+\/\.[^/]+\.vg-(airlock|qair|newclean)-[^/]+$/.test(
+                    pStr
+                  )
+                    ? path.join(dir, path.basename(pStr))
+                    : '';
+                  if (nm && fs.existsSync(nm)) {
+                    swapOuterWithEmptyForeign(nm);
+                  }
+                }
+                return out as never;
+              }) as typeof fs.readdirSync);
 
               const sp40 = vi.spyOn(cp, 'spawnSync').mockImplementation(((
                 bin: string,
@@ -16531,17 +16569,70 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                       : '';
                 const toQMv = mv && src === 'sample.pdf';
                 const toQPy = pyRename && src === 'sample.pdf';
-                const toRetireDirMv =
+                const toVaultMv =
+                  (mv || pyRename) &&
+                  typeof dstFd === 'number' &&
+                  real(dstFd).includes('/.vg-vsub-');
+                const fromQToSampleMv =
                   mv &&
-                  dst.startsWith('.vg-dirretire-') &&
-                  /\.vg-(airlock|qair|newclean)-/.test(src);
+                  dst === 'sample.pdf' &&
+                  typeof srcFd === 'number' &&
+                  /\/(q(-[0-9a-f]+)?)$/.test(real(srcFd));
 
-                if (
-                  toRetireDirMv &&
-                  r40Sc === 'replaceBeforeFinalRetireMove' &&
-                  injections === 0
-                ) {
-                  swapOuterWithEmptyForeign(path.join(dir, src));
+                if (r40Sc === 'vaultBlockedSubBeforeOwnedRestore') {
+                  if (toVaultMv) {
+                    injections += 1;
+                    throw Object.assign(new Error('vault EIO'), { code: 'EIO' });
+                  }
+                  if (fromQToSampleMv && indepFds.length === 0 && typeof srcFd === 'number') {
+                    // Substitute `q/<ownedEntry>` right before owned-target restoration moves it to `sample.pdf`!
+                    const slotInQ = `${pd(srcFd)}/${src}`;
+                    fs.renameSync(slotInQ, path.join(base, 'owned-moved-aside'));
+                    fs.writeFileSync(slotInQ, 'independent', { flag: 'wx', mode: 0o600 });
+                    indepFds.push(hold(slotInQ));
+                    injections += 1;
+                  }
+                }
+
+                if (toQMv && r40Sc.startsWith('relocated')) {
+                  if (repFd < 0) {
+                    const repPath = path.join(base, 'rep-reloc');
+                    fs.writeFileSync(repPath, 'concurrent', { mode: 0o600 });
+                    fs.renameSync(repPath, target);
+                    repFd = hold(target);
+                  }
+                  const mvOut = origSpawnSync(bin, a as never, o as never);
+                  if (typeof dstFd === 'number') {
+                    // Relocate `q/<dst>` to `q/.relocated-aside` so `q/<dst>` is now EMPTY!
+                    const child = origSpawnSync(
+                      '/usr/bin/python3',
+                      [
+                        '-c',
+                        'import os,sys; os.rename(sys.argv[1], ".relocated-aside", src_dir_fd=3, dst_dir_fd=3)',
+                        dst,
+                      ],
+                      { stdio: ['ignore', 'pipe', 'pipe', inner] } as never
+                    );
+                    if (child.status !== 0) {
+                      throw new Error(`reloc python failed: ${String(child.stderr)}`);
+                    }
+                    if (r40Sc.startsWith('relocatedAndNewer')) {
+                      const newerPath = path.join(base, 'newer-pub');
+                      fs.writeFileSync(newerPath, 'newer', { mode: 0o600 });
+                      fs.renameSync(newerPath, target);
+                      newerFd = hold(target);
+                    }
+                    injections += 1;
+                  }
+                  if (r40Sc.endsWith('LostStatus')) {
+                    throw Object.assign(new Error('mv lost status'), { code: 'EIO' });
+                  }
+                  return {
+                    ...mvOut,
+                    status: null,
+                    signal: 'SIGKILL',
+                    stdout: '',
+                  } as unknown as ReturnType<typeof cp.spawnSync>;
                 }
 
                 if (toQMv && r40Sc.startsWith('fallback')) {
@@ -16551,17 +16642,25 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     fs.renameSync(repPath, target);
                     repFd = hold(target);
                   }
-                  if (r40Sc === 'fallbackCollisionLostStatus' && indepFds.length === 0 && typeof dstFd === 'number') {
+                  injections += 1;
+                  throw Object.assign(new Error('mv ENOENT'), { code: 'ENOENT' });
+                }
+
+                if (toQPy) {
+                  pyFallbackCalls += 1;
+                }
+
+                if (toQPy && r40Sc.startsWith('fallback')) {
+                  if (
+                    r40Sc === 'fallbackCollisionLostStatus' &&
+                    indepFds.length === 0 &&
+                    typeof dstFd === 'number'
+                  ) {
                     const slotP = `${pd(dstFd)}/${dst}`;
                     fs.writeFileSync(slotP, 'independent', { flag: 'wx', mode: 0o600 });
                     indepFds.push(hold(slotP));
                     fs.renameSync(target, path.join(dir, 'moved-aside-src'));
                   }
-                  injections += 1;
-                  throw Object.assign(new Error('mv ENOENT'), { code: 'ENOENT' });
-                }
-
-                if (toQPy && r40Sc.startsWith('fallback')) {
                   const pyOut = origSpawnSync(bin, a as never, o as never);
                   if (r40Sc.endsWith('LostStatus')) {
                     injections += 1;
@@ -16675,6 +16774,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 errHead = (e instanceof Error ? e.message : String(e)).split(' at ')[0]!;
               } finally {
                 sp40.mockRestore();
+                rd40.mockRestore();
                 fc40.mockRestore();
                 mk40.mockRestore();
               }
@@ -16686,6 +16786,13 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 expect(allInners.length, tag).toBeGreaterThan(0);
                 for (const infd of allInners) {
                   expect(nlinkOf(infd), `${tag} inner retired`).toBe(0);
+                }
+
+                if (r40Sc.startsWith('fallback')) {
+                  expect(pyFallbackCalls, `${tag} invoked python fallback`).toBeGreaterThan(0);
+                }
+                if (r40Sc.startsWith('relocated')) {
+                  expect(pyFallbackCalls, `${tag} no python retry after mv moved`).toBe(0);
                 }
 
                 if (foreignOuterFd >= 0) {
@@ -16714,6 +16821,21 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   expect(errHead, tag).toBe(
                     r40Op === 'new' ? 'rejected' : 'Fixture target changed identity before unlink'
                   );
+                } else if (r40Sc.startsWith('relocatedAndNewer')) {
+                  expect(body, tag).toBe('newer');
+                  expect(origLinks, tag).toBe(0);
+                  expect(nlinkOf(repFd), tag).toBe(1);
+                  expect(nlinkOf(newerFd), tag).toBe(1);
+                  expect(errHead, tag).toBe(
+                    r40Op === 'new' ? 'rejected' : 'Fixture target changed identity before unlink'
+                  );
+                } else if (r40Sc.startsWith('relocatedNoNewer')) {
+                  expect(body, tag).toBe('concurrent');
+                  expect(origLinks, tag).toBe(0);
+                  expect(nlinkOf(repFd), tag).toBe(1);
+                  expect(errHead, tag).toBe(
+                    r40Op === 'new' ? 'rejected' : 'Fixture target changed identity before unlink'
+                  );
                 } else if (r40Sc === 'fallbackOwnedLostStatus' || r40Sc === 'fallbackOwnedLostResult') {
                   expect(body, tag).toBeNull();
                   expect(origLinks, tag).toBe(0);
@@ -16723,6 +16845,11 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   expect(origLinks, tag).toBe(1);
                   expect(indepLinks, tag).toEqual([1]);
                   expect(errHead, tag).toBe(r40Op === 'new' ? 'rejected' : 'ok');
+                } else if (r40Sc === 'vaultBlockedSubBeforeOwnedRestore') {
+                  expect(body, tag).toBeNull();
+                  expect(origLinks, tag).toBe(1);
+                  expect(indepLinks, tag).toEqual([1]);
+                  expect(errHead, tag).toBe('Quarantine unlink failed');
                 } else if (r40Sc === 'subAfterMoveInside') {
                   expect(body, tag).toBeNull();
                   expect(origLinks, tag).toBe(0);
@@ -16790,6 +16917,10 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               'fallbackOwnedLostStatus',
               'fallbackOwnedLostResult',
               'fallbackCollisionLostStatus',
+              'relocatedAndNewerLostStatus',
+              'relocatedAndNewerLostResult',
+              'relocatedNoNewerLostStatus',
+              'relocatedNoNewerLostResult',
               'subAfterMoveInside',
               'subAfterMoveOutside',
               'subAfterMoveLostStatus',
@@ -16804,62 +16935,138 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               }
             }
 
+            runR40Scenario('remove', 'vaultBlockedSubBeforeOwnedRestore');
+
             for (const sc of [
               'replaceBeforeInnerCreate',
               'replaceDuringFinalOuterUnlock',
-              'replaceBeforeFinalRetireMove',
+              'replaceBeforeFinalRetireReaddir',
             ] as const) {
               for (const op of ['new', 'existing', 'remove'] as const) {
                 runR40Scenario(op, sc);
               }
             }
 
-            // Subprocess event-loop continuation when watcher startup fails asynchronously (`ENOENT`)
-            // under both Node 26 and Electron 40!
+            // Subprocess event-loop continuation & unavailable-watcher ownership safety across repeated
+            // `ENOENT` and `EACCES` watcher startup failures under both Node 26 and Electron 40
+            // (using file-backed output capture so read-only bwrap sandboxes never drop pipe stdout)!
             {
-              const watcherFailScript = `
-                import cp from 'node:child_process';
-                import fs from 'node:fs';
-                import path from 'node:path';
-                const origSpawn = cp.spawn.bind(cp);
-                cp.spawn = ((cmd, args, opts) => {
-                  if (String(cmd).endsWith('/python3')) {
-                    return origSpawn('/nonexistent-meridian-python3-watcher', args, opts);
-                  }
-                  return origSpawn(cmd, args, opts);
-                });
-                const mod = await import(${JSON.stringify(
-                  path.resolve(process.cwd(), 'dist-electron/shared/visual-gate-policy.js')
-                )});
-                const root = fs.mkdtempSync(path.join(${JSON.stringify(tmpRoot)}, 'watcher-enoent-'));
-                const disp = fs.mkdtempSync(path.join(root, 'meridian-visual-gate-ledger-'));
-                fs.writeFileSync(path.join(disp, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
-                const target = path.join(disp, 'sample.pdf');
-                const dur = [path.join(root, 'unused')];
-                mod.writeDisposableVisualGateFixtureFileSync({ targetPath: target, content: 'v1', disposableRootDir: disp, durableRoots: dur });
-                mod.writeDisposableVisualGateFixtureFileSync({ targetPath: target, content: 'v2', disposableRootDir: disp, durableRoots: dur });
-                mod.removeDisposableVisualGateFixtureFileSync({ targetPath: target, disposableRootDir: disp, durableRoots: dur });
-                await new Promise((resolve) => setImmediate(resolve));
-                await new Promise((resolve) => setTimeout(resolve, 25));
-                console.log('EVENT_LOOP_SURVIVED_OK:' + fs.existsSync(target));
-              `;
-              const runtimes: Array<{ label: string; bin: string; env: NodeJS.ProcessEnv }> = [
-                { label: 'node', bin: process.execPath, env: { ...process.env } },
-              ];
-              if (fs.existsSync('/usr/lib/electron40/electron')) {
-                const elEnv: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
-                delete elEnv.NODE_OPTIONS;
-                runtimes.push({ label: 'electron40', bin: '/usr/lib/electron40/electron', env: elEnv });
-              }
-              for (const rt of runtimes) {
-                const sub = origSpawnSync(rt.bin, ['--input-type=module', '-e', watcherFailScript], {
-                  encoding: 'utf8',
-                  env: rt.env,
-                });
-                expect(sub.status, `${rt.label} watcher ENOENT stderr=${sub.stderr}`).toBe(0);
-                expect(sub.stdout.trim(), `${rt.label} watcher ENOENT stdout`).toBe(
-                  'EVENT_LOOP_SURVIVED_OK:false'
-                );
+              const nonExecBin = path.join(tmpRoot, 'non-executable-watcher-bin');
+              fs.writeFileSync(nonExecBin, '#!/bin/sh\nexit 0\n', { mode: 0o600 });
+              for (const errKind of ['ENOENT', 'EACCES'] as const) {
+                const badBin =
+                  errKind === 'ENOENT' ? '/nonexistent-meridian-python3-watcher' : nonExecBin;
+                const runtimes: Array<{ label: string; bin: string; env: NodeJS.ProcessEnv }> = [
+                  { label: 'node', bin: process.execPath, env: { ...process.env } },
+                ];
+                if (fs.existsSync('/usr/lib/electron40/electron')) {
+                  const elEnv: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+                  delete elEnv.NODE_OPTIONS;
+                  runtimes.push({
+                    label: 'electron40',
+                    bin: '/usr/lib/electron40/electron',
+                    env: elEnv,
+                  });
+                }
+                for (const rt of runtimes) {
+                  const subRoot = fs.mkdtempSync(
+                    path.join(tmpRoot, `watcher-${errKind}-${rt.label}-`)
+                  );
+                  const outFile = path.join(subRoot, 'result.json');
+                  const watcherFailScript = `
+                    import cp from 'node:child_process';
+                    import fs from 'node:fs';
+                    import path from 'node:path';
+                    const origSpawn = cp.spawn.bind(cp);
+                    const origSpawnSync = cp.spawnSync.bind(cp);
+                    cp.spawn = ((cmd, args, opts) => {
+                      if (String(cmd).endsWith('/python3')) {
+                        return origSpawn(${JSON.stringify(badBin)}, args, opts);
+                      }
+                      return origSpawn(cmd, args, opts);
+                    });
+                    const mod = await import(${JSON.stringify(
+                      path.resolve(process.cwd(), 'dist-electron/shared/visual-gate-policy.js')
+                    )});
+                    const root = ${JSON.stringify(subRoot)};
+                    const dur = [path.join(root, 'unused')];
+                    // 1. Three repeated write/overwrite/remove rounds with intervening event-loop ticks!
+                    const disp = fs.mkdtempSync(path.join(root, 'meridian-visual-gate-ledger-'));
+                    fs.writeFileSync(path.join(disp, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
+                    const target = path.join(disp, 'sample.pdf');
+                    for (let i = 0; i < 3; i++) {
+                      mod.writeDisposableVisualGateFixtureFileSync({ targetPath: target, content: 'v1-' + i, disposableRootDir: disp, durableRoots: dur });
+                      await new Promise((r) => setImmediate(r));
+                      mod.writeDisposableVisualGateFixtureFileSync({ targetPath: target, content: 'v2-' + i, disposableRootDir: disp, durableRoots: dur });
+                      await new Promise((r) => setTimeout(r, 8));
+                      mod.removeDisposableVisualGateFixtureFileSync({ targetPath: target, disposableRootDir: disp, durableRoots: dur });
+                      await new Promise((r) => setImmediate(r));
+                    }
+                    // 2. Unavailable watcher + substitution inside & outside quarantine across new & remove:
+                    const publishedIndep = [];
+                    for (const inside of [true, false]) {
+                      for (const op of ['new', 'remove']) {
+                        const d2 = fs.mkdtempSync(path.join(root, 'meridian-visual-gate-ledger-'));
+                        fs.writeFileSync(path.join(d2, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
+                        const t2 = path.join(d2, 'sample.pdf');
+                        if (op === 'remove') fs.writeFileSync(t2, 'prev', { mode: 0o600 });
+                        let didSub = false;
+                        cp.spawnSync = ((bin, a, o) => {
+                          const arr = Array.from(a ?? []).map(String);
+                          const st = o?.stdio ?? [];
+                          const dfd = st[4];
+                          const res = origSpawnSync(bin, a, o);
+                          if (op === 'new' && String(bin).endsWith('/ln')) {
+                            throw new Error('rej');
+                          }
+                          if (!didSub && String(bin).endsWith('/mv') && arr.includes('-n') && path.basename(arr[arr.length - 2] ?? '') === 'sample.pdf' && typeof dfd === 'number') {
+                            didSub = true;
+                            const slot = '/proc/self/fd/' + dfd + '/' + path.basename(arr[arr.length - 1]);
+                            const aside = inside ? '/proc/self/fd/' + dfd + '/.aside' : path.join(root, 'out-' + op + '-' + inside);
+                            fs.renameSync(slot, aside);
+                            fs.writeFileSync(slot, 'independent', { flag: 'wx', mode: 0o600 });
+                          }
+                          return res;
+                        });
+                        try {
+                          if (op === 'remove') {
+                            mod.removeDisposableVisualGateFixtureFileSync({ targetPath: t2, disposableRootDir: d2, durableRoots: dur });
+                          } else {
+                            mod.writeDisposableVisualGateFixtureFileSync({ targetPath: t2, content: 'ours', disposableRootDir: d2, durableRoots: dur });
+                          }
+                        } catch {
+                          // expected rejection
+                        } finally {
+                          cp.spawnSync = origSpawnSync;
+                        }
+                        if (fs.existsSync(t2) && fs.readFileSync(t2, 'utf8') === 'independent') {
+                          publishedIndep.push(op + ':' + inside);
+                        }
+                      }
+                    }
+                    await new Promise((r) => setTimeout(r, 15));
+                    fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ok: true, targetExists: fs.existsSync(target), publishedIndep }));
+                  `;
+                  const sub = origSpawnSync(
+                    rt.bin,
+                    ['--max-old-space-size=192', '--input-type=module', '-e', watcherFailScript],
+                    {
+                      stdio: 'ignore',
+                      env: rt.env,
+                    }
+                  );
+                  expect(sub.status, `${rt.label} ${errKind} signal=${sub.signal}`).toBe(0);
+                  const parsed = JSON.parse(fs.readFileSync(outFile, 'utf8')) as {
+                    ok: boolean;
+                    targetExists: boolean;
+                    publishedIndep: string[];
+                  };
+                  expect(parsed, `${rt.label} ${errKind}`).toEqual({
+                    ok: true,
+                    targetExists: false,
+                    publishedIndep: [],
+                  });
+                }
               }
             }
           }

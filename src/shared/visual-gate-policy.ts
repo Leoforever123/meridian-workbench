@@ -797,10 +797,9 @@ const PY_KERNEL_INOTIFY_RENAME_WATCH = [
   '  os.close(4)',
   '  os.write(1, b"UNAVAIL\\n")',
   '  sys.exit(0)',
-  'os.write(1, b"READY\\n")',
-  'os.read(0, 16)',
   'src_name = os.fsencode(sys.argv[1])',
   'dst_name = os.fsencode(sys.argv[2])',
+  'events = []',
   'def drain():',
   '  raw = b""',
   '  while True:',
@@ -820,54 +819,69 @@ const PY_KERNEL_INOTIFY_RENAME_WATCH = [
   '    off += length',
   '    ev.append((wd, mask, cookie, nm))',
   '  return ev',
-  'events = drain()',
-  'from_cookies = {c for (wd, mask, c, nm) in events if c != 0 and wd == w_src and (mask & 0x40) and nm == src_name}',
-  'arr_idx = -1',
-  'for idx, (wd, mask, c, nm) in enumerate(events):',
-  '  if wd == w_dst and (mask & 0x80) and nm == dst_name and c in from_cookies:',
-  '    arr_idx = idx',
-  '    break',
-  'if arr_idx < 0:',
-  '  os.close(4)',
-  '  os.write(1, b"NOOP\\n")',
-  '  sys.exit(0)',
-  'cur_name = dst_name',
-  'still_in_dst = True',
-  'pos = arr_idx + 1',
-  'while pos < len(events):',
-  '  wd, mask, c, nm = events[pos]',
-  '  if wd == w_dst and nm == cur_name:',
-  '    if (mask & 0x40) and c != 0:',
-  '      moved_to_idx = -1',
-  '      for j in range(pos + 1, len(events)):',
-  '        wd2, mask2, c2, nm2 = events[j]',
-  '        if wd2 == w_dst and (mask2 & 0x80) and c2 == c:',
-  '          moved_to_idx = j',
-  '          cur_name = nm2',
+  'def evaluate():',
+  '  events.extend(drain())',
+  '  from_cookies = {c for (wd, mask, c, nm) in events if c != 0 and wd == w_src and (mask & 0x40) and nm == src_name}',
+  '  arr_idx = -1',
+  '  for idx, (wd, mask, c, nm) in enumerate(events):',
+  '    if wd == w_dst and (mask & 0x80) and nm == dst_name and c in from_cookies:',
+  '      arr_idx = idx',
+  '      break',
+  '  if arr_idx < 0:',
+  '    return b"NOOP\\n"',
+  '  cur_name = dst_name',
+  '  still_in_dst = True',
+  '  pos = arr_idx + 1',
+  '  while pos < len(events):',
+  '    wd, mask, c, nm = events[pos]',
+  '    if wd == w_dst and nm == cur_name:',
+  '      if (mask & 0x40) and c != 0:',
+  '        moved_to_idx = -1',
+  '        for j in range(pos + 1, len(events)):',
+  '          wd2, mask2, c2, nm2 = events[j]',
+  '          if wd2 == w_dst and (mask2 & 0x80) and c2 == c:',
+  '            moved_to_idx = j',
+  '            cur_name = nm2',
+  '            break',
+  '        if moved_to_idx < 0:',
+  '          still_in_dst = False',
   '          break',
-  '      if moved_to_idx < 0:',
+  '        pos = moved_to_idx + 1',
+  '        continue',
+  '      elif mask & (0x40 | 0x80 | 0x100 | 0x200):',
   '        still_in_dst = False',
   '        break',
-  '      pos = moved_to_idx + 1',
-  '      continue',
-  '    elif mask & (0x40 | 0x80 | 0x100 | 0x200):',
-  '      still_in_dst = False',
-  '      break',
-  '  pos += 1',
-  'if not still_in_dst:',
-  '  os.close(4)',
-  '  os.write(1, b"SUBSTITUTED\\n")',
-  '  sys.exit(0)',
-  'try:',
-  '  st = os.lstat(cur_name, dir_fd=4)',
-  'except OSError:',
-  '  st = None',
-  'extra = drain()',
+  '    pos += 1',
+  '  if not still_in_dst:',
+  '    return b"SUBSTITUTED\\n"',
+  '  pre_len = len(events)',
+  '  try:',
+  '    st = os.lstat(cur_name, dir_fd=4)',
+  '  except OSError:',
+  '    st = None',
+  '  events.extend(drain())',
+  '  if st is None or any(wd == w_dst and nm == cur_name and (mask & 0x3c0) for (wd, mask, _c, nm) in events[pre_len:]):',
+  '    return b"SUBSTITUTED\\n"',
+  '  return f"MOVED {st.st_dev} {st.st_ino} {cur_name.hex()}\\n".encode("ascii")',
+  'os.write(1, b"READY\\n")',
+  'in_buf = b""',
+  'while True:',
+  '  try:',
+  '    cmd_chunk = os.read(0, 64)',
+  '  except OSError:',
+  '    break',
+  '  if not cmd_chunk:',
+  '    break',
+  '  in_buf += cmd_chunk',
+  '  while b"\\n" in in_buf:',
+  '    line, in_buf = in_buf.split(b"\\n", 1)',
+  '    cmd = line.strip()',
+  '    if cmd == b"QUERY":',
+  '      os.write(1, evaluate())',
+  '    elif cmd == b"QUIT":',
+  '      os.close(4)',
+  '      sys.exit(0)',
   'os.close(4)',
-  'if st is None or any(wd == w_dst and nm == cur_name and (mask & 0x3c0) for (wd, mask, _c, nm) in extra):',
-  '  os.write(1, b"SUBSTITUTED\\n")',
-  '  sys.exit(0)',
-  'os.write(1, f"MOVED {st.st_dev} {st.st_ino} {cur_name.hex()}\\n".encode("ascii"))',
 ].join('\n');
 
 interface VerifiedMovedEntryIdentity {
@@ -882,7 +896,7 @@ type KernelRenameProvenanceResult =
   | { kind: 'noop' };
 
 interface KernelRenameProvenanceWatch {
-  finishSync: () => KernelRenameProvenanceResult | null;
+  querySync: () => KernelRenameProvenanceResult | null;
   cleanupSync: () => void;
 }
 
@@ -973,6 +987,13 @@ function startKernelRenameProvenanceWatchSync(
   const cleanupSync = (): void => {
     if (cleaned) return;
     cleaned = true;
+    if (inFd >= 0 && typeof activeChild.pid === 'number' && activeChild.pid > 0) {
+      try {
+        writePipeRawSync(inFd, 'QUIT\n');
+      } catch {
+        // ignore
+      }
+    }
     try {
       activeChild.stdin?.destroy();
     } catch {
@@ -983,10 +1004,16 @@ function startKernelRenameProvenanceWatchSync(
     } catch {
       // ignore
     }
-    try {
-      activeChild.kill();
-    } catch {
-      // ignore
+    if (
+      typeof activeChild.pid === 'number' &&
+      activeChild.pid > 0 &&
+      activeChild.exitCode === null
+    ) {
+      try {
+        activeChild.kill();
+      } catch {
+        // ignore
+      }
     }
     try {
       activeChild.unref();
@@ -994,7 +1021,7 @@ function startKernelRenameProvenanceWatchSync(
       // ignore
     }
   };
-  if (inFd < 0 || outFd < 0) {
+  if (typeof activeChild.pid !== 'number' || activeChild.pid <= 0 || inFd < 0 || outFd < 0) {
     cleanupSync();
     return null;
   }
@@ -1004,37 +1031,37 @@ function startKernelRenameProvenanceWatchSync(
     return null;
   }
   return {
-    finishSync: (): KernelRenameProvenanceResult | null => {
+    querySync: (): KernelRenameProvenanceResult | null => {
       if (cleaned) return null;
-      try {
-        if (!writePipeRawSync(inFd, 'GO\n')) {
-          return null;
-        }
-        const verdict = readPipeLineRawSync(outFd);
-        if (!verdict) return null;
-        if (verdict.startsWith('MOVED ')) {
-          const parts = verdict.split(' ');
-          const dev = Number(parts[1]);
-          const ino = Number(parts[2]);
-          const hexLeaf = parts[3] ?? '';
-          if (Number.isFinite(dev) && Number.isFinite(ino) && hexLeaf.length > 0) {
-            return {
-              kind: 'moved',
-              identity: {
-                dev,
-                ino,
-                currentLeaf: Buffer.from(hexLeaf, 'hex').toString('utf8'),
-              },
-            };
-          }
-          return null;
-        }
-        if (verdict === 'SUBSTITUTED') return { kind: 'substituted' };
-        if (verdict === 'NOOP') return { kind: 'noop' };
-        return null;
-      } finally {
+      if (!writePipeRawSync(inFd, 'QUERY\n')) {
         cleanupSync();
+        return null;
       }
+      const verdict = readPipeLineRawSync(outFd);
+      if (!verdict) {
+        cleanupSync();
+        return null;
+      }
+      if (verdict.startsWith('MOVED ')) {
+        const parts = verdict.split(' ');
+        const dev = Number(parts[1]);
+        const ino = Number(parts[2]);
+        const hexLeaf = parts[3] ?? '';
+        if (Number.isFinite(dev) && Number.isFinite(ino) && hexLeaf.length > 0) {
+          return {
+            kind: 'moved',
+            identity: {
+              dev,
+              ino,
+              currentLeaf: Buffer.from(hexLeaf, 'hex').toString('utf8'),
+            },
+          };
+        }
+        return null;
+      }
+      if (verdict === 'SUBSTITUTED') return { kind: 'substituted' };
+      if (verdict === 'NOOP') return { kind: 'noop' };
+      return null;
     },
     cleanupSync,
   };
@@ -1076,9 +1103,28 @@ function moveNoClobberBetweenDirsSync(
       mvThrew = true;
     }
 
+    // Reconcile observed kernel rename provenance IMMEDIATELY after GNU `mv` before ever retrying against
+    // a potentially changed source (`P1-01-A`)!
+    const kpMv = provWatch ? provWatch.querySync() : null;
+    if (kpMv?.kind === 'moved') {
+      return {
+        outcome: 'moved',
+        helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
+        movedIdentity: kpMv.identity,
+        slotSubstitutedAfterMove: false,
+      };
+    }
+    if (kpMv?.kind === 'substituted') {
+      return {
+        outcome: 'moved',
+        helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
+        movedIdentity: null,
+        slotSubstitutedAfterMove: true,
+      };
+    }
+
     if (!mvThrew && mvRes && mvRes.status === 0 && typeof mvRes.stdout === 'string') {
       const mvVerboseRenamed = mvRes.stdout.trim().length > 0;
-      const kp = provWatch ? provWatch.finishSync() : null;
       if (!mvVerboseRenamed) {
         return {
           outcome: 'collision_noop',
@@ -1090,8 +1136,8 @@ function moveNoClobberBetweenDirsSync(
       return {
         outcome: 'moved',
         helperFaulted: false,
-        movedIdentity: kp?.kind === 'moved' ? kp.identity : null,
-        slotSubstitutedAfterMove: kp?.kind === 'substituted',
+        movedIdentity: null,
+        slotSubstitutedAfterMove: false,
       };
     }
 
@@ -1099,9 +1145,6 @@ function moveNoClobberBetweenDirsSync(
       !mvThrew && mvRes !== null && typeof mvRes.status === 'number' && mvRes.status !== 0;
     const mvVerboseRenamedStdout =
       typeof mvRes?.stdout === 'string' && mvRes.stdout.trim().length > 0;
-    // GNU coreutils `close_stdout()` emits `<prog>: write error[: <strerror>]` with NO quoted filename,
-    // whereas file diagnostics like `mv: cannot stat '.../write error.pdf': No such file or directory`
-    // begin with `cannot ...` and wrap the filename in quotes!
     const mvPostRenameVerboseWriteError =
       mvExitedNonZeroCleanly &&
       typeof mvRes?.stderr === 'string' &&
@@ -1114,34 +1157,16 @@ function moveNoClobberBetweenDirsSync(
       mvRes.stderr.trim().length > 0;
 
     if (mvVerboseRenamedStdout || mvPostRenameVerboseWriteError) {
-      const kp = provWatch ? provWatch.finishSync() : null;
       return {
         outcome: 'moved',
         helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
-        movedIdentity: kp?.kind === 'moved' ? kp.identity : null,
-        slotSubstitutedAfterMove: kp?.kind === 'substituted',
+        movedIdentity: null,
+        slotSubstitutedAfterMove: false,
       };
     }
 
     if (inspectRollbackStatSync(`/proc/self/fd/${dstFd}/${dstLeaf}`, dstFd, dstLeaf) !== null) {
-      const kp = provWatch ? provWatch.finishSync() : null;
-      if (kp?.kind === 'moved') {
-        return {
-          outcome: 'moved',
-          helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
-          movedIdentity: kp.identity,
-          slotSubstitutedAfterMove: false,
-        };
-      }
-      if (kp?.kind === 'substituted') {
-        return {
-          outcome: 'moved',
-          helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
-          movedIdentity: null,
-          slotSubstitutedAfterMove: true,
-        };
-      }
-      if (kp?.kind === 'noop' || mvReportedPreRenameFailure) {
+      if (kpMv?.kind === 'noop' || mvReportedPreRenameFailure) {
         return {
           outcome: 'collision_noop',
           helperFaulted: mvThrew || !mvRes || mvRes.status !== 0,
@@ -1157,8 +1182,18 @@ function moveNoClobberBetweenDirsSync(
       };
     }
 
-    // Keep `provWatch` active across the Python `renameat2` fallback as well so lost fallback results
-    // retain full kernel rename provenance (`P1-01-A`)!
+    if (mvReportedPreRenameFailure) {
+      return {
+        outcome: 'collision_noop',
+        helperFaulted: true,
+        movedIdentity: null,
+        slotSubstitutedAfterMove: false,
+      };
+    }
+
+    // GNU `mv` did not complete a rename (`kpMv === 'noop' | null`) and `dstLeaf` is empty:
+    // keep `provWatch` active across the Python `renameat2` fallback and prioritize proven kernel movement
+    // over fallback exit status (`P1-01-A`)!
     let pyThrew = false;
     let pyRes: cp.SpawnSyncReturns<string> | null = null;
     try {
@@ -1179,27 +1214,11 @@ function moveNoClobberBetweenDirsSync(
       pyThrew = true;
     }
 
-    const kpFallback = provWatch ? provWatch.finishSync() : null;
-    if (!pyThrew && pyRes && pyRes.status === 0) {
-      return {
-        outcome: 'moved',
-        helperFaulted: false,
-        movedIdentity: kpFallback?.kind === 'moved' ? kpFallback.identity : null,
-        slotSubstitutedAfterMove: kpFallback?.kind === 'substituted',
-      };
-    }
-    if (!pyThrew && pyRes && pyRes.status === 17) {
-      return {
-        outcome: 'collision_noop',
-        helperFaulted: false,
-        movedIdentity: null,
-        slotSubstitutedAfterMove: false,
-      };
-    }
+    const kpFallback = provWatch ? provWatch.querySync() : null;
     if (kpFallback?.kind === 'moved') {
       return {
         outcome: 'moved',
-        helperFaulted: true,
+        helperFaulted: pyThrew || !pyRes || pyRes.status !== 0,
         movedIdentity: kpFallback.identity,
         slotSubstitutedAfterMove: false,
       };
@@ -1207,15 +1226,23 @@ function moveNoClobberBetweenDirsSync(
     if (kpFallback?.kind === 'substituted') {
       return {
         outcome: 'moved',
-        helperFaulted: true,
+        helperFaulted: pyThrew || !pyRes || pyRes.status !== 0,
         movedIdentity: null,
         slotSubstitutedAfterMove: true,
       };
     }
-    if (kpFallback?.kind === 'noop') {
+    if (!pyThrew && pyRes && pyRes.status === 0) {
+      return {
+        outcome: 'moved',
+        helperFaulted: false,
+        movedIdentity: null,
+        slotSubstitutedAfterMove: false,
+      };
+    }
+    if (kpFallback?.kind === 'noop' || (!pyThrew && pyRes && pyRes.status === 17)) {
       return {
         outcome: 'collision_noop',
-        helperFaulted: true,
+        helperFaulted: pyThrew || !pyRes || pyRes.status !== 17,
         movedIdentity: null,
         slotSubstitutedAfterMove: false,
       };
@@ -1345,6 +1372,56 @@ function chmodProcFdToModeWithRetryOrRethrowSync(
   throw lastErr ?? new Error(`Failed to set mode 0o${expected.toString(8)} on ${procPath}`);
 }
 
+const PY_RETIRE_OWNED_EMPTY_DIR = [
+  'import ctypes, os, sys',
+  'libc = ctypes.CDLL(None, use_errno=True)',
+  'leaf = os.fsencode(sys.argv[1])',
+  'exp_dev = int(sys.argv[2])',
+  'exp_ino = int(sys.argv[3])',
+  'try:',
+  '  st = os.lstat(leaf, dir_fd=3)',
+  'except OSError:',
+  '  os.close(3)',
+  '  os.write(1, b"SKIP\\n")',
+  '  sys.exit(0)',
+  'if (st.st_mode & 0o170000) != 0o040000 or st.st_dev != exp_dev or st.st_ino != exp_ino:',
+  '  os.close(3)',
+  '  os.write(1, b"SKIP\\n")',
+  '  sys.exit(0)',
+  'tmp = b".vg-dr-" + os.urandom(16).hex().encode("ascii")',
+  'if libc.renameat2(3, leaf, 3, tmp, 1) != 0:',
+  '  os.close(3)',
+  '  os.write(1, b"SKIP\\n")',
+  '  sys.exit(0)',
+  'dfd = -1',
+  'try:',
+  '  st2 = os.lstat(tmp, dir_fd=3)',
+  '  if (st2.st_mode & 0o170000) != 0o040000 or st2.st_dev != exp_dev or st2.st_ino != exp_ino:',
+  '    libc.renameat2(3, tmp, 3, leaf, 1)',
+  '    os.write(1, b"RESTORED\\n")',
+  '    sys.exit(0)',
+  '  dfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=3)',
+  '  fst = os.fstat(dfd)',
+  '  empty = (fst.st_dev == exp_dev and fst.st_ino == exp_ino and len(os.listdir(dfd)) == 0)',
+  '  os.close(dfd)',
+  '  dfd = -1',
+  '  if empty:',
+  '    os.rmdir(tmp, dir_fd=3)',
+  '    os.write(1, b"DONE\\n")',
+  '  else:',
+  '    libc.renameat2(3, tmp, 3, leaf, 1)',
+  '    os.write(1, b"NONEMPTY\\n")',
+  'except OSError:',
+  '  if dfd >= 0:',
+  '    try: os.close(dfd)',
+  '    except OSError: pass',
+  '  libc.renameat2(3, tmp, 3, leaf, 1)',
+  '  os.write(1, b"ERR\\n")',
+  'finally:',
+  '  try: os.close(3)',
+  '  except OSError: pass',
+].join('\n');
+
 function retireOwnedEmptyDirectorySync(
   parentDirFd: number,
   dirLeaf: string,
@@ -1368,28 +1445,56 @@ function retireOwnedEmptyDirectorySync(
   } catch {
     return;
   }
-  const retireLeaf = `.vg-dirretire-${process.pid}-${crypto.randomBytes(10).toString('hex')}`;
-  const boundRetire = `/proc/self/fd/${parentDirFd}/${retireLeaf}`;
-  moveNoClobberBetweenDirsSync(parentDirFd, dirLeaf, parentDirFd, retireLeaf);
+  let child: cp.ChildProcess | null = null;
   try {
-    const retSt = fs.lstatSync(boundRetire);
-    if (
-      !retSt.isSymbolicLink() &&
-      retSt.isDirectory() &&
-      retSt.dev === expectedDev &&
-      retSt.ino === expectedIno
-    ) {
-      if (fs.readdirSync(boundRetire).length === 0) {
-        fs.rmdirSync(boundRetire);
-      } else {
-        moveNoClobberBetweenDirsSync(parentDirFd, retireLeaf, parentDirFd, dirLeaf);
+    child = rawCpSpawn(
+      '/usr/bin/python3',
+      ['-c', PY_RETIRE_OWNED_EMPTY_DIR, dirLeaf, String(expectedDev), String(expectedIno)],
+      {
+        stdio: ['ignore', 'pipe', 'ignore', parentDirFd],
       }
-      return;
-    }
-    // Independent directory replaced `dirLeaf` immediately before retirement: restore it intact (`st_nlink >= 2`)!
-    moveNoClobberBetweenDirsSync(parentDirFd, retireLeaf, parentDirFd, dirLeaf);
+    );
+    child.on('error', () => {
+      // Ignore asynchronous helper startup failure; preserving an empty 0o700 airlock directory is safe
+    });
+    child.stdout?.on('error', () => {
+      // Ignore asynchronous stream teardown errors
+    });
+    child.unref();
   } catch {
-    // ignore missing retireLeaf when `moveNoClobberBetweenDirsSync` was a no-op
+    return;
+  }
+  const activeChild = child;
+  const outFd =
+    typeof (activeChild.stdout as { _handle?: { fd?: number } } | null)?._handle?.fd === 'number'
+      ? (activeChild.stdout as unknown as { _handle: { fd: number } })._handle.fd
+      : -1;
+  try {
+    if (typeof activeChild.pid === 'number' && activeChild.pid > 0 && outFd >= 0) {
+      readPipeLineRawSync(outFd);
+    }
+  } finally {
+    try {
+      activeChild.stdout?.destroy();
+    } catch {
+      // ignore
+    }
+    if (
+      typeof activeChild.pid === 'number' &&
+      activeChild.pid > 0 &&
+      activeChild.exitCode === null
+    ) {
+      try {
+        activeChild.kill();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      activeChild.unref();
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -2762,10 +2867,7 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                       });
                       return;
                     }
-                    if (!slotSt) {
-                      return;
-                    }
-                    if (slotSt.dev === origTmpDev && slotSt.ino === origTmpIno) {
+                    if (slotSt && slotSt.dev === origTmpDev && slotSt.ino === origTmpIno) {
                       if (mvOut.outcome === 'ambiguous' && postSrcSt !== null) {
                         return;
                       }
@@ -2779,19 +2881,25 @@ export function writeDisposableVisualGateFixtureFileSync(options: {
                       });
                       return;
                     }
-                    if (mvOut.outcome !== 'moved') {
-                      return;
+                    // Kernel `inotify` watcher was unavailable (`mvOut.movedIdentity === null`):
+                    // retire our owned inode if relocated inside `cleanDirFd`, and preserve any unverified
+                    // occupant in recovery storage without publishing it (`P1-01-A`)!
+                    const fallbackOwnedInClean = findEntryInDirectoryByInodeSync(
+                      cleanDirFd,
+                      null,
+                      origTmpDev,
+                      origTmpIno
+                    );
+                    if (fallbackOwnedInClean) {
+                      unlinkEntryViaSealedVaultSync({
+                        containerDirFd: cleanDirFd,
+                        containerDev: cleanFdSt.dev,
+                        containerIno: cleanFdSt.ino,
+                        entryLeaf: fallbackOwnedInClean,
+                        isAllowedInode: (d, i) => d === origTmpDev && i === origTmpIno,
+                        isOuterSealedSync: isCleanAirlockUntouchedSync,
+                      });
                     }
-                    // Fallback when kernel `inotify` watcher was unavailable: verify continued identity via sealed sub-vault!
-                    restoreVerifiedDisplacedEntrySync({
-                      containerDirFd: cleanDirFd,
-                      preferredLeaf: slotLeaf,
-                      expectedDev: slotSt.dev,
-                      expectedIno: slotSt.ino,
-                      parentDirFd: dirHandle.parentDirFd,
-                      destLeaf: leafName,
-                      isOuterSealedSync: isCleanAirlockUntouchedSync,
-                    });
                     return;
                   }
                   return;
@@ -3709,20 +3817,89 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
           if (!targetStillLinked || qDirFd < 0) {
             return;
           }
-          try {
-            for (const qEntry of fs.readdirSync(`/proc/self/fd/${qDirFd}`)) {
-              const qEntSt = inspectRollbackStatSync(
-                `/proc/self/fd/${qDirFd}/${qEntry}`,
-                qDirFd,
-                qEntry
-              );
-              if (qEntSt && qEntSt.dev === st.dev && qEntSt.ino === st.ino) {
-                moveNoClobberBetweenDirsSync(qDirFd, qEntry, dirHandle.parentDirFd, leafName);
-                break;
-              }
+          const isQSealedNowSync = (): boolean => {
+            try {
+              return (fs.fstatSync(qAirFd).mode & 0o777) === 0o000;
+            } catch {
+              return false;
             }
-          } catch {
-            // ignore best-effort quarantine scan error
+          };
+          const initialOwnedLeaf = findEntryInDirectoryByInodeSync(qDirFd, null, st.dev, st.ino);
+          if (!initialOwnedLeaf) {
+            return;
+          }
+          // First attempt restoration via a sealed sub-vault so external `O_PATH` holders cannot substitute `initialOwnedLeaf`:
+          restoreVerifiedDisplacedEntrySync({
+            containerDirFd: qDirFd,
+            preferredLeaf: initialOwnedLeaf,
+            expectedDev: st.dev,
+            expectedIno: st.ino,
+            parentDirFd: dirHandle.parentDirFd,
+            destLeaf: leafName,
+            isOuterSealedSync: isQSealedNowSync,
+          });
+          // Fallback when sub-vault movement is blocked (`vaultMoveBlocked`): verify post-move provenance and
+          // immediately evacuate any substituted foreign occupant back into `qDirFd` without leaving it published!
+          for (let restorePass = 0; restorePass < 3; restorePass++) {
+            const curDestBefore = inspectRollbackStatSync(
+              boundFinalPath,
+              dirHandle.parentDirFd,
+              leafName
+            );
+            if (curDestBefore) {
+              return;
+            }
+            const ownedEntry = findEntryInDirectoryByInodeSync(qDirFd, null, st.dev, st.ino);
+            if (!ownedEntry) {
+              return;
+            }
+            const restMv = moveNoClobberBetweenDirsSync(
+              qDirFd,
+              ownedEntry,
+              dirHandle.parentDirFd,
+              leafName,
+              true
+            );
+            if (restMv.outcome !== 'moved') {
+              return;
+            }
+            const curDestAfter = inspectRollbackStatSync(
+              boundFinalPath,
+              dirHandle.parentDirFd,
+              leafName
+            );
+            if (
+              curDestAfter &&
+              !curDestAfter.isSymbolicLink() &&
+              curDestAfter.isFile() &&
+              curDestAfter.dev === st.dev &&
+              curDestAfter.ino === st.ino
+            ) {
+              return;
+            }
+            const movedForeignMatch =
+              restMv.movedIdentity !== null
+                ? (restMv.movedIdentity.dev !== st.dev || restMv.movedIdentity.ino !== st.ino) &&
+                  curDestAfter !== null &&
+                  !curDestAfter.isSymbolicLink() &&
+                  curDestAfter.isFile() &&
+                  curDestAfter.dev === restMv.movedIdentity.dev &&
+                  curDestAfter.ino === restMv.movedIdentity.ino
+                : curDestAfter !== null &&
+                  !curDestAfter.isSymbolicLink() &&
+                  curDestAfter.isFile() &&
+                  (curDestAfter.dev !== st.dev || curDestAfter.ino !== st.ino);
+            if (movedForeignMatch) {
+              const subBackLeaf = buildBoundedCollisionFreeLeaf(ownedEntry, 'sub');
+              moveNoClobberBetweenDirsSync(
+                dirHandle.parentDirFd,
+                leafName,
+                qDirFd,
+                subBackLeaf
+              );
+            } else {
+              return;
+            }
           }
         };
 
@@ -3878,18 +4055,8 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
                 `Fixture target changed identity before unlink at ${displayFinalPath}`
               );
             }
-            if (!qSt) {
-              if (!postTargetSt) {
-                if (fs.fstatSync(fd).nlink === 0) {
-                  return;
-                }
-                throw new Error(`Quarantine movement failed at ${displayFinalPath}`);
-              }
-              throw new Error(
-                `Fixture target changed identity before unlink at ${displayFinalPath}`
-              );
-            }
             if (
+              qSt &&
               !qSt.isSymbolicLink() &&
               qSt.isFile() &&
               qSt.dev === st.dev &&
@@ -3923,24 +4090,37 @@ export function removeDisposableVisualGateFixtureFileSync(options: {
               }
               break;
             }
-            if (mvOut.outcome !== 'moved') {
-              if (!postTargetSt && fs.fstatSync(fd).nlink === 0) {
-                return;
+            // Kernel `inotify` watcher was unavailable (`mvOut.movedIdentity === null`):
+            // check if our owned target was relocated inside `qDirFd`, and preserve any unverified
+            // occupant in recovery storage without publishing it (`P1-01-A`)!
+            const fallbackOwnedInQ = findEntryInDirectoryByInodeSync(
+              qDirFd,
+              null,
+              st.dev,
+              st.ino
+            );
+            if (fallbackOwnedInQ) {
+              movedTargetToQuarantine = true;
+              const unlinkedOk = unlinkEntryViaSealedVaultSync({
+                containerDirFd: qDirFd,
+                containerDev: qFdSt.dev,
+                containerIno: qFdSt.ino,
+                entryLeaf: fallbackOwnedInQ,
+                isAllowedInode: (d, i) => d === st.dev && i === st.ino,
+                isOuterSealedSync: isQAirlockSealedSync,
+              });
+              if (!unlinkedOk && fs.fstatSync(fd).nlink > 0) {
+                restoreOwnedTargetFromQuarantineSync();
+                throw new Error(`Quarantine unlink failed at ${displayFinalPath}`);
               }
-              throw new Error(
-                `Fixture target changed identity before unlink at ${displayFinalPath}`
-              );
+              break;
             }
-            // Fallback when kernel `inotify` watcher was unavailable: verify continued identity via sealed sub-vault!
-            restoreVerifiedDisplacedEntrySync({
-              containerDirFd: qDirFd,
-              preferredLeaf: qSlotName,
-              expectedDev: qSt.dev,
-              expectedIno: qSt.ino,
-              parentDirFd: dirHandle.parentDirFd,
-              destLeaf: leafName,
-              isOuterSealedSync: isQAirlockSealedSync,
-            });
+            if (!qSt && !postTargetSt && fs.fstatSync(fd).nlink === 0) {
+              return;
+            }
+            if (fs.fstatSync(fd).nlink > 0) {
+              throw new Error(`Quarantine unlink failed at ${displayFinalPath}`);
+            }
             throw new Error(
               `Fixture target changed identity before unlink at ${displayFinalPath}`
             );
