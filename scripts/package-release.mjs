@@ -439,6 +439,7 @@ if (!process.versions.electron) {
     } catch {}
   }
   const fnWrapMap = new WeakMap();
+  const cbWrapMap = new WeakMap();
   const protoRemap = new WeakMap();
   const fnInternalKeys = new Set(['length', 'name', 'prototype', 'arguments', 'caller']);
   const remapFsResult = (val) => {
@@ -469,12 +470,19 @@ if (!process.versions.electron) {
         );
       }
       const adjArgs = fnArgs.slice();
-      if (adjArgs.length > 0 && typeof adjArgs[adjArgs.length - 1] === 'function') {
-        const userCb = adjArgs[adjArgs.length - 1];
-        adjArgs[adjArgs.length - 1] = function (...cbArgs) {
-          for (let ci = 1; ci < cbArgs.length; ci += 1) remapFsResult(cbArgs[ci]);
-          return Reflect.apply(userCb, this, cbArgs);
-        };
+      for (let ai = 0; ai < adjArgs.length; ai += 1) {
+        if (typeof adjArgs[ai] === 'function') {
+          const userCb = adjArgs[ai];
+          let wrappedCb = cbWrapMap.get(userCb);
+          if (!wrappedCb) {
+            wrappedCb = function (...cbArgs) {
+              for (let ci = 0; ci < cbArgs.length; ci += 1) remapFsResult(cbArgs[ci]);
+              return Reflect.apply(userCb, this, cbArgs);
+            };
+            cbWrapMap.set(userCb, wrappedCb);
+          }
+          adjArgs[ai] = wrappedCb;
+        }
       }
       const recv = cloneReceiver && this === cloneReceiver ? srcReceiver : this;
       return remapFsResult(Reflect.apply(origFn, recv, adjArgs));
@@ -493,15 +501,22 @@ if (!process.versions.electron) {
               Object.getPrototypeOf(origProto),
               Object.getOwnPropertyDescriptors(origProto)
             );
+            protoRemap.set(origProto, protoClone);
+            const rawProtoCtor = origProto.constructor;
+            const mappedProtoCtor =
+              rawProtoCtor === origFn
+                ? wrapped
+                : typeof rawProtoCtor === 'function'
+                  ? wrapOrigFn(rawProtoCtor)
+                  : wrapped;
             try {
               Object.defineProperty(protoClone, 'constructor', {
-                value: wrapped,
+                value: mappedProtoCtor,
                 writable: true,
                 enumerable: false,
                 configurable: true,
               });
             } catch {}
-            protoRemap.set(origProto, protoClone);
           }
           try {
             Object.defineProperty(wrapped, 'prototype', { ...sDesc, value: protoClone });
@@ -581,9 +596,15 @@ if (!process.versions.electron) {
   const rawFsPromises = origGetBuiltin('node:fs/promises');
   const origFsPromisesClone = cloneOriginalFsNamespace(rawFsPromises);
   const origFsClone = cloneOriginalFsNamespace(rawFs, { promises: origFsPromisesClone });
-  for (const ctorName of ['Stats', 'Dirent', 'Dir', 'ReadStream', 'WriteStream']) {
+  for (const ctorName of ['Stats', 'Dirent', 'Dir', 'ReadStream', 'WriteStream', 'StatWatcher', 'FSWatcher']) {
     try { void origFsClone[ctorName]; } catch {}
   }
+  try {
+    const sampleBigSt = rawFs.statSync(appRoot, { bigint: true });
+    if (sampleBigSt && typeof sampleBigSt.constructor === 'function') {
+      wrapOrigFn(sampleBigSt.constructor);
+    }
+  } catch {}
   globalThis.__meridianOrigFs = origFsClone;
   globalThis.__meridianOrigFsPromises = origFsPromisesClone;
   Module.isBuiltin = function (id) {
@@ -873,7 +894,9 @@ await new Promise((resolve, reject) => {
   globalThis.__meridianE40BuiltinDefaults = Object.create(null);
   const loadedEsmUrls = new Set();
   const settledEsmUrls = new Set();
-  const settledProbePrefix = 'meridian-probe-settled:' + probeDoneToken + ':';
+  const auditProbePrefix = 'meridian-probe-audit:' + probeDoneToken + ':';
+  const auditTargetByWrapper = new Map();
+  let auditSeq = 0;
   let allEntryTargetsFinished = false;
   const rawProbeIsBuiltin = Module.isBuiltin.bind(Module);
   const electronStubCode =
@@ -883,9 +906,8 @@ await new Promise((resolve, reject) => {
   if (typeof Module.registerHooks === 'function') {
     Module.registerHooks({
       resolve(specifier, context, nextResolve) {
-        if (typeof specifier === 'string' && specifier.startsWith(settledProbePrefix)) {
-          settledEsmUrls.add(specifier.slice(settledProbePrefix.length));
-          return { url: 'meridian-probe:noop', shortCircuit: true };
+        if (typeof specifier === 'string' && specifier.startsWith(auditProbePrefix)) {
+          return { url: specifier, shortCircuit: true };
         }
         if (specifier === 'electron' || specifier === 'electron/main' || specifier === 'electron/renderer' || specifier === 'electron/common') {
           return { url: 'meridian-stub:electron', shortCircuit: true };
@@ -939,8 +961,16 @@ await new Promise((resolve, reject) => {
         return res;
       },
       load(url, context, nextLoad) {
-        if (url === 'meridian-probe:noop') {
-          return { format: 'module', source: 'export default 0;\\n', shortCircuit: true };
+        if (url.startsWith(auditProbePrefix)) {
+          const targetUrl = auditTargetByWrapper.get(url);
+          if (!targetUrl) {
+            throw new Error(\`Unknown probe audit wrapper URL: \${url}\`);
+          }
+          return {
+            format: 'module',
+            source: \`import \${JSON.stringify(targetUrl)};\\nexport default 0;\\n\`,
+            shortCircuit: true,
+          };
         }
         if (url === 'meridian-stub:electron') {
           return { format: 'module', source: electronStubCode, shortCircuit: true };
@@ -980,17 +1010,7 @@ await new Promise((resolve, reject) => {
         }
         const loaded = nextLoad(url, context);
         if (loaded && loaded.format === 'module' && url.startsWith('file:')) {
-          const rawText =
-            loaded.source != null
-              ? typeof loaded.source === 'string'
-                ? loaded.source
-                : Buffer.from(loaded.source).toString('utf8')
-              : fs.readFileSync(fileURLToPath(url), 'utf8');
           loadedEsmUrls.add(url);
-          return {
-            ...loaded,
-            source: \`\${rawText}\\n;void import(\${JSON.stringify(settledProbePrefix + url)});\\n\`,
-          };
         }
         return loaded;
       },
@@ -1072,7 +1092,9 @@ await new Promise((resolve, reject) => {
         if (nextWave.length === 0) break;
         for (const u of nextWave) {
           probed.add(u);
-          import(u).then(
+          const wrapperUrl = auditProbePrefix + String(++auditSeq);
+          auditTargetByWrapper.set(wrapperUrl, u);
+          import(wrapperUrl).then(
             () => {
               settledEsmUrls.add(u);
             },
@@ -1081,6 +1103,7 @@ await new Promise((resolve, reject) => {
             }
           );
         }
+        await new Promise((r) => setImmediate(r));
         await new Promise((r) => setImmediate(r));
       }
       settlementAuditRunning = false;

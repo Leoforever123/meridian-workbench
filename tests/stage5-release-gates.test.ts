@@ -593,6 +593,73 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             )
           ).some((m: string) => m.includes('absent-tuple-row2.mjs'))
         ).toBe(true);
+
+        // Round 27 regressions: sparse yield* beyond 8 iterations + post-sparse yield, conditional .finally() rejection,
+        // multi-arg self-spread push('y', ...a, req), nested throwing helper & branching new Promise throw, and sibling tuple defaults
+        expect(
+          (
+            await checkCode(
+              'r27-sparse-yield-star-forof.mjs',
+              "const s = [];\ns[128] = './absent-r27-sparse-gen.mjs';\nfunction* gen() { yield* s; yield './absent-r27-after-sparse.mjs'; }\nfor (const spec of gen()) { if (spec) await import(spec); }"
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r27-sparse-gen.mjs') ||
+              m.includes('absent-r27-after-sparse.mjs')
+          ).length
+        ).toBe(2);
+
+        expect(
+          (
+            await checkCode(
+              'r27-cond-finally-both.mjs',
+              [
+                "const spec1 = await Promise.resolve('./absent-r27-fin-ful.mjs').finally(() => { if (process.platform === 'win32') return Promise.reject('node:fs'); });",
+                'await import(spec1);',
+                "await Promise.reject('./absent-r27-fin-rej.mjs').finally(() => { if (process.platform === 'win32') return Promise.reject('node:fs'); }).catch((s) => import(s));",
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r27-fin-ful.mjs') ||
+              m.includes('absent-r27-fin-rej.mjs')
+          ).length
+        ).toBe(2);
+
+        expect(
+          (
+            await checkCode(
+              'r27-multi-arg-self-spread.mjs',
+              "import { createRequire } from 'node:module';\nconst req = createRequire(import.meta.url);\nconst a = ['x'];\na.push('y', ...a, req);\na[3]('./absent-r27-push3.cjs');"
+            )
+          ).some((m: string) => m.includes('absent-r27-push3.cjs'))
+        ).toBe(true);
+
+        expect(
+          (
+            await checkCode(
+              'r27-nested-throw-and-branch-exec.mjs',
+              [
+                "const failHelper = () => { throw './absent-r27-nested-throw.mjs'; };",
+                "await Promise.resolve('node:path').then(() => { failHelper(); }).catch((s) => import(s));",
+                "await new Promise((resolve) => { if (process.platform === 'win32') resolve('node:path'); else throw './absent-r27-exec-branch-throw.mjs'; }).catch((s) => import(s));",
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r27-nested-throw.mjs') ||
+              m.includes('absent-r27-exec-branch-throw.mjs')
+          ).length
+        ).toBe(2);
+
+        expect(
+          (
+            await checkCode(
+              'r27-tuple-sibling-default.mjs',
+              "const rows = [['node:path'], ['./absent-r27-tuple-def.mjs']];\nfor (const [name, spec = name] of rows) await import(spec);"
+            )
+          ).some((m: string) => m.includes('absent-r27-tuple-def.mjs'))
+        ).toBe(true);
       }
     },
     60000
@@ -672,6 +739,21 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         );
         expect(runStage(dDelayedExitHung).status).not.toBe(0);
         await yieldLoop();
+
+        // Round 27: hanging `await using` [Symbol.asyncDispose]() MUST fail closed under both Electron 40 and Node fallback
+        const dHungDispose = cloneBuiltWorkspace(tmp, 'hung-async-dispose');
+        fs.writeFileSync(
+          path.join(dHungDispose, 'dist-electron/electron/sub-dispose-hung.mjs'),
+          'await using db = { async [Symbol.asyncDispose]() { await new Promise(() => {}); } };\n'
+        );
+        fs.appendFileSync(
+          path.join(dHungDispose, 'dist-electron/electron/main.js'),
+          "\nvoid import('./sub-dispose-hung.mjs');\n"
+        );
+        expect(runStage(dHungDispose).status).not.toBe(0);
+        await yieldLoop();
+        expect(runStage(dHungDispose, { MERIDIAN_ELECTRON_BIN: process.execPath }).status).not.toBe(0);
+        await yieldLoop();
       }
 
       // 3. Node fallback & probe: caught failed imports + shadowed globalThis + exported thenable + original-fs createReadStream prototype parity
@@ -689,6 +771,10 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
           path.join(dOfs, 'dist-electron/electron/caught-boom.mjs'),
           "const globalThis = 123;\nexport function then() {}\nthrow new Error('expected caught module evaluation error');\n"
         );
+        fs.writeFileSync(
+          path.join(dOfs, 'dist-electron/electron/ok-dispose.mjs'),
+          'await using db = { async [Symbol.asyncDispose]() { await new Promise((r) => setTimeout(r, 15)); } };\nexport const disposedOk = 1;\n'
+        );
         fs.appendFileSync(
           path.join(dOfs, 'dist-electron/electron/main.js'),
           [
@@ -698,6 +784,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             "import __shadowed from './shadow-global.mjs';",
             "import * as __thenMod from './thenable-mod.mjs';",
             "if (!__shadowed?.ok || __thenMod.ok !== 1) throw new Error('shadow-global or thenable-mod import failed');",
+            "void import('./ok-dispose.mjs');",
             "try { await import('./caught-boom.mjs'); } catch {}",
             'const __req = __cr(import.meta.url);',
             "if (__req.resolve('original-fs') !== 'original-fs') throw new Error('unexpected original-fs resolve: ' + __req.resolve('original-fs'));",
@@ -719,7 +806,10 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             '__rs.destroy();',
             "if (__rs.constructor !== __ofs.ReadStream || !(__rs instanceof __ofs.ReadStream) || (__rs instanceof __fs.ReadStream)) throw new Error('original-fs.createReadStream prototype mismatch');",
             "const __st = __ofs.statSync(import.meta.filename);",
-            "if (!(__st instanceof __ofs.Stats) || (__st instanceof __fs.Stats)) throw new Error('original-fs.statSync prototype mismatch');",
+            "if (!(__st instanceof __ofs.Stats) || (__st instanceof __fs.Stats) || (__st.constructor === __ofs.Stats) || (__st.constructor === __fs.Stats)) throw new Error('original-fs.statSync prototype/constructor mismatch');",
+            'const __wfCb = () => {};',
+            '__ofs.watchFile(import.meta.filename, { interval: 5007 }, __wfCb);',
+            '__ofs.unwatchFile(import.meta.filename, __wfCb);',
             "if (__ofs.constants !== __fs.constants) throw new Error('original-fs.constants should match fs.constants');",
             '',
           ].join('\n')
