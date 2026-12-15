@@ -15863,6 +15863,359 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 runR37MatrixCase(op, sc);
               }
             }
+
+            // Round 38 regressions:
+            // (h) Concurrent source disappearance combined with independently occupied quarantine slot (`vanishForeign`),
+            //     `stdoutNull`, and `collisionGone`;
+            // (i) Repeated 242, 243, and 255-byte filenames (`repeat242`, `repeat243`, `repeat255`) + 12-wave `multi` / `atSeal`;
+            // (j) Initial sealing & exceptional recovery permission retries + post-exception mode reconciliation
+            //     (`sealOnce`, `sealLost`, `innerOpenOnce`, `vsubOpenOnce`, `sealRecovery`).
+            const runR38Scenario = (
+              r38Op: 'new' | 'existing' | 'remove',
+              r38Sc:
+                | 'vanishForeign'
+                | 'stdoutNull'
+                | 'collisionGone'
+                | 'sealOnce'
+                | 'sealLost'
+                | 'innerOpenOnce'
+                | 'vsubOpenOnce'
+                | 'sealRecovery'
+                | 'repeat242'
+                | 'repeat243'
+                | 'repeat255'
+                | 'multi'
+                | 'atSeal12'
+            ) => {
+              const base = fs.mkdtempSync(path.join(tmpRoot, `r38-${r38Op}-`));
+              const dir = fs.mkdtempSync(path.join(base, 'meridian-visual-gate-ledger-'));
+              fs.writeFileSync(
+                path.join(dir, '.meridian-disposable-visual-gate'),
+                'disposable-visual-gate\n',
+                { mode: 0o600 }
+              );
+              const target = path.join(dir, 'sample.pdf');
+              const durableRoots = [path.join(base, 'unused')];
+              const held: number[] = [];
+              const hold = (p: string, flags: fs.OpenMode = 'r'): number => {
+                const n = fs.openSync(p, flags);
+                held.push(n);
+                return n;
+              };
+              const oPathDir = 0o10000000 | fs.constants.O_DIRECTORY;
+              const pd = (n: number) => `/proc/self/fd/${n}`;
+              const real = (n: number) => fs.readlinkSync(pd(n));
+              const modeOf = (n: number) => (fs.fstatSync(n).mode & 0o777).toString(8);
+              const nlinkOf = (n: number) => fs.fstatSync(n).nlink;
+
+              let outer = -1;
+              let inner = -1;
+              let old = -1;
+              let injections = 0;
+              let errHead = 'ok';
+              let over255 = 0;
+              const events: string[] = [];
+              const oth: number[] = [];
+
+              if (r38Op !== 'new') {
+                fs.writeFileSync(target, 'previous', { mode: 0o600 });
+                old = hold(target);
+              }
+
+              const origMk38 = fs.mkdirSync.bind(fs);
+              const origFc38 = fs.fchmodSync.bind(fs);
+              const origCh38 = fs.chmodSync.bind(fs);
+
+              const sample = () => {
+                if (inner >= 0) {
+                  events.push(`${modeOf(outer)}/${modeOf(inner)}`);
+                }
+              };
+              const putViaOPath = (name: string) => {
+                const r = origSpawnSync(
+                  '/usr/bin/python3',
+                  [
+                    '-c',
+                    'import os,sys;f=os.open(sys.argv[1],os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600,dir_fd=3);os.write(f,sys.argv[2].encode());os.close(f)',
+                    name,
+                    `payload${injections}`,
+                  ],
+                  {
+                    stdio: ['ignore', 'pipe', 'pipe', inner],
+                    encoding: 'utf8',
+                  } as never
+                );
+                expect(r.status, `python put ${r38Op}:${r38Sc}`).toBe(0);
+                oth.push(hold(`${pd(inner)}/${name}`));
+                injections += 1;
+                sample();
+              };
+              const fault = () => {
+                injections += 1;
+                throw Object.assign(new Error('test EIO'), { code: 'EIO' });
+              };
+
+              const mk38 = vi.spyOn(fs, 'mkdirSync').mockImplementation(((
+                p: fs.PathLike,
+                ...args: unknown[]
+              ) => {
+                const pStr = String(p);
+                const z = (origMk38 as (...a: unknown[]) => unknown)(p, ...args);
+                if (/\/(q|stage)$/.test(pStr)) {
+                  outer = hold(path.dirname(pStr), oPathDir);
+                  inner = hold(pStr, oPathDir);
+                  sample();
+                }
+                return z as string | undefined;
+              }) as typeof fs.mkdirSync);
+
+              const fc38 = vi.spyOn(fs, 'fchmodSync').mockImplementation(((
+                fd: number,
+                m: fs.Mode
+              ) => {
+                const nm = real(fd);
+                if (
+                  injections === 0 &&
+                  m === 0 &&
+                  r38Sc === 'sealOnce' &&
+                  /\.vg-(qair|newclean)-[^/]+$/.test(nm)
+                ) {
+                  fault();
+                }
+                if (
+                  injections === 0 &&
+                  r38Sc === 'atSeal12' &&
+                  m === 0 &&
+                  /\/(q|stage)$/.test(nm)
+                ) {
+                  putViaOPath('entry1');
+                }
+                origFc38(fd, m);
+                sample();
+                if (
+                  injections === 0 &&
+                  m === 0 &&
+                  r38Sc === 'sealLost' &&
+                  /\.vg-(qair|newclean)-[^/]+$/.test(nm)
+                ) {
+                  fault();
+                }
+              }) as typeof fs.fchmodSync);
+
+              const ch38 = vi.spyOn(fs, 'chmodSync').mockImplementation(((
+                p: fs.PathLike,
+                m: fs.Mode
+              ) => {
+                const pStr = String(p);
+                const nm = /^\/proc\/self\/fd\/\d+$/.test(pStr) ? fs.readlinkSync(pStr) : pStr;
+                if (r38Sc === 'sealOnce' && m === 0 && nm.includes('.vg-airlock-') && injections === 0) {
+                  fault();
+                }
+                if (r38Sc === 'innerOpenOnce' && m === 0o700 && /\/(q|stage)$/.test(nm) && injections === 0) {
+                  fault();
+                }
+                if (r38Sc === 'vsubOpenOnce' && m === 0o700 && nm.includes('/.vg-vsub-') && injections === 0) {
+                  fault();
+                }
+                if (
+                  r38Sc === 'sealRecovery' &&
+                  /\/(q|stage)$/.test(nm) &&
+                  ((m === 0o700 && injections < 3) || (m === 0 && injections === 3))
+                ) {
+                  fault();
+                }
+                origCh38(p, m);
+                sample();
+                if (injections === 0 && m === 0 && r38Sc === 'sealLost' && nm.includes('.vg-airlock-')) {
+                  fault();
+                }
+              }) as typeof fs.chmodSync);
+
+              const repeatName = r38Sc.startsWith('repeat')
+                ? 'r'.repeat(Number(r38Sc.slice(6)))
+                : '';
+
+              const sp38 = vi.spyOn(cp, 'spawnSync').mockImplementation(((
+                bin: string,
+                a?: readonly string[],
+                o?: unknown
+              ) => {
+                const argArr = Array.from(a ?? []).map(String);
+                const stdio = (o as { stdio?: unknown[] } | undefined)?.stdio ?? [];
+                const dstFd = stdio[4] as number | undefined;
+                const mv = bin.endsWith('/mv') && argArr.includes('-n');
+                const dst = mv ? path.basename(argArr[argArr.length - 1] ?? '') : '';
+                const src = mv ? path.basename(argArr[argArr.length - 2] ?? '') : '';
+                const toQ = mv && src === 'sample.pdf';
+                const slot = mv && typeof dstFd === 'number' ? `${pd(dstFd)}/${dst}` : '';
+                let execOpts = o;
+
+                if (bin.endsWith('/unlink') && injections === 0 && (repeatName || r38Sc === 'multi')) {
+                  putViaOPath(repeatName || 'entry1');
+                }
+                if (toQ && r38Sc === 'vanishForeign') {
+                  const child = origSpawnSync(
+                    '/usr/bin/python3',
+                    [
+                      '-c',
+                      'import os,sys; f=os.open(sys.argv[1],os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600,dir_fd=3);os.write(f,b"independent");os.close(f);os.unlink(sys.argv[2])',
+                      dst,
+                      target,
+                    ],
+                    { stdio: ['ignore', 'pipe', 'pipe', inner] } as never
+                  );
+                  expect(child.status, `vanishForeign child ${r38Op}`).toBe(0);
+                  oth.push(hold(slot));
+                  injections += 1;
+                }
+                if (toQ && r38Sc === 'stdoutNull') {
+                  injections += 1;
+                  const altStdio = [...stdio];
+                  altStdio[1] = 'ignore';
+                  execOpts = { ...(o as Record<string, unknown>), stdio: altStdio };
+                }
+                if (toQ && r38Sc === 'collisionGone') {
+                  injections += 1;
+                  fs.writeFileSync(slot, 'foreign', { flag: 'wx', mode: 0o600 });
+                  oth.push(hold(slot));
+                }
+
+                const r = origSpawnSync(bin, a as never, execOpts as never);
+                if (bin.endsWith('/ln') && r38Op === 'new') {
+                  old = hold(target);
+                  throw new Error('rejected');
+                }
+                if (toQ && r38Sc === 'collisionGone') {
+                  fs.renameSync(target, path.join(dir, 'moved-aside'));
+                }
+                if (mv && repeatName && src === repeatName) {
+                  if (Buffer.byteLength(dst, 'utf8') > 255) {
+                    over255 += 1;
+                  }
+                  if (injections === 1 && r.status === 0) {
+                    putViaOPath(repeatName);
+                  }
+                }
+                if (
+                  mv &&
+                  src === `entry${injections}` &&
+                  r.status === 0 &&
+                  (r38Sc === 'multi' || r38Sc === 'atSeal12') &&
+                  injections < 12
+                ) {
+                  putViaOPath(`entry${injections + 1}`);
+                }
+                return r;
+              }) as typeof cp.spawnSync);
+
+              try {
+                if (r38Op === 'remove') {
+                  removeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    disposableRootDir: dir,
+                    durableRoots,
+                  });
+                } else {
+                  writeDisposableVisualGateFixtureFileSync({
+                    targetPath: target,
+                    content: 'ours',
+                    disposableRootDir: dir,
+                    durableRoots,
+                  });
+                }
+              } catch (e) {
+                errHead = (e instanceof Error ? e.message : String(e)).split(' at ')[0]!;
+              } finally {
+                sp38.mockRestore();
+                ch38.mockRestore();
+                fc38.mockRestore();
+                mk38.mockRestore();
+              }
+
+              try {
+                const tag = `${r38Op}:${r38Sc}`;
+                expect(injections, `${tag} fault fired`).toBeGreaterThan(0);
+                expect(over255, `${tag} <=255B`).toBe(0);
+                expect(events.includes('700/700'), `${tag} zero 700/700`).toBe(false);
+                expect(inner, tag).toBeGreaterThanOrEqual(0);
+                expect(nlinkOf(inner), `${tag} inner retired`).toBe(0);
+
+                const ck = verifyCanonicalDisposableVisualGateDir({
+                  candidateDir: dir,
+                  durableRoots,
+                });
+                expect(ck.ok, `${tag} ${ck.reason ?? ''}`).toBe(true);
+
+                const body = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null;
+                const origLinks = nlinkOf(old);
+                const otherLinks = oth.map(nlinkOf);
+
+                if (r38Sc === 'vanishForeign') {
+                  expect(body, tag).toBeNull();
+                  expect(origLinks, tag).toBe(0);
+                  expect(otherLinks, tag).toEqual([1]);
+                  expect(errHead, tag).toBe(r38Op === 'new' ? 'rejected' : 'ok');
+                } else if (r38Sc === 'collisionGone') {
+                  expect(body, tag).toBeNull();
+                  expect(origLinks, tag).toBe(1);
+                  expect(otherLinks, tag).toEqual([1]);
+                  expect(errHead, tag).toBe(r38Op === 'new' ? 'rejected' : 'ok');
+                } else if (r38Sc === 'sealRecovery' && r38Op !== 'new') {
+                  expect(injections, tag).toBe(4);
+                  expect(errHead, tag).toBe('test EIO');
+                  expect(body, tag).toBe('previous');
+                  expect(origLinks, tag).toBe(1);
+                } else {
+                  expect(origLinks, tag).toBe(0);
+                  if (r38Op === 'new') {
+                    expect(errHead, tag).toBe('rejected');
+                    expect(body, tag).toBeNull();
+                  } else if (r38Op === 'existing') {
+                    expect(errHead, tag).toBe('ok');
+                    expect(body, tag).toBe('ours');
+                  } else {
+                    expect(errHead, tag).toBe('ok');
+                    expect(body, tag).toBeNull();
+                  }
+                }
+
+                if (r38Sc.startsWith('repeat')) {
+                  expect(otherLinks, tag).toEqual([1, 1]);
+                } else if (r38Sc === 'multi' || r38Sc === 'atSeal12') {
+                  expect(otherLinks, tag).toEqual(Array(12).fill(1));
+                }
+              } finally {
+                for (const h of held) {
+                  try {
+                    fs.closeSync(h);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            };
+
+            for (const sc of ['vanishForeign', 'stdoutNull', 'collisionGone'] as const) {
+              for (const op of ['new', 'remove'] as const) {
+                runR38Scenario(op, sc);
+              }
+            }
+            for (const sc of [
+              'sealOnce',
+              'sealLost',
+              'innerOpenOnce',
+              'vsubOpenOnce',
+              'sealRecovery',
+              'repeat242',
+              'repeat243',
+              'repeat255',
+              'multi',
+              'atSeal12',
+            ] as const) {
+              for (const op of ['new', 'existing', 'remove'] as const) {
+                runR38Scenario(op, sc);
+              }
+            }
           }
         }
       }
