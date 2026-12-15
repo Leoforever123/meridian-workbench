@@ -1032,9 +1032,60 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
               m.includes('absent-r32-pre-obj-order.mjs')
           ).length
         ).toBe(4);
+
+        // Round 33 regressions:
+        // 1) Exceptional snapshots run intervening `finally` mutations (both detection and valid replacement control)
+        // 2) Unawaited `.then/.catch/.finally` & post-`await` callbacks do not overwrite synchronous import paths, while `await p.then(...)` updates cleanly
+        // 3) Large fixed-length array spreads (>128 dense & sparse) preserve exact indexed dependencies
+        // 4) Generator `.next(arg)` resume values, early `return` vs `yield`, branch generator state, rest target order, and variable-length spread offsets
+        const dense128Prefix = Array.from({ length: 128 }, () => "'node:path'").join(',');
+        expect(
+          (
+            await checkCode(
+              'r33-finally-deferred-large-spread-and-gen-resume.mjs',
+              [
+                "let sFin = 'node:path';",
+                "try { try { throw 1; } finally { sFin = './absent-r33-p1-01-finally.mjs'; } } catch { await import(sFin); }",
+                "let sDef = './absent-r33-p1-02-unawaited-then.mjs';",
+                "export async function runUnawaitedThen() { Promise.resolve().then(() => { sDef = 'node:path'; }); await import(sDef); }",
+                `const bigDense = [${dense128Prefix}, './absent-r33-p1-03-dense128.mjs'];`,
+                'const outDense = []; outDense.push(...bigDense); await import(outDense[128]);',
+                "const bigSparse = ['node:path', 'node:url']; bigSparse[128] = './absent-r33-p1-03-sparse128.mjs';",
+                'const outSparse = []; outSparse.push(...bigSparse); await import(outSparse[128]);',
+                "function* echoGen() { const r = yield 'init'; yield r; }",
+                "const itEcho = echoGen(); itEcho.next(); await import(itEcho.next('./absent-r33-gen-arg.mjs').value);",
+                "const restSrc = ['node:path']; const restDst = {}; [...restDst[(restSrc[0] = './absent-r33-arr-rest.mjs', 'list')]] = restSrc; await import(restDst.list[0]);",
+                "const varArr = []; if (process.platform !== 'linux') varArr.push('node:path'); const nLen = varArr.push('./absent-r33-arr-len.mjs'); await import(varArr[nLen - 1]);",
+              ].join('\n')
+            )
+          ).filter(
+            (m: string) =>
+              m.includes('absent-r33-p1-01-finally.mjs') ||
+              m.includes('absent-r33-p1-02-unawaited-then.mjs') ||
+              m.includes('absent-r33-p1-03-dense128.mjs') ||
+              m.includes('absent-r33-p1-03-sparse128.mjs') ||
+              m.includes('absent-r33-gen-arg.mjs') ||
+              m.includes('absent-r33-arr-rest.mjs') ||
+              m.includes('absent-r33-arr-len.mjs')
+          ).length
+        ).toBe(7);
+
+        expect(
+          await checkCode(
+            'r33-finally-and-awaited-then-and-dense128-valid-controls.mjs',
+            [
+              "let s1 = './unreachable-r33-finally-overwritten.mjs';",
+              "try { try { throw 1; } finally { s1 = 'node:path'; } } catch { await import(s1); }",
+              "let s2 = './unreachable-r33-awaited-then-overwritten.mjs';",
+              "export async function runAwaitedThen() { await Promise.resolve().then(() => { s2 = 'node:url'; }); await import(s2); }",
+              `const bigValid = [${dense128Prefix}, 'node:fs'];`,
+              'const outValid = []; outValid.push(...bigValid); await import(outValid[128]);',
+            ].join('\n')
+          )
+        ).toEqual([]);
       }
     },
-    90000
+    105000
   );
 
   it(
