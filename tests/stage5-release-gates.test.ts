@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncOptions } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,6 +13,31 @@ function makeTempDir(prefix: string): string {
   const base =
     process.env.MERIDIAN_TMP_DIR ?? (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
   return fs.mkdtempSync(path.join(base, prefix));
+}
+
+// File-backed stdio avoids socketpair() in the read-only review sandbox.
+// Keep diagnostics even for deliberately rejected builds.
+function capture(
+  tmp: string,
+  cmd: string,
+  args: string[],
+  options: SpawnSyncOptions
+) {
+  const out = path.join(tmp, 'stdout.log');
+  const err = path.join(tmp, 'stderr.log');
+  const outFd = fs.openSync(out, 'w');
+  try {
+    const errFd = fs.openSync(err, 'w');
+    try {
+      const proc = spawnSync(cmd, args, { ...options, stdio: ['ignore', outFd, errFd] });
+      if (proc.error) throw proc.error;
+      return { ...proc, stdout: fs.readFileSync(out, 'utf8'), stderr: fs.readFileSync(err, 'utf8') };
+    } finally {
+      fs.closeSync(errFd);
+    }
+  } finally {
+    fs.closeSync(outFd);
+  }
 }
 
 function cloneBuiltWorkspace(tmpParent: string, label: string): string {
@@ -286,7 +311,8 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       cleanupDirs.push(tmp);
 
       const runStage = (dir: string, extraEnv: Record<string, string> = {}) =>
-        spawnSync(
+        capture(
+          tmp,
           process.execPath,
           [
             path.join(dir, 'scripts/package-release.mjs'),
@@ -1089,7 +1115,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
   );
 
   it(
-    'checks Round 33 lazy IPC imports against Electron, the verifier and Arch staging',
+    'checks Round 33 and 34 lazy IPC imports against Electron, the verifier and Arch staging',
     async () => {
       const tmp = makeTempDir('meridian-s5-r33-');
       cleanupDirs.push(tmp);
@@ -1178,6 +1204,77 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         argChoice: `const a=process.platform==='linux'?[@M]:[@V]; function f(...a){return import(a[0])} await f(...a)`,
         spreadApply: `const a=process.platform==='linux'?[@M]:[@V]; function f(...xs){return import(xs[0])} await f.apply(null,a)`,
         varBind: `function f(...a){return import(a[0])} const a=[]; if(process.platform!=='linux')a.push(@V); await f.bind(null,...a)(@M)`,
+        // Round 34 — FIFO reactions, adoption, nested suspension and spreads
+        queue1: `let s=@V; Promise.resolve().then(()=>0).then(()=>s=@M); await Promise.resolve().then(()=>0); await import(s)`,
+        queue2: `let s=@V; Promise.resolve().then(()=>0).then(()=>s=@M); await Promise.all([1]); await import(s)`,
+        queue3: `let s=@V; const p=Promise.resolve().then(()=>1); p.then(()=>s=@M); await p; await import(s)`,
+        queue4: `let s=@V; Promise.resolve().then(()=>{Promise.resolve().then(()=>s=@M)}); await Promise.resolve().then(()=>0); await import(s)`,
+        queue7: `let s=@V; const p=Promise.resolve().then(()=>1); p.then(()=>s=@M); await p.then(); await import(s)`,
+        genAdvance: `function* g(){yield @V;yield @M}const it=g();const p=Promise.resolve().then(()=>1);p.then(()=>it.next());await p;await import(it.next().value)`,
+        rejectEarly: `let s=@M; const a=Promise.resolve().then(()=>0).then(()=>0).then(()=>s=@V);try{await Promise.all([a,Promise.reject(1)])}catch{await import(s)}`,
+        raceEarly: `let s=@M; const a=Promise.resolve().then(()=>0).then(()=>0).then(()=>s=@V); await Promise.race([a,1]);await import(s)`,
+        anyEarly: `let s=@M; const a=Promise.resolve().then(()=>0).then(()=>0).then(()=>s=@V); await Promise.any([a,1]);await import(s)`,
+        promiseCtor: `const p=Promise.resolve().then(()=>@M);const q=new Promise(r=>r(p));await import(await q)`,
+        promiseCtor2: `const q=new Promise(r=>r(Promise.resolve().then(()=>@M)));await import(await q)`,
+        adoptRej: `const p=Promise.resolve().then(()=>{throw @M}); const q=new Promise(r=>r(p)); try{await q}catch(e){await import(e)}`,
+        allChoice: `const a=process.platform==='linux'?[Promise.resolve().then(()=>@M)]:[@V];const b=await Promise.all(a);await import(b[0])`,
+        choiceAll: `const p=Promise.resolve().then(()=>@M);const a=process.platform==='linux'?[p]:[@V];const b=await Promise.all(a);await import(b[0])`,
+        choiceAny: `const p=Promise.resolve().then(()=>@M);const a=process.platform==='linux'?[p]:[@V];await import(await Promise.any(a))`,
+        choiceRace: `const p=Promise.resolve().then(()=>@M);const a=process.platform==='linux'?[p]:[@V];await import(await Promise.race(a))`,
+        choiceResolve: `const p=Promise.resolve().then(()=>@M); const q=Promise.resolve(process.platform==='linux'?p:@V); await import(await q)`,
+        tryawait: `let s=@V; async function f(){try{await 0;return s}finally{}}const p=f();s=@M;await import(await p)`,
+        arrow: `let s=@V; const f=async()=> (await 0,s);const p=f();s=@M;await import(await p)`,
+        nestedAwait: `let s=@V; async function f(){{await 0;return s}}const p=f();s=@M;await import(await p)`,
+        tryfinally: `let s=@V; async function f(){try{await 0}finally{await import(s)}}const p=f();s=@M;await p`,
+        returnAwait: `let s=@V; async function f(){return (await 0,s)}const p=f();s=@M;await import(await p)`,
+        objAw: `let s=@V; const o={}; async function f(){o.x=await 0;return s}const p=f();s=@M;await import(await p)`,
+        suspendedAwait: `let s=@V; async function f(){if(process.platform==='linux')await 0;return s}const p=f();s=@M;await import(await p)`,
+        nestedThrow: `let s=@V;async function f(){try{await 0}finally{throw s}}const p=f();s=@M;try{await p}catch(e){await import(e)}`,
+        finallyRet: `let s=@V;async function f(){try{await 0;return @V}finally{return s}}const p=f();s=@M;await import(await p)`,
+        finallyCatch: `let s=@V;async function f(){try{await Promise.reject(1)}catch{return s}}const p=f();s=@M;await import(await p)`,
+        finAwait: `let s=@V;async function f(){try{return @V}finally{await 0;return s}}const p=f();s=@M;await import(await p)`,
+        genAliased: `function* a(){yield @V;yield @M}const it=a(); const next=it.next.bind(it);await Promise.resolve().then(next);await import(next().value)`,
+        varshift2: `const a=[];if(process.platform!=='linux')a.length=9; const b=['node:os','node:url','node:path','node:fs','node:net','node:assert','node:crypto','node:util','node:buffer',@M];function f(...x){return import(x[9])}await f(...a,...b)`,
+        choiceConcat: `const a=process.platform==='linux'?[@M]:[@V];function f(s){return import(s)}await f(...[...a])`,
+        applyConcat: `const a=process.platform==='linux'?[@M]:[@V];function f(s){return import(s)}await f.apply(null,[...a])`,
+        // Additional iterator, expression, method and reaction probes
+        promiseAdoptionDelay: `let s=@V; const p=new Promise(r=>r(Promise.resolve(1)));Promise.resolve().then(()=>0).then(()=>s=@M);await p;await import(s)`,
+        resolverLate: `let r;const p=new Promise(x=>r=x);r(Promise.resolve().then(()=>@M));await import(await p)`,
+        asyncReturnDelay: `let s=@V;async function f(){return Promise.resolve(0)}const p=f();Promise.resolve().then(()=>0).then(()=>s=@M);await p;await import(s)`,
+        multiSuspend: `let s=@V;async function f(){try{await 0;await 0;return s}finally{await 0}}const p=f();await 0;s=@M;await import(await p)`,
+        awaitGenerator: `function* g(){yield Promise.resolve(@M)} for await(const s of g())await import(s)`,
+        forAwaitElement: `for await(const x of [Promise.resolve().then(()=>@M)])await import(x)`,
+        forAwaitEmpty: `let s=@V;Promise.resolve().then(()=>1).then(()=>s=@M);for await(const x of []){}await import(s)`,
+        forAwaitReject: `try{for await(const x of [Promise.reject(@M)]){}}catch(e){await import(e)}`,
+        forAwaitTwo: `let s=@V;async function f(){const a=[];for await(const x of [Promise.resolve(@V),s])a.push(x);return a[1]}s=@M;await import(await f())`,
+        genPattern: `function* g(){yield @V;yield @M}const [,s]=g();await import(s)`,
+        genSpread: `function* g(){yield @V;yield @M}const a=[...g()];await import(a[1])`,
+        genCall: `function* g(){try{yield @V}finally{yield @M}}const it=g();it.next.call(it);await import(it.return.apply(it,[]).value)`,
+        multiShift: `const a=process.env.X?[@V,@V]:[];const b=process.env.Y?[@V]:[];const c=[];c.push(...a,...b,@M);await import(c[0])`,
+        choicePush: `const a=process.platform==='linux'?[@M]:[@V];const b=[];b.push(...a);await import(b[0])`,
+        choiceReflect: `const a=process.platform==='linux'?[@M]:[@V];await Reflect.apply(s=>import(s),null,[...a])`,
+        classMethod: `let s=@V;class Loader {async load(){await 0;return s}}const p=new Loader().load();s=@M;await import(await p)`,
+        classStatic: `let s=@V;class Loader {static async load(){await 0;return s}}const p=Loader.load();s=@M;await import(await p)`,
+        classThis: `class Loader {constructor(s){this.s=s} async load(){await 0;return this.s}}const obj=new Loader(@V);const p=obj.load();obj.s=@M;await import(await p)`,
+        deferredDestructure: `let s=@V;async function f(){const [x=(await 0,s)]=[];return x}const p=f();s=@M;await import(await p)`,
+        microtask: `let s=@V;queueMicrotask(()=>s=@M);await 0;await import(s)`,
+        asyncCond: `let s=@V;async function f(b){if(b)await 0;return s}const p=f(true);s=@M;await import(await p)`,
+        allSettled: `const [{reason}]=await Promise.allSettled([Promise.resolve().then(()=>{throw @M})]);await import(reason)`,
+        anyAggregate: `try{await Promise.any([Promise.reject(@M)])}catch({errors:[s]}){await import(s)}`,
+        thenable: `const p=Promise.resolve({then(resolve){resolve(@M)}});await import(await p)`,
+        arrayOrder: `let s=@M; async function f(){return [s,await 0]}const p=f();s=@V;await import((await p)[0])`,
+        concurrent: `async function f(s){return [await s,await 0]}const a=f(@M);const b=f(@V);await import((await a)[0]);await b`,
+        conditionalUnknown: `let s=@V;async function f(){if(process.env.X)await 0;s=@M}f();await import(s)`,
+        loopSync: `let s=@V;async function f(){for await(const x of [1])s=@M}const p=f();await p;await import(s)`,
+        ctorChoice: `const p=Promise.resolve().then(()=>@M);const q=new Promise(r=>r(process.platform==='linux'?p:@V));await import(await q)`,
+        nestedObject: `let s=@M;const f=async()=>({s,y:await 1});const p=f();s=@V;await import((await p).s)`,
+        asyncGen: `async function* g(){await 0;yield @M}for await(const s of g())await import(s)`,
+        asyncGenNext: `async function* g(){await 0;yield @M}const it=g();await import((await it.next()).value)`,
+        generatorApply: `function* g(){yield @V;yield @M}const a=g();const b=g();a.next.call(b);await import(Reflect.apply(a.next,b,[]).value)`,
+        finallyPre: `let s=@V;const a=Promise.resolve().finally(()=>1);Promise.resolve().then(()=>1).then(()=>1).then(()=>s=@M);await a;await import(s)`,
+        forwardReject: `let r;const p=new Promise(x=>r=x);const q=Promise.resolve().then(()=>p);r(Promise.reject(@M));try{await q}catch(e){await import(e)}`,
+        returnThrow: `let s=@V;async function f(){try{await 0;throw s}finally{await 0}}const p=f();s=@M;try{await p}catch(e){await import(e)}`,
+        arrayShiftZero: `const a=[]; if(process.platform!=='linux')a.length=9;const b=[];if(process.platform!=='linux')b.length=8;await import([...a,...b,@M][0])`,
       };
       const valid = {
         objValid: `const o={s:@M,x:0}; const p=Promise.resolve().then(()=>{o.x=1}); o.s=@V; await p; await import(o.s)`,
@@ -1202,33 +1299,65 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         varValid: `function f(...xs){return import(xs[0]??@M)} const a=[]; if(process.platform==='linux')a.push(@V); await f(...a,@V)`,
         spreadHole: `function f(...xs){return import(xs[1]??@V)} const a=[@V]; a[128]=@M; await f(...a)`,
         asyncReplay: `let s=@V; async function f(){await 0; s=@M} const p=f(); await 0; s=@V; await p; await import(s)`,
+        // Reverse the specifiers to detect premature or repeated writes.
+        queue1Valid: `let s=@M; Promise.resolve().then(()=>0).then(()=>s=@V); await Promise.resolve().then(()=>0); await import(s)`,
+        queue2Valid: `let s=@M; Promise.resolve().then(()=>0).then(()=>s=@V); await Promise.all([1]); await import(s)`,
+        queue3Valid: `let s=@M; const p=Promise.resolve().then(()=>1); p.then(()=>s=@V); await p; await import(s)`,
+        queue4Valid: `let s=@M; Promise.resolve().then(()=>{Promise.resolve().then(()=>s=@V)}); await Promise.resolve().then(()=>0); await import(s)`,
+        genAdvanceValid: `function* g(){yield @M;yield @V}const it=g();const p=Promise.resolve().then(()=>1);p.then(()=>it.next());await p;await import(it.next().value)`,
+        rejectEarlyValid: `let s=@V; const a=Promise.resolve().then(()=>0).then(()=>0).then(()=>s=@M);try{await Promise.all([a,Promise.reject(1)])}catch{await import(s)}`,
+        raceEarlyValid: `let s=@V; const a=Promise.resolve().then(()=>0).then(()=>0).then(()=>s=@M); await Promise.race([a,1]);await import(s)`,
+        anyEarlyValid: `let s=@V; const a=Promise.resolve().then(()=>0).then(()=>0).then(()=>s=@M); await Promise.any([a,1]);await import(s)`,
+        tryawaitValid: `let s=@M; async function f(){try{await 0;return s}finally{}}const p=f();s=@V;await import(await p)`,
+        arrowValid: `let s=@M; const f=async()=> (await 0,s);const p=f();s=@V;await import(await p)`,
+        nestedAwaitValid: `let s=@M; async function f(){{await 0;return s}}const p=f();s=@V;await import(await p)`,
+        tryfinallyValid: `let s=@M; async function f(){try{await 0}finally{await import(s)}}const p=f();s=@V;await p`,
+        returnAwaitValid: `let s=@M; async function f(){return (await 0,s)}const p=f();s=@V;await import(await p)`,
+        objAwValid: `let s=@M; const o={}; async function f(){o.x=await 0;return s}const p=f();s=@V;await import(await p)`,
+        suspendedAwaitValid: `let s=@M; async function f(){if(process.platform==='linux')await 0;return s}const p=f();s=@V;await import(await p)`,
+        nestedThrowValid: `let s=@M;async function f(){try{await 0}finally{throw s}}const p=f();s=@V;try{await p}catch(e){await import(e)}`,
+        finallyRetValid: `let s=@M;async function f(){try{await 0;return @M}finally{return s}}const p=f();s=@V;await import(await p)`,
+        finallyCatchValid: `let s=@M;async function f(){try{await Promise.reject(1)}catch{return s}}const p=f();s=@V;await import(await p)`,
+        finAwaitValid: `let s=@M;async function f(){try{return @M}finally{await 0;return s}}const p=f();s=@V;await import(await p)`,
+        // Additional iterator, expression, method and reaction probes
+        notCaughtValid: `async function f(){try{await 0;return @V}catch{return @M}}await import(await f())`,
+        lateRaceValid: `const x=Promise.resolve().then(()=>@M);await import(await Promise.race([x,@V]))`,
+        ctorRejectValid: `let s=@M;const p=new Promise((r,j)=>{r(Promise.resolve(@V));j(@M)});await import(await p)`,
+        awaitRejectValid: `try{const s=(await Promise.reject(1),@M);await import(s)}catch{}`,
+        awaitCatchValid: `async function f(){try{await Promise.reject(1)}catch(e){return @V}return @M}await import(await f())`,
+        nestedObjValid: `let s=@V;async function f(){return {s,y:await 1}}const p=f();s=@M;await import((await p).s)`,
+        twoJobsValid: `let s=@M;const p=Promise.resolve().then(()=>1);p.then(()=>s=@V);p.then(()=>0).then(()=>s=@M);await p;await import(s)`,
+        lateRegistrationValid: `let s=@V;let r;const p=new Promise(x=>r=x);async function f(){await p;await import(s)}const q=f();p.then(()=>s=@M);r();await q`,
+        choiceRaceValid: `const p=Promise.resolve().then(()=>@M);const arr=process.platform==='linux'?[p,@V]:[@V,p];await import(await Promise.race(arr))`,
       };
 
-      const exercise = async (cases: [string, string][], expectMissing: boolean) => {
-        const names = cases.map(([name]) => name);
-        const root = cloneBuiltWorkspace(tmp, names[0]);
-        const rel = 'dist-electron/electron';
+      const rel = 'dist-electron/electron';
+      const filename = (name: string) => `lazy-${name}.mjs`;
+      const absent = (name: string) => `absent-${name}.mjs`;
+      const install = (cases: [string, string][], label: string) => {
+        const root = cloneBuiltWorkspace(tmp, label);
         const dir = path.join(root, rel);
-        const filename = (name: string) => `r33-${name}.mjs`;
-        const absent = (name: string) => `absent-${name}.mjs`;
         for (const [name, body] of cases) {
           const source = body.replaceAll('@M', JSON.stringify(`./${absent(name)}`)).replaceAll('@V', "'node:path'");
           fs.writeFileSync(path.join(dir, filename(name)), `export async function run() { ${source} }\n`);
           fs.appendFileSync(
             path.join(dir, 'main.js'),
-            `\nimport { run as r33_${name} } from './${filename(name)}';\nipcMain.handle('meridian:r33-${name}', r33_${name});\n`
+            `\nimport { run as lazy_${name} } from './${filename(name)}';\nipcMain.handle('meridian:lazy-${name}', lazy_${name});\n`
           );
         }
-        const expected = expectMissing ? names.map((name) => `${rel}/${absent(name)}`) : [];
-        expect((await verifyProductionBundles(root)).missing.sort(), names.join(', ')).toEqual(expected.sort());
+        return { root, dir };
+      };
 
+      const exercise = (cases: [string, string][], expectMissing: boolean) => {
+        const names = cases.map(([name]) => name);
+        const { root, dir } = install(cases, names[0]);
+        const expected = expectMissing ? names.map((name) => `${rel}/${absent(name)}`) : [];
         const pkgdir = path.join(tmp, `stage-${names[0]}`);
-        const stage = spawnSync(process.execPath, ['scripts/package-release.mjs', '--stage-arch-pkgdir', pkgdir], {
+        const stage = capture(tmp, process.execPath, ['scripts/package-release.mjs', '--stage-arch-pkgdir', pkgdir], {
           cwd: root,
           encoding: 'utf8',
           timeout: 30000,
         });
-        expect(stage.error).toBeUndefined();
         expect(stage.status, stage.stderr).toBe(expectMissing ? 1 : 0);
         for (const file of expected) expect(stage.stderr).toContain(file);
         const stagedDir = path.join(pkgdir, 'usr/lib/meridian-workbench', rel);
@@ -1244,7 +1373,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         if (process.platform === 'linux' && fs.existsSync(electron)) {
           const probe = `
             for (const name of ${JSON.stringify(names)}) {
-              const handler = await import('./r33-' + name + '.mjs');
+              const handler = await import('./lazy-' + name + '.mjs');
               try {
                 await handler.run();
               } catch (err) {
@@ -1255,7 +1384,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
               if (${expectMissing}) throw new Error('Unexpected success for ' + name);
             }
           `;
-          const run = spawnSync(electron, ['--input-type=module', '-e', probe], {
+          const run = capture(tmp, electron, ['--input-type=module', '-e', probe], {
             cwd: expectMissing ? dir : stagedDir,
             env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
             encoding: 'utf8',
@@ -1265,12 +1394,17 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         }
       };
 
-      await exercise(Object.entries(valid), false);
-      // package-release reports at most six paths. Check every path explicitly.
+      // Verify the entire dependency set together, including the controls.
+      // Staging reports at most six paths, so check each batch independently.
       const entries = Object.entries(missing);
-      for (let i = 0; i < entries.length; i += 6) await exercise(entries.slice(i, i + 6), true);
+      const controls = Object.entries(valid);
+      const { root } = install([...entries, ...controls], 'all-handlers');
+      const expected = entries.map(([name]) => `${rel}/${absent(name)}`);
+      expect((await verifyProductionBundles(root)).missing.sort()).toEqual(expected.sort());
+      exercise(controls, false);
+      for (let i = 0; i < entries.length; i += 6) exercise(entries.slice(i, i + 6), true);
     },
-    120000
+    210000
   );
 
   it(
@@ -1282,7 +1416,8 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
 
       // 2. Entrypoint probe: unsettled void import('./sub.mjs') (`await new Promise(() => {})`) and ref'd top-level setInterval hang MUST both fail closed fast
       const runStage = (dir: string, extraEnv: Record<string, string> = {}) =>
-        spawnSync(
+        capture(
+          tmp,
           process.execPath,
           [
             path.join(dir, 'scripts/package-release.mjs'),
@@ -1533,7 +1668,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
           for (const comp of ['ffmpeg.dll', 'libEGL.dll', 'libGLESv2.dll', 'resources.pak', 'icudtl.dat']) {
             fs.writeFileSync(path.join(rt, comp), comp);
           }
-          spawnSync('bsdtar', ['--format', 'zip', '-cf', zipPath, '.'], { cwd: rt });
+          capture(tmp, 'bsdtar', ['--format', 'zip', '-cf', zipPath, '.'], { cwd: rt });
         };
 
         const makeSyntheticMacArm64Zip = (zipPath: string) => {
@@ -1586,7 +1721,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
           mo.writeBigUInt64LE(0x200n, 192); // entryoff
           mo.writeUInt32LE(0xd65f03c0, 0x200); // arm64 ret
           fs.writeFileSync(path.join(macosDir, 'Electron'), mo, { mode: 0o755 });
-          spawnSync('bsdtar', ['--format', 'zip', '-cf', zipPath, 'Electron.app'], { cwd: rt });
+          capture(tmp, 'bsdtar', ['--format', 'zip', '-cf', zipPath, 'Electron.app'], { cwd: rt });
         };
 
         const winZip = path.join(tmp, 'electron-win32-x64.zip');
@@ -1596,7 +1731,8 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
 
         const buildCross = (label: string, platform: string, arch: string, eZip: string) => {
           const outDir = path.join(tmp, label);
-          const res = spawnSync(
+          const res = capture(
+            tmp,
             process.execPath,
             [
               path.join(dPkg, 'scripts/package-release.mjs'),
