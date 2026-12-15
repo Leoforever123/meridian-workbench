@@ -475,6 +475,52 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             "let opts = {};\nfunction* gen() { try { yield 1; } finally { yield 2; opts = { with: { type: 'json' } }; } }\nconst it = gen();\nit.next();\nit.return();\nit.next();\nawait import('./data.json', opts);"
           )
         ).toEqual([]);
+
+        // Round 25 regressions: sparse spread >128, Promise choice & rejection propagation, yield* [1,2]/'ab' cleanup, and for-of generator destructuring
+        expect(
+          (
+            await checkCode(
+              'sparse-spread-128.mjs',
+              "import { createRequire } from 'node:module';\nconst loaders = [];\nloaders[128] = createRequire(import.meta.url);\nconst copy = [...loaders];\nconst copy2 = [];\ncopy2.push(...copy);\nexport function load() { return [copy[128]('./absent-sparse-128a.cjs'), copy2[128]('./absent-sparse-128b.cjs')]; }"
+            )
+          ).filter((m: string) => m.includes('absent-sparse-128a.cjs') || m.includes('absent-sparse-128b.cjs')).length
+        ).toBe(2);
+
+        expect(
+          (
+            await checkCode(
+              'promise-choice-and-reject.mjs',
+              "const chosen = process.env.USE_PATH ? Promise.resolve('node:path') : Promise.resolve('./absent-prom-choice.mjs');\nexport function loadA() { return chosen.then((spec) => import(spec)); }\nexport function loadB() { return Promise.reject('./absent-prom-reject.mjs').catch((spec) => import(spec)); }"
+            )
+          ).filter((m: string) => m.includes('absent-prom-choice.mjs') || m.includes('absent-prom-reject.mjs')).length
+        ).toBe(2);
+
+        expect(
+          (
+            await checkCode(
+              'delegated-arr-cleanup.mjs',
+              "let opts = { with: { type: 'json' } };\nfunction* gen() { try { yield* [1, 2]; } finally { opts = {}; } }\nconst it = gen();\nit.next();\nit.next();\nit.return();\nawait import('./data.json', opts);"
+            )
+          ).length
+        ).toBeGreaterThan(0);
+
+        expect(
+          (
+            await checkCode(
+              'delegated-str-cleanup.mjs',
+              "let opts = { with: { type: 'json' } };\nfunction* gen() { try { yield* 'ab'; } finally { opts = {}; } }\nconst it = gen();\nit.next();\nit.next();\nit.return();\nawait import('./data.json', opts);"
+            )
+          ).length
+        ).toBeGreaterThan(0);
+
+        expect(
+          (
+            await checkCode(
+              'gen-forof-destructure.mjs',
+              "function* gen() { yield { spec: './absent-destructured.mjs' }; }\nfor (const { spec } of gen()) { await import(spec); }"
+            )
+          ).some((m: string) => m.includes('absent-destructured.mjs'))
+        ).toBe(true);
       }
     },
     60000
@@ -529,15 +575,26 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         await yieldLoop();
       }
 
-      // 3. Node fallback: require(require.resolve('original-fs')) === require('original-fs'), import.meta.resolve('original-fs'), distinct fn wrappers, and shared constants
+      // 3. Node fallback & zero-instrumentation probe: caught failed imports + shadowed globalThis + original-fs lazy stream/realpath.native parity
       {
         const dOfs = cloneBuiltWorkspace(tmp, 'ofs-roundtrip');
+        fs.writeFileSync(
+          path.join(dOfs, 'dist-electron/electron/shadow-global.mjs'),
+          'const globalThis = { ok: true };\nexport default globalThis;\n'
+        );
+        fs.writeFileSync(
+          path.join(dOfs, 'dist-electron/electron/caught-boom.mjs'),
+          "const globalThis = 123;\nthrow new Error('expected caught module evaluation error');\n"
+        );
         fs.appendFileSync(
           path.join(dOfs, 'dist-electron/electron/main.js'),
           [
             '',
             "import __fs from 'node:fs';",
             "import __Mod, { createRequire as __cr } from 'node:module';",
+            "import __shadowed from './shadow-global.mjs';",
+            "if (!__shadowed?.ok) throw new Error('shadow-global import failed');",
+            "try { await import('./caught-boom.mjs'); } catch {}",
             'const __req = __cr(import.meta.url);',
             "if (__req.resolve('original-fs') !== 'original-fs') throw new Error('unexpected original-fs resolve: ' + __req.resolve('original-fs'));",
             "if (__req(__req.resolve('original-fs')) !== __req('original-fs')) throw new Error('original-fs round trip mismatch');",
@@ -545,6 +602,14 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
             "if (!__Mod.isBuiltin('original-fs')) throw new Error('Module.isBuiltin(original-fs) must be true');",
             "const __ofs = __req('original-fs');",
             "if (__ofs.readFileSync === __fs.readFileSync) throw new Error('original-fs methods must be distinct function references');",
+            "if (__ofs.ReadStream === __fs.ReadStream) throw new Error('original-fs.ReadStream must be distinct');",
+            "if (__ofs.WriteStream === __fs.WriteStream) throw new Error('original-fs.WriteStream must be distinct');",
+            "if (__ofs.FileReadStream === __fs.FileReadStream) throw new Error('original-fs.FileReadStream must be distinct');",
+            "if (__ofs.FileWriteStream === __fs.FileWriteStream) throw new Error('original-fs.FileWriteStream must be distinct');",
+            "if (__ofs.FileReadStream !== __ofs.ReadStream) throw new Error('original-fs.FileReadStream must alias original-fs.ReadStream');",
+            "if (__ofs.FileWriteStream !== __ofs.WriteStream) throw new Error('original-fs.FileWriteStream must alias original-fs.WriteStream');",
+            "if (__ofs.realpath.native === __fs.realpath.native) throw new Error('original-fs.realpath.native must be distinct');",
+            "if (__ofs.realpathSync.native === __fs.realpathSync.native) throw new Error('original-fs.realpathSync.native must be distinct');",
             "if (__ofs.constants !== __fs.constants) throw new Error('original-fs.constants should match fs.constants');",
             '',
           ].join('\n')

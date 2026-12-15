@@ -232,7 +232,42 @@ function valEquals(a, b, seen = new Set()) {
     if (a.vals.length !== b.vals.length) return false;
     return a.vals.every((av, i) => valEquals(av, b.vals[i], seen));
   }
-  if (a.k === 'req' || a.k === 'reqres') return a.base === b.base && !!a.dynBase === !!b.dynBase;
+  if (a.k === 'req' || a.k === 'reqres') {
+    if (a.base !== b.base || !!a.dynBase !== !!b.dynBase || !!a.boundUnknownSpread !== !!b.boundUnknownSpread) {
+      return false;
+    }
+    if (!!a.boundArg0 !== !!b.boundArg0) return false;
+    if (a.boundArg0 && !valEquals(a.boundArg0, b.boundArg0, seen)) return false;
+    return true;
+  }
+  if (a.k === 'creq' || a.k === 'get_builtin') {
+    if (!!a.boundUnknownSpread !== !!b.boundUnknownSpread) return false;
+    if (!!a.boundArg0 !== !!b.boundArg0) return false;
+    if (a.boundArg0 && !valEquals(a.boundArg0, b.boundArg0, seen)) return false;
+    return true;
+  }
+  if (a.k === 'npath_fn' || a.k === 'nurl_fn' || a.k === 'prom_static') {
+    if (a.op !== b.op || !!a.boundUnknownSpread !== !!b.boundUnknownSpread) return false;
+    const ba = a.boundArgs ?? [];
+    const bb = b.boundArgs ?? [];
+    if (ba.length !== bb.length) return false;
+    return ba.every((v, i) => valEquals(v, bb[i], seen));
+  }
+  if (a.k === 'url_tostr') return a.href === b.href;
+  if (a.k === 'bind_m' || a.k === 'call_m' || a.k === 'apply_m') {
+    return valEquals(a.target, b.target, seen);
+  }
+  if (a.k === 'prom') {
+    return (
+      (a.state ?? 'maybe') === (b.state ?? 'maybe') &&
+      valEquals(a.val ?? { k: 'undef' }, b.val ?? { k: 'undef' }, seen) &&
+      valEquals(a.rejVal ?? { k: 'undef' }, b.rejVal ?? { k: 'undef' }, seen)
+    );
+  }
+  if (a.k === 'prom_then' || a.k === 'prom_catch' || a.k === 'prom_finally') {
+    return valEquals(a.prom, b.prom, seen);
+  }
+  if (a.k === 'gen') return false;
   if (a.k === 'arr') {
     const pair = 'a:' + (a.id ?? 0) + ':' + (b.id ?? 0);
     if (seen.has(pair)) return true;
@@ -271,6 +306,7 @@ function valEquals(a, b, seen = new Set()) {
 const MAX_DENSE_ARR = 64;
 const MAX_SPARSE_ARR_ENTRIES = 2048;
 const MAX_ARRAY_SPREAD = 128;
+const PURE_PATHLESS_XE_CACHE = new Map();
 
 function getArrayElem(arr, idx) {
   if (idx < arr.elems.length) return arr.elems[idx];
@@ -303,6 +339,27 @@ function setArrayElem(arr, idx, val) {
   if (!arr.dyn && (arr.explicitLen !== undefined || idx >= curLen)) {
     if (idx >= curLen) arr.explicitLen = idx + 1;
   }
+}
+
+function copyArrayInto(dstArr, startOffset, srcArr) {
+  let nextIdx = startOffset;
+  for (let i = 0; i < srcArr.elems.length; i += 1) {
+    setArrayElem(dstArr, startOffset + i, srcArr.elems[i]);
+  }
+  if (srcArr.sparse) {
+    for (const [sk, sv] of srcArr.sparse.entries()) {
+      setArrayElem(dstArr, startOffset + sk, sv);
+    }
+  }
+  if (!srcArr.dyn) {
+    const srcLen = srcArr.explicitLen ?? srcArr.elems.length;
+    nextIdx = startOffset + srcLen;
+    dstArr.explicitLen = Math.max(dstArr.explicitLen ?? dstArr.elems.length, nextIdx);
+    return { nextIdx, becameDyn: false };
+  }
+  dstArr.dyn = true;
+  delete dstArr.explicitLen;
+  return { nextIdx, becameDyn: true };
 }
 
 function getArraySpreadInfo(arr) {
@@ -375,17 +432,33 @@ function evalLogicalVal(op, lv, rv) {
 }
 
 function isTrackableBranchVal(v) {
-  if (!v || v.k === 'dyn') return false;
+  if (!v || v.k === 'dyn' || v.k === 'del') return false;
   return (
     isCap(v) ||
     v.k === 'fn' ||
     v.k === 'str' ||
     v.k === 'url' ||
+    v.k === 'url_ctor' ||
+    v.k === 'url_tostr' ||
     v.k === 'imeta' ||
     v.k === 'obj' ||
     v.k === 'arr' ||
+    v.k === 'arr_push' ||
     v.k === 'gen' ||
+    v.k === 'gen_next' ||
+    v.k === 'gen_return' ||
     v.k === 'prom' ||
+    v.k === 'nprom_ctor' ||
+    v.k === 'prom_static' ||
+    v.k === 'prom_then' ||
+    v.k === 'prom_catch' ||
+    v.k === 'prom_finally' ||
+    v.k === 'prom_res_cb' ||
+    v.k === 'bind_m' ||
+    v.k === 'call_m' ||
+    v.k === 'apply_m' ||
+    v.k === 'refl_apply' ||
+    v.k === 'obj_assign' ||
     v.k === 'undef' ||
     v.k === 'prim'
   );
@@ -651,9 +724,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
     }
     if (target.k === 'prom') {
-      if (key === 'then') return { k: 'prom_then', val: target.val };
-      if (key === 'catch') return { k: 'prom_catch', val: target.val };
-      if (key === 'finally') return { k: 'prom_finally', val: target.val };
+      if (key === 'then') return { k: 'prom_then', prom: target, val: target.val };
+      if (key === 'catch') return { k: 'prom_catch', prom: target, val: target.val };
+      if (key === 'finally') return { k: 'prom_finally', prom: target, val: target.val };
     }
     if (target.k === 'nglob') {
       if (key === 'process') return { k: 'npos' };
@@ -765,7 +838,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const curNs = nsVal ?? { k: 'dyn' };
         nsAcc = nsAcc ? mergeBranchVals(nsAcc, curNs) : curNs;
       }
-      return { k: 'prom', val: nsAcc ?? { k: 'dyn' } };
+      return { k: 'prom', val: nsAcc ?? { k: 'dyn' }, rejVal: { k: 'dyn' }, state: 'maybe' };
     }
     if (e.type === Mn) {
       if (e.test?.type === le) {
@@ -792,7 +865,13 @@ export async function verifyProductionBundles(Mt, options = {}) {
     }
     if (e.type === In) {
       const inner = evalExpr(e.argument, env, modCtx, depth + 1);
-      return inner?.k === 'prom' ? inner.val : inner;
+      if (inner?.k === 'prom') return inner.val ?? { k: 'undef' };
+      if (inner?.k === 'choice') {
+        return inner.vals
+          .map((opt) => (opt?.k === 'prom' ? (opt.val ?? { k: 'undef' }) : opt))
+          .reduce((a, b) => mergeBranchVals(a, b));
+      }
+      return inner;
     }
     if (e.type === Nt && e.operator === '=') return evalExpr(e.right, env, modCtx, depth + 1);
     if (e.type === Jn && Array.isArray(e.expressions) && e.expressions.length > 0) {
@@ -888,9 +967,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (cal?.k === 'prom_static') {
         if (cal.op === 'resolve') {
           const v0 = arg0Known ? argVals[0] : { k: 'undef' };
-          return v0?.k === 'prom' ? v0 : { k: 'prom', val: v0 };
+          return v0?.k === 'prom' ? v0 : { k: 'prom', val: v0, rejVal: { k: 'undef' }, state: 'fulfilled' };
         }
-        if (cal.op === 'reject') return { k: 'prom', val: { k: 'dyn' }, rejected: true };
+        if (cal.op === 'reject') {
+          const r0 = arg0Known ? argVals[0] : { k: 'undef' };
+          return { k: 'prom', val: { k: 'undef' }, rejVal: r0, state: 'rejected' };
+        }
         if (cal.op === 'all' && arg0Known && argVals[0]?.k === 'arr') {
           const srcArr = argVals[0];
           const spInfo = getArraySpreadInfo(srcArr);
@@ -898,12 +980,14 @@ export async function verifyProductionBundles(Mt, options = {}) {
           return {
             k: 'prom',
             val: { k: 'arr', id: ++objSeq, fn: env?.f ?? 0, elems: unwrapped, dyn: spInfo.hasDynTail },
+            rejVal: { k: 'dyn' },
+            state: 'maybe',
           };
         }
-        return { k: 'prom', val: { k: 'dyn' } };
+        return { k: 'prom', val: { k: 'dyn' }, rejVal: { k: 'dyn' }, state: 'maybe' };
       }
       if (cal?.k === 'prom_then' || cal?.k === 'prom_catch' || cal?.k === 'prom_finally') {
-        return { k: 'prom', val: cal.val ?? { k: 'dyn' } };
+        return { k: 'prom', val: cal.val ?? { k: 'dyn' }, rejVal: { k: 'dyn' }, state: 'maybe' };
       }
       if (cal?.k === 'creq') {
         if (!cal.boundArg0 && !arg0Known && hasUnknownSpread) {
@@ -1036,16 +1120,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
         } else if (el.type === Xt) {
           const sv = evalExpr(el.argument, env, modCtx, depth + 1);
           if (sv.k === 'arr') {
-            const spInfo = getArraySpreadInfo(sv);
             if (!arrObj.dyn) {
-              for (const item of spInfo.items) {
-                setArrayElem(arrObj, writeIdx, item);
-                writeIdx += 1;
-                arrObj.explicitLen = writeIdx;
-              }
-            }
-            if (spInfo.hasDynTail) {
-              arrObj.dyn = true;
+              const cp = copyArrayInto(arrObj, writeIdx, sv);
+              writeIdx = cp.nextIdx;
+            } else {
               delete arrObj.explicitLen;
             }
           } else if (sv.k === 'str') {
@@ -1737,6 +1815,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
       for (const an of rawArgs ?? []) {
         if (!an) {
           out.push({ type: '__Val', __retVal: { k: 'undef' } });
+        } else if (an.type === '__ArrSpread' && an.arr) {
+          const spInfo = getArraySpreadInfo(an.arr);
+          for (const el of spInfo.items) out.push({ type: '__Val', __retVal: el });
+          if (spInfo.hasDynTail) out.push({ type: Xt, argument: { type: '__Val', __retVal: { k: 'dyn' } } });
         } else if (an.type === Xt) {
           const sv = evalExpr(an.argument, env, mCtx);
           if (sv.k === 'arr') {
@@ -2152,7 +2234,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
       else if (retVals.length === 1) finalRet = retVals[0];
       else finalRet = retVals.reduce((acc, rv) => mergeBranchVals(acc, rv));
       if (!genInst && fnNode.async && !fnNode.generator) {
-        return finalRet?.k === 'prom' ? finalRet : { k: 'prom', val: finalRet };
+        return finalRet?.k === 'prom'
+          ? finalRet
+          : { k: 'prom', val: finalRet, rejVal: { k: 'dyn' }, state: 'maybe' };
       }
       return finalRet;
     };
@@ -2271,14 +2355,53 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
       if (calVal.k === 'arr_push' && calVal.arr) {
         if (calVal.arr.fn === fnOwner) {
-          const sliceEnd = firstUnknownSpreadIdx === -1 ? argNodes.length : firstUnknownSpreadIdx;
+          const pushSrc = [
+            ...(Array.isArray(calVal.boundArgs)
+              ? calVal.boundArgs.map((bv) => ({ type: '__Val', __retVal: bv }))
+              : []),
+            ...(calVal.boundUnknownSpread
+              ? [{ type: Xt, argument: { type: '__Val', __retVal: { k: 'dyn' } } }]
+              : []),
+            ...(rawArgNodes ?? []),
+          ];
           if (!calVal.arr.dyn) {
             let writeIdx = calVal.arr.explicitLen ?? calVal.arr.elems.length;
-            for (let ai = 0; ai < sliceEnd; ai += 1) {
-              setArrayElem(calVal.arr, writeIdx, evalExpr(argNodes[ai], env, activeModCtx));
-              writeIdx += 1;
+            let hitUnknown = false;
+            for (const pNode of pushSrc) {
+              if (!pNode) {
+                setArrayElem(calVal.arr, writeIdx, { k: 'undef' });
+                writeIdx += 1;
+              } else if (pNode.type === '__ArrSpread' && pNode.arr) {
+                const cp = copyArrayInto(calVal.arr, writeIdx, pNode.arr);
+                writeIdx = cp.nextIdx;
+                if (cp.becameDyn) {
+                  hitUnknown = true;
+                  break;
+                }
+              } else if (pNode.type === Xt) {
+                const sv = evalExpr(pNode.argument, env, activeModCtx);
+                if (sv.k === 'arr') {
+                  const cp = copyArrayInto(calVal.arr, writeIdx, sv);
+                  writeIdx = cp.nextIdx;
+                  if (cp.becameDyn) {
+                    hitUnknown = true;
+                    break;
+                  }
+                } else if (sv.k === 'str') {
+                  for (const ch of Array.from(sv.v)) {
+                    setArrayElem(calVal.arr, writeIdx, { k: 'str', v: ch });
+                    writeIdx += 1;
+                  }
+                } else {
+                  hitUnknown = true;
+                  break;
+                }
+              } else {
+                setArrayElem(calVal.arr, writeIdx, evalExpr(pNode, env, activeModCtx));
+                writeIdx += 1;
+              }
             }
-            if (!hasUnknownSpread) {
+            if (!hitUnknown) {
               calVal.arr.explicitLen = writeIdx;
             } else {
               delete calVal.arr.explicitLen;
@@ -2549,16 +2672,18 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
       if (calVal.k === 'prom_res_cb' && calVal.bucket) {
         const v0 = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : { k: 'undef' };
-        calVal.bucket.push(v0?.k === 'prom' ? v0.val : v0);
+        calVal.bucket.push(calVal.isReject ? v0 : v0?.k === 'prom' ? v0.val : v0);
         return;
       }
       if (calVal.k === 'prom_static') {
-        let promRes = { k: 'prom', val: { k: 'dyn' } };
+        let promRes = { k: 'prom', val: { k: 'dyn' }, rejVal: { k: 'dyn' }, state: 'maybe' };
         if (calVal.op === 'resolve') {
           const v0 = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : { k: 'undef' };
-          promRes = v0?.k === 'prom' ? v0 : { k: 'prom', val: v0 };
+          promRes =
+            v0?.k === 'prom' ? v0 : { k: 'prom', val: v0, rejVal: { k: 'undef' }, state: 'fulfilled' };
         } else if (calVal.op === 'reject') {
-          promRes = { k: 'prom', val: { k: 'dyn' }, rejected: true };
+          const r0 = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : { k: 'undef' };
+          promRes = { k: 'prom', val: { k: 'undef' }, rejVal: r0, state: 'rejected' };
         } else if (calVal.op === 'all' && arg0Known) {
           const a0 = evalExpr(argNodes[0], env, activeModCtx);
           if (a0?.k === 'arr') {
@@ -2572,6 +2697,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
                 elems: spInfo.items.map((el) => (el?.k === 'prom' ? el.val : el)),
                 dyn: spInfo.hasDynTail,
               },
+              rejVal: { k: 'dyn' },
+              state: 'maybe',
             };
           }
         } else if ((calVal.op === 'race' || calVal.op === 'any') && arg0Known) {
@@ -2582,7 +2709,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
               const merged = spInfo.items
                 .map((el) => (el?.k === 'prom' ? el.val : el))
                 .reduce((a, b) => mergeBranchVals(a, b));
-              promRes = { k: 'prom', val: spInfo.hasDynTail ? mergeBranchVals(merged, { k: 'dyn' }) : merged };
+              promRes = {
+                k: 'prom',
+                val: spInfo.hasDynTail ? mergeBranchVals(merged, { k: 'dyn' }) : merged,
+                rejVal: { k: 'dyn' },
+                state: 'maybe',
+              };
             }
           }
         }
@@ -2590,16 +2722,41 @@ export async function verifyProductionBundles(Mt, options = {}) {
         return;
       }
       if (calVal.k === 'prom_then') {
+        const srcProm = calVal.prom ?? { k: 'prom', val: calVal.val ?? { k: 'undef' }, rejVal: { k: 'dyn' }, state: 'maybe' };
         const maxD = inUncalledPass ? (isRendererBundle ? 2 : 3) : 6;
-        let nextVal = calVal.val ?? { k: 'undef' };
+        const hasRejArg = argNodes.length >= 2 && (firstUnknownSpreadIdx === -1 || firstUnknownSpreadIdx >= 2);
+        const cb0 = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : null;
+        const cb1 = hasRejArg ? evalExpr(argNodes[1], env, activeModCtx) : null;
+        const hasCb0 = !!(cb0 && cb0.k !== 'undef' && !(cb0.k === 'prim' && !isCap(cb0)));
+        const hasCb1 = !!(cb1 && cb1.k !== 'undef' && !(cb1.k === 'prim' && !isCap(cb1)));
+        let outProm = srcProm;
         if (callDepth < maxD) {
-          if (arg0Known) {
-            const cb0 = evalExpr(argNodes[0], env, activeModCtx);
-            if (cb0 && cb0.k !== 'undef') {
+          if (srcProm.state === 'rejected') {
+            if (hasCb1) {
+              const holder1 = { type: '__ThenRejCall' };
+              dispatchCallee(
+                cb1,
+                [{ type: '__Val', __retVal: srcProm.rejVal ?? { k: 'dyn' } }],
+                env,
+                fnOwner,
+                condDepth,
+                callDepth,
+                holder1
+              );
+              const r1 = holder1.__retVal ?? { k: 'undef' };
+              outProm = r1?.k === 'prom' ? r1 : { k: 'prom', val: r1, rejVal: { k: 'dyn' }, state: 'fulfilled' };
+            } else {
+              outProm = srcProm;
+            }
+          } else {
+            let nextVal = srcProm.val ?? { k: 'undef' };
+            let nextRej = srcProm.state === 'fulfilled' ? { k: 'dyn' } : (srcProm.rejVal ?? { k: 'dyn' });
+            let nextState = srcProm.state ?? 'maybe';
+            if (hasCb0) {
               const holder0 = { type: '__ThenCall' };
               dispatchCallee(
                 cb0,
-                [{ type: '__Val', __retVal: calVal.val ?? { k: 'undef' } }],
+                [{ type: '__Val', __retVal: srcProm.val ?? { k: 'undef' } }],
                 env,
                 fnOwner,
                 condDepth,
@@ -2607,17 +2764,33 @@ export async function verifyProductionBundles(Mt, options = {}) {
                 holder0
               );
               const r0 = holder0.__retVal ?? { k: 'undef' };
-              nextVal = r0?.k === 'prom' ? r0.val : r0;
+              if (r0?.k === 'prom') {
+                nextVal = r0.val;
+                nextRej = r0.rejVal ?? { k: 'dyn' };
+                nextState = r0.state ?? 'maybe';
+              } else if (r0?.k === 'choice' && r0.vals.some((v) => v?.k === 'prom')) {
+                const asProms = r0.vals.map((v) =>
+                  v?.k === 'prom' ? v : { k: 'prom', val: v, rejVal: { k: 'undef' }, state: 'fulfilled' }
+                );
+                if (!hasCb1 || srcProm.state === 'fulfilled') {
+                  outProm = asProms.reduce((a, b) => mergeBranchVals(a, b));
+                  if (callAstNode) callAstNode.__retVal = outProm;
+                  return;
+                }
+                nextVal = asProms.map((p) => p.val ?? { k: 'undef' }).reduce((a, b) => mergeBranchVals(a, b));
+                nextRej = asProms.map((p) => p.rejVal ?? { k: 'undef' }).reduce((a, b) => mergeBranchVals(a, b));
+                nextState = 'maybe';
+              } else {
+                nextVal = r0;
+                nextState = srcProm.state === 'fulfilled' ? 'fulfilled' : 'maybe';
+              }
             }
-          }
-          if (argNodes.length >= 2 && (firstUnknownSpreadIdx === -1 || firstUnknownSpreadIdx >= 2)) {
-            const cb1 = evalExpr(argNodes[1], env, activeModCtx);
-            if (cb1 && cb1.k !== 'undef') {
+            if (hasCb1 && srcProm.state !== 'fulfilled') {
               const preRejSnap = createStateSnapshot(env, fnOwner);
               const holder1 = { type: '__ThenRejCall' };
               dispatchCallee(
                 cb1,
-                [{ type: '__Val', __retVal: { k: 'dyn' } }],
+                [{ type: '__Val', __retVal: srcProm.rejVal ?? { k: 'dyn' } }],
                 env,
                 fnOwner,
                 condDepth + 1,
@@ -2628,45 +2801,65 @@ export async function verifyProductionBundles(Mt, options = {}) {
               mergeStateSnapshots(preRejSnap, [preRejSnap, postRejSnap]);
               const r1 = holder1.__retVal ?? { k: 'undef' };
               nextVal = mergeBranchVals(nextVal, r1?.k === 'prom' ? r1.val : r1);
+              nextState = 'maybe';
             }
+            outProm = { k: 'prom', val: nextVal ?? { k: 'undef' }, rejVal: nextRej, state: nextState };
           }
         }
         if (callAstNode) {
-          callAstNode.__retVal = { k: 'prom', val: nextVal ?? { k: 'undef' } };
+          callAstNode.__retVal = outProm;
         }
         return;
       }
       if (calVal.k === 'prom_catch' && arg0Known) {
+        const srcProm = calVal.prom ?? { k: 'prom', val: calVal.val ?? { k: 'undef' }, rejVal: { k: 'dyn' }, state: 'maybe' };
         const cb = evalExpr(argNodes[0], env, activeModCtx);
-        let nextVal = calVal.val ?? { k: 'undef' };
         const maxD = inUncalledPass ? (isRendererBundle ? 2 : 3) : 6;
+        let outProm = srcProm;
         if (cb && cb.k !== 'undef' && callDepth < maxD) {
-          const preCatchSnap = createStateSnapshot(env, fnOwner);
-          const holder = { type: '__CatchCall' };
-          dispatchCallee(
-            cb,
-            [{ type: '__Val', __retVal: { k: 'dyn' } }],
-            env,
-            fnOwner,
-            condDepth + 1,
-            callDepth,
-            holder
-          );
-          const postCatchSnap = createStateSnapshot(env, fnOwner);
-          mergeStateSnapshots(preCatchSnap, [preCatchSnap, postCatchSnap]);
-          const r1 = holder.__retVal ?? { k: 'undef' };
-          nextVal = mergeBranchVals(nextVal, r1?.k === 'prom' ? r1.val : r1);
+          if (srcProm.state === 'rejected') {
+            const holder = { type: '__CatchCall' };
+            dispatchCallee(
+              cb,
+              [{ type: '__Val', __retVal: srcProm.rejVal ?? { k: 'dyn' } }],
+              env,
+              fnOwner,
+              condDepth,
+              callDepth,
+              holder
+            );
+            const r1 = holder.__retVal ?? { k: 'undef' };
+            outProm = r1?.k === 'prom' ? r1 : { k: 'prom', val: r1, rejVal: { k: 'dyn' }, state: 'fulfilled' };
+          } else if (srcProm.state !== 'fulfilled') {
+            const preCatchSnap = createStateSnapshot(env, fnOwner);
+            const holder = { type: '__CatchCall' };
+            dispatchCallee(
+              cb,
+              [{ type: '__Val', __retVal: srcProm.rejVal ?? { k: 'dyn' } }],
+              env,
+              fnOwner,
+              condDepth + 1,
+              callDepth,
+              holder
+            );
+            const postCatchSnap = createStateSnapshot(env, fnOwner);
+            mergeStateSnapshots(preCatchSnap, [preCatchSnap, postCatchSnap]);
+            const r1 = holder.__retVal ?? { k: 'undef' };
+            const nextVal = mergeBranchVals(srcProm.val ?? { k: 'undef' }, r1?.k === 'prom' ? r1.val : r1);
+            outProm = { k: 'prom', val: nextVal, rejVal: { k: 'dyn' }, state: 'maybe' };
+          }
         }
-        if (callAstNode) callAstNode.__retVal = { k: 'prom', val: nextVal };
+        if (callAstNode) callAstNode.__retVal = outProm;
         return;
       }
       if (calVal.k === 'prom_finally' && arg0Known) {
+        const srcProm = calVal.prom ?? { k: 'prom', val: calVal.val ?? { k: 'undef' }, rejVal: { k: 'dyn' }, state: 'maybe' };
         const cb = evalExpr(argNodes[0], env, activeModCtx);
         const maxD = inUncalledPass ? (isRendererBundle ? 2 : 3) : 6;
         if (cb && cb.k !== 'undef' && callDepth < maxD) {
           dispatchCallee(cb, [], env, fnOwner, condDepth, callDepth, null);
         }
-        if (callAstNode) callAstNode.__retVal = { k: 'prom', val: calVal.val ?? { k: 'undef' } };
+        if (callAstNode) callAstNode.__retVal = srcProm;
         return;
       }
       if (calVal.k === 'obj_assign' && arg0Known) {
@@ -2736,12 +2929,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
           const isCollect = !!activeGenState.collectOnly;
           if (node.delegate && node.argument) {
             let delState = activeGenInstance?.delegatedMap?.get(node) ?? null;
-            const delVal = delState
-              ? delState.val
-              : !isCollect
-                ? evalExpr(node.argument, y, activeModCtx)
-                : null;
-            if (!isCollect && !delState && activeGenInstance?.delegatedMap && delVal?.k === 'gen') {
+            const delVal = delState ? delState.val : evalExpr(node.argument, y, activeModCtx);
+            if (!isCollect && !delState && activeGenInstance?.delegatedMap && delVal) {
               delState = { val: delVal, yieldsDone: 0 };
               activeGenInstance.delegatedMap.set(node, delState);
             }
@@ -3199,6 +3388,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
       if (node.type === Ge || node.type === Ke) {
         walkNode(node.right, v, condDepth, y, T, dead, callDepth);
+        const loopLhsPat =
+          node.left?.type === Ae ? node.left.declarations?.[0]?.id ?? null : node.left ?? null;
         if (isLive() && node.type === Ke) {
           const rv = evalExpr(node.right, y, activeModCtx);
           if (rv?.k === 'gen' && rv.fn) {
@@ -3220,7 +3411,16 @@ export async function verifyProductionBundles(Mt, options = {}) {
               iterCount += 1;
               const yVal = rv.lastYieldedVal ?? { k: 'dyn' };
               walkNode(node.left, v, condDepth, y, T, false, callDepth);
-              for (const nm of bound) assignVar(y, nm, yVal, v, condDepth, false);
+              if (loopLhsPat) {
+                bindPattern(
+                  loopLhsPat,
+                  yVal,
+                  y,
+                  activeModCtx,
+                  (nm, vl) => assignVar(y, nm, vl, v, condDepth, false),
+                  (defNode) => walkNode(defNode, v, condDepth, y, T, false, callDepth)
+                );
+              }
               walkNode(node.body, v, condDepth, y, T, false, callDepth);
               if (exitsFirst) {
                 if (!rv.done) {
@@ -3240,12 +3440,15 @@ export async function verifyProductionBundles(Mt, options = {}) {
           }
         }
         const rhs = node.right;
+        const rhsVal = isLive() && node.type === Ke && rhs ? evalExpr(rhs, y, activeModCtx) : null;
         const emptyIter =
           (rhs?.type === mt && rhs.elements.length === 0) ||
+          (rhsVal?.k === 'arr' && !rhsVal.dyn && (rhsVal.explicitLen ?? rhsVal.elems.length) === 0) ||
           (node.type === Ge && rhs?.type === Ft && rhs.properties.length === 0) ||
           (rhs?.type === le && (rhs.value === '' || rhs.value === null));
         const nonEmptyIter =
           (rhs?.type === mt && rhs.elements.length > 0) ||
+          (rhsVal?.k === 'arr' && !rhsVal.dyn && (rhsVal.explicitLen ?? rhsVal.elems.length) > 0) ||
           (rhs?.type === le && typeof rhs.value === 'string' && rhs.value.length > 0);
         walkNode(node.left, v, emptyIter ? condDepth + 1 : condDepth, y, T, dead || emptyIter, callDepth);
         const bound = new Set();
@@ -3255,7 +3458,27 @@ export async function verifyProductionBundles(Mt, options = {}) {
           collectPatternNames(node.left, bound);
         }
         if (!emptyIter) {
-          for (const nm of bound) assignVar(y, nm, { k: 'dyn' }, v, nonEmptyIter ? condDepth : condDepth + 1, !isLive());
+          const effDepth = nonEmptyIter ? condDepth : condDepth + 1;
+          let elemVal = { k: 'dyn' };
+          if (isLive() && node.type === Ke && rhsVal?.k === 'arr') {
+            const spInfo = getArraySpreadInfo(rhsVal);
+            if (spInfo.items.length > 0) {
+              const merged = spInfo.items.reduce((a, b) => mergeBranchVals(a, b));
+              elemVal = spInfo.hasDynTail ? mergeBranchVals(merged, { k: 'dyn' }) : merged;
+            }
+          }
+          if (isLive() && loopLhsPat && elemVal.k !== 'dyn') {
+            bindPattern(
+              loopLhsPat,
+              elemVal,
+              y,
+              activeModCtx,
+              (nm, vl) => assignVar(y, nm, vl, v, effDepth, false),
+              (defNode) => walkNode(defNode, v, effDepth, y, T, false, callDepth)
+            );
+          } else {
+            for (const nm of bound) assignVar(y, nm, { k: 'dyn' }, v, effDepth, !isLive());
+          }
         }
         walkNode(node.body, v, nonEmptyIter ? condDepth : condDepth + 1, y, T, dead || emptyIter, callDepth);
         return;
@@ -3393,6 +3616,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
         if (isPromCtor && isLive()) {
           const bucket = [];
+          const rejBucket = [];
           if (firstUnknownSpreadIdx !== 0 && evalArgs.length >= 1 && evalArgs[0]) {
             const maxD = inUncalledPass ? (isRendererBundle ? 2 : 3) : 6;
             if (callDepth < maxD) {
@@ -3400,7 +3624,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
                 evalArgs[0],
                 [
                   { type: '__Val', __retVal: { k: 'prom_res_cb', bucket } },
-                  { type: '__Val', __retVal: { k: 'dyn' } },
+                  { type: '__Val', __retVal: { k: 'prom_res_cb', bucket: rejBucket, isReject: true } },
                 ],
                 y,
                 v,
@@ -3412,11 +3636,28 @@ export async function verifyProductionBundles(Mt, options = {}) {
           }
           const resolvedVal =
             bucket.length === 0
-              ? { k: 'dyn' }
+              ? { k: 'undef' }
               : bucket.length === 1
                 ? bucket[0]
                 : bucket.reduce((a, b) => mergeBranchVals(a, b));
-          node.__retVal = { k: 'prom', val: resolvedVal };
+          const rejectedVal =
+            rejBucket.length === 0
+              ? { k: 'dyn' }
+              : rejBucket.length === 1
+                ? rejBucket[0]
+                : rejBucket.reduce((a, b) => mergeBranchVals(a, b));
+          const promState =
+            bucket.length > 0 && rejBucket.length === 0
+              ? 'fulfilled'
+              : rejBucket.length > 0 && bucket.length === 0
+                ? 'rejected'
+                : 'maybe';
+          node.__retVal = {
+            k: 'prom',
+            val: bucket.length === 0 && rejBucket.length === 0 ? { k: 'dyn' } : resolvedVal,
+            rejVal: rejectedVal,
+            state: promState,
+          };
           return;
         }
         if (
@@ -3479,9 +3720,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
             if (arg.type === Xt) {
               const sv = evalExpr(arg.argument, y, activeModCtx);
               if (sv.k === 'arr') {
-                const spInfo = getArraySpreadInfo(sv);
-                for (const el of spInfo.items) evalArgs.push({ type: '__Val', __retVal: el });
-                if (spInfo.hasDynTail) evalArgs.push({ type: Xt, argument: { type: '__Val', __retVal: { k: 'dyn' } } });
+                evalArgs.push({ type: '__ArrSpread', arr: sv });
               } else if (sv.k === 'str') {
                 for (const ch of Array.from(sv.v)) {
                   evalArgs.push({ type: '__Val', __retVal: { k: 'str', v: ch } });
@@ -3625,6 +3864,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
     const cacheKey = `${mode}:${moduleFilePath ?? ''}:${code}`;
     const cached = jsCache.get(cacheKey);
     if (cached !== undefined) return cached;
+    const pureKey = resolveLocalImportedVal === null ? `${mode}::${code}` : null;
+    if (pureKey !== null) {
+      const pureCached = PURE_PATHLESS_XE_CACHE.get(pureKey);
+      if (pureCached !== undefined) return pureCached;
+    }
 
     let valid = false;
     let details = {
@@ -3677,6 +3921,16 @@ export async function verifyProductionBundles(Mt, options = {}) {
     const res = { valid, ...details };
     if (jsCache.size > 512) jsCache.clear();
     jsCache.set(cacheKey, res);
+    if (
+      pureKey !== null &&
+      res.cjsRequireSpecs.length === 0 &&
+      res.cjsResolveSpecs.length === 0 &&
+      res.esmSpecs.every((s) => !s.baseHref && !s.basePath) &&
+      (!res.exportedValMap || res.exportedValMap.size === 0)
+    ) {
+      if (PURE_PATHLESS_XE_CACHE.size >= 64) PURE_PATHLESS_XE_CACHE.clear();
+      PURE_PATHLESS_XE_CACHE.set(pureKey, res);
+    }
     return res;
   }
 

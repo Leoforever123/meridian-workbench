@@ -436,22 +436,79 @@ if (!process.versions.electron) {
       }
     } catch {}
   }
+  const fnWrapMap = new WeakMap();
+  const fnInternalKeys = new Set(['length', 'name', 'prototype', 'arguments', 'caller']);
+  const wrapOrigFn = (origFn, srcReceiver = null, cloneReceiver = null) => {
+    const cached = fnWrapMap.get(origFn);
+    if (cached) return cached;
+    const wrapped = function (...fnArgs) {
+      if (new.target) {
+        return Reflect.construct(origFn, fnArgs, new.target === wrapped ? origFn : new.target);
+      }
+      const recv = cloneReceiver && this === cloneReceiver ? srcReceiver : this;
+      return Reflect.apply(origFn, recv, fnArgs);
+    };
+    fnWrapMap.set(origFn, wrapped);
+    try {
+      const subDescs = Object.getOwnPropertyDescriptors(origFn);
+      for (const sk of Reflect.ownKeys(subDescs)) {
+        const sDesc = subDescs[sk];
+        if (!sDesc) continue;
+        if (!fnInternalKeys.has(sk) && 'value' in sDesc && typeof sDesc.value === 'function') {
+          Object.defineProperty(wrapped, sk, { ...sDesc, value: wrapOrigFn(sDesc.value) });
+        } else {
+          try {
+            Object.defineProperty(wrapped, sk, sDesc);
+          } catch {}
+        }
+      }
+    } catch {}
+    return wrapped;
+  };
   const cloneOriginalFsNamespace = (srcObj, extraProps = null) => {
     const clone = Object.create(Object.getPrototypeOf(srcObj));
     const descs = Object.getOwnPropertyDescriptors(srcObj);
-    for (const [k, desc] of Object.entries(descs)) {
-      if ('value' in desc && typeof desc.value === 'function') {
-        const origFn = desc.value;
-        const wrapped = function (...fnArgs) {
-          if (new.target) {
-            return Reflect.construct(origFn, fnArgs, new.target === wrapped ? origFn : new.target);
-          }
-          return Reflect.apply(origFn, this === clone ? srcObj : this, fnArgs);
-        };
-        try {
-          Object.defineProperties(wrapped, Object.getOwnPropertyDescriptors(origFn));
-        } catch {}
-        Object.defineProperty(clone, k, { ...desc, value: wrapped });
+    for (const k of Reflect.ownKeys(descs)) {
+      const desc = descs[k];
+      if (!desc) continue;
+      if ('value' in desc) {
+        if (typeof desc.value === 'function' && k !== 'Utf8Stream') {
+          Object.defineProperty(clone, k, {
+            ...desc,
+            value: wrapOrigFn(desc.value, srcObj, clone),
+          });
+        } else {
+          Object.defineProperty(clone, k, desc);
+        }
+      } else if (typeof desc.get === 'function') {
+        let overridden = false;
+        let overrideVal;
+        Object.defineProperty(clone, k, {
+          enumerable: desc.enumerable,
+          configurable: desc.configurable,
+          get() {
+            if (overridden) return overrideVal;
+            if (
+              (k === 'F_OK' || k === 'R_OK' || k === 'W_OK' || k === 'X_OK') &&
+              srcObj.constants &&
+              k in srcObj.constants
+            ) {
+              return srcObj.constants[k];
+            }
+            const v = desc.get.call(srcObj);
+            return typeof v === 'function' && k !== 'Utf8Stream'
+              ? wrapOrigFn(v, srcObj, clone)
+              : v;
+          },
+          ...(desc.set
+            ? {
+                set(nv) {
+                  overridden = true;
+                  overrideVal = nv;
+                },
+              }
+            : {}),
+        });
       } else {
         Object.defineProperty(clone, k, desc);
       }
@@ -845,17 +902,7 @@ await new Promise((resolve, reject) => {
         }
         const loaded = nextLoad(url, context);
         if (loaded && loaded.format === 'module' && url.startsWith('file:')) {
-          const rawText =
-            loaded.source != null
-              ? typeof loaded.source === 'string'
-                ? loaded.source
-                : Buffer.from(loaded.source).toString('utf8')
-              : fs.readFileSync(fileURLToPath(url), 'utf8');
           globalThis.__meridianPendingEsm.add(url);
-          return {
-            ...loaded,
-            source: \`\${rawText}\\n;globalThis.__meridianPendingEsm.delete(\${JSON.stringify(url)});\\n\`,
-          };
         }
         return loaded;
       },
@@ -912,25 +959,36 @@ await new Promise((resolve, reject) => {
     console.error(err);
     process.exit(1);
   });
-  process.on('beforeExit', () => {
-    if (globalThis.__meridianPendingEsm.size > 0) {
+  let settlementAuditRunning = false;
+  process.on('beforeExit', async () => {
+    if (settlementAuditRunning || globalThis.__meridianPendingEsm.size === 0) return;
+    settlementAuditRunning = true;
+    const settledUrls = new Set();
+    const probedUrls = new Set();
+    while (probedUrls.size < globalThis.__meridianPendingEsm.size) {
+      for (const u of globalThis.__meridianPendingEsm) {
+        if (probedUrls.has(u)) continue;
+        probedUrls.add(u);
+        import(u).then(
+          () => {
+            settledUrls.add(u);
+          },
+          () => {
+            settledUrls.add(u);
+          }
+        );
+      }
+      await new Promise((r) => setImmediate(r));
+    }
+    const unsettled = Array.from(globalThis.__meridianPendingEsm).filter((u) => !settledUrls.has(u));
+    if (unsettled.length > 0) {
       console.error(
-        new Error(
-          \`Unsettled staged ESM module evaluation: \${Array.from(globalThis.__meridianPendingEsm).join(', ')}\`
-        )
+        new Error(\`Unsettled staged ESM module evaluation: \${unsettled.join(', ')}\`)
       );
       process.exit(1);
     }
-  });
-  process.on('exit', (code) => {
-    if (code === 0 && globalThis.__meridianPendingEsm.size > 0) {
-      console.error(
-        new Error(
-          \`Unsettled staged ESM module evaluation at exit: \${Array.from(globalThis.__meridianPendingEsm).join(', ')}\`
-        )
-      );
-      process.exitCode = 1;
-    }
+    globalThis.__meridianPendingEsm.clear();
+    settlementAuditRunning = false;
   });
 
   setTimeout(() => {
