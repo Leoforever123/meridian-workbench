@@ -241,18 +241,137 @@ function readAndValidatePackageJson(pkgJsonPath, label) {
   return parsed;
 }
 
-async function verifyStagedAppRuntimeDependencies(destAppDir, expectedDeps) {
+async function collectExternalBareSpecifiersAst(dirPath) {
+  const acorn = await import('acorn');
+  const bareSpecs = new Set();
+  const builtins = new Set([
+    'electron', 'fs', 'path', 'os', 'url', 'util', 'crypto', 'http', 'https',
+    'net', 'tls', 'dns', 'stream', 'zlib', 'events', 'buffer', 'child_process',
+    'worker_threads', 'sqlite', 'assert', 'module', 'vm', 'timers', 'process',
+    'diagnostics_channel', 'perf_hooks', 'readline', 'string_decoder', 'tty', 'v8'
+  ]);
+  const addSpec = (s) => {
+    if (typeof s !== 'string' || !s) return;
+    if (s.startsWith('.') || s.startsWith('/') || s.startsWith('node:') || s.startsWith('file:') || s.startsWith('data:')) return;
+    const pkgName = s.startsWith('@') ? s.split('/').slice(0, 2).join('/') : s.split('/')[0];
+    if (builtins.has(pkgName)) return;
+    bareSpecs.add(s);
+  };
+  const strLit = (n) => {
+    if (!n) return null;
+    if (n.type === 'Literal' && typeof n.value === 'string') return n.value;
+    if (n.type === 'TemplateLiteral' && n.expressions.length === 0 && n.quasis.length === 1) {
+      return n.quasis[0].value.cooked ?? null;
+    }
+    return null;
+  };
+  const walkAst = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (
+      (node.type === 'ImportDeclaration' ||
+        node.type === 'ExportNamedDeclaration' ||
+        node.type === 'ExportAllDeclaration') &&
+      typeof node.source?.value === 'string'
+    ) {
+      addSpec(node.source.value);
+    } else if (node.type === 'ImportExpression' && node.source) {
+      addSpec(strLit(node.source));
+    } else if (node.type === 'CallExpression' && Array.isArray(node.arguments) && node.arguments.length >= 1) {
+      const c = node.callee;
+      if (
+        (c?.type === 'Identifier' && c.name === 'require') ||
+        (c?.type === 'MemberExpression' &&
+          !c.computed &&
+          c.object?.type === 'Identifier' &&
+          c.object.name === 'require' &&
+          c.property?.type === 'Identifier' &&
+          c.property.name === 'resolve')
+      ) {
+        addSpec(strLit(node.arguments[0]));
+      }
+    }
+    for (const k of Object.keys(node)) {
+      if (k === 'loc' || k === 'range' || k === 'start' || k === 'end') continue;
+      const v = node[k];
+      if (Array.isArray(v)) {
+        for (const child of v) if (child && typeof child.type === 'string') walkAst(child);
+      } else if (v && typeof v.type === 'string') {
+        walkAst(v);
+      }
+    }
+  };
+  const walkDir = (d) => {
+    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, ent.name);
+      if (ent.isDirectory()) walkDir(full);
+      else if (/\.(?:[mc]?js)$/i.test(ent.name)) {
+        const raw = stripUtf8Bom(fs.readFileSync(full, 'utf8'));
+        const body = raw.startsWith('#!') ? raw.replace(/^#![^\r\n]*/, '') : raw;
+        let ast = null;
+        if (!ent.name.toLowerCase().endsWith('.cjs')) {
+          try {
+            ast = acorn.parse(body, { ecmaVersion: 'latest', sourceType: 'module' });
+          } catch {
+            // fall through to CJS wrapper
+          }
+        }
+        if (!ast) {
+          ast = acorn.parse(
+            `(function (exports, require, module, __filename, __dirname) { ${body}\n});`,
+            { ecmaVersion: 'latest', sourceType: 'script' }
+          );
+        }
+        walkAst(ast);
+      }
+    }
+  };
+  walkDir(dirPath);
+  return Array.from(bareSpecs).sort();
+}
+
+async function verifyStagedAppRuntimeDependencies(destAppDir, expectedDeps, mainRelPath) {
+  const astBareSpecs = await collectExternalBareSpecifiersAst(path.join(destAppDir, 'dist-electron'));
+  const appRootUrl = url.pathToFileURL(path.resolve(destAppDir) + path.sep).href;
+  const loaderSrc = [
+    'export async function resolve(specifier, context, nextResolve) {',
+    '  const res = await nextResolve(specifier, context);',
+    `  if (res.url.startsWith('file:') && !res.url.startsWith(${JSON.stringify(appRootUrl)})) {`,
+    '    const err = new Error(`ERR_MODULE_NOT_FOUND: \'${specifier}\' escaped staged app directory (${res.url})`);',
+    "    err.code = 'ERR_MODULE_NOT_FOUND';",
+    '    throw err;',
+    '  }',
+    '  return res;',
+    '}',
+  ].join('\n');
+  const regHookDataUrl = `data:text/javascript,${encodeURIComponent(
+    `import { register } from 'node:module'; register(${JSON.stringify(
+      `data:text/javascript,${encodeURIComponent(loaderSrc)}`
+    )}, import.meta.url);`
+  )}`;
+
   const probeScript = `
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 const appDir = process.cwd();
+const appRootHref = pathToFileURL(appDir + path.sep).href;
 const nmRootUrl = pathToFileURL(path.join(appDir, 'node_modules') + path.sep).href;
-const directDeps = JSON.parse(process.argv[1]);
+const { directDeps, astBareSpecs, mainRelPath, regHookDataUrl } = JSON.parse(process.argv[1]);
 
-const bareSpecs = new Set();
+const reqFromApp = createRequire(path.join(appDir, 'package.json'));
+const resolvedMain = reqFromApp.resolve('./');
+if (!resolvedMain.startsWith(appDir + path.sep) || !fs.statSync(resolvedMain).isFile()) {
+  throw new Error(\`Invalid staged package main entry: \${mainRelPath}\`);
+}
+const resolvedMainEsm = fileURLToPath(import.meta.resolve('./' + mainRelPath.replace(/^\\/+/, '')));
+if (!resolvedMainEsm.startsWith(appDir + path.sep) || !fs.statSync(resolvedMainEsm).isFile()) {
+  throw new Error(\`Missing staged ESM main entry: \${mainRelPath}\`);
+}
+
+const bareSpecs = new Set(astBareSpecs);
 for (const dep of directDeps) {
   if (dep.startsWith('@types/') || dep.startsWith('@fontsource')) continue;
   const dp = JSON.parse(fs.readFileSync(path.join(appDir, 'node_modules', dep, 'package.json'), 'utf8'));
@@ -263,31 +382,6 @@ for (const dep of directDeps) {
     bareSpecs.add(dep);
   }
 }
-const builtins = new Set([
-  'electron', 'fs', 'path', 'os', 'url', 'util', 'crypto', 'http', 'https',
-  'net', 'tls', 'dns', 'stream', 'zlib', 'events', 'buffer', 'child_process',
-  'worker_threads', 'sqlite', 'assert', 'module', 'vm', 'timers', 'process'
-]);
-
-const collectBareImports = (dir) => {
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) collectBareImports(full);
-    else if (/\\.(?:[mc]?js)$/i.test(ent.name)) {
-      const src = fs.readFileSync(full, 'utf8');
-      const re = /(?:from\\s+|import\\s*\\(\\s*|require\\s*\\(\\s*)['"]([^'"]+)['"]/g;
-      let m;
-      while ((m = re.exec(src)) !== null) {
-        const s = m[1];
-        if (!s || s.startsWith('.') || s.startsWith('/') || s.startsWith('node:') || s.startsWith('file:')) continue;
-        const pkgName = s.startsWith('@') ? s.split('/').slice(0, 2).join('/') : s.split('/')[0];
-        if (builtins.has(pkgName)) continue;
-        bareSpecs.add(s);
-      }
-    }
-  }
-};
-collectBareImports(path.join(appDir, 'dist-electron'));
 
 for (const spec of bareSpecs) {
   let resolvedHref;
@@ -296,7 +390,7 @@ for (const spec of bareSpecs) {
   } catch (err) {
     throw new Error(\`Staged dependency resolution failed for '\${spec}': \${err.message}\`);
   }
-  if (!resolvedHref.startsWith(nmRootUrl)) {
+  if (!resolvedHref.startsWith(nmRootUrl) || !resolvedHref.startsWith(appRootHref)) {
     throw new Error(\`Staged dependency '\${spec}' escaped staged node_modules: \${resolvedHref}\`);
   }
   const resolvedPath = fileURLToPath(resolvedHref);
@@ -307,7 +401,7 @@ for (const spec of bareSpecs) {
 
 await new Promise((resolve, reject) => {
   const w = new Worker(path.join(appDir, 'dist-electron/core/ledger-worker.js'), {
-    execArgv: [],
+    execArgv: ['--import', regHookDataUrl],
     workerData: { dataDir: process.env.TMPDIR || '/tmp', dbFilename: ':memory:' },
   });
   let settled = false;
@@ -327,7 +421,14 @@ await new Promise((resolve, reject) => {
 `;
   runChecked(
     process.execPath,
-    ['--input-type=module', '-e', probeScript, JSON.stringify(expectedDeps)],
+    [
+      '--import',
+      regHookDataUrl,
+      '--input-type=module',
+      '-e',
+      probeScript,
+      JSON.stringify({ directDeps: expectedDeps, astBareSpecs, mainRelPath, regHookDataUrl }),
+    ],
     {
       cwd: destAppDir,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_PATH: '' },
@@ -336,9 +437,20 @@ await new Promise((resolve, reject) => {
 }
 
 async function stageProductionAppPayload(destAppDir) {
-  await verifyBuiltArtifactsComplete();
   const livePkgJson = readAndValidatePackageJson(path.join(rootDir, 'package.json'), 'root package.json');
   const liveLockJson = readAndValidatePackageJson(path.join(rootDir, 'package-lock.json'), 'root package-lock.json');
+  if (typeof livePkgJson.main !== 'string' || !livePkgJson.main.trim()) {
+    throw new Error('Invalid root package.json: missing non-empty "main" entry');
+  }
+  const mainAbs = path.resolve(rootDir, livePkgJson.main);
+  if (
+    !mainAbs.startsWith(rootDir + path.sep) ||
+    !fs.existsSync(mainAbs) ||
+    !fs.statSync(mainAbs).isFile()
+  ) {
+    throw new Error(`Missing root package.json "main" build artifact: ${livePkgJson.main}`);
+  }
+  await verifyBuiltArtifactsComplete();
   fs.mkdirSync(destAppDir, { recursive: true });
 
   fs.cpSync(path.join(rootDir, 'dist'), path.join(destAppDir, 'dist'), { recursive: true });
@@ -383,7 +495,7 @@ async function stageProductionAppPayload(destAppDir) {
     );
   }
 
-  const stagedKeys = new Set();
+  const stagedModManifests = new Map();
   for (const lockKey of Object.keys(lockPackages).sort()) {
     const meta = lockPackages[lockKey];
     if (!lockKey.startsWith('node_modules/') || meta?.dev === true) continue;
@@ -417,10 +529,34 @@ async function stageProductionAppPayload(destAppDir) {
       dereference: false,
       filter: (srcPath) => path.basename(srcPath) !== 'node_modules',
     });
-    stagedKeys.add(lockKey);
+    stagedModManifests.set(lockKey, { dstModDir, modPkg });
   }
 
-  await verifyStagedAppRuntimeDependencies(destAppDir, directDepNames);
+  // Enforce complete transitive dependency closure strictly inside destAppDir/node_modules
+  for (const [lockKey, { dstModDir, modPkg }] of stagedModManifests.entries()) {
+    const optDeps = modPkg.optionalDependencies ?? {};
+    for (const transDep of Object.keys(modPkg.dependencies ?? {})) {
+      if (Object.prototype.hasOwnProperty.call(optDeps, transDep)) continue;
+      let foundInStaged = false;
+      let curDir = dstModDir;
+      while (curDir === destAppDir || curDir.startsWith(destAppDir + path.sep)) {
+        const candPkg = path.join(curDir, 'node_modules', transDep, 'package.json');
+        if (fs.existsSync(candPkg) && fs.statSync(candPkg).isFile()) {
+          foundInStaged = true;
+          break;
+        }
+        if (curDir === destAppDir) break;
+        curDir = path.dirname(curDir);
+      }
+      if (!foundInStaged) {
+        throw new Error(
+          `Inconsistent package-lock.json / incomplete staging: missing transitive dependency '${transDep}' required by '${lockKey}'`
+        );
+      }
+    }
+  }
+
+  await verifyStagedAppRuntimeDependencies(destAppDir, directDepNames, livePkgJson.main);
 }
 
 async function stageArchPkgDir(pkgDir, epochSec) {
@@ -582,7 +718,7 @@ function directoryInstalledSizeKiB(dirPath) {
 }
 
 function buildDebianPackage(populatedLinuxBundleDir, arch, releaseTag, outDir, tmpBase, epochSec) {
-  const debArch = arch === 'arm64' ? 'arm64' : 'amd64';
+  const debArch = normalizeArchName(arch) === 'arm64' ? 'arm64' : 'amd64';
   const cleanTagVer = releaseTag.replace(/^v/, '').replace(/-/g, '~');
   const debWork = path.join(tmpBase, `deb-${debArch}`);
   const dataRoot = path.join(debWork, 'data');
@@ -715,48 +851,84 @@ function detectBinaryArch(binPath, platform) {
   const fd = fs.openSync(binPath, 'r');
   try {
     const st = fs.fstatSync(fd);
-    if (st.size < 64) return null;
+    const readLen = Math.min(st.size, 64);
     const head = Buffer.alloc(64);
-    fs.readSync(fd, head, 0, 64, 0);
-    // ELF (\x7fELF)
-    if (
-      platform === 'linux' &&
+    if (readLen > 0) fs.readSync(fd, head, 0, readLen, 0);
+
+    const hasElfMagic =
+      readLen >= 4 &&
       head[0] === 0x7f &&
       head[1] === 0x45 &&
       head[2] === 0x4c &&
-      head[3] === 0x46
-    ) {
+      head[3] === 0x46;
+    const hasMzMagic = readLen >= 2 && head[0] === 0x4d && head[1] === 0x5a;
+    const magicLE = readLen >= 4 ? head.readUInt32LE(0) : 0;
+    const magicBE = readLen >= 4 ? head.readUInt32BE(0) : 0;
+    const hasMachOMagic =
+      readLen >= 4 &&
+      (magicLE === 0xfeedfacf ||
+        magicLE === 0xfeedface ||
+        magicBE === 0xfeedfacf ||
+        magicBE === 0xfeedface ||
+        magicBE === 0xcafebabe);
+
+    // ELF (\x7fELF)
+    if (hasElfMagic) {
+      if (platform !== 'linux') {
+        throw new Error(`Invalid Electron ${platform} executable '${binPath}': unexpected ELF binary`);
+      }
+      if (st.size < 64) {
+        throw new Error(`Corrupt or truncated ELF executable header in '${binPath}' (${st.size} bytes)`);
+      }
       const eMachine = head[5] === 2 ? head.readUInt16BE(18) : head.readUInt16LE(18);
       if (eMachine === 62) return { format: 'elf', arch: 'x64' };
       if (eMachine === 183) return { format: 'elf', arch: 'arm64' };
       return { format: 'elf', arch: `elf-${eMachine}` };
     }
+
     // Windows PE (MZ)
-    if (platform === 'win32' && head[0] === 0x4d && head[1] === 0x5a && st.size >= 256) {
-      const peOff = head.readUInt32LE(0x3c);
-      if (peOff > 0 && peOff + 6 <= st.size) {
-        const peBuf = Buffer.alloc(6);
-        fs.readSync(fd, peBuf, 0, 6, peOff);
-        if (peBuf[0] === 0x50 && peBuf[1] === 0x45 && peBuf[2] === 0 && peBuf[3] === 0) {
-          const machine = peBuf.readUInt16LE(4);
-          if (machine === 0x8664) return { format: 'pe', arch: 'x64' };
-          if (machine === 0xaa64) return { format: 'pe', arch: 'arm64' };
-          return { format: 'pe', arch: `pe-0x${machine.toString(16)}` };
-        }
+    if (hasMzMagic) {
+      if (platform !== 'win32') {
+        throw new Error(`Invalid Electron ${platform} executable '${binPath}': unexpected Windows PE binary`);
       }
+      if (st.size < 256) {
+        throw new Error(`Corrupt or truncated Windows PE executable in '${binPath}' (${st.size} bytes)`);
+      }
+      const peOff = head.readUInt32LE(0x3c);
+      if (peOff <= 0 || peOff + 6 > st.size) {
+        throw new Error(`Corrupt Windows PE e_lfanew offset (${peOff}) in '${binPath}'`);
+      }
+      const peBuf = Buffer.alloc(6);
+      fs.readSync(fd, peBuf, 0, 6, peOff);
+      if (peBuf[0] !== 0x50 || peBuf[1] !== 0x45 || peBuf[2] !== 0 || peBuf[3] !== 0) {
+        throw new Error(`Missing PE\\0\\0 signature in Windows executable '${binPath}'`);
+      }
+      const machine = peBuf.readUInt16LE(4);
+      if (machine === 0x8664) return { format: 'pe', arch: 'x64' };
+      if (machine === 0xaa64) return { format: 'pe', arch: 'arm64' };
+      return { format: 'pe', arch: `pe-0x${machine.toString(16)}` };
     }
+
     // macOS Mach-O 64-bit / Universal
-    if (platform === 'darwin') {
-      const magicLE = head.readUInt32LE(0);
-      const magicBE = head.readUInt32BE(0);
+    if (hasMachOMagic) {
+      if (platform !== 'darwin') {
+        throw new Error(`Invalid Electron ${platform} executable '${binPath}': unexpected Mach-O binary`);
+      }
+      if (st.size < 32) {
+        throw new Error(`Corrupt or truncated Mach-O executable in '${binPath}' (${st.size} bytes)`);
+      }
       if (magicLE === 0xfeedfacf) {
         const cpu = head.readUInt32LE(4);
         if (cpu === 0x01000007) return { format: 'macho', arch: 'x64' };
         if (cpu === 0x0100000c) return { format: 'macho', arch: 'arm64' };
-      } else if (magicBE === 0xcafebabe) {
+        return { format: 'macho', arch: `macho-0x${cpu.toString(16)}` };
+      }
+      if (magicBE === 0xcafebabe) {
         return { format: 'macho', arch: 'universal' };
       }
+      throw new Error(`Unsupported 32-bit or big-endian Mach-O header in '${binPath}'`);
     }
+
     return null;
   } finally {
     fs.closeSync(fd);
