@@ -200,6 +200,14 @@ function recordProtectedPathInodes(p: string): void {
   }
 }
 
+function isExistingNonDirectoryPath(p: string): boolean {
+  try {
+    return !fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function registerVerifiedTopLevelDurableRoots(roots: readonly string[]): void {
   for (const raw of roots) {
     if (typeof raw !== 'string' || raw.trim().length === 0) continue;
@@ -212,20 +220,24 @@ function registerVerifiedTopLevelDurableRoots(roots: readonly string[]): void {
       const rpClean = rp.replace(/\/+$/, '') || '/';
       verifiedExactProtectedDirRegistry.add(rpClean);
       recordProtectedPathInodes(rpClean);
-      const rpLedger = resolveCanonicalPathAllowingNonExistentLeaf(
-        `${rpClean === '/' ? '' : rpClean}/ledger`
-      );
-      if (rpLedger) {
-        const rpLedgerClean = rpLedger.replace(/\/+$/, '') || '/';
-        verifiedExactProtectedDirRegistry.add(rpLedgerClean);
-        recordProtectedPathInodes(rpLedgerClean);
-        const rpPdfs = resolveCanonicalPathAllowingNonExistentLeaf(
-          `${rpLedgerClean === '/' ? '' : rpLedgerClean}/pdfs`
+      if (!isExistingNonDirectoryPath(rpClean)) {
+        const rpLedger = resolveCanonicalPathAllowingNonExistentLeaf(
+          `${rpClean === '/' ? '' : rpClean}/ledger`
         );
-        if (rpPdfs) {
-          const rpPdfsClean = rpPdfs.replace(/\/+$/, '') || '/';
-          verifiedExactProtectedDirRegistry.add(rpPdfsClean);
-          recordProtectedPathInodes(rpPdfsClean);
+        if (rpLedger) {
+          const rpLedgerClean = rpLedger.replace(/\/+$/, '') || '/';
+          verifiedExactProtectedDirRegistry.add(rpLedgerClean);
+          recordProtectedPathInodes(rpLedgerClean);
+          if (!isExistingNonDirectoryPath(rpLedgerClean)) {
+            const rpPdfs = resolveCanonicalPathAllowingNonExistentLeaf(
+              `${rpLedgerClean === '/' ? '' : rpLedgerClean}/pdfs`
+            );
+            if (rpPdfs) {
+              const rpPdfsClean = rpPdfs.replace(/\/+$/, '') || '/';
+              verifiedExactProtectedDirRegistry.add(rpPdfsClean);
+              recordProtectedPathInodes(rpPdfsClean);
+            }
+          }
         }
       }
     }
@@ -537,6 +549,15 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
         canonicalDir: null,
         reason: 'candidate directory overlaps previously verified durable storage path',
       };
+    }
+    let exactLstatErrCode: string | undefined;
+    try {
+      fs.lstatSync(exactHist);
+    } catch (err) {
+      exactLstatErrCode = (err as NodeJS.ErrnoException)?.code;
+    }
+    if (exactLstatErrCode === 'ENOENT' || exactLstatErrCode === 'ENOTDIR') {
+      continue;
     }
     const exactSelfErr = inspectDurableEntryForAlias(exactHist);
     if (exactSelfErr && (!hasExplicitRoots || exactSelfErr.includes('disposable'))) {
@@ -1985,6 +2006,11 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '      return None',
   '    cur_segs.append(seg)',
   '  return "/" + "/".join(cur_segs)',
+  'def is_existing_non_dir(p):',
+  '  try:',
+  '    return (os.stat(p).st_mode & 0o170000) != 0o040000',
+  '  except OSError:',
+  '    return False',
   'def build_forbid_sets(req_hex_csv, def_hex_csv, inodes_csv):',
   '  f_paths = set()',
   '  f_inodes = set()',
@@ -2024,14 +2050,19 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '          return None, None',
   '        f_paths.add(raw_clean)',
   '        continue',
-  '      if exact_only:',
+  '      if exact_only or is_existing_non_dir(rp_dur):',
   '        derived = [rp_dur]',
   '      else:',
   '        rp_ledger = resolve_posix_canonical(("" if rp_dur == "/" else rp_dur.rstrip("/")) + "/ledger")',
-  '        rp_pdfs = resolve_posix_canonical(("" if rp_ledger == "/" else rp_ledger.rstrip("/")) + "/pdfs") if rp_ledger else None',
-  '        if is_req and (rp_ledger is None or rp_pdfs is None):',
+  '        if is_req and rp_ledger is None:',
   '          return None, None',
-  '        derived = [p for p in (rp_dur, rp_ledger, rp_pdfs) if p]',
+  '        if rp_ledger and not is_existing_non_dir(rp_ledger):',
+  '          rp_pdfs = resolve_posix_canonical(("" if rp_ledger == "/" else rp_ledger.rstrip("/")) + "/pdfs")',
+  '          if is_req and rp_pdfs is None:',
+  '            return None, None',
+  '          derived = [p for p in (rp_dur, rp_ledger, rp_pdfs) if p]',
+  '        else:',
+  '          derived = [p for p in (rp_dur, rp_ledger) if p]',
   '      for dp in derived:',
   '        f_paths.add(dp.rstrip("/") or "/")',
   '      for cand_p in [raw_clean] + derived:',
@@ -5523,7 +5554,14 @@ export function resolveWorkbenchLedgerDataDir(options: {
     ) ?? path.join(durableLedgerDir, 'pdfs');
   const durableRoots = [rawUserDataNoSlash, canonicalUserDataRoot];
   registerVerifiedTopLevelDurableRoots(durableRoots);
-  registerVerifiedExactProtectedDirs([rawDurableLedgerDir, durableLedgerDir, durablePdfsDir]);
+  const exactDerivedToRegister: string[] = [];
+  if (!isExistingNonDirectoryPath(canonicalUserDataRoot)) {
+    exactDerivedToRegister.push(rawDurableLedgerDir, durableLedgerDir);
+    if (!isExistingNonDirectoryPath(durableLedgerDir)) {
+      exactDerivedToRegister.push(durablePdfsDir);
+    }
+  }
+  registerVerifiedExactProtectedDirs(exactDerivedToRegister);
   const activeVisualGateOutDir = resolveActiveVisualGateOutDir(options.visualGateOutDir);
 
   if (activeVisualGateOutDir !== null) {
@@ -5581,12 +5619,15 @@ export function resolveWorkbenchLedgerDataDir(options: {
           anchorToCurrentCwdWithoutCollapse(options.envDataDir)
         ) ?? path.resolve(options.envDataDir))
       : durableLedgerDir;
-  registerVerifiedExactProtectedDirs([
-    resolvedNonGateDataDir,
-    resolveCanonicalPathAllowingNonExistentLeaf(
-      `${resolvedNonGateDataDir === '/' ? '' : resolvedNonGateDataDir}/pdfs`
-    ) ?? path.join(resolvedNonGateDataDir, 'pdfs'),
-  ]);
+  const nonGateExactDirs = [resolvedNonGateDataDir];
+  if (!isExistingNonDirectoryPath(resolvedNonGateDataDir)) {
+    nonGateExactDirs.push(
+      resolveCanonicalPathAllowingNonExistentLeaf(
+        `${resolvedNonGateDataDir === '/' ? '' : resolvedNonGateDataDir}/pdfs`
+      ) ?? path.join(resolvedNonGateDataDir, 'pdfs')
+    );
+  }
+  registerVerifiedExactProtectedDirs(nonGateExactDirs);
   return {
     dataDir: resolvedNonGateDataDir,
     autoAllocatedVisualGateDir: null,

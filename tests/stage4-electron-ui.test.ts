@@ -18531,12 +18531,39 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     pol.writeDisposableVisualGateFixtureFileSync({ targetPath: layoutDemo, disposableRootDir: layoutCand, content: 'demo' });
                     pol.removeDisposableVisualGateFixtureFileSync({ targetPath: layoutDemo, disposableRootDir: layoutCand });
                     const layoutSinks = pol.shutdownPersistentRetireDaemonSync();
+                    // Also verify userDataDir/ledger itself as a regular file across initialization, omitted-root verify, explicit-root verify, and write/remove:
+                    const lFileRoot = fs.mkdtempSync(path.join(root, 'ledger-self-file-'));
+                    const lFileUser = path.join(lFileRoot, 'app');
+                    const lFileCand = path.join(lFileRoot, 'meridian-visual-gate-ledger-ok2');
+                    fs.mkdirSync(lFileUser, { recursive: true, mode: 0o700 });
+                    fs.writeFileSync(path.join(lFileUser, 'ledger'), 'regular-ledger-file');
+                    fs.mkdirSync(lFileCand, { mode: 0o700 });
+                    fs.writeFileSync(path.join(lFileCand, '.meridian-disposable-visual-gate'), 'disposable-visual-gate\\n', { mode: 0o600 });
+                    const lFileSel = pol.resolveWorkbenchLedgerDataDir({
+                      userDataDir: lFileUser,
+                      envDataDir: lFileCand,
+                      visualGateOutDir: path.join(lFileRoot, 'out'),
+                      tmpBaseDir: lFileRoot,
+                    });
+                    const lFileOmitVerify = pol.verifyCanonicalDisposableVisualGateDir({ candidateDir: lFileCand });
+                    const lFileExpVerify = pol.verifyCanonicalDisposableVisualGateDir({ candidateDir: lFileCand, durableRoots: [lFileUser] });
+                    const lFileDemo = path.join(lFileCand, 'demo2.pdf');
+                    pol.writeDisposableVisualGateFixtureFileSync({ targetPath: lFileDemo, disposableRootDir: lFileCand, content: 'demo2' });
+                    pol.removeDisposableVisualGateFixtureFileSync({ targetPath: lFileDemo, disposableRootDir: lFileCand });
+                    pol.writeDisposableVisualGateFixtureFileSync({ targetPath: lFileDemo, disposableRootDir: lFileCand, durableRoots: [lFileUser], content: 'demo2b' });
+                    pol.removeDisposableVisualGateFixtureFileSync({ targetPath: lFileDemo, disposableRootDir: lFileCand, durableRoots: [lFileUser] });
+                    const lFileSinks = pol.shutdownPersistentRetireDaemonSync();
+
                     const pdfsLedgerRegularFileOk =
                       layoutSel.dataDir === layoutCand &&
                       layoutBefore.ok === true &&
                       layoutAfter.ok === true &&
                       layoutExplicit.ok === true &&
-                      !fs.existsSync(layoutDemo);
+                      !fs.existsSync(layoutDemo) &&
+                      lFileSel.dataDir === lFileCand &&
+                      lFileOmitVerify.ok === true &&
+                      lFileExpVerify.ok === true &&
+                      !fs.existsSync(lFileDemo);
 
                     const extraR47SysSinks = [
                       ...symDurFreshSinks,
@@ -18547,6 +18574,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                       ...longSinks,
                       ...altSinks,
                       ...layoutSinks,
+                      ...lFileSinks,
                     ];
                     process.env.MERIDIAN_TMP_DIR = sinkRoot;
 
