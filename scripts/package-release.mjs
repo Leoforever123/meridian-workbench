@@ -411,12 +411,30 @@ const mapOriginalFs = (req) => {
   if (req === 'original-fs/promises' || req === 'node:original-fs/promises') return 'node:fs/promises';
   return req;
 };
-if (!process.versions.electron && typeof process.getBuiltinModule === 'function') {
-  const origGetBuiltin = process.getBuiltinModule.bind(process);
-  process.getBuiltinModule = function (id) {
-    if (typeof id === 'string' && !isE40(id)) return undefined;
-    return origGetBuiltin(mapOriginalFs(id));
-  };
+const postE40Excl = ${JSON.stringify(postE40ExcludedObj)};
+if (!process.versions.electron) {
+  const origGetBuiltin = typeof process.getBuiltinModule === 'function'
+    ? process.getBuiltinModule.bind(process)
+    : (id) => require(id);
+  for (const [bName, props] of Object.entries(postE40Excl)) {
+    try {
+      const bMod = origGetBuiltin('node:' + bName);
+      if (bMod && (typeof bMod === 'object' || typeof bMod === 'function')) {
+        for (const p of props) {
+          try { delete bMod[p]; } catch {}
+        }
+      }
+    } catch {}
+  }
+  if (typeof Module.syncBuiltinESMExports === 'function') {
+    try { Module.syncBuiltinESMExports(); } catch {}
+  }
+  if (typeof process.getBuiltinModule === 'function') {
+    process.getBuiltinModule = function (id) {
+      if (typeof id === 'string' && !isE40(id)) return undefined;
+      return origGetBuiltin(mapOriginalFs(id));
+    };
+  }
 }
 Module.globalPaths.length = 0;
 const origPaths = Module._nodeModulePaths;
@@ -668,10 +686,18 @@ await new Promise((resolve, reject) => {
           e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
           throw e;
         }
+        const isCjsResolve =
+          Array.isArray(context?.conditions) &&
+          context.conditions.includes('require') &&
+          !context.conditions.includes('import');
         if (!process.versions.electron && isE40(specifier)) {
           const mapped = cleanE40Builtin(specifier);
           const rawClean = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
-          if (rawClean === 'original-fs' || rawClean === 'original-fs/promises' || postE40Excluded[mapped]) {
+          if (isCjsResolve) {
+            if (rawClean === 'original-fs' || rawClean === 'original-fs/promises') {
+              return nextResolve('node:' + mapped, context);
+            }
+          } else if (rawClean === 'original-fs' || rawClean === 'original-fs/promises' || postE40Excluded[mapped]) {
             return { url: 'meridian-e40-builtin:' + mapped, shortCircuit: true };
           }
         }
@@ -681,7 +707,7 @@ await new Promise((resolve, reject) => {
           e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
           throw e;
         }
-        if (!process.versions.electron && res.url.startsWith('node:')) {
+        if (!process.versions.electron && !isCjsResolve && res.url.startsWith('node:')) {
           const mapped = cleanE40Builtin(res.url);
           if (postE40Excluded[mapped]) {
             return { url: 'meridian-e40-builtin:' + mapped, shortCircuit: true };
@@ -714,9 +740,7 @@ await new Promise((resolve, reject) => {
             .map((k, i) => \`const _e\${i} = globalThis.__meridianE40Builtins[\${JSON.stringify(realClean)}][\${JSON.stringify(k)}];\`)
             .join('\\n');
           const exps = keys.map((k, i) => \`_e\${i} as \${JSON.stringify(k)}\`).join(', ');
-          globalThis.__meridianE40BuiltinDefaults[realClean] =
-            typeof rawMod === 'function' ? rawMod : Object.fromEntries(keys.map((k) => [k, rawMod[k]]));
-          const src = \`\${decls}\\nexport { \${exps} };\\nexport default globalThis.__meridianE40BuiltinDefaults[\${JSON.stringify(realClean)}];\\n\`;
+          const src = \`\${decls}\\nexport { \${exps} };\\nexport default globalThis.__meridianE40Builtins[\${JSON.stringify(realClean)}];\\n\`;
           return { format: 'module', source: src, shortCircuit: true };
         }
         return nextLoad(url, context);
@@ -745,12 +769,11 @@ await new Promise((resolve, reject) => {
   process.env.MERIDIAN_IMPORT_ONLY = '1';
   process.argv = [process.execPath, resolvedMain];
 
-  const deferredGraphErrors = [];
   process.on('unhandledRejection', (reason) => {
     process.exitCode = 1;
     const e = reason instanceof Error ? reason : new Error(String(reason));
-    deferredGraphErrors.push(e);
     console.error(e);
+    process.exit(1);
   });
   process.on('uncaughtException', (err) => {
     process.exitCode = 1;
@@ -767,18 +790,10 @@ await new Promise((resolve, reject) => {
   for (const targetFile of entryTargets) {
     await import(pathToFileURL(targetFile).href);
   }
-  for (let turn = 0; turn < 5; turn += 1) {
-    await new Promise((r) => setImmediate(r));
-    if (deferredGraphErrors.length > 0) break;
-  }
-  if (deferredGraphErrors.length === 0) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  if (deferredGraphErrors.length > 0) {
-    process.exit(1);
-  }
+  setTimeout(() => {
+    process.exit(process.exitCode || 0);
+  }, 2500).unref();
 }
-process.exit(process.exitCode || 0);
 `;
   const probeRuntime = resolveHostElectronProbeBin(preferredElectronBin);
   runChecked(
