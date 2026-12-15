@@ -4,8 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const distIndex = path.join(rootDir, 'dist', 'index.html');
 const distMain = path.join(rootDir, 'dist-electron', 'electron', 'main.js');
 const tscBin = path.join(rootDir, 'node_modules', '.bin', 'tsc');
+const viteBin = path.join(rootDir, 'node_modules', '.bin', 'vite');
 
 let repoWritable = false;
 try {
@@ -19,6 +21,15 @@ try {
 }
 
 if (repoWritable) {
+  if (!fs.existsSync(distIndex)) {
+    const viteRes = spawnSync(viteBin, ['build'], {
+      cwd: rootDir,
+      stdio: 'inherit',
+    });
+    if ((viteRes.status ?? 1) !== 0) {
+      process.exit(viteRes.status ?? 1);
+    }
+  }
   const res = spawnSync(tscBin, ['-p', 'tsconfig.electron.json'], {
     cwd: rootDir,
     stdio: 'inherit',

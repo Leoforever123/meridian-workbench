@@ -187,13 +187,17 @@ function runChecked(cmd, args, options = {}) {
   const errLog = path.join(scratchDir, 'err.log');
   const outFd = fs.openSync(outLog, 'w');
   const errFd = fs.openSync(errLog, 'w');
+  const inFd = options.stdinFile ? fs.openSync(options.stdinFile, 'r') : null;
+  const spawnOpts = { ...options };
+  delete spawnOpts.stdinFile;
   let res;
   try {
     res = spawnSync(cmd, args, {
-      ...options,
-      stdio: ['ignore', outFd, errFd],
+      ...spawnOpts,
+      stdio: [inFd ?? 'ignore', outFd, errFd],
     });
   } finally {
+    if (inFd !== null) fs.closeSync(inFd);
     fs.closeSync(outFd);
     fs.closeSync(errFd);
   }
@@ -391,6 +395,8 @@ async function verifyStagedAppRuntimeDependencies(
     Object.entries(POST_ELECTRON40_BUILTIN_EXPORTS).map(([k, v]) => [k, Array.from(v)])
   );
   const guardCjsPath = path.join(isoParent, 'cjs-containment-guard.cjs');
+  const probeScriptPath = path.join(isoParent, 'meridian-stage-probe.mjs');
+  const probeConfigPath = path.join(isoParent, 'meridian-stage-probe.json');
   fs.writeFileSync(
     guardCjsPath,
     `'use strict';
@@ -411,6 +417,7 @@ const mapOriginalFs = (req) => {
   if (req === 'original-fs/promises' || req === 'node:original-fs/promises') return 'node:fs/promises';
   return req;
 };
+globalThis.__meridianE40SyncCallbacks = globalThis.__meridianE40SyncCallbacks || [];
 const postE40Excl = ${JSON.stringify(postE40ExcludedObj)};
 if (!process.versions.electron) {
   const origGetBuiltin = typeof process.getBuiltinModule === 'function'
@@ -426,15 +433,44 @@ if (!process.versions.electron) {
       }
     } catch {}
   }
+  const rawFs = origGetBuiltin('node:fs');
+  const rawFsPromises = origGetBuiltin('node:fs/promises');
+  const origFsPromisesClone = Object.assign(
+    Object.create(Object.getPrototypeOf(rawFsPromises)),
+    rawFsPromises
+  );
+  const origFsClone = Object.assign(
+    Object.create(Object.getPrototypeOf(rawFs)),
+    rawFs,
+    { promises: origFsPromisesClone }
+  );
+  globalThis.__meridianOrigFs = origFsClone;
+  globalThis.__meridianOrigFsPromises = origFsPromisesClone;
   if (typeof Module.syncBuiltinESMExports === 'function') {
+    const origSync = Module.syncBuiltinESMExports.bind(Module);
+    Module.syncBuiltinESMExports = function () {
+      const res = origSync();
+      for (const fn of globalThis.__meridianE40SyncCallbacks || []) {
+        try { fn(); } catch {}
+      }
+      return res;
+    };
     try { Module.syncBuiltinESMExports(); } catch {}
   }
   if (typeof process.getBuiltinModule === 'function') {
     process.getBuiltinModule = function (id) {
-      if (typeof id === 'string' && !isE40(id)) return undefined;
-      return origGetBuiltin(mapOriginalFs(id));
+      if (typeof id !== 'string' || !isE40(id)) return undefined;
+      if (id === 'original-fs' || id === 'node:original-fs') return origFsClone;
+      if (id === 'original-fs/promises' || id === 'node:original-fs/promises') return origFsPromisesClone;
+      return origGetBuiltin(id.startsWith('node:') ? id : 'node:' + id);
     };
   }
+  const origGuardLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === 'original-fs' || request === 'node:original-fs') return origFsClone;
+    if (request === 'original-fs/promises' || request === 'node:original-fs/promises') return origFsPromisesClone;
+    return origGuardLoad.call(this, request, parent, isMain);
+  };
 }
 Module.globalPaths.length = 0;
 const origPaths = Module._nodeModulePaths;
@@ -493,7 +529,9 @@ const appDir = fs.realpathSync(process.cwd());
 const appRootHref = pathToFileURL(appDir + path.sep).href;
 const nmRootPath = path.join(appDir, 'node_modules') + path.sep;
 const nmRootUrl = pathToFileURL(nmRootPath).href;
-const { directDeps, esmBareSpecs, cjsBareSpecs, esmDetails, mainRelPath, guardCjsPath } = JSON.parse(process.argv[1]);
+const { directDeps, esmBareSpecs, cjsBareSpecs, esmDetails, mainRelPath, guardCjsPath } = JSON.parse(
+  fs.readFileSync(process.argv[process.argv.length - 1], 'utf8')
+);
 
 const reqFromApp = createRequire(path.join(appDir, 'package.json'));
 const resolvedMain = fs.realpathSync(reqFromApp.resolve('./'));
@@ -698,7 +736,7 @@ await new Promise((resolve, reject) => {
               return nextResolve('node:' + mapped, context);
             }
           } else if (rawClean === 'original-fs' || rawClean === 'original-fs/promises' || postE40Excluded[mapped]) {
-            return { url: 'meridian-e40-builtin:' + mapped, shortCircuit: true };
+            return { url: 'meridian-e40-builtin:' + rawClean, shortCircuit: true };
           }
         }
         const res = nextResolve(specifier, context);
@@ -708,9 +746,10 @@ await new Promise((resolve, reject) => {
           throw e;
         }
         if (!process.versions.electron && !isCjsResolve && res.url.startsWith('node:')) {
+          const rawClean = res.url.slice(5);
           const mapped = cleanE40Builtin(res.url);
-          if (postE40Excluded[mapped]) {
-            return { url: 'meridian-e40-builtin:' + mapped, shortCircuit: true };
+          if (rawClean === 'original-fs' || rawClean === 'original-fs/promises' || postE40Excluded[mapped]) {
+            return { url: 'meridian-e40-builtin:' + rawClean, shortCircuit: true };
           }
         }
         if (res.url.startsWith('file:')) {
@@ -728,19 +767,29 @@ await new Promise((resolve, reject) => {
           return { format: 'module', source: electronStubCode, shortCircuit: true };
         }
         if (!process.versions.electron && url.startsWith('meridian-e40-builtin:')) {
-          const realClean = url.slice('meridian-e40-builtin:'.length);
-          const rawMod = process.getBuiltinModule('node:' + realClean);
-          const excl = postE40Excluded[realClean] || new Set();
-          globalThis.__meridianE40Builtins[realClean] = rawMod;
+          const keyClean = url.slice('meridian-e40-builtin:'.length);
+          const exclKey = cleanE40Builtin(keyClean);
+          const rawMod =
+            keyClean === 'original-fs'
+              ? globalThis.__meridianOrigFs
+              : keyClean === 'original-fs/promises'
+                ? globalThis.__meridianOrigFsPromises
+                : process.getBuiltinModule('node:' + exclKey);
+          const excl = postE40Excluded[exclKey] || new Set();
+          globalThis.__meridianE40Builtins[keyClean] = rawMod;
           const fnInternal = typeof rawMod === 'function' ? new Set(['length', 'name', 'prototype', 'arguments', 'caller']) : null;
           const keys = Reflect.ownKeys(rawMod).filter(
             (k) => typeof k === 'string' && k !== 'default' && !excl.has(k) && (!fnInternal || !fnInternal.has(k))
           );
+          const bRef = \`globalThis.__meridianE40Builtins[\${JSON.stringify(keyClean)}]\`;
           const decls = keys
-            .map((k, i) => \`const _e\${i} = globalThis.__meridianE40Builtins[\${JSON.stringify(realClean)}][\${JSON.stringify(k)}];\`)
+            .map((k, i) => \`let _e\${i} = \${bRef}[\${JSON.stringify(k)}];\`)
             .join('\\n');
+          const syncUpdates = keys
+            .map((k, i) => \`_e\${i} = \${bRef}[\${JSON.stringify(k)}];\`)
+            .join(' ');
           const exps = keys.map((k, i) => \`_e\${i} as \${JSON.stringify(k)}\`).join(', ');
-          const src = \`\${decls}\\nexport { \${exps} };\\nexport default globalThis.__meridianE40Builtins[\${JSON.stringify(realClean)}];\\n\`;
+          const src = \`\${decls}\\nglobalThis.__meridianE40SyncCallbacks.push(() => { \${syncUpdates} });\\nexport { \${exps} };\\nexport default \${bRef};\\n\`;
           return { format: 'module', source: src, shortCircuit: true };
         }
         return nextLoad(url, context);
@@ -757,13 +806,11 @@ await new Promise((resolve, reject) => {
       e.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
       throw e;
     }
-    const effReq =
-      !process.versions.electron && (request === 'original-fs' || request === 'node:original-fs')
-        ? 'node:fs'
-        : !process.versions.electron && (request === 'original-fs/promises' || request === 'node:original-fs/promises')
-          ? 'node:fs/promises'
-          : request;
-    return origLoad.call(this, effReq, parent, isMain);
+    if (!process.versions.electron) {
+      if (request === 'original-fs' || request === 'node:original-fs') return globalThis.__meridianOrigFs;
+      if (request === 'original-fs/promises' || request === 'node:original-fs/promises') return globalThis.__meridianOrigFsPromises;
+    }
+    return origLoad.call(this, request, parent, isMain);
   };
 
   process.env.MERIDIAN_IMPORT_ONLY = '1';
@@ -791,30 +838,30 @@ await new Promise((resolve, reject) => {
     await import(pathToFileURL(targetFile).href);
   }
   setTimeout(() => {
-    process.exit(process.exitCode || 0);
-  }, 2500).unref();
+    console.error(new Error('Timed out waiting for staged entrypoint module-graph probe to settle'));
+    process.exit(1);
+  }, 4000).unref();
 }
 `;
+  fs.writeFileSync(probeScriptPath, probeScript);
+  fs.writeFileSync(
+    probeConfigPath,
+    JSON.stringify({
+      directDeps: expectedDeps,
+      esmBareSpecs,
+      cjsBareSpecs,
+      esmDetails,
+      mainRelPath,
+      guardCjsPath,
+    })
+  );
   const probeRuntime = resolveHostElectronProbeBin(preferredElectronBin);
   runChecked(
     probeRuntime,
-    [
-      '--require',
-      guardCjsPath,
-      '--input-type=module',
-      '-e',
-      probeScript,
-      JSON.stringify({
-        directDeps: expectedDeps,
-        esmBareSpecs,
-        cjsBareSpecs,
-        esmDetails,
-        mainRelPath,
-        guardCjsPath,
-      }),
-    ],
+    ['--require', guardCjsPath, '--input-type=module', '-', probeConfigPath],
     {
       cwd: canonicalAppDir,
+      stdinFile: probeScriptPath,
       env: {
         ...process.env,
         HOME: emptyHome,

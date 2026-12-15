@@ -41,233 +41,324 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
     }
   });
 
-  it('preserves cross-module import.meta, URL dynamic imports, bound helpers, trailing spreads, and isolated array state', async () => {
-    const tmp = makeTempDir('meridian-s5-verifier-');
-    cleanupDirs.push(tmp);
+  it(
+    'preserves cross-module import.meta, URL dynamic imports, bound callbacks/receivers, and URL trailing spreads',
+    async () => {
+      const tmp = makeTempDir('meridian-s5-meta-');
+      cleanupDirs.push(tmp);
 
-    // 1. Exported import.meta (valid when target is in defining module dir; rejected when only in consumer dir)
-    {
-      const dGood = cloneBuiltWorkspace(tmp, 'good-meta');
-      fs.writeFileSync(
-        path.join(dGood, 'dist-electron/core/helper.mjs'),
-        'export const base = import.meta;\n'
-      );
-      fs.writeFileSync(path.join(dGood, 'dist-electron/core/feature.mjs'), 'export default 1;\n');
-      fs.writeFileSync(
-        path.join(dGood, 'dist-electron/electron/case.mjs'),
-        "import { base } from '../core/helper.mjs';\nawait import(new URL('./feature.mjs', base.url).href);\n"
-      );
-      const resGood = await verifyProductionBundles(dGood);
-      expect(resGood.missing).toEqual([]);
+      // 1. Exported import.meta (valid vs consumer-only) & passing caller import.meta into helper
+      {
+        const dGood = cloneBuiltWorkspace(tmp, 'good-meta');
+        fs.writeFileSync(
+          path.join(dGood, 'dist-electron/core/helper.mjs'),
+          'export const base = import.meta;\n'
+        );
+        fs.writeFileSync(path.join(dGood, 'dist-electron/core/feature.mjs'), 'export default 1;\n');
+        fs.writeFileSync(
+          path.join(dGood, 'dist-electron/electron/case.mjs'),
+          "import { base } from '../core/helper.mjs';\nawait import(new URL('./feature.mjs', base.url).href);\n"
+        );
+        expect((await verifyProductionBundles(dGood)).missing).toEqual([]);
 
-      const dBad = cloneBuiltWorkspace(tmp, 'bad-meta');
-      fs.writeFileSync(
-        path.join(dBad, 'dist-electron/core/helper.mjs'),
-        'export const base = import.meta;\n'
-      );
-      fs.writeFileSync(
-        path.join(dBad, 'dist-electron/electron/feature.mjs'),
-        'export default 1;\n'
-      );
-      fs.writeFileSync(
-        path.join(dBad, 'dist-electron/electron/lazy.mjs'),
-        "import { base } from '../core/helper.mjs';\nawait import(new URL('./feature.mjs', base.url).href);\n"
-      );
-      const resBad = await verifyProductionBundles(dBad);
-      expect(resBad.missing.some((m: string) => m.includes('dist-electron/core/feature.mjs'))).toBe(
-        true
-      );
-    }
+        const dBad = cloneBuiltWorkspace(tmp, 'bad-meta');
+        fs.writeFileSync(
+          path.join(dBad, 'dist-electron/core/helper.mjs'),
+          'export const base = import.meta;\n'
+        );
+        fs.writeFileSync(
+          path.join(dBad, 'dist-electron/electron/feature.mjs'),
+          'export default 1;\n'
+        );
+        fs.writeFileSync(
+          path.join(dBad, 'dist-electron/electron/lazy.mjs'),
+          "import { base } from '../core/helper.mjs';\nawait import(new URL('./feature.mjs', base.url).href);\n"
+        );
+        expect(
+          (await verifyProductionBundles(dBad)).missing.some((m: string) =>
+            m.includes('dist-electron/core/feature.mjs')
+          )
+        ).toBe(true);
 
-    // 2. Passing caller import.meta into helper + import(new URL(...)) + .bind(...)
-    {
-      const dPass = cloneBuiltWorkspace(tmp, 'good-pass');
-      fs.writeFileSync(
-        path.join(dPass, 'dist-electron/core/helper.mjs'),
-        "export function read(meta) { return import(new URL('./feature.mjs', meta.url).href); }\n"
-      );
-      fs.writeFileSync(
-        path.join(dPass, 'dist-electron/electron/feature.mjs'),
-        'export default 1;\n'
-      );
-      fs.writeFileSync(
-        path.join(dPass, 'dist-electron/electron/case.mjs'),
-        "import { read } from '../core/helper.mjs';\nawait read(import.meta);\n"
-      );
-      expect((await verifyProductionBundles(dPass)).missing).toEqual([]);
+        const dPass = cloneBuiltWorkspace(tmp, 'good-pass');
+        fs.writeFileSync(
+          path.join(dPass, 'dist-electron/core/helper.mjs'),
+          "export function read(meta) { return import(new URL('./feature.mjs', meta.url).href); }\n"
+        );
+        fs.writeFileSync(
+          path.join(dPass, 'dist-electron/electron/feature.mjs'),
+          'export default 1;\n'
+        );
+        fs.writeFileSync(
+          path.join(dPass, 'dist-electron/electron/case.mjs'),
+          "import { read } from '../core/helper.mjs';\nawait read(import.meta);\n"
+        );
+        expect((await verifyProductionBundles(dPass)).missing).toEqual([]);
+      }
 
-      const dUrlObj = cloneBuiltWorkspace(tmp, 'dynamic-url-obj');
-      fs.writeFileSync(
-        path.join(dUrlObj, 'dist-electron/core/helper.mjs'),
-        'export const load = (s) => import(new URL(s, import.meta.url));\n'
-      );
-      fs.writeFileSync(
-        path.join(dUrlObj, 'dist-electron/electron/lazy.mjs'),
-        "import { load } from '../core/helper.mjs';\nawait load('./feature.mjs');\n"
-      );
-      expect(
-        (await verifyProductionBundles(dUrlObj)).missing.some((m: string) =>
-          m.includes('dist-electron/core/feature.mjs')
-        )
-      ).toBe(true);
+      // 2. Promise .then(load.bind(...)), bound `this.url`, node:url URL constructor, and new URL(..., ...args)
+      {
+        const dThen = cloneBuiltWorkspace(tmp, 'then-bound');
+        fs.writeFileSync(
+          path.join(dThen, 'dist-electron/electron/then-bound.mjs'),
+          "function load(spec) { return import(spec); }\nawait import('node:module').then(load.bind(null, './absent.mjs'));\n"
+        );
+        expect(
+          (await verifyProductionBundles(dThen)).missing.some((m: string) =>
+            m.includes('dist-electron/electron/absent.mjs')
+          )
+        ).toBe(true);
 
-      const dBound = cloneBuiltWorkspace(tmp, 'bound-helper');
-      fs.writeFileSync(
-        path.join(dBound, 'dist-electron/core/helper.mjs'),
-        "function read(s) { return import(s); }\nexport const load = read.bind(null, './feature.mjs');\n"
-      );
-      fs.writeFileSync(
-        path.join(dBound, 'dist-electron/electron/lazy.mjs'),
-        "import { load } from '../core/helper.mjs';\nawait load();\n"
-      );
-      expect(
-        (await verifyProductionBundles(dBound)).missing.some((m: string) =>
-          m.includes('dist-electron/core/feature.mjs')
-        )
-      ).toBe(true);
-    }
+        const dThis = cloneBuiltWorkspace(tmp, 'bound-this');
+        fs.writeFileSync(
+          path.join(dThis, 'dist-electron/core/helper.mjs'),
+          "export function load() { return import(new URL('./absent.mjs', this.url)); }\n"
+        );
+        fs.writeFileSync(
+          path.join(dThis, 'dist-electron/electron/use-this.mjs'),
+          "import { load } from '../core/helper.mjs';\nawait load.bind(import.meta)();\n"
+        );
+        expect(
+          (await verifyProductionBundles(dThis)).missing.some((m: string) =>
+            m.includes('dist-electron/electron/absent.mjs')
+          )
+        ).toBe(true);
 
-    // 3. Unknown trailing spreads & isolated uncalled array mutations / array.length truncation
-    {
-      const dTrail = cloneBuiltWorkspace(tmp, 'trailing-spread');
-      fs.writeFileSync(
-        path.join(dTrail, 'dist-electron/electron/trail.cjs'),
-        "function load(...args) { return require.resolve('typescript', ...args); }\nmodule.exports = load;\n"
-      );
-      expect(
-        (await verifyProductionBundles(dTrail)).missing.some((m: string) =>
-          m.includes('typescript')
-        )
-      ).toBe(true);
+        const dNodeUrl = cloneBuiltWorkspace(tmp, 'node-url-spread');
+        fs.writeFileSync(
+          path.join(dNodeUrl, 'dist-electron/electron/url-spread.mjs'),
+          "import { URL as Url } from 'node:url';\nexport function load(...args) { return import(new Url('./absent.mjs', import.meta.url, ...args)); }\n"
+        );
+        expect(
+          (await verifyProductionBundles(dNodeUrl)).missing.some((m: string) =>
+            m.includes('dist-electron/electron/absent.mjs')
+          )
+        ).toBe(true);
+      }
+    },
+    35000
+  );
 
-      const dUnusedArr = cloneBuiltWorkspace(tmp, 'unused-arr-reset');
-      fs.writeFileSync(
-        path.join(dUnusedArr, 'dist-electron/electron/arr-reset.mjs'),
-        "import { createRequire } from 'node:module';\nconst loaders = [createRequire(import.meta.url)];\nexport function reset() { loaders[0] = () => {}; }\nexport function start() { return loaders[0]('typescript'); }\n"
-      );
-      expect(
-        (await verifyProductionBundles(dUnusedArr)).missing.some((m: string) =>
-          m.includes('typescript')
-        )
-      ).toBe(true);
+  it(
+    'preserves array branch merging, sparse array lengths, length -= 1, and isolated uncalled array resets',
+    async () => {
+      const tmp = makeTempDir('meridian-s5-arr-');
+      cleanupDirs.push(tmp);
 
-      const dArrLen = cloneBuiltWorkspace(tmp, 'arr-length-zero');
-      fs.writeFileSync(
-        path.join(dArrLen, 'dist-electron/electron/arr-len.mjs'),
-        "import { createRequire } from 'node:module';\nconst a = [() => {}];\na.length = 0;\na.push(createRequire(import.meta.url));\na[0]('typescript');\n"
-      );
-      expect(
-        (await verifyProductionBundles(dArrLen)).missing.some((m: string) =>
-          m.includes('typescript')
-        )
-      ).toBe(true);
-    }
-  });
-
-  it('models generator partial spread exhaustion and for...of break IteratorClose finally & closure semantics', async () => {
-    const tmp = makeTempDir('meridian-s5-gen-');
-    cleanupDirs.push(tmp);
-
-    const runGenCase = async (name: string, body: string) => {
-      const d = cloneBuiltWorkspace(tmp, name);
-      fs.writeFileSync(path.join(d, 'dist-electron/electron/data.json'), '{"ok":true}\n');
-      fs.writeFileSync(
-        path.join(d, 'dist-electron/electron/gen-case.mjs'),
-        `${body}\nawait import('./data.json', opts);\n`
-      );
-      return (await verifyProductionBundles(d)).missing;
-    };
-
-    expect(
-      (
-        await runGenCase(
-          'partial-spread',
-          "let opts = { with: { type: 'json' } };\nfunction* g() { yield 1; delete opts.with; }\nconst it = g();\nit.next();\n[...it];"
-        )
-      ).length
-    ).toBeGreaterThan(0);
-
-    expect(
-      (
-        await runGenCase(
-          'first-finally',
-          "let opts = { with: { type: 'json' } };\nfunction* g() { try { yield 1; } finally { delete opts.with; } }\nfor (const i of g()) break;"
-        )
-      ).length
-    ).toBeGreaterThan(0);
-
-    expect(
-      (
-        await runGenCase(
-          'first-next-invalid',
-          "let opts = {};\nfunction* g() { yield 1; opts = { with: { type: 'json' } }; }\nconst it = g();\nfor (const i of it) break;\nit.next();"
-        )
-      ).length
-    ).toBeGreaterThan(0);
-
-    expect(
-      await runGenCase(
-        'first-next-valid',
-        "let opts = { with: { type: 'json' } };\nfunction* g() { yield 1; delete opts.with; }\nconst it = g();\nfor (const i of it) break;\nit.next();"
-      )
-    ).toEqual([]);
-  });
-
-  it('enforces delayed unawaited import failures and Electron 40 builtin parity in Node fallback staging', () => {
-    const tmp = makeTempDir('meridian-s5-stage-');
-    cleanupDirs.push(tmp);
-
-    const runStage = (dir: string, extraEnv: Record<string, string> = {}) =>
-      spawnSync(
-        process.execPath,
-        [
-          path.join(dir, 'scripts/package-release.mjs'),
-          '--stage-arch-pkgdir',
-          path.join(dir, 'out-pkg'),
-        ],
-        {
-          cwd: dir,
-          encoding: 'utf8',
-          env: { ...process.env, ...extraEnv },
+      const d = cloneBuiltWorkspace(tmp, 'arr-cases');
+      const checkSingle = async (filename: string, code: string) => {
+        const fp = path.join(d, 'dist-electron/electron', filename);
+        fs.writeFileSync(fp, code);
+        try {
+          return (await verifyProductionBundles(d)).missing;
+        } finally {
+          fs.rmSync(fp, { force: true });
         }
+      };
+
+      expect(
+        (
+          await checkSingle(
+            'trail.cjs',
+            "function load(...args) { return require.resolve('typescript', ...args); }\nmodule.exports = load;\n"
+          )
+        ).some((m: string) => m.includes('typescript'))
+      ).toBe(true);
+
+      expect(
+        (
+          await checkSingle(
+            'unused-reset.mjs',
+            "import { createRequire } from 'node:module';\nconst loaders = [createRequire(import.meta.url)];\nexport function reset() { loaders[0] = () => {}; }\nexport function start() { return loaders[0]('typescript'); }\n"
+          )
+        ).some((m: string) => m.includes('typescript'))
+      ).toBe(true);
+
+      expect(
+        (
+          await checkSingle(
+            'branch-tail.mjs',
+            "import { createRequire } from 'node:module';\nconst loaders = [createRequire(import.meta.url)];\nif (process.env.EXTRA) loaders.push(() => {});\nexport function load() { return loaders[0]('typescript'); }\n"
+          )
+        ).some((m: string) => m.includes('typescript'))
+      ).toBe(true);
+
+      expect(
+        (
+          await checkSingle(
+            'branch-equal.mjs',
+            "import { createRequire } from 'node:module';\nconst req = createRequire(import.meta.url);\nlet loaders;\nif (process.env.EXTRA) loaders = [req]; else loaders = [req];\nloaders[0]('typescript');\n"
+          )
+        ).some((m: string) => m.includes('typescript'))
+      ).toBe(true);
+
+      expect(
+        (
+          await checkSingle(
+            'len-shorten.mjs',
+            "import { createRequire } from 'node:module';\nconst loaders = [createRequire(import.meta.url), () => {}];\nloaders.length -= 1;\nloaders[0]('typescript');\n"
+          )
+        ).some((m: string) => m.includes('typescript'))
+      ).toBe(true);
+
+      expect(
+        await checkSingle(
+          'sparse-large.mjs',
+          'const a = [];\na.length = 150000;\nif (process.env.EXTRA) a[1] = 2;\nexport default a;\n'
+        )
+      ).toEqual([]);
+    },
+    35000
+  );
+
+  it(
+    'models generator partial spread exhaustion, body-before-finally break order, and yield-in-finally suspension',
+    async () => {
+      const tmp = makeTempDir('meridian-s5-gen-');
+      cleanupDirs.push(tmp);
+
+      const d = cloneBuiltWorkspace(tmp, 'gen-cases');
+      fs.writeFileSync(path.join(d, 'dist-electron/electron/data.json'), '{"ok":true}\n');
+      const runGenCase = async (body: string) => {
+        const fp = path.join(d, 'dist-electron/electron/gen-case.mjs');
+        fs.writeFileSync(fp, `${body}\n`);
+        try {
+          return (await verifyProductionBundles(d)).missing;
+        } finally {
+          fs.rmSync(fp, { force: true });
+        }
+      };
+
+      expect(
+        (
+          await runGenCase(
+            "let opts = { with: { type: 'json' } };\nfunction* g() { yield 1; delete opts.with; }\nconst it = g();\nit.next();\n[...it];\nawait import('./data.json', opts);"
+          )
+        ).length
+      ).toBeGreaterThan(0);
+
+      expect(
+        (
+          await runGenCase(
+            "let opts = { with: { type: 'json' } };\nfunction* g() { try { yield 1; } finally { delete opts.with; } }\nfor (const i of g()) break;\nawait import('./data.json', opts);"
+          )
+        ).length
+      ).toBeGreaterThan(0);
+
+      // Loop body executes BEFORE IteratorClose `finally` runs
+      expect(
+        (
+          await runGenCase(
+            "let opts = {};\nfunction* gen() { try { yield 1; } finally { opts = { with: { type: 'json' } }; } }\nfor (const value of gen()) { await import('./data.json', opts); break; }"
+          )
+        ).length
+      ).toBeGreaterThan(0);
+
+      expect(
+        await runGenCase(
+          "let opts = { with: { type: 'json' } };\nfunction* gen() { try { yield 1; } finally { delete opts.with; } }\nfor (const value of gen()) { await import('./data.json', opts); break; }"
+        )
+      ).toEqual([]);
+
+      // `.return()` suspends at `yield` inside `finally`
+      expect(
+        (
+          await runGenCase(
+            "let opts = {};\nfunction* gen() { try { yield 1; } finally { yield 2; opts = { with: { type: 'json' } }; } }\nconst it = gen();\nit.next();\nit.return();\nawait import('./data.json', opts);"
+          )
+        ).length
+      ).toBeGreaterThan(0);
+
+      expect(
+        await runGenCase(
+          "let opts = { with: { type: 'json' } };\nfunction* gen() { try { yield 1; } finally { yield 2; delete opts.with; } }\nconst it = gen();\nit.next();\nit.return();\nawait import('./data.json', opts);"
+        )
+      ).toEqual([]);
+    },
+    35000
+  );
+
+  it(
+    'fails closed on hung/delayed unawaited imports and matches Electron 40 original-fs & syncBuiltinESMExports semantics in Node fallback',
+    () => {
+      const tmp = makeTempDir('meridian-s5-stage-');
+      cleanupDirs.push(tmp);
+
+      const runStage = (dir: string, extraEnv: Record<string, string> = {}) =>
+        spawnSync(
+          process.execPath,
+          [
+            path.join(dir, 'scripts/package-release.mjs'),
+            '--stage-arch-pkgdir',
+            path.join(dir, 'out-pkg'),
+          ],
+          {
+            cwd: dir,
+            encoding: 'utf8',
+            env: { ...process.env, ...extraEnv },
+          }
+        );
+
+      // 1. Both 120ms delayed throw and >4000ms incomplete pending async work must fail staging
+      const dDelayed = cloneBuiltWorkspace(tmp, 'delayed-throw');
+      fs.writeFileSync(
+        path.join(dDelayed, 'dist-electron/electron/sub.mjs'),
+        "await new Promise((r) => setTimeout(r, 120));\nthrow new Error('delayed sub failed');\n"
       );
+      fs.appendFileSync(
+        path.join(dDelayed, 'dist-electron/electron/main.js'),
+        "\nvoid import('./sub.mjs');\n"
+      );
+      expect(runStage(dDelayed).status).not.toBe(0);
 
-    // 1. Delayed 120ms unawaited dynamic import throw must fail staging
-    const dDelayed = cloneBuiltWorkspace(tmp, 'delayed-throw');
-    fs.writeFileSync(
-      path.join(dDelayed, 'dist-electron/electron/sub.mjs'),
-      "await new Promise((r) => setTimeout(r, 120));\nthrow new Error('delayed sub failed');\n"
-    );
-    fs.appendFileSync(
-      path.join(dDelayed, 'dist-electron/electron/main.js'),
-      "\nvoid import('./sub.mjs');\n"
-    );
-    expect(runStage(dDelayed).status).not.toBe(0);
+      const dHung = cloneBuiltWorkspace(tmp, 'hung-probe');
+      fs.writeFileSync(
+        path.join(dHung, 'dist-electron/electron/sub.mjs'),
+        "await new Promise((r) => setTimeout(r, 4500));\nthrow new Error('late sub failed');\n"
+      );
+      fs.appendFileSync(
+        path.join(dHung, 'dist-electron/electron/main.js'),
+        "\nvoid import('./sub.mjs');\n"
+      );
+      expect(runStage(dHung).status).not.toBe(0);
 
-    // 2. Node fallback: process.getBuiltinModule('node:fs').mkstempSync is absent AND ESM fs === CJS require('node:fs') + original-fs works
-    const dParityOk = cloneBuiltWorkspace(tmp, 'fallback-parity-ok');
-    fs.appendFileSync(
-      path.join(dParityOk, 'dist-electron/electron/main.js'),
-      [
-        '',
-        "import __fsEsm from 'node:fs';",
-        "import { readFile as __origRead } from 'node:original-fs';",
-        "import __origDefault from 'original-fs';",
-        "import { createRequire as __cr } from 'node:module';",
-        'const __req = __cr(import.meta.url);',
-        "if (__req('node:fs') !== __fsEsm) throw new Error('ESM/CJS fs mismatch');",
-        "if (typeof __origRead !== 'function' || typeof __origDefault.readFile !== 'function') throw new Error('original-fs missing');",
-        '',
-      ].join('\n')
-    );
-    const resOk = runStage(dParityOk, { MERIDIAN_ELECTRON_BIN: process.execPath });
-    expect(resOk.status, resOk.stderr).toBe(0);
+      // 2. Node fallback: original-fs !== fs, original-fs/promises !== fs/promises, ESM/CJS identity, and live syncBuiltinESMExports()
+      const dParityOk = cloneBuiltWorkspace(tmp, 'fallback-parity-ok');
+      fs.appendFileSync(
+        path.join(dParityOk, 'dist-electron/electron/main.js'),
+        [
+          '',
+          "import __fsEsm, { readFile as __liveReadFile } from 'node:fs';",
+          "import __fspEsm from 'node:fs/promises';",
+          "import __origDefault, { readFile as __origRead } from 'original-fs';",
+          "import __origPromDefault from 'original-fs/promises';",
+          "import __Mod, { createRequire as __cr, syncBuiltinESMExports as __syncEsm } from 'node:module';",
+          'const __req = __cr(import.meta.url);',
+          "if (__req('node:fs') !== __fsEsm) throw new Error('ESM/CJS fs mismatch');",
+          "if (__req('original-fs') !== __origDefault) throw new Error('ESM/CJS original-fs mismatch');",
+          "if (__origDefault === __fsEsm) throw new Error('original-fs must be distinct from fs');",
+          "if (__origPromDefault === __fspEsm) throw new Error('original-fs/promises must be distinct from fs/promises');",
+          "if (typeof __origRead !== 'function') throw new Error('original-fs named export missing');",
+          'const __savedRead = __fsEsm.readFile;',
+          'const __patchedRead = function patched() {};',
+          '__fsEsm.readFile = __patchedRead;',
+          '__syncEsm();',
+          "if (__liveReadFile !== __patchedRead) throw new Error('syncBuiltinESMExports did not update named fs binding');",
+          '__fsEsm.readFile = __savedRead;',
+          '__Mod.syncBuiltinESMExports();',
+          '',
+        ].join('\n')
+      );
+      const resOk = runStage(dParityOk, { MERIDIAN_ELECTRON_BIN: process.execPath });
+      expect(resOk.status, resOk.stderr).toBe(0);
 
-    const dParityBad = cloneBuiltWorkspace(tmp, 'fallback-mkstemp-bad');
-    fs.appendFileSync(
-      path.join(dParityBad, 'dist-electron/electron/main.js'),
-      "\nconst { mkstempSync } = process.getBuiltinModule('node:fs');\nif (typeof mkstempSync !== 'function') throw new Error('Missing mkstempSync as in Electron 40');\n"
-    );
-    expect(runStage(dParityBad, { MERIDIAN_ELECTRON_BIN: process.execPath }).status).not.toBe(0);
-  }, 45000);
+      const dParityBad = cloneBuiltWorkspace(tmp, 'fallback-mkstemp-bad');
+      fs.appendFileSync(
+        path.join(dParityBad, 'dist-electron/electron/main.js'),
+        "\nconst { mkstempSync } = process.getBuiltinModule('node:fs');\nif (typeof mkstempSync !== 'function') throw new Error('Missing mkstempSync as in Electron 40');\n"
+      );
+      expect(runStage(dParityBad, { MERIDIAN_ELECTRON_BIN: process.execPath }).status).not.toBe(0);
+    },
+    60000
+  );
 });
