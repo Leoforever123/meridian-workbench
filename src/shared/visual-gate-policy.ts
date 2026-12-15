@@ -516,6 +516,20 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
     }
   }
 
+  const isExistingNonDirectory = (p: string): boolean => {
+    try {
+      return !fs.statSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
+  const explicitDurableInputs = [
+    ...(options.durableRoots ?? []),
+    ...activeDurableRootScopes.flat(),
+  ];
+  const hasExplicitRoots = options.durableRoots !== undefined;
+
   for (const exactHist of verifiedExactProtectedDirRegistry) {
     if (pathsOverlapOrContain(canonicalDir, exactHist)) {
       return {
@@ -524,13 +538,49 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
         reason: 'candidate directory overlaps previously verified durable storage path',
       };
     }
+    const exactSelfErr = inspectDurableEntryForAlias(exactHist);
+    if (exactSelfErr && (!hasExplicitRoots || exactSelfErr.includes('disposable'))) {
+      return { ok: false, canonicalDir: null, reason: exactSelfErr };
+    }
+    const canonExact = resolveCanonicalPathAllowingNonExistentLeaf(exactHist);
+    if (canonExact) {
+      if (pathsOverlapOrContain(canonicalDir, canonExact)) {
+        return {
+          ok: false,
+          canonicalDir: null,
+          reason: 'candidate directory overlaps previously verified durable storage path',
+        };
+      }
+      if (!hasExplicitRoots && !isExistingNonDirectory(canonExact)) {
+        try {
+          const exSt = fs.lstatSync(canonExact);
+          if (!exSt.isSymbolicLink() && exSt.isDirectory()) {
+            const exNames = new Set<string>(standardDurableDbNames);
+            for (const dName of fs.readdirSync(canonExact)) {
+              exNames.add(dName);
+            }
+            for (const dName of exNames) {
+              const aliasErr = inspectDurableEntryForAlias(
+                `${canonExact === '/' ? '' : canonExact}/${dName}`
+              );
+              if (aliasErr) {
+                return { ok: false, canonicalDir: null, reason: aliasErr };
+              }
+            }
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            return {
+              ok: false,
+              canonicalDir: null,
+              reason: 'failed to inspect previously verified durable storage directory',
+            };
+          }
+        }
+      }
+    }
   }
 
-  const explicitDurableInputs = [
-    ...(options.durableRoots ?? []),
-    ...activeDurableRootScopes.flat(),
-  ];
-  const hasExplicitRoots = options.durableRoots !== undefined;
   const durableCheckEntries: Array<{
     raw: string;
     strictRequired: boolean;
@@ -596,48 +646,57 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
       };
     }
 
-    const durableDirsToInspect = [canonicalDurable];
-    const nestedLedgerRaw = `${canonicalDurable === '/' ? '' : canonicalDurable}/ledger`;
-    const nestedLedgerSelfErr = inspectDurableEntryForAlias(nestedLedgerRaw);
-    if (nestedLedgerSelfErr) {
-      if (strictRequired || nestedLedgerSelfErr.includes('disposable')) {
-        return { ok: false, canonicalDir: null, reason: nestedLedgerSelfErr };
+    const durableDirsToInspect: string[] = [];
+    let canonicalNestedLedger: string | null = null;
+    let nestedDurablePdfs: string | null = null;
+    if (!isExistingNonDirectory(canonicalDurable)) {
+      durableDirsToInspect.push(canonicalDurable);
+      const nestedLedgerRaw = `${canonicalDurable === '/' ? '' : canonicalDurable}/ledger`;
+      const nestedLedgerSelfErr = inspectDurableEntryForAlias(nestedLedgerRaw);
+      if (nestedLedgerSelfErr) {
+        if (strictRequired || nestedLedgerSelfErr.includes('disposable')) {
+          return { ok: false, canonicalDir: null, reason: nestedLedgerSelfErr };
+        }
+        continue;
       }
-      continue;
-    }
-    const canonicalNestedLedger = resolveCanonicalPathAllowingNonExistentLeaf(nestedLedgerRaw);
-    if (!canonicalNestedLedger) {
-      if (strictRequired) {
+      canonicalNestedLedger = resolveCanonicalPathAllowingNonExistentLeaf(nestedLedgerRaw);
+      if (!canonicalNestedLedger) {
+        if (strictRequired) {
+          return {
+            ok: false,
+            canonicalDir: null,
+            reason: 'unable to resolve canonical durable ledger subdirectory',
+          };
+        }
+        continue;
+      }
+      if (pathsOverlapOrContain(canonicalDir, canonicalNestedLedger)) {
         return {
           ok: false,
           canonicalDir: null,
-          reason: 'unable to resolve canonical durable ledger subdirectory',
+          reason: 'candidate directory overlaps durable ledger subdirectory',
         };
       }
-      continue;
-    }
-    if (pathsOverlapOrContain(canonicalDir, canonicalNestedLedger)) {
-      return {
-        ok: false,
-        canonicalDir: null,
-        reason: 'candidate directory overlaps durable ledger subdirectory',
-      };
-    }
-    if (canonicalNestedLedger !== canonicalDurable) {
-      durableDirsToInspect.push(canonicalNestedLedger);
-    }
-    const nestedDurablePdfs = resolveCanonicalPathAllowingNonExistentLeaf(
-      `${canonicalNestedLedger === '/' ? '' : canonicalNestedLedger}/pdfs`
-    );
-    if (nestedDurablePdfs && !durableDirsToInspect.includes(nestedDurablePdfs)) {
-      if (pathsOverlapOrContain(canonicalDir, nestedDurablePdfs)) {
-        return {
-          ok: false,
-          canonicalDir: null,
-          reason: 'candidate directory overlaps durable pdf cache directory',
-        };
+      if (!isExistingNonDirectory(canonicalNestedLedger)) {
+        if (canonicalNestedLedger !== canonicalDurable) {
+          durableDirsToInspect.push(canonicalNestedLedger);
+        }
+        nestedDurablePdfs = resolveCanonicalPathAllowingNonExistentLeaf(
+          `${canonicalNestedLedger === '/' ? '' : canonicalNestedLedger}/pdfs`
+        );
+        if (nestedDurablePdfs && !durableDirsToInspect.includes(nestedDurablePdfs)) {
+          if (pathsOverlapOrContain(canonicalDir, nestedDurablePdfs)) {
+            return {
+              ok: false,
+              canonicalDir: null,
+              reason: 'candidate directory overlaps durable pdf cache directory',
+            };
+          }
+          if (!isExistingNonDirectory(nestedDurablePdfs)) {
+            durableDirsToInspect.push(nestedDurablePdfs);
+          }
+        }
       }
-      durableDirsToInspect.push(nestedDurablePdfs);
     }
 
     for (const durDir of durableDirsToInspect) {
@@ -675,7 +734,11 @@ export function verifyCanonicalDisposableVisualGateDir(options: {
         }
       }
     }
-    if (recordOnSuccess) {
+    if (
+      recordOnSuccess &&
+      !verifiedExactProtectedDirRegistry.has(rawDurableNoTrailingSlash) &&
+      !verifiedExactProtectedDirRegistry.has(canonicalDurable)
+    ) {
       newlyVerifiedTopRoots.push(rawDurableNoTrailingSlash);
     }
   }
@@ -1939,8 +2002,15 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '    for h in csv_s.split(","):',
   '      if not h:',
   '        continue',
+  '      exact_only = False',
+  '      hex_part = h',
+  '      if h.startswith("E:"):',
+  '        exact_only = True',
+  '        hex_part = h[2:]',
+  '      elif h.startswith("R:"):',
+  '        hex_part = h[2:]',
   '      try:',
-  '        raw_s = bytes.fromhex(h).decode("utf-8", "surrogateescape")',
+  '        raw_s = bytes.fromhex(hex_part).decode("utf-8", "surrogateescape")',
   '      except ValueError:',
   '        if is_req:',
   '          return None, None',
@@ -1954,11 +2024,14 @@ const PY_PERSISTENT_RETIRE_DAEMON = [
   '          return None, None',
   '        f_paths.add(raw_clean)',
   '        continue',
-  '      rp_ledger = resolve_posix_canonical(("" if rp_dur == "/" else rp_dur.rstrip("/")) + "/ledger")',
-  '      rp_pdfs = resolve_posix_canonical(("" if rp_ledger == "/" else rp_ledger.rstrip("/")) + "/pdfs") if rp_ledger else None',
-  '      if is_req and (rp_ledger is None or rp_pdfs is None):',
-  '        return None, None',
-  '      derived = [p for p in (rp_dur, rp_ledger, rp_pdfs) if p]',
+  '      if exact_only:',
+  '        derived = [rp_dur]',
+  '      else:',
+  '        rp_ledger = resolve_posix_canonical(("" if rp_dur == "/" else rp_dur.rstrip("/")) + "/ledger")',
+  '        rp_pdfs = resolve_posix_canonical(("" if rp_ledger == "/" else rp_ledger.rstrip("/")) + "/pdfs") if rp_ledger else None',
+  '        if is_req and (rp_ledger is None or rp_pdfs is None):',
+  '          return None, None',
+  '        derived = [p for p in (rp_dur, rp_ledger, rp_pdfs) if p]',
   '      for dp in derived:',
   '        f_paths.add(dp.rstrip("/") or "/")',
   '      for cand_p in [raw_clean] + derived:',
@@ -2520,31 +2593,42 @@ function buildForbiddenDurableRootsHexPair(
     .map(anchorToCurrentCwdWithoutCollapse);
   const home = anchorToCurrentCwdWithoutCollapse(os.homedir());
   const homePrefix = home === '/' ? '' : home;
-  const defaultsRaw: string[] = [
+  const defaultTopRootsRaw: string[] = [
     ...verifiedRawDurableRootRegistry,
-    ...verifiedExactProtectedDirRegistry,
     `${homePrefix}/.config/meridian-workbench`,
     `${homePrefix}/.config/Meridian Workbench`,
   ];
   if (process.env.XDG_CONFIG_HOME && process.env.XDG_CONFIG_HOME.trim().length > 0) {
     const xdgAnchored = anchorToCurrentCwdWithoutCollapse(process.env.XDG_CONFIG_HOME);
     const xdgPrefix = xdgAnchored === '/' ? '' : xdgAnchored;
-    defaultsRaw.push(
+    defaultTopRootsRaw.push(
       `${xdgPrefix}/meridian-workbench`,
       `${xdgPrefix}/Meridian Workbench`
     );
   }
   if (process.env.MERIDIAN_USER_DATA_DIR && process.env.MERIDIAN_USER_DATA_DIR.trim().length > 0) {
-    defaultsRaw.push(anchorToCurrentCwdWithoutCollapse(process.env.MERIDIAN_USER_DATA_DIR));
+    defaultTopRootsRaw.push(anchorToCurrentCwdWithoutCollapse(process.env.MERIDIAN_USER_DATA_DIR));
   }
-  const encodeCsv = (items: readonly string[]): string => {
+  const encodeCsv = (items: readonly string[], prefix = ''): string => {
     const uniqueHex = new Set<string>();
     for (const raw of items) {
       if (typeof raw !== 'string' || raw.trim().length === 0) continue;
-      uniqueHex.add(Buffer.from(raw, 'utf8').toString('hex'));
+      uniqueHex.add(`${prefix}${Buffer.from(raw, 'utf8').toString('hex')}`);
     }
     return uniqueHex.size > 0 ? Array.from(uniqueHex).join(',') : '-';
   };
+  const defTokens: string[] = [];
+  for (const r of defaultTopRootsRaw) {
+    if (typeof r === 'string' && r.trim().length > 0) {
+      defTokens.push(`R:${Buffer.from(r, 'utf8').toString('hex')}`);
+    }
+  }
+  for (const ex of verifiedExactProtectedDirRegistry) {
+    if (typeof ex === 'string' && ex.trim().length > 0) {
+      defTokens.push(`E:${Buffer.from(ex, 'utf8').toString('hex')}`);
+    }
+  }
+  const uniqueDefTokens = Array.from(new Set(defTokens));
   const inodesCsv =
     verifiedProtectedInodeRegistry.size > 0
       ? Array.from(verifiedProtectedInodeRegistry.keys()).join(',')
@@ -2558,7 +2642,7 @@ function buildForbiddenDurableRootsHexPair(
     envTmpAnchored.length > 0 ? Buffer.from(envTmpAnchored, 'utf8').toString('hex') : '-';
   return {
     reqHexCsv: encodeCsv(requiredRaw),
-    defHexCsv: encodeCsv(defaultsRaw),
+    defHexCsv: uniqueDefTokens.length > 0 ? uniqueDefTokens.join(',') : '-',
     inodesCsv,
     envTmpHex,
   };
@@ -5437,14 +5521,8 @@ export function resolveWorkbenchLedgerDataDir(options: {
     resolveCanonicalPathAllowingNonExistentLeaf(
       `${durableLedgerDir === '/' ? '' : durableLedgerDir}/pdfs`
     ) ?? path.join(durableLedgerDir, 'pdfs');
-  const durableRoots = [
-    rawUserDataNoSlash,
-    rawDurableLedgerDir,
-    canonicalUserDataRoot,
-    durableLedgerDir,
-    durablePdfsDir,
-  ];
-  registerVerifiedTopLevelDurableRoots([rawUserDataNoSlash, canonicalUserDataRoot]);
+  const durableRoots = [rawUserDataNoSlash, canonicalUserDataRoot];
+  registerVerifiedTopLevelDurableRoots(durableRoots);
   registerVerifiedExactProtectedDirs([rawDurableLedgerDir, durableLedgerDir, durablePdfsDir]);
   const activeVisualGateOutDir = resolveActiveVisualGateOutDir(options.visualGateOutDir);
 

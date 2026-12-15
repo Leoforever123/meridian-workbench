@@ -62,13 +62,10 @@ if (
       'Refusing to open file-backed ledger database in visual-gate mode without durableUserDataDir isolation metadata'
     );
   }
-  const rawDurableTrimSlash =
-    rawDurableUserData === '/' ? '/' : rawDurableUserData.replace(/\/+$/, '');
-  const rawDurableNestedLedger =
-    rawDurableTrimSlash === '/' ? '/ledger' : `${rawDurableTrimSlash}/ledger`;
+  const rawDurableTrimSlash = rawDurableUserData.replace(/\/+$/, '') || '/';
   const preOpenVerify = verifyCanonicalDisposableVisualGateDir({
     candidateDir: initData.dataDir,
-    durableRoots: [rawDurableTrimSlash, rawDurableNestedLedger],
+    durableRoots: [rawDurableTrimSlash],
     dbFilename: effectiveDbFilename,
   });
   if (!preOpenVerify.ok || !preOpenVerify.canonicalDir) {
@@ -692,7 +689,7 @@ async function dispatch(
           'seedVisualGateFixtures refused: missing durableUserDataDir isolation metadata'
         );
       }
-      const durableRoots = [rawDurableRoot, path.join(rawDurableRoot, 'ledger')];
+      const durableRoots = [rawDurableRoot];
       const dirVerification = verifyCanonicalDisposableVisualGateDir({
         candidateDir: initData.dataDir,
         durableRoots,
