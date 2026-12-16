@@ -290,20 +290,21 @@ function writeDeterministicTarGz(cwdDir, topEntries, outTarGzPath, epochSec, tmp
 }
 
 const verifiedBundleRoots = new Map();
-async function verifyBuiltArtifactsComplete(targetDir = rootDir) {
+async function verifyBuiltArtifactsComplete(targetDir, { platform, arch }) {
   const normDir = path.resolve(targetDir);
-  if (verifiedBundleRoots.has(normDir)) return verifiedBundleRoots.get(normDir);
+  const key = JSON.stringify([normDir, platform, arch]);
+  if (verifiedBundleRoots.has(key)) return verifiedBundleRoots.get(key);
   const esmResolve =
     fs.realpathSync(normDir) === fs.realpathSync(rootDir)
       ? (spec) => import.meta.resolve(spec)
       : null;
-  const { missing, specs } = await verifyProductionBundles(normDir, { esmResolve });
+  const { missing, specs } = await verifyProductionBundles(normDir, { esmResolve, platform, arch });
   if (missing.length > 0) {
     throw new Error(
       `[Meridian] Incomplete production build (${missing.length} missing): ${missing.slice(0, 6).join(', ')}`
     );
   }
-  verifiedBundleRoots.set(normDir, specs);
+  verifiedBundleRoots.set(key, specs);
   return specs;
 }
 
@@ -1191,7 +1192,7 @@ await new Promise((resolve, reject) => {
   }
 }
 
-async function stageProductionAppPayload(destAppDir, preferredElectronBin = null) {
+async function stageProductionAppPayload(destAppDir, { platform, arch }, preferredElectronBin = null) {
   const livePkgJson = readAndValidatePackageJson(path.join(rootDir, 'package.json'), 'root package.json');
   const liveLockJson = readAndValidatePackageJson(path.join(rootDir, 'package-lock.json'), 'root package-lock.json');
   if (typeof livePkgJson.main !== 'string' || !livePkgJson.main.trim()) {
@@ -1218,7 +1219,8 @@ async function stageProductionAppPayload(destAppDir, preferredElectronBin = null
   ) {
     throw new Error(`Missing root package.json "main" build artifact: ${livePkgJson.main}`);
   }
-  await verifyBuiltArtifactsComplete(rootDir);
+  const target = { platform, arch: normalizeArchName(arch) };
+  await verifyBuiltArtifactsComplete(rootDir, target);
 
   // Stage and verify inside a clean scratch directory with ZERO ancestor node_modules
   // (preventing both ESM and CommonJS resolution from leaking into <repo>/node_modules,
@@ -1329,7 +1331,7 @@ async function stageProductionAppPayload(destAppDir, preferredElectronBin = null
     }
 
     verifyPortableStagedSymlinks(isoAppDir);
-    const stagedSpecs = await verifyBuiltArtifactsComplete(isoAppDir);
+    const stagedSpecs = await verifyBuiltArtifactsComplete(isoAppDir, target);
     await verifyStagedAppRuntimeDependencies(
       isoAppDir,
       isoParent,
@@ -1348,13 +1350,13 @@ async function stageProductionAppPayload(destAppDir, preferredElectronBin = null
   }
 }
 
-async function stageArchPkgDir(pkgDir, epochSec, preferredElectronBin = null) {
+async function stageArchPkgDir(pkgDir, epochSec, arch, preferredElectronBin = null) {
   const appLibDir = path.join(pkgDir, 'usr/lib/meridian-workbench');
   const binDir = path.join(pkgDir, 'usr/bin');
   const desktopDir = path.join(pkgDir, 'usr/share/applications');
   const iconDir = path.join(pkgDir, 'usr/share/icons/hicolor/scalable/apps');
 
-  await stageProductionAppPayload(appLibDir, preferredElectronBin);
+  await stageProductionAppPayload(appLibDir, { platform: 'linux', arch }, preferredElectronBin);
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(desktopDir, { recursive: true });
   fs.mkdirSync(iconDir, { recursive: true });
@@ -1624,7 +1626,7 @@ async function buildStandaloneLinuxTarball(runtimeSourceDir, arch, releaseTag, o
     process.platform === 'linux' && normalizeArchName(arch) === normalizeArchName(process.arch)
       ? path.join(stageRoot, 'electron')
       : null;
-  await stageProductionAppPayload(path.join(stageRoot, 'resources/app'), candidateBin);
+  await stageProductionAppPayload(path.join(stageRoot, 'resources/app'), { platform: 'linux', arch }, candidateBin);
 
   fs.writeFileSync(
     path.join(stageRoot, 'meridian-workbench'),
@@ -1750,7 +1752,7 @@ async function buildArchPacmanPackage(arch, releaseTag, outDir, tmpBase, epochSe
   const pkgVer = toArchPkgVer(releaseTag);
   const archName = arch === 'arm64' || arch === 'aarch64' ? 'aarch64' : 'x86_64';
   const pkgRoot = path.join(tmpBase, `arch-pkgroot-${archName}`);
-  await stageArchPkgDir(pkgRoot, epochSec, preferredElectronBin);
+  await stageArchPkgDir(pkgRoot, epochSec, arch, preferredElectronBin);
 
   let sizeBytes = 0;
   const sumBytes = (p) => {
@@ -2427,7 +2429,7 @@ async function packageFromElectronZip(opts, tmpBase, epochSec) {
       process.platform === 'darwin' && normalizeArchName(opts.arch) === normalizeArchName(process.arch)
         ? path.join(dstApp, 'Contents/MacOS/Electron')
         : null;
-    await stageProductionAppPayload(path.join(dstApp, 'Contents/Resources/app'), candidateMacBin);
+    await stageProductionAppPayload(path.join(dstApp, 'Contents/Resources/app'), opts, candidateMacBin);
 
     const plistPath = path.join(dstApp, 'Contents/Info.plist');
     if (fs.existsSync(plistPath)) {
@@ -2492,7 +2494,7 @@ async function packageFromElectronZip(opts, tmpBase, epochSec) {
       process.platform === 'win32' && normalizeArchName(opts.arch) === normalizeArchName(process.arch)
         ? path.join(winStage, 'electron.exe')
         : null;
-    await stageProductionAppPayload(path.join(winStage, 'resources/app'), candidateWinBin);
+    await stageProductionAppPayload(path.join(winStage, 'resources/app'), opts, candidateWinBin);
 
     fs.writeFileSync(
       path.join(winStage, 'MeridianWorkbench.cmd'),
@@ -2543,7 +2545,7 @@ const opts = parseArgs(process.argv.slice(2));
 const sourceEpoch = resolveDeterministicSourceEpoch();
 
 if (opts.stageArchPkgdir) {
-  await stageArchPkgDir(opts.stageArchPkgdir, sourceEpoch);
+  await stageArchPkgDir(opts.stageArchPkgdir, sourceEpoch, opts.arch);
   console.log(`[Meridian Packager] Staged Arch pkgdir at ${opts.stageArchPkgdir}`);
   process.exit(0);
 }

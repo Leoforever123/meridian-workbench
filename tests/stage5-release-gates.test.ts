@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { verifyProductionBundles } from '../scripts/verify-production-bundles.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
+const linuxTarget = { platform: 'linux', arch: 'x64', esmResolve: null };
 
 function makeTempDir(prefix: string): string {
   const base =
@@ -1111,18 +1112,101 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         ).toEqual([]);
       }
     },
-    105000
+    180000
   );
 
   it(
-    'checks Round 33 and 34 lazy IPC imports against Electron, the verifier and Arch staging',
+    'checks Round 33–35 lazy IPC imports against Electron, the verifier and Arch staging',
     async () => {
-      const tmp = makeTempDir('meridian-s5-r33-');
+      const tmp = makeTempDir('meridian-s5-lazy-');
       cleanupDirs.push(tmp);
       const dense = Array(128).fill('@V').join(',');
       const params = Array.from({ length: 131 }, (_, i) => `p${i}`).join(',');
       // Each @M becomes a distinct absent file. @V is always a valid builtin.
+      // Round 35 pairs use identical control flow, reversing only the two specifiers.
+      const round35 = {
+        addend: "let s=@M;const x=async()=>s+await '';const p=x();s=@V;await import(await p)",
+        prop: "let o={m:@M};const f=async()=>o[await 'm'];const p=f();o={m:@V};await import(await p)",
+        template: "let s=@M;async function f(){return `${s}${(await 0,'')}`}const p=f();s=@V;await import(await p)",
+        raceChoiceItem: "const p=Promise.resolve().then(()=>@V);const x=process.platform==='linux'?@M:p;await import(await Promise.race([x,@V]))",
+        anyChoiceItem: "const p=Promise.resolve().then(()=>@V);const x=process.platform==='linux'?@M:p;await import(await Promise.any([x,@V]))",
+        allChoiceErr: "const p=Promise.resolve().then(()=>@V);const x=process.platform==='linux'?Promise.reject(@M):p;try{await Promise.all([x,Promise.reject(@V)])}catch(e){await import(e)}",
+        choiceDelay: "let s=@M;const p=Promise.resolve().then(()=>0).then(()=>s=@V);await Promise.resolve(process.platform==='linux'?0:p);await import(s)",
+        ctorChoiceWait: "let s=@M;const p=Promise.resolve().then(()=>0).then(()=>s=@V);await new Promise(r=>r(process.platform==='linux'?0:p));await import(s)",
+        raceChoiceWait: "let s=@M;const p=Promise.resolve().then(()=>0).then(()=>0).then(()=>s=@V);await Promise.race(process.platform==='linux'?[0]:[p]);await import(s)",
+        choiceNever: "const p=new Promise(()=>{});const x=process.platform==='linux'?@M:p;await import(await Promise.resolve(x))",
+        choiceNeverAll: "const p=new Promise(()=>{});const x=process.platform==='linux'?[@M]:[p];const [s]=await Promise.all(x);await import(s)",
+        guardNever: "const slow = new Promise(()=>{}); await (process.platform==='linux'?0:slow); await import(@M)",
+        guardReject: "const slow = new Promise(()=>{}); try{await Promise.resolve(process.platform==='linux'?Promise.reject(@M):slow)}catch(e){await import(e)}",
+        guardAll: "const p=new Promise(()=>{}); const x=process.platform==='linux'?@M:p;const [s]=await Promise.all([x]);await import(s)",
+        genAwaitOrder: "let s=@V;async function* a(){yield 1;yield s}const it=a(); const next=it.next.bind(it);const x=next();const y=next();s=@M;await import((await y).value)",
+        genConcurrentProm: "let s=@V;async function* g(){yield 1;yield s}const it=g();const p=Promise.all([it.next(),it.next()]);s=@M;await import((await p)[1].value)",
+        genReject: "async function* g(){try{yield Promise.reject(@M)}catch(e){yield e}}const it=g();await import((await it.next()).value)",
+        loopTiming2: "let s=@V;async function f(){for(const x of [1,2]){await 0}return s}const p=f();await 0;s=@M;await import(await p)",
+        loopTiming: "let s=@V;async function f(){for(let i=0;i<2;i++){await 0}return s}const p=f();await 0;s=@M;await import(await p)",
+        thenableGet: "const x={get then(){return resolve=>resolve(@M)}}; await import(await new Promise(r=>r(x)))",
+        allGenerator: "function* g(){yield Promise.resolve(@M)}const [s]=await Promise.all(g());await import(s)",
+        timeout: "await new Promise(r=>setTimeout(r,0));await import(@M)",
+        immediate: "await new Promise(r=>setImmediate(r));await import(@M)",
+        nextTick: "await new Promise(r=>process.nextTick(r));await import(@M)",
+        delayCatch: "try{await new Promise((r,j)=>setTimeout(j,0))}catch{await import(@M)}",
+        delayFinally: "try{await new Promise(r=>setTimeout(r,1))}finally{await import(@M)}",
+        delayValue: "const x=@M;await new Promise(r=>setTimeout(r,0));await import(x)",
+        delayNested: "async function wait(){await new Promise(r=>setTimeout(r,0))}await wait(); await import(@M)",
+        delayGen: "async function* g(){await new Promise(r=>setTimeout(r,0));yield @M}for await(const s of g())await import(s)",
+        delayCtor: "const p=new Promise(r=>setImmediate(r));await new Promise(r=>r(p));await import(@M)",
+        delayAll: "await Promise.all([new Promise(r=>setTimeout(r,0))]);await import(@M)",
+        delayRace: "await Promise.race([new Promise(r=>setTimeout(r,0))]);await import(@M)",
+        delayAny: "await Promise.any([new Promise(r=>setTimeout(r,0))]);await import(@M)",
+        delayThenable: "await {then(resolve){setImmediate(resolve)}};await import(@M)",
+        immediatePromise: "let s=@V;await new Promise(r=>setImmediate(()=>{s=@M;r()}));await import(s)",
+        choiceConditional2: "let r;const p=new Promise(r1=>r=r1);if(process.platform!=='linux')r(@V);else r(@M);await import(await p)",
+        asyncChoose: "const x=process.platform==='linux'?0:1;async function f(){if(x)return new Promise(()=>{});return @M}await import(await f())",
+        promiseRaceBranch: "const x=process.platform==='linux'?0:1;async function f(){if(x)await 0;return @M}await import(await Promise.race([f(),@V]))",
+        promiseCombinatorAlt: "const arr=process.platform==='linux'?[@M]:[];await import(await Promise.race(arr))",
+        choiceArrayEmpty: "const a=process.platform==='linux'?[Promise.resolve(@M)]:[];const s=await Promise.race(a);await import(s)",
+        holeSuffix: "const a=process.platform==='linux'?[]:[@V];const b=[@V,undefined];const r=[...a,...a,...b];await import(r[1]??@M)",
+        holeSuffix2: "const a=process.platform==='linux'?[]:[@V];const b=[@V,,];const r=[...a,...a,...b];await import(r[1]??@M)",
+        holeSuffix3: "const a=process.platform==='linux'?[]:[@V];const b=[@V,undefined];function f(x,s=@M){return import(s)}await f(...a,...a,...b)",
+        holeSuffix4: "const a=process.platform==='linux'?[]:[@V];const b=[@V,undefined];const r=[];r.push(...a,...a,...b);await import(r[1]??@M)",
+        mixed1: "const a=process.platform==='linux'?[]:[@V];const b=process.platform==='linux'?[]:[@V];const c=[@V,undefined];await import([...a,...b,...c][1]??@M)",
+        mixed2: "const a=process.platform==='linux'?[]:[@V];const b=process.platform==='linux'?[]:[@V];const c=[@V,,];function f(...args){return import(args[1]??@M)}await f.apply(null,[...a,...b,...c])",
+        genOpt: "function* g(){yield @M}const a=process.platform==='linux'?g():[@V];await import([...a][0])",
+        genOpt2: "function* g(){yield @M}function* h(){yield @V}const a=process.platform==='linux'?g():h();await import([...a][0])",
+      };
+      const adversarial = {
+        reentrant: "const p=new Promise((r,j)=>r({get then(){j(@V);return f=>f(@M)}}));try{await import(await p)}catch(e){if(typeof e==='string')await import(e);else throw e}",
+        reentrantExternal: "const {promise,resolve,reject}=Promise.withResolvers();resolve({get then(){reject(@V);return f=>f(@M)}});await import(await promise.catch(x=>x))",
+        loopCaptured: "let f;for(let i=0;i<2;i++){await 0;if(i===1)f=()=>i===1?@M:@V}await import(f())",
+        callableThen: "class A{get then(){return r=>r(@M)}}await import(await new A())",
+        nestedAsync: "async function* a(){yield await Promise.resolve(@M)} async function* b(){yield* a()} for await(const s of b()) await import(s)",
+        breakAsync: "let s=@V;async function* a(){try{yield 1; s=@V}finally{await 0;s=@M}}for await(const x of a()){break}await import(s)",
+        returnAsync: "let s=@V; async function* g(){try{yield 1}finally{await 0;s=@M}}async function f(){for await(const x of g()){return x} s=@V}await f();await import(s)",
+        retFinally: "async function* g(){try{yield 1}finally{yield @M}}const it=g();await it.next();await import((await it.return(@V)).value)",
+        withResolvers: "const {promise,resolve,reject}=Promise.withResolvers();setImmediate(resolve,@M);setTimeout(reject,20,@V);await import(await promise)",
+        privateStatic: "class Loader{static #m;static{this.#m=@M}static async get(){await 0;return this.#m}}await import(await Loader.get())",
+        getterDestructure: "let s=@V;const {a,b}= {get a(){s=@M;return 1},get b(){return s}};await import(b)",
+        getterThrows: "const x={get then(){throw @M}};try{await x}catch(e){await import(e)}",
+        getterTime: "let s=@M;const x={get then(){const v=s;return r=>r(v)}};const p=Promise.resolve(x);s=@V;await import(await p)",
+        compound: "let x={v:@V},y=x;const f=async()=>x[await 'v']=await @M;const p=f();x={v:@V};await p;await import(y.v)",
+        genApply: "function* g(){yield @V} function f(s=@M){return import(s)} await f.apply(null,g())",
+        genReflect: "function* g(){yield @V} function f(s=@M){return import(s)} await Reflect.apply(f,null,g())",
+        recursion: "function f(n){if(n===0)return @M;return f(n-1)}await import(f(9))",
+        loopBreak: "let s=@V;for(let i=0;i<4;i++){if(i===2)break;await 0;s=i===1?@M:@V}await import(s)",
+        doProbe: "let s=@V;async function f(){let i=0;do{await 0}while(++i<2);return s}const p=f();await 0;s=@M;await import(await p)",
+        whileProbe: "let s=@V;async function f(){let i=0;while(i++<2){await 0};return s}const p=f();await 0;s=@M;await import(await p)",
+        inProbe: "let s=@V;async function f(){for(const i in {x:1,y:2}){await 0};return s}const p=f();await 0;s=@M;await import(await p)",
+        cjs: "const {createRequire}=await import('node:module');const require=createRequire(import.meta.url);const tool=require('./tool.cjs');await import(tool.pick(@M,@V))",
+        unknownIf: "const {promise,resolve}=Promise.withResolvers();const c=process.env.MERIDIAN_EMPTY_FLAG;if(c)resolve(@V);else resolve(@M);await import(c?@M:await promise)",
+        unknownSwitch: "let r;const p=new Promise(f=>r=f);switch(process.env.MERIDIAN_EMPTY_FLAG){case 'yes':setImmediate(r,@M);break;default:r(@M)}await import(await p)",
+        unknownRace: "const x=process.env.MERIDIAN_EMPTY_FLAG?new Promise(()=>{}):@M;await import(await Promise.race([x,@M]))",
+        externalCallback: "const t=new EventTarget();const p=new Promise(r=>t.addEventListener('ok',()=>r(@M)));t.dispatchEvent(new Event('ok'));await import(await p)",
+        externalReject: "const t=new EventTarget();const p=new Promise((_,j)=>t.addEventListener('bad',j));t.dispatchEvent(new Event('bad'));try{await p}catch{await import(@M)}",
+        microtaskTimer: "let s=@V;setTimeout(()=>queueMicrotask(()=>s=@M),0);await new Promise(r=>setTimeout(r,0));await import(s)",
+      };
       const missing = {
+        ...adversarial,
+        ...round35,
         // Logical assignments and choice values
         nullLoad: `let plugin=null; plugin??=await import(@M)`,
         nullField: `const state={plugin:null}; state.plugin??=await import(@M)`,
@@ -1294,6 +1378,8 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         repeated: `let s=@V; const p=Promise.resolve().then(()=>s=@M); await p; s=@V; await p; await import(s)`,
         order: `let s=@V; Promise.resolve().then(()=>s=@M); Promise.resolve().then(()=>s=@V); await 0; await import(s)`,
         prior: `let s=@M; Promise.resolve().then(()=>s=@V); await Promise.reject(1).catch(()=>import(s))`,
+        neverResumes: `void (async()=>{await new Promise(()=>{});await import(@M)})();await 0`,
+        emptyRace: `void Promise.race([]).then(()=>import(@M));await 0`,
         branchRej: `let s=@M; async function f(){await 0; if(process.platform==='linux'){s=@V; return;}throw 1} await f(); await import(s)`,
         branchFul: `let s=@M; async function f(){await 0; if(process.platform==='linux'){s=@V; throw 1}return;} try{await f()}catch{await import(s)}`,
         varValid: `function f(...xs){return import(xs[0]??@M)} const a=[]; if(process.platform==='linux')a.push(@V); await f(...a,@V)`,
@@ -1337,6 +1423,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       const install = (cases: [string, string][], label: string) => {
         const root = cloneBuiltWorkspace(tmp, label);
         const dir = path.join(root, rel);
+        fs.writeFileSync(path.join(dir, 'tool.cjs'), "module.exports={pick(a,b){return process.platform==='linux'?a:b}}");
         for (const [name, body] of cases) {
           const source = body.replaceAll('@M', JSON.stringify(`./${absent(name)}`)).replaceAll('@V', "'node:path'");
           fs.writeFileSync(path.join(dir, filename(name)), `export async function run() { ${source} }\n`);
@@ -1398,13 +1485,16 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       // Staging reports at most six paths, so check each batch independently.
       const entries = Object.entries(missing);
       const controls = Object.entries(valid);
+      for (const [name, body] of Object.entries({ ...round35, ...adversarial })) {
+        controls.push([name + 'Ctrl', body.replace(/@[MV]/g, (spec) => spec === '@M' ? '@V' : '@M')]);
+      }
       const { root } = install([...entries, ...controls], 'all-handlers');
       const expected = entries.map(([name]) => `${rel}/${absent(name)}`);
-      expect((await verifyProductionBundles(root)).missing.sort()).toEqual(expected.sort());
+      expect((await verifyProductionBundles(root, linuxTarget)).missing.sort()).toEqual(expected.sort());
       exercise(controls, false);
       for (let i = 0; i < entries.length; i += 6) exercise(entries.slice(i, i + 6), true);
     },
-    210000
+    270000
   );
 
   it(
@@ -1729,13 +1819,14 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
         makeSyntheticWinZip(winZip);
         makeSyntheticMacArm64Zip(macZip);
 
-        const buildCross = (label: string, platform: string, arch: string, eZip: string) => {
+        const buildCross = (label: string, platform: string, arch: string, eZip: string, missing?: string) => {
           const outDir = path.join(tmp, label);
           const res = capture(
             tmp,
             process.execPath,
             [
               path.join(dPkg, 'scripts/package-release.mjs'),
+              '--target', 'electron-zip',
               '--platform',
               platform,
               '--arch',
@@ -1753,6 +1844,11 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
               env: { ...process.env, SOURCE_DATE_EPOCH: '1765756800' },
             }
           );
+          if (missing) {
+            expect(res.status, res.stderr).toBe(1);
+            expect(res.stderr).toContain('Incomplete production build (1 missing): ' + missing);
+            return;
+          }
           expect(res.status, res.stderr).toBe(0);
           const zipFile = fs.readdirSync(outDir).find((f) => f.endsWith('.zip'))!;
           return crypto.createHash('sha256').update(fs.readFileSync(path.join(outDir, zipFile))).digest('hex');
@@ -1769,8 +1865,22 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
 
         expect(winHash1).toBe(winHash2);
         expect(macHash1).toBe(macHash2);
+
+        const rel = 'dist-electron/electron';
+        fs.appendFileSync(path.join(dPkg, rel, 'main.js'), `
+          ipcMain.handle('meridian:cross', async () => {
+            if (process.platform === 'win32') await import('./absent-win.mjs');
+            if (process.platform === 'darwin' && process.arch === 'arm64') await import('./absent-mac.mjs');
+          });
+        `);
+        const win = `${rel}/absent-win.mjs`;
+        const mac = `${rel}/absent-mac.mjs`;
+        expect((await verifyProductionBundles(dPkg)).missing.sort()).toEqual([mac, win]);
+        expect((await verifyProductionBundles(dPkg, linuxTarget)).missing).toEqual([]);
+        buildCross('win-missing', 'win32', 'x64', winZip, win);
+        buildCross('mac-missing', 'darwin', 'arm64', macZip, mac);
       }
     },
-    120000
+    240000
   );
 });

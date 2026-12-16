@@ -151,6 +151,7 @@ function collectPatternNames(pat, out) {
 
 function propKeyName(node) {
   if (!node || typeof node !== 'object') return null;
+  if (node.type === 'PrivateIdentifier') return '#' + node.name;
   if (node.type === P && typeof node.name === 'string') return node.name;
   if (
     node.type === le &&
@@ -315,10 +316,14 @@ const MAX_DENSE_ARR = 64;
 const MAX_SPARSE_ARR_ENTRIES = 2048;
 const MAX_ARRAY_SPREAD = 128;
 const SYNTAX_PARSE_CACHE = new Map();
+// Renderer dependency summaries use only the source and its URL. Keep a small
+// content-keyed cache, never the mutable environments or filesystem results.
+const rendererSummaries = new Map();
 
 function clearAstAnnotations(n) {
   if (!n || typeof n !== 'object') return;
   delete n.__retVal;
+  delete n.__receiver;
   delete n.__thrownInfo;
   delete n.__caughtVal;
   delete n.__mut;
@@ -451,7 +456,8 @@ function copyArrayInto(dstArr, startOffset, srcArr) {
     // Collect candidate writes per destination index
     const writesByIdx = new Map();
     for (const [k, ev] of populated) {
-      if (!ev || ev.k === 'undef') continue;
+      // An explicit undefined (including a hole read by iteration) is a
+      // real write. Only the absence of a slot is filled by a later suffix.
       for (const baseOff of offsets) {
         const dstIdx = baseOff + k;
         const list = writesByIdx.get(dstIdx) ?? [];
@@ -461,6 +467,14 @@ function copyArrayInto(dstArr, startOffset, srcArr) {
     }
     const totalOffsets = offsets.length;
     for (const [dstIdx, vals] of writesByIdx) {
+      // Sparse storage omits long runs of holes. Account for them only at
+      // overlapping indices, without materializing a potentially huge array.
+      for (const off of offsets) {
+        const i = dstIdx - off;
+        if (i >= srcElems.length && i < srcLen && !srcArr.sparse?.has(i)) {
+          vals.push({ k: 'undef' });
+        }
+      }
       let merged = vals.reduce((a, b) => mergeBranchVals(a, b));
       if (dstIdx < shiftMax) {
         const prior = getArrayElem(dstArr, dstIdx);
@@ -754,6 +768,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
   }
 
   function builtinNamespaceForSpec(spec) {
+    if (spec === 'process' || spec === 'node:process') return { k: 'npos' };
+    if (spec === 'timers' || spec === 'node:timers') return { k: 'timers' };
     if (spec === 'module' || spec === 'node:module') return { k: 'nmod' };
     if (spec === 'path' || spec === 'node:path' || spec === 'path/posix' || spec === 'node:path/posix') {
       return { k: 'npath' };
@@ -825,6 +841,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
     return { entries: [], dyn: true };
   }
 
+  const schedulers = Z('queueMicrotask setTimeout setImmediate clearTimeout clearImmediate');
   function propVal(target, key, modCtx) {
     if (!target || key === null) return { k: 'dyn' };
     if (target.k === 'choice') {
@@ -840,6 +857,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (key === 'bind' || key === 'call' || key === 'apply') return { k: key + '_m', target };
     }
     if (
+      target.k === 'schedule' ||
       target.k === 'reqres' ||
       target.k === 'creq' ||
       target.k === 'fn' ||
@@ -877,6 +895,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (key === 'default') return target;
     }
     if (target.k === 'npos') {
+      if (key === 'default') return target;
+      if (key === 'platform') return { k: 'str', v: modCtx.platform };
+      if (key === 'arch' && options.arch) return { k: 'str', v: options.arch };
+      if (key === 'nextTick') return { k: 'schedule', op: key };
       if (key === 'getBuiltinModule') return { k: 'get_builtin' };
     }
     if (target.k === 'nobj_ctor') {
@@ -892,6 +914,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         key === 'all' ||
         key === 'race' ||
         key === 'any' ||
+        key === 'withResolvers' ||
         key === 'allSettled'
       ) {
         return { k: 'prom_static', op: key };
@@ -902,12 +925,16 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (key === 'catch') return { k: 'prom_catch', prom: target, val: target.val };
       if (key === 'finally') return { k: 'prom_finally', prom: target, val: target.val };
     }
+    if (target.k === 'timers') {
+      if (key === 'default') return target;
+      if (schedulers.has(key)) return { k: 'schedule', op: key };
+    }
     if (target.k === 'nglob') {
       if (key === 'process') return { k: 'npos' };
       if (key === 'Object') return { k: 'nobj_ctor' };
       if (key === 'Reflect') return { k: 'nrefl' };
       if (key === 'URL') return { k: 'url_ctor' };
-      if (key === 'queueMicrotask') return { k: 'queue_microtask' };
+      if (schedulers.has(key)) return { k: 'schedule', op: key };
       if (key === 'Promise') return { k: 'nprom_ctor' };
     }
     if (target.k === 'imeta') {
@@ -1079,6 +1106,14 @@ export async function verifyProductionBundles(Mt, options = {}) {
     return dst;
   };
 
+  const unknownPrimitive = Symbol('unknown');
+  function primitive(v) {
+    if (v?.k === 'str') return v.v;
+    if (v?.k === 'undef') return undefined;
+    if (v?.k === 'prim') return v.isNull ? null : v.num ?? v.bool ?? unknownPrimitive;
+    return unknownPrimitive;
+  }
+
   function evalExpr(e, env, modCtx, depth = 0) {
     if (!e || typeof e !== 'object' || depth > 10) return { k: 'dyn' };
     if (Object.prototype.hasOwnProperty.call(e, '__retVal') && e.__retVal) {
@@ -1092,7 +1127,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (e.name === 'Object') return { k: 'nobj_ctor' };
       if (e.name === 'Reflect') return { k: 'nrefl' };
       if (e.name === 'URL') return { k: 'url_ctor' };
-      if (e.name === 'queueMicrotask') return { k: 'queue_microtask' };
+      if (schedulers.has(e.name)) return { k: 'schedule', op: e.name };
       if (e.name === 'Promise') return { k: 'nprom_ctor' };
       if (e.name === 'globalThis' || e.name === 'global') return { k: 'nglob' };
       return { k: 'dyn' };
@@ -1373,6 +1408,19 @@ export async function verifyProductionBundles(Mt, options = {}) {
       let res = accList.map((s) => ({ k: 'str', v: s })).reduce((a, b) => mergeBranchVals(a, b));
       if (sawDynPart) res = mergeBranchVals(res, { k: 'dyn' });
       return res;
+    }
+    if (e.type === dt && e.operator === '!') {
+      const test = isShortCircuitSkip('||', evalExpr(e.argument, env, modCtx, depth + 1));
+      if (test !== null) return { k: 'prim', bool: !test };
+    }
+    if (e.type === Hn && ['===', '!==', '==', '!=', '<', '>', '<=', '>='].includes(e.operator)) {
+      const l = primitive(evalExpr(e.left, env, modCtx, depth + 1));
+      const r = primitive(evalExpr(e.right, env, modCtx, depth + 1));
+      if (l !== unknownPrimitive && r !== unknownPrimitive) {
+        const bool = { '===': l === r, '!==': l !== r, '==': l == r, '!=': l != r,
+          '<': l < r, '>': l > r, '<=': l <= r, '>=': l >= r }[e.operator];
+        return { k: 'prim', bool };
+      }
     }
     if (e.type === Hn && (e.operator === '+' || e.operator === '-')) {
       const lv = evalExpr(e.left, env, modCtx, depth + 1);
@@ -1818,6 +1866,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
   function mustTerminate(stmt, loopDepth = 0, switchDepth = 0, tryCatchDepth = 0, labels = new Set()) {
     if (!stmt || typeof stmt !== 'object') return false;
+    if (stmt.__terminates || stmt.expression?.__terminates) return true;
     if (stmt.type === Jt) return true;
     if (stmt.type === Ut) return tryCatchDepth === 0;
     if (
@@ -1884,9 +1933,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
       return mustExitLoopFirstIter(stmt.body, ownLabel, innerLoopDepth, switchDepth, tryCatchDepth, next);
     }
     if (stmt.type === ht) {
-      if (stmt.test?.type === le) {
+      if (stmt.test?.type === le || stmt.__branch !== undefined) {
         return mustExitLoopFirstIter(
-          stmt.test.value ? stmt.consequent : stmt.alternate,
+          (stmt.__branch ?? stmt.test.value) ? stmt.consequent : stmt.alternate,
           ownLabel,
           innerLoopDepth,
           switchDepth,
@@ -1945,8 +1994,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (stmt.label?.name) next.add(stmt.label.name);
       return mayJumpOut(stmt.body, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, next);
     }
-    if (stmt.type === ht && stmt.test?.type === le) {
-      return mayJumpOut(stmt.test.value ? stmt.consequent : stmt.alternate, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, labels);
+    if (stmt.type === ht && (stmt.test?.type === le || stmt.__branch !== undefined)) {
+      return mayJumpOut((stmt.__branch ?? stmt.test.value) ? stmt.consequent : stmt.alternate, forUpdateMode, ownLabel, loopDepth, switchDepth, tryDepth, labels);
     }
     if (stmt.type === yt) {
       return (
@@ -2031,13 +2080,67 @@ export async function verifyProductionBundles(Mt, options = {}) {
     }
   }
 
+  function hasLoadSite(node) {
+    if (!node?.type) return false;
+    if (node.type === zn || (node.type === P && ['require', 'createRequire'].includes(node.name))) return true;
+    return Object.keys(node).some((k) => !k.startsWith('__') &&
+      (Array.isArray(node[k]) ? node[k].some(hasLoadSite) : hasLoadSite(node[k])));
+  }
+
+  // A suspended interpreter iterator cannot be cloned. Replay its decision
+  // prefix from the module entry instead. Every path owns its frames, resolver
+  // locks, reactions and queues. Only dependency observations cross paths.
   function analyzeAst(ast, mode, moduleFilePath, resolveLocalImportedVal = null) {
+    let result;
+    const targets = [options.platform ?? 'linux'];
+    for (const platform of targets) {
+      const paths = [[]];
+      // Spend replay budget where there are dynamic dependencies. Large
+      // libraries without load sites still get normal abstract branch joins.
+      const limit = hasLoadSite(ast) ? (ast.end <= 16384 ? 16 : 2) : 1;
+      for (const prefix of paths) {
+        if (result) clearAstAnnotations(ast);
+        const taken = [];
+        const choose = (count) => {
+          if (taken.length < prefix.length) {
+            const index = prefix[taken.length];
+            taken.push(index);
+            return index;
+          }
+          if (paths.length + count - 1 > limit) return undefined;
+          for (let i = 1; i < count; i++) paths.push([...taken, i]);
+          taken.push(0);
+          return 0;
+        };
+        const target = () => {
+          if (!options.platform && targets.length === 1) targets.push('darwin', 'win32');
+          return platform;
+        };
+        const path = analyzePath(ast, mode, moduleFilePath, resolveLocalImportedVal, target, choose);
+        if (!result) result = path;
+        else {
+          for (const key of ['esmSpecs', 'cjsRequireSpecs', 'cjsResolveSpecs', 'builtinProbes', 'modErrors']) {
+            result[key].push(...path[key]);
+          }
+          for (const [key, value] of path.exportedValMap) {
+            result.exportedValMap.set(key, mergeBranchVals(result.exportedValMap.get(key), value));
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  function analyzePath(ast, mode, moduleFilePath, resolveLocalImportedVal, target, choose) {
     const isModule = mode === 'module';
     const isCjs = mode === 'cjs';
     const modPath = moduleFilePath ? A.resolve(moduleFilePath) : null;
     const modDir = modPath ? A.dirname(modPath) : null;
     const modHref = modPath ? ge(modPath).href : null;
-    const rootModCtx = { modPath, modDir, modHref, errors: [], resolveLocalImportedVal };
+    const rootModCtx = {
+      modPath, modDir, modHref, errors: [], resolveLocalImportedVal,
+      get platform() { return target(); },
+    };
     let activeModCtx = rootModCtx;
 
     const esmSpecs = [];
@@ -2195,12 +2298,17 @@ export async function verifyProductionBundles(Mt, options = {}) {
     let activeAsyncMaybeSuspended = false;
     let microtaskQueue = [];
     let reactionLists = new Map();
+    let timers = [];
+    let external = [];
+    let virtualTime = 0;
+    let jobsLeft = 4096;
     let turn = 0;
     let branchUncertainDepth = 0;
     let activeGenState = null;
     let activeGenInstance = null;
     const activeGenStack = new Map();
     let topModuleEnv = null;
+    let cjsModule;
     const allFns = [];
     const calledFnNodes = new Set();
 
@@ -2465,6 +2573,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
         dirty: mergeDirty(activeDirty),
         turn,
         pending: microtaskQueue.slice(),
+        timers: timers.slice(),
+        external: external.slice(),
         reactions: new Map(reactionLists),
         objs,
         arrs,
@@ -2480,6 +2590,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
       activeDirty = mergeDirty(snap.dirty);
       if (snap.turn === turn) {
         microtaskQueue = snap.pending.slice();
+        timers = snap.timers.slice();
+        external = snap.external.slice();
         reactionLists = new Map(snap.reactions);
       }
       if (snap.syncSettlements) {
@@ -2608,6 +2720,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
           lists.every((list) => list.includes(job)) ? job : { ...job, optional: true }
         );
         microtaskQueue = joinJobs(current.map((snap) => snap.pending));
+        timers = joinJobs(current.map((snap) => snap.timers));
+        external = joinJobs(current.map((snap) => snap.external));
         reactionLists = new Map();
         for (const p of new Set(current.flatMap((snap) => [...snap.reactions.keys()]))) {
           reactionLists.set(p, joinJobs(current.map((snap) => snap.reactions.get(p) ?? [])));
@@ -2962,7 +3076,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
               if (kInfo.keys.length === 0) return { k: 'dyn' };
               let acc = null;
               for (const candK of kInfo.keys) {
-                const pv = propVal(v, candK, modCtx);
+                const pv = readProperty(v, candK, {}, pCallDepth);
                 acc = acc ? mergeBranchVals(acc, pv) : pv;
               }
               return kInfo.hasDynKey ? mergeBranchVals(acc ?? { k: 'dyn' }, { k: 'dyn' }) : (acc ?? { k: 'dyn' });
@@ -3074,35 +3188,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         return runInvocation(fnVal, argNodes, env, owner, args);
       }
       calledFnNodes.add(fnVal.node);
-      // At an unknown guard one path may return to the caller while another
-      // continues synchronously. Walk those prefixes independently and join
-      // their effects at the call site, retaining both suspended iterators.
-      const base = createStateSnapshot(env, owner);
-      const exits = [];
-      const results = [];
-      const maxAsyncPaths = 4;
-      const paths = [[]];
-      while (paths.length) {
-        if (results.length) restoreStateSnapshot(base);
-        const decisions = paths.pop();
-        const branch = () => {
-          if (decisions.length) return decisions.shift();
-          if (results.length + paths.length + 1 >= maxAsyncPaths) return undefined;
-          paths.push([...taken, false]);
-          return true;
-        };
-        const taken = [];
-        const call = { ...fnVal, node: copySyntax(fnVal.node), decide: () => {
-          const value = branch();
-          taken.push(value);
-          return value;
-        } };
-        results.push(runInvocation(call, argNodes, env, owner, args));
-        delete call.decide;
-        if (paths.length || results.length > 1) exits.push(createStateSnapshot(env, owner));
-      }
-      if (exits.length) mergeStateSnapshots(base, exits);
-      return results.reduce((a, b) => mergeBranchVals(a, b));
+      return runInvocation({ ...fnVal, node: copySyntax(fnVal.node) }, argNodes, env, owner, args);
     };
 
     const runInvocation = (fnVal, argNodes, env, owner, args) => {
@@ -3116,7 +3202,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
           restoreFrame?.();
           const step = iterator.next(inputs);
           if (step.done) {
-            genStepOpts?.onStep?.(step.value);
+            const g = genStepOpts?.asyncGenerator;
+            if (g) {
+              const complete = () => finishRequest(g, result.val, true, result.rejVal);
+              if (result.state === 'pending') (result.observers ??= []).push(complete);
+              else complete();
+            }
             return step.value;
           }
           if (!restoreFrame && activeCompletion?.asyncRoot) {
@@ -3128,7 +3219,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
             }
           }
           restoreFrame = saveExecution();
-          reactToEach(step.value, advance, env, owner);
+          if (step.value?.k === 'asyncYield') {
+            const g = genStepOpts.asyncGenerator;
+            g.resume = advance;
+            finishRequest(g, step.value.value, false);
+          } else reactToEach(step.value, advance, env, owner);
           return result;
         } finally {
           restoreCaller();
@@ -3231,7 +3326,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
       if (completion && asyncRootFrame) {
         completion.asyncRoot = asyncRootFrame;
-        completion.call = fnVal;
+        completion.asyncGenerator = genStepOpts?.asyncGenerator;
       }
       activeCompletion = completion;
       const entrySyncSettlements = activeSyncSettlements;
@@ -3458,13 +3553,31 @@ export async function verifyProductionBundles(Mt, options = {}) {
     const alternatives = (val) => val?.k === 'choice' ? val.vals : [val];
     const fulfilled = (val) => ({ k: 'prom', state: 'fulfilled', val: val ?? { k: 'undef' } });
     const rejected = (rejVal) => ({ k: 'prom', state: 'rejected', rejVal });
-    const thenMethod = (val) => val?.k === 'obj' ? materializeObj(val).m.get('then') : null;
+    const choices = new WeakMap();
+    const select = (value) => {
+      if (value?.k !== 'choice') return value;
+      if (!choices.has(value)) choices.set(value, value.vals[choose(value.vals.length)] ?? value);
+      return choices.get(value);
+    };
     const promiseResolve = (val) => {
       if (val?.k === 'prom') return val;
-      if (thenMethod(val)?.k !== 'fn') return fulfilled(val);
       const p = pendingPromise();
       resolveInto(p, val);
       return p;
+    };
+    const readProperty = (obj, key, holder, depth = 0) => {
+      const prop = propVal(obj, key, activeModCtx);
+      if (prop.k !== 'getter') return prop;
+      const fn = prop.fn;
+      dispatchCallee(fn, [], fn.env, fn.env.f, fn.env.d, depth, holder, obj);
+      return holder.__retVal ?? { k: 'dyn' };
+    };
+    const resolvingFunctions = (prom) => {
+      const lock = { state: 'unsettled' };
+      return [false, true].map((isReject) => ({
+        k: 'prom_res_cb', bucket: [], rootSettlement: lock, isReject,
+        complete: (outcome) => joinOutcomes(prom, [outcome]),
+      }));
     };
     const onReaction = (src, run, env, fnOwner) => {
       const job = { run, env, fnOwner };
@@ -3486,14 +3599,18 @@ export async function verifyProductionBundles(Mt, options = {}) {
       delete prom.observers;
     };
     const joinOutcomes = (prom, outcomes) => {
-      const pending = outcomes.filter((o) => o.state === 'pending');
-      if (pending.length) {
-        let left = pending.length;
-        for (const p of pending) (p.observers ??= []).push(() => {
-          if (--left === 0) joinOutcomes(prom, outcomes);
-        });
+      if (outcomes.length > 1 && outcomes.some((o) => o.state === 'pending')) {
+        const index = choose(outcomes.length);
+        if (index !== undefined) outcomes = [outcomes[index]];
+      }
+      const ready = outcomes.filter((o) => o.state !== 'pending');
+      if (!ready.length) {
+        // Observation of an alternative costs no extra turn. Even at the
+        // exploration limit a never-settling path cannot block a live one.
+        for (const p of outcomes) (p.observers ??= []).push(() => settle(prom, p));
         return;
       }
+      outcomes = ready;
       const ful = outcomes.filter((o) => o.state !== 'rejected');
       const rej = outcomes.filter((o) => o.state !== 'fulfilled');
       settle(prom, {
@@ -3510,20 +3627,21 @@ export async function verifyProductionBundles(Mt, options = {}) {
       const outcomes = [];
       if (thrown?.hasThrow) outcomes.push(rejected(thrown.rejVal));
       if (!thrown?.onlyThrow) {
-        for (const val of alternatives(value)) {
-          if (val === prom) outcomes.push(rejected({ k: 'dyn' }));
-          else if (thenMethod(val)?.k === 'fn') {
-            const then = thenMethod(val);
+        for (const val of alternatives(select(value))) {
+          // Get(then) is synchronous and occurs once. Calling it is a job.
+          const getter = { __catchesSyncThrow: true };
+          const then = val?.k === 'obj' ? readProperty(val, 'then', getter) : null;
+          if (val === prom || getter.__thrownInfo) {
+            outcomes.push(rejected(getter.__thrownInfo?.rejVal ?? { k: 'dyn' }));
+          } else if (then?.k === 'fn') {
             const adopted = pendingPromise();
             microtaskQueue.push({ run: () => {
-              const lock = { state: 'unsettled' };
-              const resolver = (isReject) => ({ type: '__Val', __retVal: {
-                k: 'prom_res_cb', bucket: [], rootSettlement: lock, isReject,
-                complete: (outcome) => joinOutcomes(adopted, [outcome]),
-              } });
+              const args = resolvingFunctions(adopted).map((v) => ({ type: '__Val', __retVal: v }));
               const holder = { __catchesSyncThrow: true };
-              dispatchCallee(then, [resolver(false), resolver(true)], then.env, then.env.f, then.env.d, 0, holder, val);
-              if (lock.state !== 'settled' && holder.__thrownInfo) settle(adopted, rejected(holder.__thrownInfo.rejVal));
+              dispatchCallee(then, args, then.env, then.env.f, then.env.d, 0, holder, val);
+              if (args[0].__retVal.rootSettlement.state !== 'settled' && holder.__thrownInfo) {
+                settle(adopted, rejected(holder.__thrownInfo.rejVal));
+              }
             } });
             outcomes.push(adopted);
           } else if (val?.k !== 'prom') outcomes.push(fulfilled(val));
@@ -3538,11 +3656,13 @@ export async function verifyProductionBundles(Mt, options = {}) {
     };
 
     const reactToEach = (value, resume, env, fnOwner) => {
-      const inputs = alternatives(value).map(promiseResolve);
-      let remaining = inputs.length;
+      const inputs = alternatives(select(value)).map(promiseResolve);
+      let resumed = false;
       for (const p of inputs) {
         onReaction(p, () => {
-          if (--remaining === 0) resume(inputs);
+          if (resumed) return;
+          resumed = true;
+          resume(inputs.filter((item) => item.state !== 'pending'));
         }, env, fnOwner);
       }
     };
@@ -3659,9 +3779,24 @@ export async function verifyProductionBundles(Mt, options = {}) {
       joinOutcomes(prom, outcomes);
     };
 
-    const drainMicrotasks = (stop = () => false) => {
-      while (microtaskQueue.length && !stop()) {
-        const job = microtaskQueue.shift();
+    // Timers advance a virtual clock only after the current microtask
+    // checkpoint. Bound the entire entry, including recursively queued jobs.
+    const drainJobs = (stop = () => false) => {
+      while (!stop() && jobsLeft > 0) {
+        let job = microtaskQueue.shift();
+        if (!job && timers.length) {
+          timers.sort((a, b) => a.due - b.due);
+          job = timers.shift();
+          virtualTime = job.due;
+        }
+        if (!job && external.length) {
+          // Only a resolver actually passed to an unknown host can fire.
+          // Explore each possible first callback before consuming another.
+          const index = external.length > 1 ? choose(external.length) : 0;
+          [job] = external.splice(index ?? 0, 1);
+        }
+        if (!job) break;
+        jobsLeft--;
         turn++;
         const before = job.optional && job.env ? createStateSnapshot(job.env, job.fnOwner) : null;
         const savedDirty = activeDirty;
@@ -3670,6 +3805,48 @@ export async function verifyProductionBundles(Mt, options = {}) {
         if (before) mergeStateSnapshots(before, [before, createStateSnapshot(job.env, job.fnOwner)]);
         activeDirty = savedDirty ? mergeDirty(savedDirty, activeDirty) : null;
       }
+    };
+
+    // Keep one interpreter frame per async generator. Each request receives
+    // its own promise. Yield awaits inside the frame, so a rejected value
+    // follows the generator's own catch/finally edges before leaving it.
+    const finishRequest = (g, value, done, reason) => {
+      const { promise, record } = g.requests.shift();
+      g.done = done;
+      g.lastYielded = !done;
+      g.lastYieldedVal = value;
+      settle(promise, reason ? rejected(reason) : fulfilled(record(value ?? { k: 'undef' }, done)));
+      if (g.requests.length) advanceGenerator(g);
+    };
+
+    const advanceGenerator = (g) => {
+      const request = g.requests[0];
+      if (g.done || (!g.resume && request.close)) {
+        if (!request.close) finishRequest(g, { k: 'undef' }, true);
+        else reactToEach(request.value, ([p]) => finishRequest(g, p.val, true, p.rejVal));
+      } else if (g.resume) {
+        const resume = g.resume;
+        g.resume = null;
+        resume(request);
+      } else {
+        calledFnNodes.add(g.fn.node);
+        // Reuse async invocation/exception handling without the synchronous
+        // generator's segment replay. The iterator itself retains the cursor.
+        const fn = { ...g.fn, node: { ...copySyntax(g.fn.node), generator: false } };
+        runInvocation(fn, g.args, g.callEnv, request.owner, [
+          request.depth, request.callDepth + 1, { asyncGenerator: g }, g.callThisVal,
+        ]);
+      }
+    };
+
+    const capturesResolver = (fn) => {
+      const references = (node) => {
+        if (!node?.type) return false;
+        if (node.type === P) return lookupEnv(fn.env, node.name)?.k === 'prom_res_cb';
+        return Object.keys(node).some((key) => !key.startsWith('__') &&
+          (Array.isArray(node[key]) ? node[key].some(references) : references(node[key])));
+      };
+      return references(fn.node.body);
     };
 
     const handleRequireCall = (reqVal, specStr) => {
@@ -3730,6 +3907,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       callAstNode,
       callThisVal = null
     ) => {
+      calVal = select(calVal);
       if (calVal.k === 'choice') {
         let mergedRet = null;
         let hasNonThrowingBranch = false;
@@ -3851,10 +4029,26 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
         return;
       }
+      // Apply uses CreateListFromArrayLike, not the iterator protocol.
+      // A plain generator has no length, so defaults see zero arguments.
+      const applyList = (arg) => {
+        if (!arg) return null;
+        const value = select(evalExpr(arg, env, activeModCtx));
+        if (value.k === 'gen') return { k: 'arr', elems: [] };
+        if (value.k === 'obj') {
+          const length = propVal(value, 'length', activeModCtx);
+          if (length.k === 'undef') return { k: 'arr', elems: [] };
+          if (length.num >= 0 && length.num <= MAX_ARRAY_SPREAD) {
+            const elems = Array.from({ length: length.num }, (_, i) => readProperty(value, String(i), {}, callDepth));
+            return { k: 'arr', elems };
+          }
+        }
+        return arrayArgument(value);
+      };
       if (calVal.k === 'apply_m' && calVal.target) {
         if (firstUnknownSpreadIdx === 0 || firstUnknownSpreadIdx === 1) return;
         const nextThis = argNodes[0] ? evalExpr(argNodes[0], env, activeModCtx) : { k: 'undef' };
-        const arrVal = argNodes[1] ? arrayArgument(evalExpr(argNodes[1], env, activeModCtx)) : null;
+        const arrVal = applyList(argNodes[1]);
         if (arrVal?.k === 'arr') {
           const synthArgs = [spreadArgument(arrVal)];
           dispatchCallee(calVal.target, synthArgs, env, fnOwner, condDepth, callDepth, callAstNode, nextThis);
@@ -3867,7 +4061,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         if (firstUnknownSpreadIdx >= 0 && firstUnknownSpreadIdx <= 2) return;
         const targetFn = evalExpr(argNodes[0], env, activeModCtx);
         const nextThis = argNodes[1] ? evalExpr(argNodes[1], env, activeModCtx) : { k: 'undef' };
-        const arrVal = argNodes[2] ? arrayArgument(evalExpr(argNodes[2], env, activeModCtx)) : null;
+        const arrVal = applyList(argNodes[2]);
         if (arrVal?.k === 'arr') {
           const synthArgs = [spreadArgument(arrVal)];
           dispatchCallee(targetFn, synthArgs, env, fnOwner, condDepth, callDepth, callAstNode, nextThis);
@@ -4082,7 +4276,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
         let bnAcc = null;
         for (const sp of sps) {
           handleRequireCall(calVal, sp);
-          const bn = builtinNamespaceForSpec(sp);
+          let bn = builtinNamespaceForSpec(sp);
+          if (!bn && calVal.base && !calVal.dynBase && activeModCtx.resolveLocalImportedVal) {
+            bn = activeModCtx.resolveLocalImportedVal(ge(calVal.base).href, sp, '*require*');
+          }
           if (bn) bnAcc = bnAcc ? mergeBranchVals(bnAcc, bn) : bn;
         }
         if (bnAcc && callAstNode) callAstNode.__retVal = bnAcc;
@@ -4179,6 +4376,20 @@ export async function verifyProductionBundles(Mt, options = {}) {
           { key: 'done', val: { k: 'prim', bool: done } },
         ],
       });
+      if ((calVal.k === 'gen_next' || calVal.k === 'gen_return') && calVal.gen?.fn.node.async) {
+        const g = calVal.gen;
+        const promise = pendingPromise();
+        if (callAstNode) callAstNode.__retVal = promise;
+        if (callDepth >= 16) return;
+        g.requests ??= [];
+        g.requests.push({
+          promise, record: makeIterRes, close: calVal.k === 'gen_return',
+          value: arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : { k: 'undef' },
+          owner: fnOwner, depth: condDepth, callDepth,
+        });
+        if (g.requests.length === 1) advanceGenerator(g);
+        return;
+      }
       if (calVal.k === 'gen_return' && calVal.gen?.fn) {
         const g = calVal.gen;
         markWrite(g);
@@ -4328,28 +4539,6 @@ export async function verifyProductionBundles(Mt, options = {}) {
         ) {
           activeGenStack.set(g.fn.node, curGenRec + 1);
           let genStepRet = { k: 'undef' };
-          const asyncStep = g.fn.node.async && !calVal.exhaust ? pendingPromise() : null;
-          const holder = asyncStep ? {} : callAstNode;
-          const onStep = asyncStep ? (ret) => {
-            if (holder.__thrownInfo?.onlyThrow) {
-              settle(asyncStep, rejected(holder.__thrownInfo.rejVal));
-              return;
-            }
-            const done = !g.lastYielded;
-            const value = done ? ret : g.lastYieldedVal;
-            if (done && value?.k === 'undef') {
-              settle(asyncStep, fulfilled(makeIterRes(value, true)));
-              return;
-            }
-            reactToEach(value, (inputs) => {
-              const outcomes = [];
-              for (const p of inputs) {
-                if (p.state !== 'rejected') outcomes.push(fulfilled(makeIterRes(p.val, done)));
-                if (p.state !== 'fulfilled') outcomes.push(rejected(p.rejVal));
-              }
-              joinOutcomes(asyncStep, outcomes);
-            });
-          } : null;
           g.lastStepHasReturn = false;
           try {
             genStepRet = invokeInlineFn(
@@ -4364,7 +4553,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
                 targetSeg,
                 minSeg: prevStep,
                 callerModCtx: g.callerModCtx ?? activeModCtx,
-                throwHolder: holder, onStep,
+                throwHolder: callAstNode,
               },
               g.callThisVal ?? null
             );
@@ -4372,8 +4561,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
             if (curGenRec === 0) activeGenStack.delete(g.fn.node);
             else activeGenStack.set(g.fn.node, curGenRec);
           }
-          if (callAstNode && asyncStep) callAstNode.__retVal = asyncStep;
-          else if (callAstNode && !calVal.exhaust) {
+          if (callAstNode && !calVal.exhaust) {
             const stepOutVal = g.lastYielded
               ? g.lastStepHasReturn
                 ? mergeBranchVals(g.lastYieldedVal ?? { k: 'undef' }, genStepRet ?? { k: 'undef' })
@@ -4389,12 +4577,40 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
         return;
       }
-      if (calVal.k === 'queue_microtask' && arg0Known) {
+      if (calVal.k === 'schedule' && arg0Known) {
         const cb = evalExpr(argNodes[0], env, activeModCtx);
-        microtaskQueue.push({ env, fnOwner, run: () =>
-          dispatchCallee(cb, [], env, fnOwner, condDepth, callDepth, { __catchesSyncThrow: true })
-        });
-        if (callAstNode) callAstNode.__retVal = { k: 'undef' };
+        const op = calVal.op;
+        if (op === 'clearTimeout' || op === 'clearImmediate') {
+          timers = timers.filter((job) => job.handle !== cb);
+          return;
+        }
+        if (cb.k === 'fn') calledFnNodes.add(cb.node);
+        const args = op === 'queueMicrotask' ? [] : argNodes.slice(op === 'setTimeout' ? 2 : 1);
+        const job = { env, fnOwner, run: () =>
+          dispatchCallee(cb, args, env, fnOwner, condDepth, 0, { __catchesSyncThrow: true })
+        };
+        if (op === 'queueMicrotask' || op === 'nextTick') {
+          microtaskQueue.push(job);
+          if (callAstNode) callAstNode.__retVal = { k: 'undef' };
+        } else {
+          const ms = op === 'setTimeout' ? evalExpr(argNodes[1], env, activeModCtx).num : 0;
+          const delay = op === 'setImmediate' ? 0 : ms >= 1 && ms <= 2147483647 ? Math.trunc(ms) : 1;
+          const handle = { k: 'timer' };
+          timers.push({ ...job, due: virtualTime + delay, handle });
+          if (callAstNode) callAstNode.__retVal = handle;
+        }
+        return;
+      }
+      if (calVal.k === 'dyn') {
+        for (const arg of argNodes) {
+          const cb = evalExpr(arg, env, activeModCtx);
+          // Hosts can retain a resolver directly or in a callback closure.
+          if (cb.k !== 'prom_res_cb' && !(cb.k === 'fn' && capturesResolver(cb))) continue;
+          external.push({ env, fnOwner, run: () =>
+            dispatchCallee(cb, [{ type: '__Val', __retVal: { k: 'dyn' } }], env, fnOwner, condDepth, 0,
+              { __catchesSyncThrow: true })
+          });
+        }
         return;
       }
       if (calVal.k === 'prom_res_cb' && calVal.bucket) {
@@ -4408,30 +4624,35 @@ export async function verifyProductionBundles(Mt, options = {}) {
           return;
         }
         const value = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : { k: 'undef' };
+        // AlreadyResolved is set before Get(then). Its getter may re-enter
+        // either resolving function, even from a nested execution frame.
+        const lock = syncSettle ?? calVal.rootSettlement;
+        lock.state = syncSettle && (activeAsyncMaybeSuspended ||
+          activeMaybeDeferredSettleIds.has(lock.id) || branchUncertainDepth > (lock.baseUncertainDepth ?? 0))
+          ? 'maybe' : 'settled';
         const outcome = pendingPromise();
         if (calVal.isReject) settle(outcome, rejected(value));
         else resolveInto(outcome, value);
         if (syncSettle) calVal.bucket.push(outcome);
-        else {
-          calVal.rootSettlement.state = 'settled';
-          calVal.complete(outcome);
-        }
-        if (syncSettle) {
-          syncSettle.state =
-            !activeAsyncMaybeSuspended &&
-            !activeMaybeDeferredSettleIds.has(syncSettle.id) &&
-            branchUncertainDepth <= (syncSettle.baseUncertainDepth ?? 0)
-              ? 'settled'
-              : 'maybe';
-        }
+        else calVal.complete(outcome);
         return;
       }
       if (calVal.k === 'prom_static') {
         const value = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : { k: 'undef' };
-        const results = alternatives(value).map((input) => {
+        if (calVal.op === 'withResolvers') {
+          const promise = pendingPromise();
+          const [resolve, reject] = resolvingFunctions(promise);
+          if (callAstNode) callAstNode.__retVal = { k: 'obj', id: ++objSeq, fn: fnOwner, props: [
+            { key: 'promise', val: promise }, { key: 'resolve', val: resolve }, { key: 'reject', val: reject },
+          ] };
+          return;
+        }
+        const results = alternatives(select(value)).map((input) => {
           if (calVal.op === 'resolve') return promiseResolve(input);
           if (calVal.op === 'reject') return rejected(input);
-          return combinePromises(calVal.op, input, fnOwner, condDepth);
+          const iterable = input?.k === 'gen' && !input.fn.node.async
+            ? consumeGenerator(input, env, fnOwner, condDepth, callDepth) : input;
+          return combinePromises(calVal.op, iterable, fnOwner, condDepth);
         });
         if (callAstNode) callAstNode.__retVal = results.reduce((a, b) => mergeBranchVals(a, b));
         return;
@@ -4440,6 +4661,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const src = calVal.prom;
         const first = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : null;
         const second = argNodes[1] && firstUnknownSpreadIdx !== 1 ? evalExpr(argNodes[1], env, activeModCtx) : null;
+        // These callbacks have a modeled entry point. An unreachable reaction
+        // must not also be treated as an independently callable lazy handler.
+        for (const cb of [first, second]) {
+          for (const opt of alternatives(cb)) if (opt?.k === 'fn') calledFnNodes.add(opt.node);
+        }
         const prom = pendingPromise();
         onReaction(src, () => runReaction({
           src, prom, env, fnOwner, condDepth, callDepth,
@@ -4493,9 +4719,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
       if (calVal.k === 'fn' && !calVal.node.generator) {
         const fnLen = calVal.node.end - calVal.node.start;
-        const maxD = inUncalledPass ? (isRendererBundle ? 2 : 6) : 6;
+        const maxD = inUncalledPass && isRendererBundle ? 2 : fnLen <= 1024 ? 16 : 6;
         const maxBytes = inUncalledPass ? (isRendererBundle ? 1024 : 4096) : 16384;
-        const maxCalls = inUncalledPass ? (isRendererBundle ? 2 : fnLen <= 1024 ? 12 : 4) : 32;
+        const maxCalls = inUncalledPass ? (isRendererBundle ? 2 : fnLen <= 1024 ? 32 : 4) : 32;
         if (
           callDepth < maxD &&
           fnLen <= maxBytes &&
@@ -4572,22 +4798,17 @@ export async function verifyProductionBundles(Mt, options = {}) {
       return arr;
     };
 
-    // A known guard determines whether control returns to the caller at all
-    // before the next statement. Keep data-valued conditionals as alternatives.
+    const guardValues = new WeakMap();
     const branchDecision = (node, env) => {
-      const test = node.test;
-      if (test?.type === le) return !!test.value;
-      const value = evalExpr(test, env, activeModCtx);
-      if (value.k === 'prim' && value.bool !== undefined) return value.bool;
-      if (!containsAwait(node.consequent) && !containsAwait(node.alternate)) return undefined;
-      if (test?.type === Hn && ['===', '!=='].includes(test.operator)) {
-        const [member, literal] = test.left.type === Be ? [test.left, test.right] : [test.right, test.left];
-        if (member.type === Be && !member.computed && member.property.name === 'platform' &&
-            literal.type === le && evalExpr(member.object, env, activeModCtx).k === 'npos') {
-          return (process.platform === literal.value) === (test.operator === '===');
-        }
-      }
-      return activeCompletion?.call?.decide?.();
+      const value = evalExpr(node.test, env, activeModCtx);
+      const known = isShortCircuitSkip('||', value);
+      if (known !== null) return known;
+      // Repeated reads of the same unknown binding have the same truth value.
+      if (guardValues.has(value)) return guardValues.get(value);
+      const index = choose(2);
+      if (index === undefined) return undefined;
+      guardValues.set(value, index === 0);
+      return index === 0;
     };
 
     const walkNode = function* (node, fnOwner, condDepth, lexEnv, varEnv, dead = false, callDepth = 0) {
@@ -4606,6 +4827,50 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (node.type === 'YieldExpression') {
         const liveAtYield = isLive();
         if (node.argument) yield* walkNode(node.argument, v, condDepth, y, T, dead, callDepth);
+        if (liveAtYield && activeCompletion?.asyncGenerator) {
+          const value = node.argument ? evalExpr(node.argument, y, activeModCtx) : { k: 'undef' };
+          const delegate = node.delegate && value.k === 'gen' ? value : null;
+          let sent = { k: 'undef' };
+          for (let i = 0; i < MAX_ARRAY_SPREAD; i++) {
+            let item = value;
+            if (delegate) {
+              const holder = {};
+              dispatchCallee({ k: 'gen_next', gen: delegate }, [{ type: '__Val', __retVal: sent }],
+                y, v, condDepth, callDepth, holder);
+              const step = yield* awaitValue(holder.__retVal, node, y, v);
+              if (node.__thrownInfo?.onlyThrow) return;
+              item = propVal(step, 'value', activeModCtx);
+              if (propVal(step, 'done', activeModCtx).bool) {
+                node.__retVal = item;
+                return;
+              }
+            } else if (node.delegate && value.k === 'arr') {
+              if (i >= getArrMaxLen(value)) break;
+              item = getArrayElem(value, i);
+            }
+            const unwrapped = yield* awaitValue(item, node, y, v);
+            if (node.__thrownInfo?.onlyThrow) return;
+            const request = yield { k: 'asyncYield', value: unwrapped };
+            sent = request.value;
+            if (request.close) {
+              if (delegate) {
+                const close = {};
+                dispatchCallee({ k: 'gen_return', gen: delegate }, [], y, v, condDepth, callDepth, close);
+                yield* awaitValue(close.__retVal, node, y, v);
+              }
+              const ret = yield* awaitValue(sent, node, y, v);
+              if (!node.__thrownInfo?.onlyThrow) {
+                activeReturnBucket.push(ret);
+                activeCompletion.returns.push(activeCompletion.capture());
+                node.__terminates = true;
+              }
+              return;
+            }
+            if (!node.delegate) break;
+          }
+          node.__retVal = sent;
+          return;
+        }
         if (!dead && activeGenState) {
           const isCollect = !!activeGenState.collectOnly;
           if (node.delegate && node.argument) {
@@ -4808,7 +5073,14 @@ export async function verifyProductionBundles(Mt, options = {}) {
         T = y;
         if (isCjs) {
           y.m.set('require', { k: 'req', base: modPath, dynBase: !modPath });
-          y.m.set('module', { k: 'cjsmod', base: modPath, dynBase: !modPath });
+          const exports = { k: 'obj', id: ++objSeq, fn: 0, props: [] };
+          const fields = enumerablePropsOf({ k: 'cjsmod', base: modPath, dynBase: !modPath });
+          cjsModule = { k: 'obj', id: ++objSeq, fn: 0, props: [
+            ...fields.entries.map(([key, val]) => ({ key, val })), { key: 'exports', val: exports },
+          ] };
+          y.m.set('module', cjsModule);
+          y.m.set('exports', exports);
+          y.m.set('this', exports);
           if (modPath) y.m.set('__filename', { k: 'str', v: modPath });
           if (modDir) y.m.set('__dirname', { k: 'str', v: modDir });
         }
@@ -4839,7 +5111,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
             cls.fields.push({ key, init: member.value });
             continue;
           }
-          const scope = member.static ? { m: new Map([['this', cls]]), p: y, f: v, d: condDepth } : y;
+          const scope = member.static || member.type === 'StaticBlock' ? { m: new Map([['this', cls]]), p: y, f: v, d: condDepth } : y;
           if (member.type === 'StaticBlock') {
             yield* walkStmts(member.body, v, condDepth, scope, scope, false, callDepth);
             continue;
@@ -4848,7 +5120,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
           yield* walkNode(member.value, v, condDepth, scope, T, false, callDepth);
           const val = evalExpr(member.value, scope, activeModCtx);
           if (member.kind === 'constructor') cls.ctor = val;
-          else (member.static ? cls.props : cls.methods).push({ key, val });
+          else (member.static ? cls.props : cls.methods).push({
+            key, val: member.kind === 'get' ? { k: 'getter', fn: val } : val,
+          });
         }
         return;
       }
@@ -4861,12 +5135,38 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (node.type === Bt) {
         if (node.discriminant) yield* walkNode(node.discriminant, v, condDepth, y, T, dead, callDepth);
         const cases = node.cases ?? [];
+        const discriminant = isLive() ? primitive(evalExpr(node.discriminant, y, activeModCtx)) : unknownPrimitive;
         const lex = new Set();
         for (const cs of cases) collectLexicalDecls(cs.consequent, lex);
         if (lex.size) {
           y = { m: new Map(), p: y, f: v, d: condDepth };
           for (const nm of lex) y.m.set(nm, { k: 'dyn' });
           for (const cs of cases) hoistFunctionDecls(cs.consequent, y, activeModCtx);
+        }
+        if (isLive() && !isRendererBundle) {
+          const fallback = cases.findIndex((cs) => !cs.test);
+          let start = fallback;
+          let decided = true;
+          for (let i = 0; i < cases.length; i++) {
+            const test = cases[i].test;
+            if (!test) continue;
+            yield* walkNode(test, v, condDepth, y, T, false, callDepth);
+            const value = primitive(evalExpr(test, y, activeModCtx));
+            const match = value === unknownPrimitive || discriminant === unknownPrimitive
+              ? choose(2) : value === discriminant ? 0 : 1;
+            if (match === undefined) { decided = false; break; }
+            if (match === 0) { start = i; break; }
+          }
+          if (decided) {
+            node.__terminates = false;
+            for (let i = start; i >= 0 && i < cases.length; i++) {
+              const seq = cases[i].consequent;
+              yield* walkStmts(seq, v, condDepth, y, T, false, callDepth);
+              node.__terminates = seq.some((st) => mustTerminate(st, 0, 1));
+              if (seq.some((st) => mustTerminate(st))) break;
+            }
+            return;
+          }
         }
         if (
           isRendererBundle ||
@@ -4956,6 +5256,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (node.type === Jt) {
         if (!dead) delete node.__thrownInfo;
         if (node.argument) yield* walkNode(node.argument, v, condDepth, y, T, dead, callDepth);
+        if (isLive() && activeCompletion?.asyncGenerator && node.argument && !node.argument.__thrownInfo?.onlyThrow) {
+          node.argument.__retVal = yield* awaitValue(evalExpr(node.argument, y, activeModCtx), node.argument, y, v);
+        }
         if (isLive()) {
           if (node.argument?.__thrownInfo?.onlyThrow) {
             node.__thrownInfo = node.argument.__thrownInfo;
@@ -5324,8 +5627,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
           yield* walkNode(node.alternate, v, condDepth + 1, y, T, true, callDepth);
           return;
         }
-        if (node.test?.type === le) {
-          const takeCons = !!node.test.value;
+        const takeCons = isLive() && !isRendererBundle ? branchDecision(node, y)
+          : node.test?.type === le ? !!node.test.value : undefined;
+        if (takeCons !== undefined) {
           const chosen = takeCons ? node.consequent : node.alternate;
           yield* walkNode(node.consequent, v, condDepth, y, T, dead || !takeCons, callDepth);
           yield* walkNode(node.alternate, v, condDepth, y, T, dead || takeCons, callDepth);
@@ -5465,6 +5769,33 @@ export async function verifyProductionBundles(Mt, options = {}) {
         return;
       }
 
+      if (isLive() && !isRendererBundle && [Ve, Zt, Ht].includes(node.type) &&
+          (containsAwait(node) || activeCompletion?.asyncGenerator)) {
+        const lexical = node.init?.type === Ae && node.init.kind !== 'var';
+        if (lexical) y = { m: new Map(), p: y, f: v, d: condDepth };
+        if (node.init) yield* walkNode(node.init, v, condDepth, y, T, false, callDepth);
+        for (let i = 0; i < MAX_ARRAY_SPREAD; i++) {
+          let known = true;
+          if (node.test && (node.type !== Ht || i > 0)) {
+            clearAstAnnotations(node.test);
+            yield* walkNode(node.test, v, condDepth, y, T, false, callDepth);
+            known = isShortCircuitSkip('||', evalExpr(node.test, y, activeModCtx));
+            if (known === false) break;
+          }
+          const body = i === 0 ? node.body : copySyntax(node.body);
+          const d = known === null ? condDepth + 1 : condDepth;
+          yield* walkNode(body, v, d, y, T, false, callDepth);
+          if (mustTerminate(body, 1)) { node.__terminates = true; break; }
+          if (mustExitLoopFirstIter(body, node.__lbl ?? null)) break;
+          // CreatePerIterationEnvironment runs before the update expression.
+          // Earlier closures retain the preceding iteration's lexical cells.
+          if (lexical) y = { ...y, m: new Map(y.m) };
+          if (node.update) yield* walkNode(node.update, v, d, y, T, false, callDepth);
+          if (known === null) break;
+        }
+        return;
+      }
+
       if (node.type === Ve) {
         if (node.init) yield* walkNode(node.init, v, condDepth, y, T, dead, callDepth);
         if (node.test) yield* walkNode(node.test, v, condDepth, y, T, dead, callDepth);
@@ -5508,7 +5839,28 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const loopLhsPat =
           node.left?.type === Ae ? node.left.declarations?.[0]?.id ?? null : node.left ?? null;
         const rhs = node.right;
-        const rhsVal = isLive() && node.type === Ke && rhs ? evalExpr(rhs, y, activeModCtx) : null;
+        const rhsVal = isLive() && rhs ? evalExpr(rhs, y, activeModCtx) : null;
+        if (isLive() && !isRendererBundle && !node.await && (containsAwait(node.body) || activeCompletion?.asyncGenerator)) {
+          const keys = node.type === Ge && ['obj', 'arr'].includes(rhsVal?.k)
+            ? enumerablePropsOf(rhsVal).entries.map(([key]) => key) : null;
+          const count = keys ? keys.length : node.type === Ke && rhsVal?.k === 'arr' && !rhsVal.dyn &&
+            getArrMinLen(rhsVal) === getArrMaxLen(rhsVal) ? getArrMaxLen(rhsVal) : null;
+          if (count !== null && count <= MAX_ARRAY_SPREAD) {
+            for (let i = 0; i < count; i++) {
+              const item = keys ? { k: 'str', v: keys[i] } : getArrayElem(rhsVal, i);
+              const scope = node.left.type === Ae && node.left.kind !== 'var'
+                ? { m: new Map(), p: y, f: v, d: condDepth } : y;
+              if (yield* bindPattern(loopLhsPat, item, scope, activeModCtx,
+                (nm, val) => scope === y ? assignVar(y, nm, val, v, condDepth, false) : scope.m.set(nm, val),
+                { fnOwner: v, condDepth, varEnv: T, dead: false, callDepth })) return;
+              const body = i === 0 ? node.body : copySyntax(node.body);
+              yield* walkNode(body, v, condDepth, scope, T, false, callDepth);
+              if (mustTerminate(body, 1)) { node.__terminates = true; break; }
+              if (mustExitLoopFirstIter(body, node.__lbl ?? null)) break;
+            }
+            return;
+          }
+        }
         if (isLive() && node.type === Ke) {
           delete node.__thrownInfo;
           const rv = rhsVal;
@@ -5524,7 +5876,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
                 (nm, val) => assignVar(scope, nm, val, v, condDepth, false),
                 { fnOwner: v, condDepth, varEnv: T, dead: false, callDepth })) return;
               yield* walkNode(node.body, v, condDepth, scope, T, false, callDepth);
-              if (exitsFirst) {
+              if (exitsFirst || mustExitLoopFirstIter(node.body, node.__lbl ?? null)) {
+                if (mustTerminate(node.body, 1)) node.__terminates = true;
                 yield* awaitValue({ k: 'undef' }, node, y, v);
                 return;
               }
@@ -5578,9 +5931,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
                 yield* walkNode(node.left, v, condDepth, y, T, false, callDepth);
               }
               yield* walkNode(node.body, v, condDepth, y, T, false, callDepth);
-              if (exitsFirst) {
+              if (exitsFirst || mustExitLoopFirstIter(node.body, node.__lbl ?? null)) {
+                if (mustTerminate(node.body, 1)) node.__terminates = true;
                 if (!rv.done) {
-                  dispatchCallee({ k: 'gen_return', gen: rv }, [], y, v, condDepth, callDepth, null);
+                  const close = {};
+                  dispatchCallee({ k: 'gen_return', gen: rv }, [], y, v, condDepth, callDepth, close);
+                  if (asyncIterator) yield* awaitValue(close.__retVal, node, y, v);
                 }
                 if (node.await && !asyncIterator) yield* awaitIteration({ k: 'undef' }, node, y, v);
                 return;
@@ -5821,7 +6177,13 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
       if (node.type === zt) {
         const effDead = !isLive();
-        if (node.argument?.type === P) assignVar(y, node.argument.name, { k: 'dyn' }, v, condDepth, effDead);
+        if (node.argument?.type === P && !effDead) {
+          const old = evalExpr(node.argument, y, activeModCtx);
+          const updated = old.k === 'prim' && old.num !== undefined
+            ? { k: 'prim', num: old.num + (node.operator === '++' ? 1 : -1) } : { k: 'dyn' };
+          assignVar(y, node.argument.name, updated, v, condDepth, false);
+          node.__retVal = node.prefix ? updated : old;
+        }
         else if (node.argument?.type === Be) mutateMemberProp(node.argument, { k: 'dyn' }, y, v, condDepth + 1, effDead, activeModCtx);
         return;
       }
@@ -5835,15 +6197,16 @@ export async function verifyProductionBundles(Mt, options = {}) {
         delete node.__retVal;
         if (node.argument) yield* walkNode(node.argument, v, condDepth, y, T, dead, callDepth);
         if (isLive() && node.argument) {
-          const sv = evalExpr(node.argument, y, activeModCtx);
-          if (sv?.k === 'gen' && sv.fn) {
+          const sv = select(evalExpr(node.argument, y, activeModCtx));
+          node.__retVal = sv;
+          if (sv?.k === 'gen' && sv.fn && !sv.fn.node.async) {
             node.__retVal = consumeGenerator(sv, y, v, condDepth, callDepth);
           }
         }
         return;
       }
 
-      if (isLive() && !isRendererBundle && node.type === Ft && containsAwait(node)) {
+      if (isLive() && !isRendererBundle && node.type === Ft) {
         delete node.__retVal;
         delete node.__thrownInfo;
         const props = [];
@@ -5864,9 +6227,47 @@ export async function verifyProductionBundles(Mt, options = {}) {
             const spread = enumerablePropsOf(val);
             if (spread.dyn) props.push({ dyn: true });
             for (const [key, val] of spread.entries) props.push({ key, val });
-          } else props.push(key === null ? { dyn: true } : { key, val });
+          } else props.push(key === null ? { dyn: true } : {
+            key, val: prop.kind === 'get' ? { k: 'getter', fn: val } : val,
+          });
         }
         node.__retVal = { k: 'obj', id: ++objSeq, fn: v, d: condDepth, props };
+        return;
+      }
+
+      // Keep GetValue results in this invocation, including the receiver of
+      // a computed method. A reference captures object identity, not a copy.
+      if (isLive() && !isRendererBundle && node.type === Be) {
+        delete node.__retVal;
+        delete node.__thrownInfo;
+        const ref = yield* captureMemberRef(node, y, v, condDepth, T, false, callDepth, activeModCtx);
+        if (ref.mustThrow) {
+          node.__thrownInfo = ref.thrownInfo;
+          return;
+        }
+        node.__receiver = ref.targetVal;
+        let result = ref.keyInfo.hasDynKey ? { k: 'dyn' } : null;
+        for (const key of ref.keyInfo.keys) {
+          result = mergeBranchVals(result, readProperty(ref.targetVal, key, node, callDepth));
+        }
+        node.__retVal = result ?? { k: 'dyn' };
+        return;
+      }
+
+      if (isLive() && !isRendererBundle && (node.type === Hn || node.type === Rt)) {
+        delete node.__thrownInfo;
+        const operands = node.type === Hn ? [node.left, node.right] : node.expressions;
+        const values = [];
+        for (const operand of operands) {
+          yield* walkNode(operand, v, condDepth, y, T, false, callDepth);
+          if (operand.__thrownInfo?.onlyThrow) {
+            node.__thrownInfo = operand.__thrownInfo;
+            return;
+          }
+          values.push({ type: '__Val', __retVal: evalExpr(operand, y, activeModCtx) });
+        }
+        const captured = node.type === Hn ? { left: values[0], right: values[1] } : { expressions: values };
+        node.__retVal = evalExpr({ ...node, ...captured, __retVal: null }, y, activeModCtx);
         return;
       }
 
@@ -5895,6 +6296,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
 
       if (node.type === zn) {
+        delete node.__retVal;
         if (node.source) yield* walkNode(node.source, v, condDepth, y, T, dead, callDepth);
         const liveSrcList = [];
         if (isLive() && node.source) {
@@ -6112,7 +6514,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
             node.__thrownInfo = node.callee.__thrownInfo;
             subAborted = true;
           } else if (isLive() && node.callee.type === Be) {
-            memberRecvVal = evalExpr(node.callee.object, y, activeModCtx);
+            memberRecvVal = node.callee.__receiver ?? evalExpr(node.callee.object, y, activeModCtx);
           }
         }
         const calVal = !subAborted && isLive() && node.callee ? evalExpr(node.callee, y, activeModCtx) : null;
@@ -6182,7 +6584,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       while (!step.done) {
         let ready;
         reactToEach(step.value, (inputs) => { ready = inputs; });
-        drainMicrotasks(() => !!ready);
+        drainJobs(() => !!ready);
         if (!ready) return;
         step = iterator.next(ready);
       }
@@ -6190,7 +6592,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
     const rootDummy = { m: new Map(), p: null, f: 0, d: 0 };
     runEntry(walkNode(cjsWrapperBody ?? ast, 0, 0, rootDummy, rootDummy, false, 0));
-    drainMicrotasks();
+    drainJobs();
 
     // Pass 2: analyze uncalled functions with isolated state snapshot/restore so unexecuted closures
     // cannot leak mutations across sibling functions or exports, while still tracking module-level
@@ -6205,6 +6607,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
       const pass2Owner = useSharedOwnerSnap ? 0 : ++fnSeq;
       const pass2OuterSnap = useSharedOwnerSnap && declEnv ? createStateSnapshot(declEnv, 0) : null;
       const prevQueue = microtaskQueue;
+      const prevHost = [timers, external, virtualTime, jobsLeft];
+      timers = [];
+      external = [];
+      virtualTime = 0;
+      jobsLeft = 4096;
       const prevReactions = reactionLists;
       microtaskQueue = [];
       reactionLists = new Map();
@@ -6230,9 +6637,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
             runEntry(walkNode(fnNode.body, pass2Owner, 0, bEnv, bEnv, declDead, 0));
           }
         }
-        drainMicrotasks();
+        drainJobs();
       } finally {
         microtaskQueue = prevQueue;
+        [timers, external, virtualTime, jobsLeft] = prevHost;
         reactionLists = prevReactions;
         if (pass2OuterSnap) restoreStateSnapshot(pass2OuterSnap);
         activeModCtx = prevModCtx;
@@ -6240,6 +6648,13 @@ export async function verifyProductionBundles(Mt, options = {}) {
     }
 
     const exportedValMap = new Map();
+    if (cjsModule) {
+      const value = propVal(cjsModule, 'exports', rootModCtx);
+      if (value.k === 'obj') {
+        for (const [key, val] of materializeObj(value).m) exportedValMap.set(key, val);
+      }
+      exportedValMap.set('default', value);
+    }
     if (isModule && topModuleEnv) {
       if (defaultExportExpr) {
         exportedValMap.set('default', defaultExportVal ?? evalExpr(defaultExportExpr, topModuleEnv, rootModCtx));
@@ -6312,6 +6727,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
   function xe(code, mode, moduleFilePath = null, resolveLocalImportedVal = null) {
     const cacheKey = `${mode}:${moduleFilePath ?? ''}:${code}`;
+    const rendererKey = moduleFilePath?.startsWith(A.join(K, 'dist') + A.sep) && !resolveLocalImportedVal
+      ? JSON.stringify([options.platform, options.arch, mode, moduleFilePath, Vn.createHash('sha256').update(code).digest('hex')])
+      : null;
+    if (rendererKey && rendererSummaries.has(rendererKey)) return rendererSummaries.get(rendererKey);
     const cached = jsCache.get(cacheKey);
     if (cached !== undefined) return cached;
 
@@ -6354,10 +6773,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         if (SYNTAX_PARSE_CACHE.size >= 64) SYNTAX_PARSE_CACHE.clear();
         SYNTAX_PARSE_CACHE.set(syntaxKey, parsedAst);
       }
-      details =
-        mode === 'cjs'
-          ? analyzeAst(parsedAst, 'cjs', moduleFilePath)
-          : analyzeAst(parsedAst, mode, moduleFilePath, resolveLocalImportedVal);
+      details = analyzeAst(parsedAst, mode, moduleFilePath, resolveLocalImportedVal);
       valid = true;
     } catch {
       valid = false;
@@ -6374,6 +6790,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
     }
     const res = { valid, ...details };
+    if (rendererKey) {
+      if (rendererSummaries.size >= 12) rendererSummaries.delete(rendererSummaries.keys().next().value);
+      rendererSummaries.set(rendererKey, { ...res, exportedValMap: new Map() });
+    }
     if (jsCache.size > 512) jsCache.clear();
     jsCache.set(cacheKey, res);
     return res;
@@ -6511,6 +6931,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
   const builtinEsmSet = new Set();
   const esmLinkDetails = [];
   const backendEsmGraph = new Map();
+  const backendCjsExports = new Map();
   const backendEsmCheckList = [];
   const cjsToEsmSyncImports = [];
 
@@ -6753,18 +7174,28 @@ export async function verifyProductionBundles(Mt, options = {}) {
     let analysis;
     const resolveLocalImportedVal = (callerHref, spec, importedName) => {
       if (!callerHref) return null;
+      if (importedName === '*require*') {
+        const file = resolveLocalCjsSpec(ut(callerHref), spec, realRel);
+        if (!file || !/\.[mc]?js$/i.test(file) || !ve(file)) return null;
+        ee(A.relative(K, file).split(A.sep).join('/'));
+        const href = ge(file).href;
+        const exports = backendCjsExports.get(href);
+        if (exports) return exports.get('default');
+        const esm = backendEsmGraph.get(href)?.exportedValMap;
+        return esm ? { k: 'obj', id: ++objSeq, fn: 0, props: [...esm].map(([key, val]) => ({ key, val })) } : null;
+      }
       const loc = resolveLocalEsmSpec(callerHref, spec);
-      if (!loc?.absTarget || !/\.(?:m?js)$/i.test(loc.absTarget)) return null;
+      if (!loc?.absTarget || !/\.[mc]?js$/i.test(loc.absTarget)) return null;
       const depRel = A.relative(K, loc.absTarget).split(A.sep).join('/');
       ee(depRel);
-      const depMod = backendEsmGraph.get(loc.urlHref);
-      if (!depMod?.exportedValMap) return null;
-      if (importedName === '*') return depMod.exportedValMap;
-      const v = depMod.exportedValMap.get(importedName);
+      const values = backendEsmGraph.get(loc.urlHref)?.exportedValMap ?? backendCjsExports.get(loc.urlHref);
+      if (!values) return null;
+      if (importedName === '*') return values;
+      const v = values.get(importedName);
       return v && v.k !== 'dyn' ? v : null;
     };
     if (fmt === 'auto') {
-      const asCjs = xe(source, 'cjs', realTarget);
+      const asCjs = xe(source, 'cjs', realTarget, resolveLocalImportedVal);
       if (asCjs.valid) {
         effectiveMode = 'cjs';
         analysis = asCjs;
@@ -6779,7 +7210,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
       }
     } else {
-      analysis = xe(source, fmt, realTarget, fmt === 'module' ? resolveLocalImportedVal : null);
+      analysis = xe(source, fmt, realTarget, resolveLocalImportedVal);
     }
 
     const {
@@ -6805,6 +7236,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
     }
 
+    if (effectiveMode === 'cjs' && inAppPayload(realTarget)) {
+      backendCjsExports.set(realHref, analysis.exportedValMap);
+    }
     if (effectiveMode === 'module' && inAppPayload(realTarget)) {
       backendEsmGraph.set(realHref, analysis);
     }
