@@ -117,12 +117,39 @@ function normalizeNodeTimeout(after) {
   return ms >= 1 && ms <= 2147483647 ? Math.trunc(ms) : 1;
 }
 
-// Both interpreters use the same async iterator so validation starts on
-// next(), and return() stops the clock without leaving a recurring job.
-async function* timerInterval(wait, ms, value, options) {
-  while (true) yield await wait(ms, value, options);
+// Both clocks deliver the same value on every tick, so buffering needs
+// just a count. A pending next() owns one tick, in request order.
+function intervalQueue(stop) {
+  const waiting = [];
+  let ticks = 0;
+  let closed = false;
+  let failure;
+  return {
+    tick() {
+      if (closed) return;
+      if (waiting.length) waiting.shift()(false);
+      else ticks++;
+    },
+    next(reply) {
+      if (closed) {
+        reply(true, failure);
+        failure = undefined;
+      } else if (ticks) {
+        ticks--;
+        reply(false);
+      } else waiting.push(reply);
+    },
+    close(error) {
+      if (!closed) stop();
+      closed = true;
+      failure = error;
+      for (const reply of waiting.splice(0)) {
+        reply(true, failure);
+        failure = undefined;
+      }
+    },
+  };
 }
-const intervalSyntax = Vt.parse(timerInterval.toString(), { ecmaVersion: 'latest' }).body[0];
 
 function invalidTimerArgument(name, type, value) {
   const received = value == null ? String(value)
@@ -245,8 +272,11 @@ function valEquals(a, b, seen = new Set()) {
   if (a === b) return true;
   if (!a || !b || a.k !== b.k) return false;
   if (a.identity || b.identity) return a.identity === b.identity;
-  if (a.k === 'instance' || a.k === 'intrinsic') return a.name === b.name && a.code === b.code;
-  if (a.k === 'timer') return false;
+  if (a.k === 'instance' || a.k === 'intrinsic') {
+    return !a.collection && !a.signal && a.name === b.name && a.code === b.code && a.errorName === b.errorName;
+  }
+  if (a.k === 'timer' || a.k === 'events') return false;
+  if (a.k === 'symbol') return a.value === b.value;
   if (a.k === 'str') return a.v === b.v;
   if (a.k === 'undef') return a.absent === b.absent;
   if (a.k === 'url') return a.href === b.href;
@@ -634,6 +664,9 @@ function isTrackableBranchVal(v) {
   return (
     isCap(v) ||
     v.k === 'fn' ||
+    v.k === 'instance' ||
+    v.k === 'events' ||
+    v.k === 'timer' ||
     v.k === 'str' ||
     v.k === 'url' ||
     v.k === 'url_ctor' ||
@@ -913,10 +946,12 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
       const handle = {
         ref() { refed = true; return this; },
         unref() { refed = false; return this; },
-        hasRef() { return refed; },
+        hasRef() { return handle.active && refed; },
+        [Symbol.dispose]() { cancel(immediate)(handle); },
         refresh() {
           if (handle.cancelled) return this;
           if (handle.job) handle.job.cancelled = true;
+          handle.active = true;
           handles.set(id, handle);
           handle.job = { handle, due: now + delay, seq: seq++, callback, args };
           push(handle.job);
@@ -924,7 +959,10 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
         },
         repeat, immediate, id,
       };
-      if (!immediate) handle[Symbol.toPrimitive] = () => id;
+      if (!immediate) {
+        handle[Symbol.toPrimitive] = () => id;
+        handle.close = () => { cancel(false)(handle); return handle; };
+      }
       handle.refresh();
       if (immediate) delete handle.refresh;
       return handle;
@@ -932,6 +970,7 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
     const cancel = immediate => value => {
       const handle = typeof value === 'object' ? value : handles.get(Number(value));
       if (handle?.immediate !== immediate || !handle.job) return;
+      handle.active = false;
       handle.cancelled = handle.job.cancelled = true;
       handles.delete(handle.id);
     };
@@ -942,7 +981,9 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
     };
     // Promise APIs validate inside the promise. Unlike callback timers they
     // require numeric delays and reject (rather than throw) invalid arguments.
-    const delay = (immediate, ms, value, opts = {}) => new Promise((resolve, reject) => {
+    const abortError = cause => Object.assign(new Error('The operation was aborted', { cause }),
+      { code: 'ABORT_ERR', name: 'AbortError' });
+    const validateDelay = (immediate, ms, opts = {}) => {
       if (!immediate && typeof ms !== 'number') throw invalidTimerArgument('delay', 'number', ms);
       if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw invalidTimerArgument('options', 'object', opts);
       const { signal, ref = true } = opts;
@@ -950,10 +991,14 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
         throw invalidTimerArgument('options.signal', 'AbortSignal', signal);
       }
       if (typeof ref !== 'boolean') throw invalidTimerArgument('options.ref', 'boolean', ref);
+      return signal;
+    };
+    const delay = (immediate, ms, value, opts) => new Promise((resolve, reject) => {
+      const signal = validateDelay(immediate, ms, opts);
       const abort = () => {
         if (immediate) clock.clearImmediate(handle);
         else clock.clearTimeout(handle);
-        reject(Object.assign(new Error('The operation was aborted'), { code: 'ABORT_ERR', name: 'AbortError' }));
+        reject(abortError(signal.reason));
       };
       const finish = () => { signal?.removeEventListener('abort', abort); resolve(value); };
       const handle = immediate ? clock.setImmediate(finish) : clock.setTimeout(finish, ms);
@@ -963,7 +1008,28 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
     const timerPromises = {
       setTimeout: (ms = 1, value, opts) => delay(false, ms, value, opts),
       setImmediate: (value, opts) => delay(true, undefined, value, opts),
-      setInterval: (ms, value, opts) => timerInterval(timerPromises.setTimeout, ms, value, opts),
+      setInterval(ms = 1, value, opts) {
+        let handle, signal;
+        const queue = intervalQueue(() => {
+          clock.clearInterval(handle);
+          signal?.removeEventListener('abort', abort);
+        });
+        const abort = () => queue.close(abortError(signal.reason));
+        try {
+          signal = validateDelay(false, ms, opts);
+          if (signal?.aborted) abort();
+          else {
+            handle = clock.setInterval(queue.tick, ms);
+            signal?.addEventListener('abort', abort, { once: true });
+          }
+        } catch (err) { queue.close(err); }
+        return {
+          [Symbol.asyncIterator]() { return this; },
+          next: () => new Promise((resolve, reject) => queue.next((done, err) =>
+            err ? reject(err) : resolve({ done, value: done ? undefined : value }))),
+          async return(value) { queue.close(); return { done: true, value }; },
+        };
+      },
     };
     clock.promises = timerPromises;
 
@@ -990,7 +1056,7 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
         now = job.due;
         const handle = job.handle;
         if (handle.repeat) handle.refresh();
-        else handles.delete(handle.id);
+        else { handle.active = false; handles.delete(handle.id); }
         invoke(() => job.callback.apply(handle, job.args));
         setImmediate(advance);
       };
@@ -1043,8 +1109,14 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
       app: new Proxy({ whenReady: () => Promise.resolve() }, noOp),
       ipcMain: new Proxy({ handle: register, on: register, once: register, handleOnce: register }, noOp),
     }, noOp);
+    // Keep native signal branding, synchronous events and composite subscriptions.
+    class ClockController extends AbortController {
+      abort(reason = abortError()) { super.abort(reason); }
+    }
     const signal = new Proxy(AbortSignal, {
       get(target, key) {
+        if (key === 'abort') return (reason = abortError()) => target.abort(reason);
+        if (key === 'any') return sources => target.any([...sources]);
         if (key !== 'timeout') return target[key];
         return ms => {
           const controller = new AbortController();
@@ -1054,7 +1126,7 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
       },
     });
     const substitutes = {
-      AbortSignal: signal,
+      AbortSignal: signal, AbortController: ClockController,
       ...clock, process: proc, queueMicrotask: fn => queueMicrotask(() => invoke(fn)),
       Math: Object.assign(Object.create(Math), { random() { unknown(); return 0.5; } }),
       console: new Proxy({}, { get: () => () => {} }), fetch: mock,
@@ -1062,7 +1134,7 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
     };
     const global = new Proxy(Object.assign(Object.create(null), substitutes, {
       Event, EventTarget, CustomEvent, URL, URLSearchParams, TextDecoder, TextEncoder,
-      Buffer, AbortController, structuredClone, Object, Array, String, Number,
+      Buffer, structuredClone, Object, Array, String, Number,
       Boolean, Uint8Array, ArrayBuffer, Promise, Map, Set, Error, TypeError, RangeError,
       SyntaxError, URIError, ReferenceError, JSON, Symbol, Reflect,
     }), readUnknown);
@@ -1304,7 +1376,9 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
     for (let round = 0; round < 8; round++, ordered.reverse()) {
       for (const { callback, owner, fn } of ordered) {
         touchedUnknown = !fn || !files.get(fn.mod.file)?.isolated || fn.inputs || fn.writes || tainted(fn.mod) || tainted(owner);
-        await drive(fn?.inputs ? () => callback(mock, mock, mock) : () => callback());
+        // Preserve the shared cache across turns, varying only the IPC payload.
+        const payload = [true, false, 1, 0, '', null, undefined, mock][round];
+        await drive(fn?.inputs ? () => callback(mock, payload, payload, payload) : () => callback());
         if (!fn) continue;
         const key = fn.mod.id + ':' + fn.start;
         if (!statuses.has(key)) statuses.set(key, { file: fn.mod.id, start: fn.start, end: fn.end, seen: new Set() });
@@ -1558,7 +1632,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
   const schedulers = Z('queueMicrotask setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate');
   const errorTypes = Z('Error TypeError RangeError SyntaxError URIError ReferenceError EvalError AggregateError');
-  const intrinsics = new Set([...Z('Set Map Buffer Uint8Array ArrayBuffer TextEncoder AbortController AbortSignal'), ...errorTypes]);
+  const intrinsics = new Set([...Z('URLSearchParams Symbol Set Map Buffer Uint8Array ArrayBuffer TextEncoder AbortController AbortSignal'), ...errorTypes]);
   const classOf = value => value.k === 'instance' ? value.name
     : value.k === 'events' || value.k === 'event' ? value.name
     : value.k === 'prom' ? 'Promise' : value.k === 'url' ? 'URL' : null;
@@ -1574,6 +1648,24 @@ export async function verifyProductionBundles(Mt, options = {}) {
       name === 'Error' && errorTypes.has(kind) || name === 'Uint8Array' && kind === 'Buffer' ||
       name === 'EventTarget' && kind === 'AbortSignal' };
   }
+  // A widened key can still name a known dependency. Iterate populated
+  // slots (including sparse writes), never the possibly enormous length.
+  function indexedValues(target) {
+    const values = new Set();
+    const visit = item => {
+      if (item.k === 'choice') item.vals.forEach(visit);
+      else if (item.k !== 'dyn' && item.k !== 'undef') values.add(item);
+    };
+    for (const obj of target.k === 'choice' ? target.vals : [target]) {
+      if (obj.k !== 'obj' && obj.k !== 'arr') continue;
+      for (const [, value] of enumerablePropsOf(obj).entries) visit(value);
+      if (obj.dynPushedVal) visit(obj.dynPushedVal);
+    }
+    // The sparse and dense stores already cap populated array slots. Build
+    // the union once to avoid repeated quadratic joins on a large table.
+    return values.size ? { k: 'choice', vals: [...values, { k: 'dyn' }] } : { k: 'dyn' };
+  }
+
   function propVal(target, key, modCtx) {
     if (!target || key === null) return { k: 'dyn' };
     if (target.k === 'choice') {
@@ -1607,18 +1699,38 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (key === 'signal') return target.signal;
       if (key === 'abort') return { k: 'abort', signal: target.signal };
     }
-    if (target.k === 'events' && target.signal && key === 'aborted') return { k: 'prim', bool: target.aborted };
+    if (target.k === 'events' && target.signal) {
+      if (key === 'aborted') return target.aborted;
+      if (key === 'reason') return target.reason;
+      if (key === 'throwIfAborted') return { k: 'throw_if_aborted', signal: target };
+    }
     if (target.k === 'instance' && errorTypes.has(target.name)) {
-      if (key === 'name') return { k: 'str', v: target.name };
-      if (key === 'code') return target.code ? { k: 'str', v: target.code } : { k: 'undef' };
+      if (key === 'name') return { k: 'str', v: target.errorName ?? target.name };
+      if (key === 'code') return typeof target.code === 'number' ? { k: 'prim', num: target.code }
+        : target.code ? { k: 'str', v: target.code } : { k: 'undef' };
+      if (key === 'cause') return target.cause ?? { k: 'undef' };
       if (key === 'message' && target.message) return { k: 'str', v: target.message };
     }
-    if (target.k === 'instance' && target.items && key === 'has') {
-      return { k: 'set_has', items: target.items };
+    if (target.collection) {
+      if (key === 'size') return target.uncertain || [...target.collection.values()].some(maybeAbsent)
+        ? { k: 'dyn' } : { k: 'prim', num: target.collection.size };
+      const map = target.name === 'Map';
+      if (['has', 'clear', 'delete', 'keys', 'values', 'entries', Symbol.iterator].includes(key) ||
+          (map ? ['set', 'get'].includes(key) : key === 'add')) {
+        return { k: 'collection_method', target, op: key };
+      }
     }
-    if (target.k === 'timer' && ['ref', 'unref', 'hasRef', 'refresh'].includes(key)) {
-      return { k: 'timer_method', target, op: key };
+    if (target.k === 'collection_iter' && key === 'next') return { k: 'collection_next', target };
+    if (target.k === 'intrinsic' && target.name === 'Symbol' && ['dispose', 'toPrimitive', 'iterator'].includes(key)) {
+      return { k: 'symbol', value: Symbol[key] };
     }
+    if (target.k === 'timer') {
+      if (target.immediate && ['refresh', 'close', Symbol.toPrimitive].includes(key)) return { k: 'undef' };
+      if (['ref', 'unref', 'hasRef', 'refresh', 'close', Symbol.dispose, Symbol.toPrimitive].includes(key)) {
+        return { k: 'timer_method', target, op: key };
+      }
+    }
+    if (target.k === 'interval' && ['next', 'return'].includes(key)) return { k: 'interval_method', target, op: key };
     if (target.k === 'req') {
       if (key === 'resolve') return { k: 'reqres', base: target.base, dynBase: target.dynBase };
       if (key === 'bind' || key === 'call' || key === 'apply') return { k: key + '_m', target };
@@ -1657,10 +1769,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (key === 'posix' || key === 'default') return target;
     }
     if (target.k === 'nurl') {
+      if (key === 'URLSearchParams') return { k: 'intrinsic', name: key };
       if (key === 'URL') return { k: 'url_ctor' };
       if (key === 'fileURLToPath' || key === 'pathToFileURL') return { k: 'nurl_fn', op: key };
       if (key === 'default') return target;
     }
+    if (target.k === 'event' && key === 'target') return target.target ?? { k: 'dyn' };
     if (target.k === 'event' && key === 'type') return { k: 'str', v: target.type };
     if (target.k === 'event_ctor' && ['default', 'EventEmitter'].includes(key)) return target;
     if (target.k === 'events' && ['addEventListener', 'dispatchEvent', 'on', 'once', 'emit'].includes(key)) {
@@ -1668,9 +1782,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
     }
     if (target.k === 'timer_promises') {
       if (key === 'default') return target;
-      if (key === 'setInterval') return { k: 'fn', node: intervalSyntax, env: null, modCtx,
-        boundArgs: [{ k: 'delay', op: 'setTimeout' }] };
-      if (key === 'setTimeout' || key === 'setImmediate') return { k: 'delay', op: key };
+      if (['setTimeout', 'setImmediate', 'setInterval'].includes(key)) return { k: 'delay', op: key };
     }
     if (target.k === 'npos') {
       if (key === 'default') return target;
@@ -1727,7 +1839,16 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (key === 'filename') return imCtx?.modPath ? { k: 'str', v: imCtx.modPath } : { k: 'dyn' };
       if (key === 'dirname') return imCtx?.modDir ? { k: 'str', v: imCtx.modDir } : { k: 'dyn' };
     }
+    if (target.k === 'instance' && target.name === 'URLSearchParams') {
+      if (key === 'size') return target.query == null ? { k: 'dyn' } : wrapKey(new URLSearchParams(target.query).size);
+      if (['get', 'getAll', 'has', 'set', 'append', 'delete', 'sort', 'toString', 'keys', 'values', 'entries'].includes(key)) {
+        return { k: 'params_method', target, op: key };
+      }
+    }
     if (target.k === 'url') {
+      if (key === 'searchParams') return target.params ??= {
+        k: 'instance', name: 'URLSearchParams', query: new URL(target.href).searchParams.toString(),
+      };
       if (key === 'href') return { k: 'str', v: target.href };
       if (key === 'toString') return { k: 'url_tostr', href: target.href };
     }
@@ -1755,7 +1876,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
         return { k: 'dyn' };
       }
-      if (/^\d+$/.test(key)) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) {
         return getArrayElem(target, Number(key));
       }
     }
@@ -1877,6 +1998,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
   };
 
   const arrayArgument = (value) => {
+    if (value?.collection || value?.k === 'collection_iter') return collectionArray(value);
     if (value?.k !== 'choice') return value;
     const arrays = value.vals.filter((v) => v?.k === 'arr');
     if (!arrays.length) return value;
@@ -1900,7 +2022,111 @@ export async function verifyProductionBundles(Mt, options = {}) {
     return unknownPrimitive;
   }
 
+  // Native Map gives SameValueZero on primitives and reference identity on
+  // interpreter objects. Keep the abstract values intact, including undefined.
+  function collectionKey(value) {
+    if (value.k === 'symbol') return value.value;
+    if (['prim', 'str', 'undef', 'dyn', 'choice'].includes(value.k)) return primitive(value);
+    return value;
+  }
+  function wrapKey(key) {
+    if (key === unknownPrimitive) return { k: 'dyn' };
+    if (key === undefined) return { k: 'undef' };
+    if (key === null) return { k: 'prim', isNull: true };
+    if (typeof key === 'string') return { k: 'str', v: key };
+    if (typeof key === 'number') return { k: 'prim', num: key };
+    if (typeof key === 'bigint') return { k: 'prim', bigint: key };
+    if (typeof key === 'boolean') return { k: 'prim', bool: key };
+    if (typeof key === 'symbol') return { k: 'symbol', value: key };
+    return key;
+  }
+  function maybeAbsent(value) {
+    return value.absent || value.k === 'choice' && value.vals.some(maybeAbsent);
+  }
+  function collectionArray(source) {
+    const { target, op, index } = source.k === 'collection_iter' ? source : { target: source, index: 0 };
+    const entries = op === 'entries' || (op === Symbol.iterator || !op) && target.name === 'Map';
+    const array = elems => ({ k: 'arr', id: ++objSeq, fn: target.fn, d: target.d, elems, dyn: false });
+    const out = array([]);
+    out.dyn = target.uncertain;
+    for (const [key, value] of [...target.collection].slice(index)) {
+      if (maybeAbsent(value)) out.dyn = true;
+      const item = wrapKey(key);
+      out.elems.push(entries ? array([item, value]) : op === 'keys' ? item : value);
+    }
+    if (source.k === 'collection_iter') source.index += out.elems.length;
+    return out;
+  }
+  function collectionOperation(target, op, arg, value) {
+    const items = target.collection;
+    if (['keys', 'values', 'entries', Symbol.iterator].includes(op)) {
+      return { k: 'collection_iter', target, op, index: 0 };
+    }
+    if (op === 'clear') {
+      markWrite(target);
+      items.clear();
+      target.uncertain = false;
+      return { k: 'undef' };
+    }
+    const key = collectionKey(arg);
+    const dynamic = key === unknownPrimitive;
+    if (op === 'add' || op === 'set') {
+      markWrite(target);
+      target.uncertain ||= dynamic;
+      const next = op === 'add' ? arg : value;
+      items.set(key, dynamic ? mergeBranchVals(items.get(key), next) : next);
+      return target;
+    }
+    const current = items.get(key);
+    if (op === 'get') {
+      if (dynamic) return [...items.values()].reduce(mergeBranchVals, { k: 'dyn' });
+      if (target.uncertain) return mergeBranchVals(mergeBranchVals(current, items.get(unknownPrimitive)), { k: 'dyn' });
+      return current ?? { k: 'undef' };
+    }
+    const present = dynamic || target.uncertain || current && maybeAbsent(current)
+      ? { k: 'dyn' } : { k: 'prim', bool: items.has(key) };
+    if (op === 'delete') {
+      markWrite(target);
+      if (dynamic) target.uncertain = true;
+      else items.delete(key);
+    }
+    return present;
+  }
+
+  function cloneValue(value, fn, seen = new Map()) {
+    if (seen.has(value)) return seen.get(value);
+    const copy = item => cloneValue(item, fn, seen);
+    if (value.k === 'choice') return value.vals.map(copy).reduce(mergeBranchVals);
+    if (value.k === 'obj') {
+      const out = { k: 'obj', id: ++objSeq, fn, d: value.d, props: [] };
+      seen.set(value, out);
+      const { entries, dyn } = enumerablePropsOf(value);
+      if (dyn) out.props.push({ dyn: true });
+      for (const [key, item] of entries) out.props.push({ key, val: copy(item) });
+      return out;
+    }
+    if (value.k === 'arr') {
+      const out = { ...snapshotArrayVal(value), id: ++objSeq, fn };
+      seen.set(value, out);
+      out.elems = value.elems.map(copy);
+      for (const [key, item] of value.sparse ?? []) out.sparse.set(key, copy(item));
+      if (value.dynPushedVal) out.dynPushedVal = copy(value.dynPushedVal);
+      return out;
+    }
+    if (value.k === 'instance') {
+      const out = { ...value, fn, name: value.name === 'Buffer' ? 'Uint8Array' : value.name };
+      seen.set(value, out);
+      if (value.collection) {
+        out.collection = new Map();
+        for (const [key, item] of value.collection) out.collection.set(collectionKey(copy(wrapKey(key))), copy(item));
+      }
+      return out;
+    }
+    return value;
+  }
+
   function propertyKey(value) {
+    if (value?.k === 'symbol') return value.value;
     const key = primitive(value);
     return key === unknownPrimitive ? null : String(key);
   }
@@ -1993,13 +2219,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
       const kv = evalExpr(e.property, env, modCtx, depth + 1);
       const kInfo = extractPropKeysFromVal(kv, e.property, true);
-      if (kInfo.keys.length === 0) return { k: 'dyn' };
-      let acc = null;
+      let acc = kInfo.hasDynKey ? indexedValues(obj) : null;
       for (const ck of kInfo.keys) {
         const pv = propVal(obj, ck, modCtx);
         acc = acc ? mergeBranchVals(acc, pv) : pv;
       }
-      return kInfo.hasDynKey ? mergeBranchVals(acc ?? { k: 'dyn' }, { k: 'dyn' }) : (acc ?? { k: 'dyn' });
+      return acc ?? { k: 'dyn' };
     }
     if (e.type === 'NewExpression') {
       const ctorVal = evalExpr(e.callee, env, modCtx, depth + 1);
@@ -2197,6 +2422,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (sawDynPart) res = mergeBranchVals(res, { k: 'dyn' });
       return res;
     }
+    if (e.type === dt && e.operator === 'typeof') {
+      const value = evalExpr(e.argument, env, modCtx, depth + 1);
+      if (value.k === 'timer_method' || value.k === 'fn') return { k: 'str', v: 'function' };
+      if (value.k === 'undef') return { k: 'str', v: 'undefined' };
+    }
     if (e.type === dt && e.operator === '!') {
       const test = isShortCircuitSkip('||', evalExpr(e.argument, env, modCtx, depth + 1));
       if (test !== null) return { k: 'prim', bool: !test };
@@ -2209,7 +2439,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
     if (e.type === Hn && ['===', '!==', '==', '!=', '<', '>', '<=', '>='].includes(e.operator)) {
       const left = evalExpr(e.left, env, modCtx, depth + 1);
       const right = evalExpr(e.right, env, modCtx, depth + 1);
-      if (left === right && ['obj', 'arr', 'prom', 'timer'].includes(left.k) && ['===', '!==', '==', '!='].includes(e.operator)) {
+      if (left === right && ['obj', 'arr', 'prom', 'timer', 'instance', 'events'].includes(left.k) && ['===', '!==', '==', '!='].includes(e.operator)) {
         return { k: 'prim', bool: !e.operator.startsWith('!') };
       }
       if (left.identity && right.identity && ['===', '!==', '==', '!='].includes(e.operator)) {
@@ -2929,7 +3159,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
     return result;
   }
 
-  function analyzePath(ast, mode, moduleFilePath, resolveLocalImportedVal, target, choose) {
+  function analyzePath(ast, mode, moduleFilePath, resolveLocalImportedVal, target, replayChoice) {
+    // A summary represents all paths at once. Use branch joins during its
+    // transfer so replay decisions cannot exclude a feasible combination.
+    let summarizing = false;
+    const choose = count => summarizing ? undefined : replayChoice(count);
     const isModule = mode === 'module';
     const isCjs = mode === 'cjs';
     const modPath = moduleFilePath ? A.resolve(moduleFilePath) : null;
@@ -3230,14 +3464,22 @@ export async function verifyProductionBundles(Mt, options = {}) {
     const walkStmts = function* (stmts, fnOwner, condDepth, lexEnv, varEnv, dead, callDepth) {
       let curDepth = condDepth;
       let isDead = dead;
+      const resources = [];
       for (const s of stmts ?? []) {
         const rawDecl = unwrapExportDecl(s);
         yield* walkNode(s, fnOwner, curDepth, lexEnv, varEnv, rawDecl?.type === be ? false : isDead, callDepth);
         if (!isDead) {
+          if (s.kind === 'using' || s.kind === 'await using') {
+            for (const decl of s.declarations) {
+              const value = lookupEnv(lexEnv, decl.id.name);
+              if (value?.k === 'timer') resources.push(value);
+            }
+          }
           if (mustTerminate(s)) isDead = true;
           else if (mayJumpOut(s, 0) && !(activeCompletion && s.type === ht)) curDepth += 1;
         }
       }
+      for (const timer of resources.reverse()) cancelTimer(timer);
     };
 
     const mayMutateState = (n) => {
@@ -3315,6 +3557,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       const objs = new Map();
       const arrs = new Map();
       const gens = new Map();
+      const mutable = new Map();
       const visitComposite = (cv) => {
         if (!cv) return;
         if (cv.k === 'choice') {
@@ -3334,6 +3577,25 @@ export async function verifyProductionBundles(Mt, options = {}) {
           for (const st of cv.delegatedMap.values()) visitComposite(st.val);
           for (const vl of cv.resumeVals?.values() ?? []) visitComposite(vl);
           return;
+        }
+        if (cv.k === 'instance' && cv.signal) visitComposite(cv.signal);
+        if (mutable.has(cv)) return;
+        if (cv.k === 'events' && cv.signal) {
+          mutable.set(cv, { aborted: cv.aborted, reason: cv.reason,
+            listeners: cv.listeners.slice(), subscribers: cv.subscribers.slice() });
+          visitComposite(cv.reason);
+          cv.subscribers.forEach(visitComposite);
+          for (const listener of cv.listeners) visitComposite(listener.cb);
+        } else if (cv.k === 'timer') {
+          mutable.set(cv, { active: cv.active, refed: cv.refed, cancelled: cv.cancelled });
+        } else if (cv.name === 'URLSearchParams' && cv.k === 'instance') {
+          mutable.set(cv, { query: cv.query });
+        } else if (cv.collection) {
+          mutable.set(cv, { collection: new Map(cv.collection), uncertain: cv.uncertain });
+          for (const [key, value] of cv.collection) {
+            visitComposite(key);
+            visitComposite(value);
+          }
         }
         if (cv.fn !== fnOwner) return;
         if (cv.k === 'obj' && !objs.has(cv)) {
@@ -3378,6 +3640,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         reactions: new Map(reactionLists),
         objs,
         arrs,
+        mutable,
         gens,
         syncSettlements: new Map(activeSyncSettlements),
         promSettleStates: captureSettleStatesMap(activeSyncSettlements),
@@ -3424,6 +3687,14 @@ export async function verifyProductionBundles(Mt, options = {}) {
         else delete av.dynPushedVal;
         if (st.dynPushedFrom !== undefined) av.dynPushedFrom = st.dynPushedFrom;
         else delete av.dynPushedFrom;
+      }
+      for (const [target, state] of snap.mutable) {
+        Object.assign(target, state);
+        if (state.collection) target.collection = new Map(state.collection);
+        if (state.listeners) {
+          target.listeners = state.listeners.slice();
+          target.subscribers = state.subscribers.slice();
+        }
       }
       for (const [gv, gst] of snap.gens) Object.assign(gv, generatorState(gst));
     };
@@ -3505,7 +3776,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const old = base?.gens.get(gen);
         if (changed(gen, anyKey) || !old || state.step !== old.step || state.done !== old.done) gens.set(gen, state);
       }
-      return { ...target, vars: [...varMap], varMap, objs, arrs, gens, dirty: mergeDirty(target.dirty, after.dirty) };
+      const mutable = new Map(target.mutable);
+      for (const [obj, state] of after.mutable) {
+        if (!mutable.has(obj) || changed(obj, anyKey)) mutable.set(obj, state);
+      }
+      return { ...target, vars: [...varMap], varMap, objs, arrs, gens, mutable, dirty: mergeDirty(target.dirty, after.dirty) };
     };
 
     const mergeStateSnapshots = (baseSnap, branchSnaps) => {
@@ -3548,6 +3823,29 @@ export async function verifyProductionBundles(Mt, options = {}) {
             acc = acc ? mergeBranchVals(acc, bv) : bv;
           }
           sc.m.set(k, acc ?? { k: 'dyn' });
+        }
+      }
+      for (const target of new Set(branchSnaps.flatMap(snap => [...snap.mutable.keys()]))) {
+        const states = branchSnaps.map(snap => snap.mutable.get(target) ?? baseSnap.mutable.get(target)).filter(Boolean);
+        if (target.name === 'URLSearchParams') {
+          target.query = states.every(s => s.query === states[0].query) ? states[0].query : null;
+        } else if (target.collection) {
+          const keys = new Set(states.flatMap(state => [...state.collection.keys()]));
+          target.collection = new Map();
+          target.uncertain = states.some(state => state.uncertain);
+          for (const key of keys) {
+            const values = states.map(state => state.collection.get(key) ?? { k: 'undef', absent: true });
+            target.collection.set(key, values.reduce(mergeBranchVals));
+          }
+        } else if (target.k === 'timer') {
+          for (const key of ['active', 'refed', 'cancelled']) {
+            target[key] = states.every(s => s[key] === states[0][key]) ? states[0][key] : undefined;
+          }
+        } else {
+          target.aborted = states.map(s => s.aborted).reduce(mergeBranchVals);
+          target.reason = states.map(s => s.reason).reduce(mergeBranchVals);
+          target.subscribers = [...new Set(states.flatMap(s => s.subscribers))];
+          target.listeners = [...new Set(states.flatMap(s => s.listeners))];
         }
       }
       const allObjs = new Set(baseSnap.objs.keys());
@@ -4352,8 +4650,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
     // A pending promise has no result yet. 'maybe' denotes a *settled* join
     // with both fulfillment and rejection paths. Never read a pending value.
-    const makeSignal = () => ({ k: 'events', name: 'AbortSignal', signal: true, aborted: false, listeners: [] });
-    const abortError = () => ({ k: 'instance', name: 'Error', code: 'ABORT_ERR' });
+    const makeSignal = () => ({ k: 'events', name: 'AbortSignal', signal: true,
+      aborted: { k: 'prim', bool: false }, reason: { k: 'undef' }, subscribers: [], listeners: [] });
+    const abortError = cause => ({ k: 'instance', name: 'Error', errorName: 'AbortError', code: 'ABORT_ERR', cause });
     const pendingPromise = () => ({ k: 'prom', state: 'pending' });
     const alternatives = (val) => val?.k === 'choice' ? val.vals : [val];
     const fulfilled = (val) => ({ k: 'prom', state: 'fulfilled', val: val ?? { k: 'undef' } });
@@ -4598,6 +4897,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
       (knownType(opts) && ['prim', 'str', 'arr', 'fn'].includes(opts.k)) ||
       (knownType(signal) && signal.k !== 'undef' && !signal.signal) ||
       (knownType(ref) && ref.k !== 'undef' && ref.bool === undefined);
+    const cancelTimer = handle => {
+      markWrite(handle);
+      handle.active = false;
+      handle.cancelled = true;
+      timers = timers.filter(job => job.handle !== handle);
+    };
     const drainJobs = (stop = () => false) => {
       while (!stop() && jobsLeft > 0) {
         // A tick scheduled from a promise reaction waits for the entire
@@ -4626,6 +4931,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const savedDirty = activeDirty;
         activeDirty = new Map();
         if (job.handle?.repeat) timers.push({ ...job, due: virtualTime + job.handle.delay });
+        else if (job.handle) { markWrite(job.handle); job.handle.active = false; }
         job.run();
         if (before) mergeStateSnapshots(before, [before, createStateSnapshot(job.env, job.fnOwner)]);
         activeDirty = savedDirty ? mergeDirty(savedDirty, activeDirty) : null;
@@ -4849,9 +5155,33 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
         return;
       }
-      if (calVal.k === 'set_has' && callAstNode && arg0Known) {
-        const value = primitive(evalExpr(argNodes[0], env, activeModCtx));
-        if (value !== unknownPrimitive) callAstNode.__retVal = { k: 'prim', bool: calVal.items.includes(value) };
+      if (calVal.k === 'params_method') {
+        const { target, op } = calVal;
+        const args = argNodes.map(arg => primitive(evalExpr(arg, env, activeModCtx)));
+        const writes = ['set', 'append', 'delete', 'sort'].includes(op);
+        if (writes) markWrite(target);
+        if (target.query === null || args.includes(unknownPrimitive) || hasUnknownSpread) {
+          if (writes) target.query = null;
+          if (callAstNode) callAstNode.__retVal = { k: 'dyn' };
+          return;
+        }
+        const params = new URLSearchParams(target.query);
+        const array = elems => ({ k: 'arr', id: ++objSeq, fn: fnOwner, d: condDepth, elems, dyn: false });
+        try {
+          const result = params[op](...args);
+          if (writes) target.query = params.toString();
+          if (callAstNode) callAstNode.__retVal = ['getAll', 'keys', 'values', 'entries'].includes(op)
+            ? array(Array.from(result, item => Array.isArray(item) ? array(item.map(wrapKey)) : wrapKey(item)))
+            : wrapKey(result);
+        } catch {
+          if (callAstNode) callAstNode.__retVal = { k: 'dyn' };
+        }
+        return;
+      }
+      if (calVal.k === 'collection_method') {
+        const arg = i => argNodes[i] ? evalExpr(argNodes[i], env, activeModCtx) : { k: 'undef' };
+        const result = collectionOperation(calVal.target, calVal.op, arg(0), arg(1));
+        if (callAstNode) callAstNode.__retVal = result;
         return;
       }
       if (calVal.k === 'string_test' && callAstNode && arg0Known) {
@@ -4865,18 +5195,17 @@ export async function verifyProductionBundles(Mt, options = {}) {
         callAstNode.__retVal = { k: 'instance', name: calVal.name };
         return;
       }
-      if (calVal.k === 'byte_test' && callAstNode && arg0Known) {
-        const value = evalExpr(argNodes[0], env, activeModCtx);
-        if (!['dyn', 'choice'].includes(value.k)) {
-          const kind = classOf(value);
-          callAstNode.__retVal = { k: 'prim', bool: kind === 'Buffer' || calVal.op === 'isView' && kind === 'Uint8Array' };
-        }
+      if (calVal.k === 'byte_test' && callAstNode) {
+        const value = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : { k: hasUnknownSpread ? 'dyn' : 'undef' };
+        callAstNode.__retVal = alternatives(value).map(item => {
+          if (!knownType(item)) return { k: 'dyn' };
+          const kind = classOf(item);
+          return { k: 'prim', bool: kind === 'Buffer' || calVal.op === 'isView' && kind === 'Uint8Array' };
+        }).reduce(mergeBranchVals);
         return;
       }
       if (calVal.k === 'clone' && callAstNode && arg0Known) {
-        const value = evalExpr(argNodes[0], env, activeModCtx);
-        callAstNode.__retVal = value.k === 'obj' ? { ...value, id: ++objSeq, props: value.props.slice() }
-          : value.k === 'arr' ? { ...snapshotArrayVal(value), id: ++objSeq } : value;
+        callAstNode.__retVal = cloneValue(evalExpr(argNodes[0], env, activeModCtx), fnOwner);
         return;
       }
       if (calVal.k === 'coerce' && callAstNode && !hasUnknownSpread) {
@@ -4926,6 +5255,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
           const cb = evalExpr(argNodes[1], env, activeModCtx);
           if (cb.k === 'fn') calledFnNodes.add(cb.node);
           const once = op === 'once' || propVal(evalExpr(argNodes[2], env, activeModCtx), 'once', activeModCtx).bool;
+          if (target.signal) markWrite(target);
           target.listeners.push({ name, cb, once });
           if (callAstNode) callAstNode.__retVal = op === 'addEventListener' ? { k: 'undef' } : target;
         }
@@ -5304,6 +5634,14 @@ export async function verifyProductionBundles(Mt, options = {}) {
           { key: 'done', val: { k: 'prim', bool: done } },
         ],
       });
+      if (calVal.k === 'collection_next') {
+        const iterator = calVal.target;
+        const items = collectionArray({ ...iterator });
+        if (items.elems.length) iterator.index++;
+        if (callAstNode) callAstNode.__retVal = makeIterRes(items.elems[0] ?? { k: 'undef' },
+          items.dyn ? undefined : !items.elems.length);
+        return;
+      }
       if (['gen_next', 'gen_return', 'gen_throw'].includes(calVal.k) && calVal.gen?.fn.node.async) {
         const g = calVal.gen;
         const promise = pendingPromise();
@@ -5505,55 +5843,114 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
         return;
       }
+      if (calVal.k === 'throw_if_aborted') {
+        const { aborted, reason } = calVal.signal;
+        if (aborted.bool !== false) {
+          recordThrowSite(reason);
+          if (callAstNode) callAstNode.__thrownInfo = { hasThrow: true, onlyThrow: aborted.bool === true, rejVal: reason };
+        }
+        if (callAstNode) callAstNode.__retVal = { k: 'undef' };
+        return;
+      }
       if (calVal.k === 'abort' || calVal.k === 'signal_factory') {
         const signal = calVal.signal ?? makeSignal();
-        const abort = () => {
-          if (signal.aborted) return;
-          signal.aborted = true;
-          const cancelled = timers.filter(job => job.signal === signal);
-          timers = timers.filter(job => job.signal !== signal);
-          for (const job of cancelled) settle(job.promise, rejected(abortError()));
-          for (const listener of signal.listeners) {
-            if (listener.name === 'abort' && callDepth < 16) {
-              dispatchCallee(listener.cb, [{ type: '__Val', __retVal: { k: 'event', type: 'abort' } }],
-                env, fnOwner, condDepth, callDepth + 1, {}, signal);
+        const input = arg0Known ? evalExpr(argNodes[0], env, activeModCtx) : { k: 'undef' };
+        const abort = reason => {
+          // Mark the whole dependent graph before dispatching the first event.
+          // The first source wins, including for nested or repeated any() inputs.
+          const changed = [];
+          const propagate = source => {
+            if (source.aborted.bool === true) return;
+            markWrite(source);
+            source.aborted = { k: 'prim', bool: true };
+            source.reason = reason;
+            changed.push(source);
+            for (const child of source.subscribers) propagate(child);
+            source.subscribers = [];
+          };
+          propagate(signal);
+          for (const source of changed) {
+            const cancelled = timers.filter(job => job.signal === source);
+            timers = timers.filter(job => job.signal !== source);
+            for (const job of cancelled) job.abort();
+            for (const listener of source.listeners) {
+              if (listener.name !== 'abort' || callDepth >= 16) continue;
+              if (listener.once) source.listeners = source.listeners.filter(l => l !== listener);
+              const event = { k: 'event', name: 'Event', type: 'abort', target: source };
+              dispatchCallee(listener.cb, [{ type: '__Val', __retVal: event }],
+                env, fnOwner, condDepth, callDepth + 1, {}, source);
             }
           }
         };
         if (calVal.op === 'timeout') {
-          timers.push({ due: virtualTime + timerDelay(evalExpr(argNodes[0], env, activeModCtx)), run: abort });
+          timers.push({ due: virtualTime + timerDelay(input),
+            run: () => abort({ k: 'instance', name: 'Error', errorName: 'TimeoutError', code: 23 }) });
         } else if (calVal.op === 'any') {
-          const signals = evalExpr(argNodes[0], env, activeModCtx);
-          if (signals.elems?.some(item => item.aborted)) abort();
-        } else abort();
+          const sources = arrayArgument(input);
+          const { items, hasDynTail } = sources.k === 'arr' ? getArraySpreadInfo(sources) : { items: [], hasDynTail: true };
+          const first = items.find(item => item.aborted?.bool);
+          if (first) abort(first.reason);
+          else {
+            if (hasDynTail || items.some(item => item.aborted?.bool !== false)) {
+              signal.aborted = signal.reason = { k: 'dyn' };
+            }
+            for (const source of new Set(items)) {
+              if (!source.subscribers) continue;
+              markWrite(source);
+              source.subscribers.push(signal);
+            }
+          }
+        } else abort(input.k === 'undef' ? abortError() : input);
         if (callAstNode) callAstNode.__retVal = calVal.signal ? { k: 'undef' } : signal;
         return;
       }
       if (calVal.k === 'timer_method') {
-        const handle = calVal.target;
-        if (calVal.op === 'ref' || calVal.op === 'unref') handle.refed = calVal.op === 'ref';
-        if (calVal.op === 'refresh' && !handle.cancelled) {
+        const { target: handle, op } = calVal;
+        if (op !== 'hasRef' && op !== Symbol.toPrimitive) markWrite(handle);
+        if (op === 'ref' || op === 'unref') handle.refed = op === 'ref';
+        if (op === 'close' || op === Symbol.dispose) cancelTimer(handle);
+        if (op === 'refresh' && !handle.cancelled) {
+          handle.active = true;
           timers = timers.filter(t => t.handle !== handle);
           timers.push({ ...handle.job, due: virtualTime + handle.delay, handle });
         }
-        if (callAstNode) callAstNode.__retVal = calVal.op === 'hasRef' ? { k: 'prim', bool: handle.refed } : handle;
+        if (callAstNode) callAstNode.__retVal = op === 'hasRef' ? { k: 'prim', bool: handle.active && handle.refed }
+          : op === Symbol.toPrimitive ? { k: 'prim', num: handle.id } : op === Symbol.dispose ? { k: 'undef' } : handle;
+        return;
+      }
+      if (calVal.k === 'interval_method') {
+        const { queue, value } = calVal.target;
+        const promise = pendingPromise();
+        if (calVal.op === 'return') queue.close();
+        queue.next((done, error) => settle(promise, error ? rejected(error) :
+          fulfilled(makeIterRes(done ? { k: 'undef' } : value, done))));
+        if (callAstNode) callAstNode.__retVal = promise;
         return;
       }
       if (calVal.k === 'delay') {
-        const promise = pendingPromise();
-        const timeout = calVal.op === 'setTimeout';
+        const timeout = calVal.op !== 'setImmediate';
         const arg = index => argNodes[index] ? evalExpr(argNodes[index], env, activeModCtx) : { k: 'undef' };
         const ms = timeout ? arg(0) : { k: 'undef' };
         const value = arg(timeout ? 1 : 0);
         const opts = arg(timeout ? 2 : 1);
         const signal = propVal(opts, 'signal', activeModCtx);
-        if (invalidDelayOptions(ms, opts, signal, propVal(opts, 'ref', activeModCtx))) {
-          settle(promise, rejected(invalidTimerType));
-        } else if (signal.aborted) settle(promise, rejected(abortError()));
-        else timers.push({ signal, promise,
-          due: virtualTime + (timeout ? timerDelay(ms) : 0),
-          run: () => resolveInto(promise, value) });
-        if (callAstNode) callAstNode.__retVal = promise;
+        const error = invalidDelayOptions(ms, opts, signal, propVal(opts, 'ref', activeModCtx)) ? invalidTimerType
+          : signal.aborted?.bool ? abortError(signal.reason) : null;
+        const delay = timeout ? timerDelay(ms) : 0;
+        const due = virtualTime + delay;
+        if (calVal.op === 'setInterval') {
+          const handle = { repeat: true, delay };
+          const queue = intervalQueue(() => cancelTimer(handle));
+          if (error) queue.close(error);
+          else timers.push({ signal, due, handle, run: queue.tick, abort: () => queue.close(abortError(signal.reason)) });
+          if (callAstNode) callAstNode.__retVal = { k: 'interval', value, queue };
+        } else {
+          const promise = pendingPromise();
+          if (error) settle(promise, rejected(error));
+          else timers.push({ signal, due, run: () => resolveInto(promise, value),
+            abort: () => settle(promise, rejected(abortError(signal.reason))) });
+          if (callAstNode) callAstNode.__retVal = promise;
+        }
         return;
       }
       if (calVal.k === 'schedule' && (arg0Known || !argNodes.length)) {
@@ -5564,8 +5961,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
           const handle = cb.k === 'timer' ? cb : id !== unknownPrimitive &&
             timers.find(t => t.handle?.id === Number(id))?.handle;
           if (handle && handle.immediate === (op === 'clearImmediate')) {
-            handle.cancelled = true;
-            timers = timers.filter(job => job.handle !== handle);
+            cancelTimer(handle);
           }
           return;
         }
@@ -5594,7 +5990,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
           if (callAstNode) callAstNode.__retVal = { k: 'undef' };
         } else {
           const delay = timeout ? timerDelay(ms) : 0;
-          const handle = { k: 'timer', id: nextTimerId++, refed: true, immediate: !timeout,
+          const handle = { k: 'timer', id: nextTimerId++, active: true, refed: true, immediate: !timeout,
             repeat: op === 'setInterval', job, delay };
           timers.push({ ...job, due: virtualTime + delay, handle });
           if (callAstNode) callAstNode.__retVal = handle;
@@ -5808,6 +6204,24 @@ export async function verifyProductionBundles(Mt, options = {}) {
         decisions.set(value, index === 0);
       }
       return op === '&&' ? !decisions.get(value) : decisions.get(value);
+    };
+    // The test has already executed. Narrow its resulting binding without
+    // executing an update twice or mistaking a postfix result for the new value.
+    const equalityBinding = (test, env) => {
+      if (test?.type !== Hn || test.operator !== '===') return null;
+      const [expr, literal] = test.left.type === le ? [test.right, test.left] : [test.left, test.right];
+      if (literal.type !== le) return null;
+      const id = expr.type === zt && expr.prefix ? expr.argument : expr.type === Nt ? expr.left : expr;
+      if (id.type !== P) return null;
+      const value = evalExpr(literal, env, activeModCtx);
+      if (primitive(value) === unknownPrimitive) return null;
+      for (let scope = env; scope; scope = scope.p) {
+        if (!scope.m.has(id.name)) continue;
+        const current = scope.m.get(id.name);
+        if (current.k !== 'dyn' && current.k !== 'choice') return null;
+        return () => scope.m.set(id.name, value);
+      }
+      return null;
     };
     const branchDecision = (node, env) => {
       const value = evalExpr(node.test, env, activeModCtx);
@@ -6591,8 +7005,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
         yield* walkNode(node.test, v, condDepth, y, T, dead, callDepth);
         node.__branch = isLive() && !isRendererBundle ? branchDecision(node, y)
           : node.test?.type === le ? !!node.test.value : undefined;
+        const narrow = isLive() && !isRendererBundle && equalityBinding(node.test, y);
         if (node.__branch !== undefined) {
           if (node.__branch) {
+            if (narrow) narrow();
             yield* walkNode(node.consequent, v, condDepth, y, T, dead, callDepth);
             if (node.alternate) yield* walkNode(node.alternate, v, condDepth, y, T, true, callDepth);
           } else {
@@ -6603,7 +7019,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
           isRendererBundle ||
           dead ||
           activeGenState?.collectOnly ||
-          (!mayMutateState(node.consequent) && (!node.alternate || !mayMutateState(node.alternate)))
+          (!narrow && !mayMutateState(node.consequent) && (!node.alternate || !mayMutateState(node.alternate)))
         ) {
           branchUncertainDepth += 1;
           try {
@@ -6614,6 +7030,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
           }
         } else {
           const baseSnap = createStateSnapshot(y, v);
+          if (narrow) narrow();
           yield* walkNode(node.consequent, v, condDepth, y, T, false, callDepth);
           const consSnap = createStateSnapshot(y, v);
           const consTerm = mustTerminate(node.consequent);
@@ -6644,7 +7061,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
         const takeCons = isLive() && !isRendererBundle ? branchDecision(node, y)
           : node.test?.type === le ? !!node.test.value : undefined;
+        const narrow = isLive() && !isRendererBundle && equalityBinding(node.test, y);
         if (takeCons !== undefined) {
+          if (takeCons && narrow) narrow();
           const chosen = takeCons ? node.consequent : node.alternate;
           yield* walkNode(node.consequent, v, condDepth, y, T, dead || !takeCons, callDepth);
           yield* walkNode(node.alternate, v, condDepth, y, T, dead || takeCons, callDepth);
@@ -6657,7 +7076,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
           yield* walkNode(node.alternate, v, condDepth + 1, y, T, dead, callDepth);
         } else if (
           isRendererBundle ||
-          (!mayMutateState(node.consequent) && !mayMutateState(node.alternate))
+          (!narrow && !mayMutateState(node.consequent) && !mayMutateState(node.alternate))
         ) {
           branchUncertainDepth += 1;
           try {
@@ -6688,6 +7107,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
           }
         } else {
           const baseSnap = createStateSnapshot(y, v);
+          if (narrow) narrow();
           yield* walkNode(node.consequent, v, condDepth, y, T, false, callDepth);
           const cThrow = !!node.consequent?.__thrownInfo?.onlyThrow;
           const consVal = cThrow ? null : evalExpr(node.consequent, y, activeModCtx);
@@ -6869,7 +7289,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const loopLhsPat =
           node.left?.type === Ae ? node.left.declarations?.[0]?.id ?? null : node.left ?? null;
         const rhs = node.right;
-        const rhsVal = isLive() && rhs ? evalExpr(rhs, y, activeModCtx) : null;
+        const input = isLive() && rhs ? evalExpr(rhs, y, activeModCtx) : null;
+        const rhsVal = node.type === Ke && (input?.collection || input?.k === 'collection_iter')
+          ? collectionArray(input) : input;
         if (isLive() && !isRendererBundle && !node.await && (traceLoops || containsAwait(node.body) || activeCompletion?.asyncGenerator)) {
           const props = node.type === Ge && ['obj', 'arr'].includes(rhsVal?.k) ? enumerablePropsOf(rhsVal) : null;
           const keys = props && !props.dyn ? props.entries.map(([key]) => key) : null;
@@ -7315,7 +7737,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
           return;
         }
         node.__receiver = ref.targetVal;
-        let result = ref.keyInfo.hasDynKey ? { k: 'dyn' } : null;
+        let result = ref.keyInfo.hasDynKey ? indexedValues(ref.targetVal) : null;
         for (const key of ref.keyInfo.keys) {
           result = mergeBranchVals(result, readProperty(ref.targetVal, key, node, callDepth));
         }
@@ -7457,7 +7879,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         let firstUnknownSpreadIdx = -1;
         for (const arg of node.arguments ?? []) {
           if (arg) yield* walkNode(arg, v, condDepth, y, T, dead, callDepth);
-          if ((isUrlCtor || isPromCtor) && arg) {
+          if ((isUrlCtor || isPromCtor || ctorVal?.k === 'intrinsic') && arg) {
             if (arg.type === Xt) {
               const sv = arrayArgument(arg.__retVal ?? evalExpr(arg.argument, y, activeModCtx));
               if (sv.k === 'arr') {
@@ -7537,12 +7959,32 @@ export async function verifyProductionBundles(Mt, options = {}) {
           node.__retVal = promise;
           return;
         }
-        if (ctorVal?.k === 'intrinsic' && ['Map', 'Set'].includes(ctorVal.name) && node.arguments[0]?.type === mt) {
-          const items = node.arguments[0].elements.map(el => {
-            const key = ctorVal.name === 'Map' ? el?.elements?.[0] : el;
-            return primitive(evalExpr(key, y, activeModCtx));
-          });
-          if (!items.includes(unknownPrimitive)) node.__retVal.items = items;
+        if (ctorVal?.k === 'intrinsic' && ctorVal.name === 'URLSearchParams') {
+          const source = evalArgs[0];
+          let input = source ? primitive(source) : undefined;
+          if (source?.k === 'obj') {
+            const { entries, dyn } = enumerablePropsOf(source);
+            const pairs = entries.map(([key, value]) => [key, primitive(value)]);
+            if (!dyn && !pairs.some(([, val]) => val === unknownPrimitive)) input = pairs;
+          }
+          node.__retVal.query = input === unknownPrimitive ? null : new URLSearchParams(input).toString();
+          return;
+        }
+        if (ctorVal?.k === 'intrinsic' && ['Map', 'Set'].includes(ctorVal.name)) {
+          const target = node.__retVal;
+          Object.assign(target, { fn: v, d: condDepth, collection: new Map(), uncertain: firstUnknownSpreadIdx === 0 });
+          const source = arrayArgument(evalArgs[0]);
+          if (!source || source.k === 'undef' || source.isNull) return;
+          const map = target.name === 'Map';
+          const { items, hasDynTail } = source.k === 'arr' ? getArraySpreadInfo(source)
+            : !map && source.k === 'str' ? { items: Array.from(source.v, wrapKey) } : { items: [], hasDynTail: true };
+          target.uncertain ||= !!hasDynTail;
+          for (const item of items) {
+            const key = map ? propVal(item, '0', activeModCtx) : item;
+            const value = map ? propVal(item, '1', activeModCtx) : item;
+            collectionOperation(target, map ? 'set' : 'add', key, value);
+          }
+          return;
         }
         if (
           isUrlCtor &&
@@ -7816,9 +8258,31 @@ export async function verifyProductionBundles(Mt, options = {}) {
         elements.set('len', state.dyn ? { k: 'dyn' } : { k: 'prim', num: getArrMaxLen(state) });
         cells.set(arr, elements);
       }
+      for (const [target, state] of snap.mutable) {
+        if ('query' in state) {
+          cells.set(target, new Map([['query', wrapKey(state.query)]]));
+        } else if (state.collection) {
+          const entries = new Map(state.collection);
+          entries.set(anyKey, { k: 'prim', bool: !!state.uncertain });
+          cells.set(target, entries);
+        } else if (state.aborted) {
+          const entries = new Map([['aborted', state.aborted], ['reason', state.reason]]);
+          state.subscribers.forEach((signal, i) => entries.set(i, signal));
+          state.listeners.forEach((listener, i) => entries.set('listener' + i, listener.cb));
+          cells.set(target, entries);
+        } else {
+          cells.set(target, new Map(Object.entries(state).map(([key, bool]) => [key, { k: 'prim', bool }])));
+        }
+      }
       return cells;
     };
-    const sameCell = (a, b) => a?.k === 'dyn' && b?.k === 'dyn' || valEquals(a, b);
+    const sameCell = (a, b) => {
+      if (a?.k === 'dyn' && b?.k === 'dyn') return true;
+      if (a?.k === 'choice' && b?.k === 'choice') {
+        return a.vals.length === b.vals.length && a.vals.every((v, i) => sameCell(v, b.vals[i]));
+      }
+      return valEquals(a, b);
+    };
     const sameState = (a, b) => {
       if (a.size !== b.size) return false;
       for (const [target, values] of a) {
@@ -7828,6 +8292,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
       return true;
     };
+    const maxConcreteStates = 256;
     const exploreHandlers = handlers => {
       const capture = () => createStateSnapshot(null, 0, true, handlers);
       const initial = capture();
@@ -7836,7 +8301,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
       try {
         // A worklist keeps correlated flag/cache values together. Every new
         // reachable state can be followed by any sibling, in either order.
-        for (const state of states) {
+        let summary;
+        concrete: for (const state of states) {
           for (const fn of handlers) {
             restoreStateSnapshot(state.snap);
             const writes = runHandler({ node: fn.node, declEnv: fn.env, fnModCtx: fn.modCtx });
@@ -7875,12 +8341,40 @@ export async function verifyProductionBundles(Mt, options = {}) {
               cells = persistentCells(snap);
               if (states.some(prev => sameState(prev.cells, cells))) continue;
             }
-            // Bound the product of independent state machines. Widened
-            // successors go through the same transfer until convergence.
-            if (states.length < 64) states.push({ snap, cells, counts });
+            if (states.length >= maxConcreteStates) {
+              // Include the overflowing successor AND all queued states. A
+              // breadth-first cutoff alone loses large conjunctions of flags.
+              mergeStateSnapshots(initial, [...states.map(s => s.snap), snap]);
+              summary = capture();
+              break concrete;
+            }
+            states.push({ snap, cells, counts });
           }
         }
+        // Successors of a summary must themselves be joined with the input:
+        // each handler is optional, and later handlers can enable earlier ones.
+        summarizing = !!summary;
+        // A stream of fresh objects or keys has no finite concrete fixed
+        // point. Report exhaustion explicitly instead of accepting a partial scan.
+        let passes = 0;
+        while (summary) {
+          if (++passes > Math.max(MAX_LOOP_STEPS, handlers.length + 1)) {
+            rootModCtx.errors.push('IPC state analysis did not converge');
+            break;
+          }
+          const before = persistentCells(summary);
+          for (const fn of handlers) {
+            restoreStateSnapshot(summary);
+            const writes = runHandler({ node: fn.node, declEnv: fn.env, fnModCtx: fn.modCtx });
+            if (![...writes.keys()].some(target => before.has(target))) continue;
+            fn.modCtx?.resolveLocalImportedVal?.mutates.add(fn.node.start);
+            mergeStateSnapshots(summary, [summary, capture()]);
+            summary = capture();
+          }
+          if (sameState(before, persistentCells(summary))) break;
+        }
       } finally {
+        summarizing = false;
         restoreStateSnapshot(initial);
         activeDirty = savedDirty;
       }
@@ -7917,6 +8411,16 @@ export async function verifyProductionBundles(Mt, options = {}) {
           if (value.k === 'obj' || value.k === 'arr') {
             targets.add(value);
             for (const [, item] of enumerablePropsOf(value).entries) visit(item);
+          }
+          if (value.collection) {
+            targets.add(value);
+            for (const [key, val] of value.collection) { visit(key); visit(val); }
+          }
+          if (value.k === 'instance' && value.signal) visit(value.signal);
+          if (value.k === 'events' && value.signal) {
+            targets.add(value);
+            value.subscribers.forEach(visit);
+            value.listeners.forEach(listener => visit(listener.cb));
           }
           if (value.k !== 'fn') return;
           loads ||= hasLoadSite(value.node);
