@@ -1569,7 +1569,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
     expect((await verifyProductionBundles(root, linuxTarget)).missing.sort()).toEqual(expected);
   }, 35000);
 
-  it('checks both verifier layers, Arch staging and Electron against Round 37–41 IPC pairs', async () => {
+  it('checks both verifier layers, Arch staging and Electron against Round 37–43 IPC pairs', async () => {
     const tmp = makeTempDir('meridian-s5-r37-');
     cleanupDirs.push(tmp);
     const rel = 'dist-electron/electron';
@@ -1829,6 +1829,206 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       duckTimeoutCleanup: "const {setTimeout:timer}=await import('node:timers/promises');let cancel,f=@V,ok=false;const signal={aborted:false,addEventListener(){f=@M},removeEventListener(){ok=true}};const t=timer(5,@V,{signal});await t;await import(ok?f:@V)",
       immediateAbortDepth: "const {setImmediate:timer}=await import('node:timers/promises');const c=new AbortController(),signal=c.signal;let f=@M;const g=()=>f=@V;const p=timer(@V,{signal}).then(g,g);c.abort();await Promise.resolve();await Promise.resolve();await Promise.resolve();await Promise.resolve();await Promise.resolve();const r=f;await p;await import(r)",
     };
+    // Round 43. Keep the review's IPC guard, including on the reversed controls.
+    const guarded = (body: string, prefix = '', calls = 1): Handler =>
+      ["if(opts.action!=='load')return;\n" + body, 'event,opts', prefix, calls];
+    const catchesTypeError = (operation: string) =>
+      `let file=@V;try{${operation}}catch(e){if(e instanceof TypeError)file=@M}await import(file)`;
+    const wrapper = (next: string, item = '@M') =>
+      `const it=new Set([${item}]).values(),rows={[Symbol.iterator](){return {next:${next}}}};`;
+    const bound = wrapper('it.next.bind(it)');
+    const unbound = wrapper('it.next', "'.'");
+    const entry = wrapper('it.next.bind(it)', "['k',@M]");
+    const detach = (view: string) =>
+      `const buffer=new ArrayBuffer(8),view=new ${view}(buffer,2);structuredClone(buffer,{transfer:[buffer]});`;
+    const round43: Record<string, Handler> = {
+      boundMethod: guarded(bound + 'const files=Array.from(rows);await import(files[0]??@V)'),
+      unboundMethod: guarded(unbound + catchesTypeError('Array.from(rows)')),
+      interval: guarded(`
+        const {setInterval:repeat}=await import('node:timers/promises')
+        let reads=0
+        const signal={get aborted(){reads++;return false},addEventListener(){},removeEventListener(){}}
+        const timer=repeat(1,null,{signal}),pending=timer.next()
+        const file=reads===2?@M:@V
+        await pending
+        await timer.return()
+        await import(file)`),
+      dataView: guarded(detach('DataView') + catchesTypeError('if(view.byteLength===0)file=@V')),
+      eventOpts: guarded(`
+        let order=''
+        new EventTarget().addEventListener('x',()=>{},{
+          get once(){order+='o';return true},get capture(){order+='c';return false},
+          get passive(){order+='p';return true},get signal(){order+='s'}
+        })
+        await import(order==='ocps'?@M:@V)`),
+      signalProp: guarded(`
+        const signal=new AbortController().signal
+        Object.defineProperty(signal,'file',{value:@M,enumerable:true})
+        await import(structuredClone(signal).file??@V)`),
+      mapGet: guarded(`
+        const entry={get 0(){this.file=@M;return 'key'},get 1(){return this.file}}
+        const m=new Map([entry])
+        await import(m.get('key')??@V)`),
+      detached: guarded("const i=[1,2].values(),next=i.next;try{next();await import(@V)}catch(e){if(e instanceof TypeError)await import(@M);else throw e}"),
+      obj: guarded("const t=new EventTarget();let file=@V;const cb={handleEvent(){file=@M}};t.addEventListener('x',cb);t.dispatchEvent(new Event('x'));await import(file)"),
+      widening: guarded("const r=i.next();if(r.done)await import(storage.file);else storage.file=r.value",
+        "const i=new Set(['node:fs','node:path','node:os','node:util','node:url','node:dns','node:net','node:http',@M]).values(),storage={file:@V}", 10),
+
+      boundMethodCjs: guarded(bound + 'await import(Array.from(rows)[0]??@V)'),
+      unboundMethodCjs: guarded(unbound + catchesTypeError('Array.from(rows)')),
+      boundMap: guarded(entry + "await import(new Map(rows).get('k')??@V)"),
+      boundSet: guarded(bound + 'await import(new Set(rows).values().next().value??@V)'),
+      boundEntries: guarded(entry + 'await import(Object.fromEntries(rows).k??@V)'),
+      boundSpread: guarded(bound + 'await import([...rows][0]??@V)'),
+      boundLoop: guarded(bound + 'let file=@V;for(const item of rows)file=item;await import(file)'),
+      boundPattern: guarded(bound + 'const [file]=rows;await import(file??@V)'),
+      boundAbort: guarded(wrapper('it.next.bind(it)', 'AbortSignal.abort(@M)') + 'await import(AbortSignal.any(rows).reason??@V)'),
+      boundDirect: guarded(bound + 'await import(rows[Symbol.iterator]().next().value??@V)'),
+      wrongBrand: guarded(wrapper('it.next.bind([1].values())') + catchesTypeError('Array.from(rows)')),
+      rebound: guarded("const a=new Set([@V]),b=new Set([@M]);const next=a.values().next.bind(b.values()).bind(a.values());await import(next().value)"),
+      dateThis: guarded("const d=new Date(1),other=new Date(2);await import(d.getTime.bind(other)()===2?@M:@V)"),
+      detachedEvent: guarded('const add=new EventTarget().addEventListener;' + catchesTypeError("add('x',()=>{})")),
+      detachedInterval: guarded("const {setInterval:repeat}=await import('node:timers/promises');const next=repeat(1).next;" + catchesTypeError('await next()')),
+      intervalAbort: guarded(`
+        const {setInterval:repeat}=await import('node:timers/promises')
+        let trace='',reads=0,file=@V
+        const signal={get aborted(){trace+='a';return ++reads===2},get reason(){trace+='x';return @M},
+          addEventListener(k,fn,o){if(o.once)trace+='l'},removeEventListener(){trace+='r'}}
+        const timer=repeat(1,null,{signal})
+        try{await timer.next()}catch(e){if(e.name==='AbortError'&&trace==='alaxr')file=e.cause}
+        await timer.return()
+        await import(file)`),
+      intervalLoop: guarded(`
+        const {setInterval:repeat}=await import('node:timers/promises')
+        let reads=0
+        const signal={get aborted(){++reads;return false},addEventListener(){},removeEventListener(){}}
+        const timer=repeat(1,null,{signal})
+        await timer.next()
+        await timer.next()
+        await timer.return()
+        await import(reads===3?@M:@V)`),
+      singleDelayRead: guarded(`
+        const {setTimeout:wait,setImmediate:soon}=await import('node:timers/promises')
+        let reads=0
+        const signal={get aborted(){++reads;return false},addEventListener(){},removeEventListener(){}}
+        await wait(1,null,{signal})
+        await soon(null,{signal})
+        await import(reads===2?@M:@V)`),
+      dataOffset: guarded(detach('DataView') + catchesTypeError('view.byteOffset')),
+      dataGet: guarded(detach('DataView') + catchesTypeError('view.getUint8(0)')),
+      dataSet: guarded(detach('DataView') + catchesTypeError('view.setInt16(0,2)')),
+      dataBuffer: guarded(detach('DataView') + 'await import(view.buffer===buffer&&buffer.detached&&buffer.byteLength===0&&view.length===undefined?@M:@V)'),
+      typedOffset: guarded(detach('Uint16Array') + 'await import(view.buffer===buffer&&view.length===0&&view.byteLength===0&&view.byteOffset===0?@M:@V)'),
+      typedMethod: guarded(detach('Uint8Array') + catchesTypeError('view.slice()')),
+      signalHidden: guarded(`
+        const s=new AbortController().signal
+        Object.defineProperty(s,'file',{value:@V})
+        await import(Object.keys(s).length===0&&({...s}).file===undefined?structuredClone(s).file??@M:@V)`),
+      signalAccessors: guarded(`
+        const s=new AbortController().signal
+        let file=@V
+        const returned=Object.defineProperties(s,{
+          file:{get(){return file},set(v){file=v},enumerable:true},hidden:{value:@V,enumerable:false}
+        })
+        s.file=@M
+        await import(returned===s&&Object.keys(s)[0]==='file'&&({...s}).hidden===undefined?structuredClone(s).file:@V)`),
+      arrayProperties: guarded(`
+        const a=[]
+        Object.defineProperties(a,{0:{value:@V},file:{value:@M,enumerable:true}})
+        await import(a.length===1&&Object.keys(a)[0]==='file'?structuredClone(a).file??@V:@V)`),
+      primitiveProperty: guarded(catchesTypeError("Object.defineProperty(1,'file',{value:1})")),
+      invalidListener: guarded(`
+        let seen=false
+        const listener={get handleEvent(){seen=true}}
+        try{new EventTarget().addEventListener('x',listener,{signal:{}})}catch(e){
+          await import(e instanceof TypeError&&!seen?@M:@V)
+        }`),
+      removeNull: guarded(`
+        let file=@M
+        new EventTarget().removeEventListener('x',null,{get capture(){file=@V}})
+        await import(file)`),
+      timerThis: guarded(`
+        const a=setTimeout(()=>{},10),b=setTimeout(()=>{},10)
+        a.unref.call(b)
+        clearTimeout(a)
+        clearTimeout(b)
+        await import(a.hasRef()&&!b.hasRef()?@M:@V)`),
+      arrayThis: guarded("const a=[@V],b=[@M];await import(a.values.call(b).next().value)"),
+      intervalThis: guarded(`
+        const {setInterval:repeat}=await import('node:timers/promises')
+        const a=repeat(1,@V),b=repeat(1,@M),next=a.next.bind(b)
+        const {value}=await next()
+        await b.return()
+        await import(value)`),
+      eventThis: guarded(`
+        const a=new EventTarget(),b=new EventTarget()
+        let file=@V
+        a.addEventListener.call(b,'x',()=>file=@M)
+        b.dispatchEvent(new Event('x'))
+        await import(file)`),
+      eventOrder: guarded(`
+        const t=new EventTarget()
+        let trace=''
+        const listener={get handleEvent(){trace+='h';return ()=>{}}}
+        const o={get capture(){trace+='c'},get signal(){trace+='s'}}
+        t.addEventListener('x',listener,o)
+        t.removeEventListener('x',listener,o)
+        await import(trace==='cshhc'?@M:@V)`),
+      signalDefinition: guarded(`
+        const signal=new AbortController().signal
+        Object.defineProperties(signal,{file:{get(){return this.name},enumerable:true},name:{value:@M}})
+        await import(structuredClone(signal).file??@V)`),
+      typedCached: guarded(`
+        const a=new Uint8Array(8),slice=a.slice.bind(a)
+        structuredClone(a.buffer,{transfer:[a.buffer]})
+        ${catchesTypeError('slice()')}`),
+      timerFirstAbort: guarded(`
+        const {setInterval:repeat}=await import('node:timers/promises')
+        let trace='',file=@V
+        const signal={get aborted(){trace+='a';return true},get reason(){trace+='x';return @M},
+          addEventListener(){trace+='l'},removeEventListener(){trace+='r'}}
+        try{await repeat(1,null,{signal}).next()}catch(e){if(e.name==='AbortError'&&trace==='ax')file=e.cause}
+        await import(file)`),
+      sparseAll: guarded("const a=[];a[130]=Promise.resolve(@M);const b=await Promise.all(a);await import(b[130]??@V)"),
+    };
+    for (const [name, operation] of Object.entries({
+      Spread: '[...rows]', Pattern: 'const [x]=rows', Loop: 'for(const x of rows){}',
+      Map: 'new Map(rows)', Set: 'new Set(rows)', Entries: 'Object.fromEntries(rows)',
+      Promise: 'await Promise.all(rows)', Abort: 'AbortSignal.any(rows)', Direct: 'rows[Symbol.iterator]().next()',
+    })) round43['unbound' + name] = guarded(unbound + catchesTypeError(operation));
+    for (const [name, expr] of Object.entries({
+      all: '(await Promise.all(rows))[0]', any: 'await Promise.any(rows)', race: 'await Promise.race(rows)',
+      settled: '(await Promise.allSettled(rows))[0].value',
+    })) round43[name] = guarded(bound + `await import((${expr})??@V)`);
+    for (const [name, expr] of Object.entries({
+      target: 'new EventTarget()', event: "new Event('x')", error: "new Error('x')", map: 'new Map()', fn: '()=>{}',
+    })) {
+      round43[name + 'Prop'] = guarded(`
+        const obj=${expr}
+        const result=Object.defineProperty(obj,'file',{value:@M,enumerable:true})
+        await import(result===obj&&Object.keys(obj)[0]==='file'?({...obj}).file??@V:@V)`);
+    }
+    for (const signal of [false, true]) {
+      round43[signal ? 'signalOptions' : 'targetOptions'] = guarded(`
+        const c=new AbortController(),t=${signal ? 'c.signal' : 'new EventTarget()'}
+        let trace='',hits=0
+        const cb=()=>hits++,o={
+          get once(){trace+='o';return 1},get capture(){trace+='c';return 1},
+          get passive(){trace+='p'},get signal(){trace+='s'}
+        }
+        t.addEventListener('abort',cb,o)
+        t.removeEventListener('abort',cb,o)
+        t.removeEventListener('abort',cb,true)
+        t.dispatchEvent(new Event('abort'))
+        t.dispatchEvent(new Event('abort'))
+        t.addEventListener('abort',cb,true)
+        t.removeEventListener('abort',cb,{capture:true})
+        ${signal ? 'c.abort()' : "t.dispatchEvent(new Event('abort'))"}
+        await import(trace==='ocpsc'&&hits===1?@M:@V)`);
+    }
+    for (const [name, handler] of Object.entries(round43)) cases['r43_' + name] = handler;
+    const commonJS = new Set([round43.boundMethodCjs, round43.unboundMethodCjs]);
+    const extension = (id: string) => commonJS.has(fixture(id)) ? '.cjs' : '.mjs';
     const booleanGroup = (letters: string, test: string, enabled = letters): Handler => {
       const handlers = (names: string) => [...names].map(name => 'enable' + name);
       const prefix = [...letters].map(name =>
@@ -1857,13 +2057,15 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       fs.writeFileSync(path.join(dir, 'switch.mjs'), "export let on=false;export function activate(){on=true}");
       for (const id of ids) {
         const [body, params = '', prefix = '', , before = [], registered = before] = fixture(id);
-        const code = `${prefix}\nexport async function run(${params}){${body}}\n`.replace(/@[MV]/g, spec => (spec === '@M') !== id.endsWith('Ctrl')
+        const file = id + extension(id);
+        const declaration = file.endsWith('.cjs') ? 'exports.run = async function run' : 'export async function run';
+        const code = `${prefix}\n${declaration}(${params}){${body}}\n`.replace(/@[MV]/g, spec => (spec === '@M') !== id.endsWith('Ctrl')
           ? JSON.stringify('./absent-' + id + '.mjs') : "'node:path'");
-        fs.writeFileSync(path.join(dir, id + '.mjs'), code);
+        fs.writeFileSync(path.join(dir, file), code);
         const registrations = ['run', ...registered].map(name =>
           `ipcMain.handle('pair:${id}:${name}', pair_${id}.${name});`);
         fs.appendFileSync(path.join(dir, 'main.js'),
-          `\nimport * as pair_${id} from './${id}.mjs';\n${registrations.join('\n')}\n`);
+          `\nimport * as pair_${id} from './${file}';\n${registrations.join('\n')}\n`);
       }
       return root;
     };
@@ -1907,12 +2109,12 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       const tasks = [...names, ...controls].map(id => {
         const [, params, , calls = 1, before = []] = fixture(id);
         const options = params === 'event,opts' || params === 'event,{action}';
-        return { id, calls, before, options, flag: params === 'event,flag', action: params?.startsWith('event,action') };
+        return { id, file: id + extension(id), calls, before, options, flag: params === 'event,flag', action: params?.startsWith('event,action') };
       });
       const probe = `
-        for (const {id, calls, before, options, flag, action} of ${JSON.stringify(tasks)}) {
+        for (const {id, file, calls, before, options, flag, action} of ${JSON.stringify(tasks)}) {
           const mod = await import((id.endsWith('Ctrl') ? ${JSON.stringify(url.pathToFileURL(
-            path.join(pkgdir, 'usr/lib/meridian-workbench', rel) + path.sep).href)} : './') + id + '.mjs');
+            path.join(pkgdir, 'usr/lib/meridian-workbench', rel) + path.sep).href)} : './') + file);
           const call = () => new Promise((resolve, reject) =>
             setImmediate(() => (id.startsWith('unknownRight') ? mod.run({}, 42, true, Object) :
               options ? mod.run({}, {action:'load', a:{b:'load'}}) : action ? mod.run({}, 'load', 42) : flag ? mod.run({}, true) : mod.run({}, 42, true)).then(resolve, reject)));
