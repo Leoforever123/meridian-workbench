@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import url from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import vm from 'node:vm';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { verifyProductionBundles } from '../scripts/verify-production-bundles.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
@@ -1567,6 +1568,135 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
     }
     expect((await verifyProductionBundles(root, linuxTarget)).missing.sort()).toEqual(expected);
   }, 35000);
+
+  it('checks both verifier layers, Arch staging and Electron against Round 37 IPC pairs', async () => {
+    const tmp = makeTempDir('meridian-s5-r37-');
+    cleanupDirs.push(tmp);
+    const rel = 'dist-electron/electron';
+    const cases: Record<string, string | [string, string, string?]> = {
+      delayMin: "const s=await new Promise(r=>{setTimeout(r,1,@M);setTimeout(r,0,@V)});await import(s)",
+      delayFraction: "const s=await new Promise(r=>{setTimeout(r,2.9,@M);setTimeout(r,2.1,@V)});await import(s)",
+      delayValue: "const s=await new Promise(r=>{setTimeout(r,2,@V);setTimeout(r,2147483648,@M)});await import(s)",
+      delayProm: "const {setTimeout:delay}=await import('node:timers/promises');await import(await Promise.race([delay(1,@M),delay(0,@V)]))",
+      moreArgs: ["if(flag)await import(@M)", "evt,data,flag"],
+      argLength: ["if(arguments.length===3)await import(@M)", "evt,data,flag"],
+      flagEsm: ["if(enabled)await import(@M)", "", "import {enabled} from './config.mjs';"],
+      flagCjs: ["if(cfg.enabled)await import(@M)", "", "import cfg from './config.cjs';"],
+      flagVar: ["if(enabled)await import(@M)", "", "const {env}=process;const enabled=env.R37_FLAG;"],
+      flagFn: ["if(enabled)await import(@M)", "", "function readFlag(){return process.env.R37_FLAG}const enabled=readFlag();"],
+      secondCall: ["if (seen) await import(@M); seen=true;", "", "let seen=false;"],
+      nodeBuffer: "if (Buffer.from('test') instanceof Uint8Array) await import(@M)",
+      electronVersion: "if (process.versions.electron.startsWith('40.')) await import(@M)",
+      emitterError: "try {new URL('/')}catch(e){if (e instanceof TypeError) await import(@M)}",
+      typedArray: "if (new TextEncoder().encode('ok') instanceof Uint8Array) await import(@M)",
+      clonedObj: "if (structuredClone({}) instanceof Object) await import(@M)",
+      timerPrimitive: "const t=setTimeout(()=>{},3);clearTimeout(t);if(Number(t)>0)await import(@M)",
+      esmQuery: "const a=await import('./state.mjs?a'); const b=await import('./state.mjs?b');if(a!==b)await import(@M)",
+      builtinAlias: "if(await import('node:path')===await import('path'))await import(@M)",
+      promiseCtor: "if(import('node:path') instanceof Promise) await import(@M)",
+      urlFile: "const m=await import('./state.mjs?enabled'); if (m.enabled)await import(@M)",
+      osConst: ["if(os.EOL==='\\n') await import(@M)", "", "import os from 'node:os';"],
+      noArgs: "if(typeof process.versions.v8==='string')await import(@M)",
+      // Further Electron differentials. Both arms contain a loader so
+      // imprecise symbolic branches also fail the reversed controls.
+      dual: ["const m=await import('./config.cjs');await import(m.default===req('./config.cjs')?@M:@V)", "",
+        "import {createRequire} from 'node:module';const req=createRequire(import.meta.url);"],
+      fragment: "const u=import.meta.resolve('./state.mjs?a#ok');const a=await import(u);const b=await import('./state.mjs?a#no');await import(a!==b?@M:@V)",
+      aborted: "const c=new AbortController();c.abort();await import(c.signal.aborted?@M:@V)",
+      cancelPromise: "const {setTimeout:d}=await import('node:timers/promises');const c=new AbortController();const p=d(5,@V,{signal:c.signal});c.abort();await import(await p.catch(()=>@M))",
+      alreadyAborted: "const {setTimeout:delay}=await import('node:timers/promises');try{await delay(1,0,{signal:AbortSignal.abort()});await import(@V)}catch(e){if(e.code==='ABORT_ERR')await import(@M)}",
+      secondClosure: ["if(f())await import(@M)", "", "const f=(()=>{let n=0;return ()=>++n===2})();"],
+    };
+    const names = Object.keys(cases);
+    const controls = names.map(name => name + 'Ctrl');
+    const missing = (id: string) => rel + '/absent-' + id + '.mjs';
+    const install = (ids: string[], label: string) => {
+      const root = cloneBuiltWorkspace(tmp, label);
+      const dir = path.join(root, rel);
+      fs.writeFileSync(path.join(dir, 'config.mjs'), "export const enabled=process.env.R37_FLAG==='1';");
+      fs.writeFileSync(path.join(dir, 'config.cjs'), "module.exports={enabled:process.env.R37_FLAG==='1'};");
+      fs.writeFileSync(path.join(dir, 'state.mjs'), "export const enabled=import.meta.url.endsWith('?enabled');");
+      for (const id of ids) {
+        const value = cases[id.replace(/Ctrl$/, '')];
+        const [body, params = '', prefix = ''] = typeof value === 'string' ? [value] : value;
+        const code = body.replace(/@[MV]/g, spec => (spec === '@M') !== id.endsWith('Ctrl')
+          ? JSON.stringify('./absent-' + id + '.mjs') : "'node:path'");
+        fs.writeFileSync(path.join(dir, id + '.mjs'), `${prefix}\nexport async function run(${params}){${code}}\n`);
+        fs.appendFileSync(path.join(dir, 'main.js'),
+          `\nimport {run as r37_${id}} from './${id}.mjs'; ipcMain.handle('r37:${id}', r37_${id});\n`);
+      }
+      return root;
+    };
+
+    const root = install([...names, ...controls], 'pairs');
+    const expected = names.map(missing).sort();
+    expect((await verifyProductionBundles(root, linuxTarget)).missing.sort()).toEqual(expected);
+    // Prevent *all* oracle observations. Merely reading an unknown input
+    // would still allow a concrete trace to mask a missing symbolic edge.
+    const compile = vm.compileFunction;
+    let blocked = 0;
+    const spy = vi.spyOn(vm, 'compileFunction').mockImplementation((code, params, options) => {
+      if (params?.includes('__meridian_rt__')) {
+        blocked++;
+        throw new Error('Symbolic verification only');
+      }
+      return compile(code, params, options);
+    });
+    try {
+      expect((await verifyProductionBundles(root, linuxTarget)).missing.sort()).toEqual(expected);
+      expect(blocked).toBeGreaterThan(0);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // The packager prints up to six failures per invocation.
+    for (let i = 0; i < names.length; i += 6) {
+      const batch = names.slice(i, i + 6);
+      const stage = capture(tmp, process.execPath,
+        ['scripts/package-release.mjs', '--stage-arch-pkgdir', path.join(tmp, 'rejected-' + i)],
+        { cwd: install(batch, 'batch-' + i), timeout: 30000 });
+      expect(stage.status, stage.stderr).toBe(1);
+      for (const id of batch) expect(stage.stderr).toContain(missing(id));
+    }
+    const pkgdir = path.join(tmp, 'accepted');
+    const valid = capture(tmp, process.execPath, ['scripts/package-release.mjs', '--stage-arch-pkgdir', pkgdir],
+      { cwd: install(controls, 'controls'), timeout: 30000 });
+    expect(valid.status, valid.stderr).toBe(0);
+    const electron = '/usr/lib/electron40/electron';
+    if (process.platform === 'linux' && fs.existsSync(electron)) {
+      const probe = `
+        for (const id of ${JSON.stringify([...names, ...controls])}) {
+          const {run} = await import((id.endsWith('Ctrl') ? ${JSON.stringify(url.pathToFileURL(
+            path.join(pkgdir, 'usr/lib/meridian-workbench', rel) + path.sep).href)} : './') + id + '.mjs');
+          const call = () => new Promise((resolve, reject) =>
+            setImmediate(() => run({}, 'foo', true).then(resolve, reject)));
+          if (id.startsWith('second')) await call();
+          // Emitting the overflow warning can take a millisecond, tying
+          // the deadlines at registration. Sample the typical winner for
+          // this one wall-clock race. Both virtual clocks must be exact.
+          const trials = id.startsWith('delayValue') ? 15 : 1;
+          let failures = 0;
+          for (let i = 0; i < trials; i++) {
+            try { await call(); }
+            catch (err) {
+              if (err.code !== 'ERR_MODULE_NOT_FOUND' || !err.message.includes('/absent-' + id + '.mjs')) throw err;
+              failures++;
+            }
+          }
+          if ((failures > trials / 2) === id.endsWith('Ctrl')) {
+            throw new Error(id + ' failed ' + failures + ' of ' + trials + ' times');
+          }
+        }
+        console.log(process.versions.electron);
+      `;
+      const result = capture(tmp, electron, ['--no-warnings', '--input-type=module', '-e', probe], {
+        cwd: path.join(root, rel), timeout: 15000,
+        env: { ...process.env, NODE_OPTIONS: '', ELECTRON_RUN_AS_NODE: '1', R37_FLAG: '1' },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toMatch(/^40\./);
+    }
+  }, 180000);
 
   it('uses V8 for concrete IPC handlers and keeps alternatives for symbolic inputs', async () => {
     const tmp = makeTempDir('meridian-s5-oracle-');

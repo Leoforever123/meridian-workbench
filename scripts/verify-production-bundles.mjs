@@ -5,7 +5,6 @@ import Dn from 'node:module';
 import A from 'node:path';
 import { fileURLToPath as ut, pathToFileURL as ge } from 'node:url';
 import et from 'node:vm';
-import { Worker } from 'node:worker_threads';
 import { spawnSync } from 'node:child_process';
 import * as Vt from 'acorn';
 import * as re from 'css-tree';
@@ -107,6 +106,15 @@ const isElectron40Builtin = (s) =>
   s === 'electron/renderer' ||
   s === 'electron/common' ||
   (s.startsWith('node:') ? tr.has(s) || Dt.has(s.slice(5)) : Dt.has(s));
+
+const canonicalBuiltin = spec => Dt.has(spec) ? 'node:' + spec : spec;
+
+function normalizeNodeTimeout(after) {
+  const n = Number(after);
+  if (!Number.isFinite(n)) return 1;
+  const t = Math.trunc(n);
+  return t >= 1 && t <= 2147483647 ? t : 1;
+}
 
 const isCap = (v) =>
   v?.k === 'req' ||
@@ -211,6 +219,9 @@ function materializeObj(objVal) {
 function valEquals(a, b, seen = new Set()) {
   if (a === b) return true;
   if (!a || !b || a.k !== b.k) return false;
+  if (a.identity || b.identity) return a.identity === b.identity;
+  if (a.k === 'instance' || a.k === 'intrinsic') return a.name === b.name && a.code === b.code;
+  if (a.k === 'timer') return false;
   if (a.k === 'str') return a.v === b.v;
   if (a.k === 'undef') return a.absent === b.absent;
   if (a.k === 'url') return a.href === b.href;
@@ -657,77 +668,119 @@ function unwrapExportDecl(stmt) {
   return stmt;
 }
 
-// Parse once with the verifier. Retain only offsets and source for the worker.
-// Native SourceTextModule handles live bindings, cycles and top-level await.
-// Rewriting the import token also lets us observe malformed options before
-// V8 rejects them (the native dynamic-import hook never sees those calls).
-function oracleSource(ast, source, mode, file) {
+// Lower only module syntax. The wrapper installs live export getters before
+// evaluation, and compileFunction's lexical extension supplies live imports.
+// Keep original AST offsets for matching an IPC trace to its symbolic entry.
+function oracleSource(ast, source, mode) {
   const offset = mode === 'cjs' ? ast.body[0].expression.body.start + 1 : 0;
   if (mode === 'cjs') source = source.replace(/^#![^\r\n]*/, '');
+  else source = source.replace(/^#![^\r\n]*/, line => ' '.repeat(line.length));
   const functions = [];
-  const edits = new Map();
-  const captures = new Set();
-  const namespaces = new Map();
+  const edits = [];
+  const imports = [];
+  const exports = [];
+  const edit = (start, end, text) => edits.push({ start, end, text });
+  const insert = (at, text) => edit(at, at, text);
+  const bind = (key, local) => exports.push([key, local]);
   let dynamic = false;
-  const walk = (node, scope, parent, field) => {
-    if (!node?.type) return;
-    if ([be, je, Oe].includes(node.type)) {
-      const names = new Set();
-      for (const param of node.params) collectPatternNames(param, names);
-      const entry = { start: node.start, end: node.end, inputs: node.params.some(p => p.type !== P) };
-      functions.push(entry);
-      const inner = { names, entry, parent: scope };
-      for (const param of node.params) if (param.type !== P) walk(param, inner, node, 'params');
-      walk(node.body, inner, node, 'body');
-      return;
+  for (const node of mode === 'module' ? ast.body : []) {
+    if (node.type === Rn || node.type === En || node.type === Tn && node.source) {
+      const bindings = [];
+      for (const item of node.specifiers ?? []) {
+        if (node.type === Rn) {
+          const name = item.type === An ? null : item.type === qn ? 'default' : propKeyName(item.imported);
+          bindings.push({ local: item.local.name, name });
+        } else bindings.push({ exported: propKeyName(item.exported), name: propKeyName(item.local) });
+      }
+      if (node.type === En) bindings.push({ exported: propKeyName(node.exported), name: null });
+      imports.push({ spec: node.source.value, bindings });
+      edit(node.start, node.end, '');
+    } else if (node.type === Tn) {
+      const decl = node.declaration;
+      if (decl) {
+        const names = new Set();
+        if (decl.type === Ae) for (const d of decl.declarations) collectPatternNames(d.id, names);
+        else collectPatternNames(decl.id, names);
+        for (const name of names) bind(name, name);
+        edit(node.start, decl.start, '');
+      } else {
+        for (const item of node.specifiers) bind(propKeyName(item.exported), item.local.name);
+        edit(node.start, node.end, '');
+      }
+    } else if (node.type === Cn) {
+      const decl = node.declaration;
+      const local = [be, 'ClassDeclaration'].includes(decl.type) && decl.id?.name;
+      bind('default', local || '__meridian_default__');
+      // Keep any parentheses around a default expression.
+      const prefix = source.slice(node.start, decl.start);
+      edit(node.start, decl.start, local ? '' : 'const __meridian_default__ = ' + prefix.slice(prefix.lastIndexOf('default') + 7));
     }
-    if (node.type === Rn) {
-      for (const item of node.specifiers) {
-        if (item.type === An) namespaces.set(item.local.name, { spec: node.source.value, names: new Set() });
+  }
+
+  const walk = (node, scope) => {
+    if (!node?.type) return;
+    let suffix;
+    if ([be, je, Oe].includes(node.type)) {
+      const fn = { start: node.start, end: node.end, inputs: node.params.length > 0 };
+      functions.push(fn);
+      scope = { fn, parent: scope, locals: new Set() };
+      const body = node.body;
+      const guard = '__meridian_rt__.step(' + fn.start + ')';
+      if (body.type === Ce) {
+        let at = body.start + 1;
+        for (const stmt of body.body) {
+          if (!stmt.directive) break;
+          at = stmt.end;
+        }
+        insert(at, ';' + guard + ';');
+      } else {
+        insert(body.start, '(' + guard + ',');
+        suffix = ')';
       }
     }
-    if (node.type === Be && namespaces.has(node.object.name)) {
-      const name = node.computed ? node.property.value : node.property.name;
-      if (typeof name === 'string') namespaces.get(node.object.name).names.add(name);
+    if ([Ve, Ge, Ke, Ht, Zt].includes(node.type)) {
+      if (node.body.type === Ce) insert(node.body.start + 1, '__meridian_rt__.step();');
+      else {
+        insert(node.body.start, '{__meridian_rt__.step();');
+        suffix = '}';
+      }
     }
-    if (node.type === 'VariableDeclarator' && !scope && node.init) {
-      const init = source.slice(node.init.start - offset, node.init.end - offset);
-      if (/\b(process\.env|globalThis|Math\.random)\b/.test(init)) collectPatternNames(node.id, captures);
+    if (scope && node.type === 'VariableDeclarator') collectPatternNames(node.id, scope.locals);
+    if (scope && (node.type === Nt || node.type === zt || node.type === dt && node.operator === 'delete')) {
+      const target = node.left ?? node.argument;
+      if (target.type !== P || !scope.locals.has(target.name)) scope.fn.writes = true;
     }
     if (node.type === P) {
       if (node.name === 'createRequire') dynamic = true;
-      if ((field === 'property' || field === 'key') && !parent.computed) return;
-      // A proxy cannot intercept ToBoolean or identity comparisons. Instrument
-      // reads, preserving short circuiting and leaving lvalues intact.
-      for (let fn = scope; fn; fn = fn.parent) {
-        const captured = captures.has(node.name);
-        if (!captured && !fn.names.has(node.name) && node.name !== 'arguments') continue;
-        if (['test', 'arguments', 'object', 'init', 'source', 'right', 'expressions'].includes(field) ||
-            [Hn, Fn, Mn, In, Jt, dt, Oe].includes(parent.type)) {
-          edits.set(node.start, { end: node.end, text: '__meridianRead(' + node.name + ',' + captured + ')' });
-        } else fn.entry.inputs = true;
-        break;
-      }
+      if (node.name === 'arguments') for (let s = scope; s; s = s.parent) s.fn.inputs = true;
     }
     if (node.type === zn) {
-      edits.set(node.start, { end: node.start + 6, text: '__meridianImport(' + JSON.stringify(file) + ')' });
+      edit(node.start, node.start + 6, '__meridian_rt__.load');
       dynamic = true;
     }
+    if (node.type === 'MetaProperty' && node.meta.name === 'import') {
+      edit(node.start, node.end, '__meridian_rt__.meta');
+    }
     if (node.type === Qt) {
-      const callee = node.callee;
-      const base = callee.type === Be ? callee.object : callee;
+      const base = node.callee.type === Be ? node.callee.object : node.callee;
+      // Native mutators may change captured objects without an assignment
+      // expression (including through aliases that aren't simple locals).
+      if (scope && node.callee.type === Be && (node.callee.computed ||
+          ['set', 'add', 'delete', 'clear', 'push', 'pop', 'splice', 'shift', 'unshift', 'assign',
+            'defineProperty', 'defineProperties', 'reverse', 'sort', 'fill', 'copyWithin'].includes(node.callee.property.name))) {
+        scope.fn.writes = true;
+      }
       if ((base.name === 'require' || base.type === 'MetaProperty') && node.arguments[0]?.type !== le) dynamic = true;
     }
     for (const key of Object.keys(node)) {
       if (key.startsWith('__')) continue;
       const child = node[key];
-      if (Array.isArray(child)) child.forEach(n => walk(n, scope, node, key));
-      else if (child?.type) walk(child, scope, node, key);
+      if (Array.isArray(child)) child.forEach(n => walk(n, scope));
+      else if (child?.type) walk(child, scope);
     }
+    if (suffix) insert(node.body.end, suffix);
   };
   walk(mode === 'cjs' ? ast.body[0].expression.body : ast);
-  // Record the transformed function ranges while retaining original offsets
-  // for matching a handler to its own symbolic execution.
   const parts = [];
   let cursor = offset;
   let delta = -offset;
@@ -739,7 +792,7 @@ function oracleSource(ast, source, mode, file) {
       fn[key] = pos + delta;
     }
   };
-  for (const [start, { end, text }] of [...edits].sort(([a], [b]) => a - b)) {
+  for (const { start, end, text } of edits.sort((a, b) => a.start - b.start || a.end - b.end)) {
     markThrough(start);
     parts.push(source.slice(cursor - offset, start - offset), text);
     delta += text.length - (end - start);
@@ -747,46 +800,52 @@ function oracleSource(ast, source, mode, file) {
   }
   markThrough(Infinity);
   parts.push(source.slice(cursor - offset));
-  return { source: parts.join(''), mode, dynamic, functions, registers: source.includes('ipcMain'),
-    namespaces: [...namespaces.values()] };
+  return { source: parts.join(''), mode, dynamic, functions, imports, exports, registers: source.includes('ipcMain') };
 }
 
-// This function is serialized into a disposable, permission-restricted worker.
-// No package code, filesystem resolver or native module loader is forwarded
-// to bundle code. The parent remains responsible for validating every edge.
-async function executeOracle() {
-  const { workerData, parentPort } = require('node:worker_threads');
-  const vm = require('node:vm');
-  const path = require('node:path');
-  const url = require('node:url');
-  const { files, platforms, arch, entry, builtins, packages, aliases } = workerData;
-  const definitions = new Map();
-  for (const [file, mod] of files) {
-    for (const fn of mod.functions ?? []) {
-      const text = mod.source.slice(fn.from, fn.to);
-      definitions.set(text, definitions.has(text) ? null : { ...fn, file });
-    }
-  }
-  const clean = new Map();
-  let touchedUnknown = false;
-  const unknown = () => { touchedUnknown = true; };
-  let inHandler = false;
-  const failed = err => {
-    // A reached missing edge is a conclusive outcome of that IPC call.
-    // Failed module initialization, however, can prevent later registrations.
-    if (!inHandler || !['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'].includes(err?.code)) unknown();
-  };
-  process.on('unhandledRejection', failed);
-  const observe = (kind, file, spec, details = {}) => {
-    parentPort.postMessage({ kind, file, spec, ...details });
-  };
-  const error = (code, spec) => Object.assign(new Error(code + ': ' + spec), { code });
+const oracleParams = ['globalThis', 'global', 'process', 'setTimeout', 'clearTimeout',
+  'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', '__meridian_rt__'];
+const electronVersion = (() => {
+  try { return G.readFileSync('/usr/lib/electron40/version', 'utf8').trim() || '40.10.6'; }
+  catch { return '40.10.6'; }
+})();
 
+// Trusted build outputs only. These lexical substitutes model host capabilities,
+// but share V8 intrinsics with the verifier and provide no security boundary.
+async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
+  const edges = [];
+  const clean = new Map();
+  if (![...files.values()].some(mod => mod.dynamic)) return { edges, clean };
+  const statuses = new Map();
+  const hostRequire = Dn.createRequire(import.meta.url);
+  const error = (code, spec) => Object.assign(new Error(code + ': ' + spec), { code });
+  const observe = (kind, file, spec, details) => edges.push({ kind, file, spec, ...details });
+  const filename = id => id.startsWith('file:') ? ut(id) : id;
+  const define = (obj, name, get) => Object.defineProperty(obj, name, { enumerable: true, get });
   for (const platform of platforms) {
     const handlers = [];
-    const esm = new Map();
-    const cjs = new Map();
+    const modules = new Map();
+    const definitions = new Map();
     const mocks = new Map();
+    let active;
+    let touchedUnknown = false;
+    const unknown = () => {
+      touchedUnknown = true;
+      if (active) active.unknown = true;
+    };
+    const tainted = (mod, seen = new Set()) => {
+      if (!mod || seen.has(mod)) return false;
+      seen.add(mod);
+      return mod.unknown || [...mod.deps].some(child => tainted(child, seen));
+    };
+    let budget;
+    const step = () => {
+      if (--budget < 0) {
+        unknown();
+        throw new RangeError('Bundle execution step limit');
+      }
+    };
+
     const timers = [];
     let now = 0;
     let seq = 0;
@@ -815,71 +874,105 @@ async function executeOracle() {
       }
       return first;
     };
-    const schedule = repeat => (callback, ms, ...args) => {
-      const delay = Math.max(0, Number(ms) || 0);
-      const job = { due: now + delay, delay, seq: seq++, callback, args, repeat,
-        ref() { return this; }, unref() { return this; } };
-      push(job);
-      return job;
+    const handles = new Map();
+    let nextId = 1;
+    const schedule = (repeat, immediate = false) => (callback, ms, ...args) => {
+      const delay = immediate ? 0 : normalizeNodeTimeout(ms);
+      const id = nextId++;
+      let refed = true;
+      const handle = {
+        [Symbol.toPrimitive]() { return id; },
+        ref() { refed = true; return this; },
+        unref() { refed = false; return this; },
+        hasRef() { return refed; },
+        refresh() {
+          if (handle.cancelled) return this;
+          if (handle.job) handle.job.cancelled = true;
+          handles.set(id, handle);
+          handle.job = { handle, due: now + delay, seq: seq++, callback, args };
+          push(handle.job);
+          return this;
+        },
+        repeat, immediate, id,
+      };
+      return handle.refresh();
     };
-    const cancel = job => { if (job && typeof job === 'object') job.cancelled = true; };
+    const cancel = immediate => value => {
+      const handle = typeof value === 'object' ? value : handles.get(Number(value));
+      if (handle?.immediate !== immediate || !handle.job) return;
+      handle.cancelled = handle.job.cancelled = true;
+      handles.delete(handle.id);
+    };
     const clock = {
       setTimeout: schedule(false), setInterval: schedule(true),
-      setImmediate: (cb, ...args) => schedule(false)(cb, 0, ...args),
-      clearTimeout: cancel, clearInterval: cancel, clearImmediate: cancel,
+      setImmediate: (cb, ...args) => schedule(false, true)(cb, 0, ...args),
+      clearTimeout: cancel(false), clearInterval: cancel(false), clearImmediate: cancel(true),
     };
-    const timerPromises = {
-      setTimeout: (ms, value) => new Promise(r => clock.setTimeout(r, ms, value)),
-      setImmediate: value => new Promise(r => clock.setImmediate(r, value)),
-    };
-
-    // Enter handlers and timers from a real Node callback. Awaiting a timer
-    // here would run the next callback *inside* a V8 microtask checkpoint.
-    const drive = (start, definition) => new Promise(resolve => {
-      let turns = 0;
-      inHandler = definition?.start >= 0;
-      touchedUnknown = !!definition?.inputs;
-      now = 0;
-      const invoke = run => {
-        try { Promise.resolve(run()).catch(failed); } catch (err) { failed(err); }
+    const delay = (ms, value, { signal } = {}) => new Promise((resolve, reject) => {
+      const abort = () => {
+        if (ms === null) clock.clearImmediate(handle);
+        else clock.clearTimeout(handle);
+        reject(Object.assign(new Error('The operation was aborted'), { code: 'ABORT_ERR', name: 'AbortError' }));
       };
-      const step = () => {
+      const finish = () => { signal?.removeEventListener('abort', abort); resolve(value); };
+      const handle = ms === null ? clock.setImmediate(finish) : clock.setTimeout(finish, ms);
+      if (signal?.aborted) abort();
+      else signal?.addEventListener('abort', abort, { once: true });
+    });
+    const timerPromises = {
+      setTimeout: (ms, value, opts) => delay(ms ?? 1, value, opts),
+      setImmediate: (value, opts) => delay(null, value, opts),
+    };
+    clock.promises = timerPromises;
+
+    // Each host callback gets a real nextTick/microtask checkpoint. The
+    // virtual clock never waits on a possibly unresolved bundle promise.
+    const invoke = run => {
+      try { Promise.resolve(run()).catch(unknown); } catch { unknown(); }
+    };
+    const drive = start => new Promise(resolve => {
+      let turns = 0;
+      let settled = false;
+      budget = 16384;
+      now = 0;
+      const advance = () => {
         while (timers.length && timers[0].cancelled) pop();
-        if (!timers.length || turns++ >= 1024) {
-          if (timers.length) unknown();
+        if (!timers.length || turns++ >= 1024 || budget < 0) {
+          if (timers.length || !settled) unknown();
           timers.length = 0;
-          if (definition) {
-            const key = definition.file + ':' + definition.start;
-            if (!clean.has(key)) clean.set(key, { ...definition, seen: new Set(), unknown: false });
-            const status = clean.get(key);
-            status.seen.add(platform);
-            status.unknown ||= touchedUnknown;
-          }
+          handles.clear();
           resolve();
           return;
         }
         const job = pop();
         now = job.due;
-        invoke(() => job.callback(...job.args));
-        if (job.repeat && !job.cancelled) {
-          job.due = now + job.delay;
-          job.seq = seq++;
-          push(job);
-        }
-        setImmediate(step);
+        const handle = job.handle;
+        if (handle.repeat) handle.refresh();
+        else handles.delete(handle.id);
+        invoke(() => job.callback.apply(handle, job.args));
+        setImmediate(advance);
       };
-      setImmediate(() => { invoke(start); setImmediate(step); });
+      setImmediate(() => {
+        invoke(async () => { await start(); settled = true; });
+        setImmediate(advance);
+      });
     });
 
     const mock = new Proxy(function () {}, {
       get(_, key) {
         if (key === 'then') return undefined;
-        if (key === Symbol.toPrimitive) return () => { unknown(); return ''; };
-        if (key === Symbol.iterator) return function* () { unknown(); };
+        unknown();
+        if (key === Symbol.toPrimitive) return () => '';
+        if (key === Symbol.iterator) return function* () {};
         return mock;
       },
       apply() { unknown(); return mock; },
       construct() { unknown(); return mock; },
+    });
+    const varying = obj => new Proxy(obj, {
+      get(target, key) { unknown(); return target[key]; },
+      has(target, key) { unknown(); return Reflect.has(target, key); },
+      ownKeys(target) { unknown(); return Reflect.ownKeys(target); },
     });
     const readUnknown = {
       get(obj, key) {
@@ -888,214 +981,282 @@ async function executeOracle() {
       },
       has(obj, key) { if (!Reflect.has(obj, key)) unknown(); return Reflect.has(obj, key); },
     };
-    const env = new Proxy(Object.create(null), { ...readUnknown, ownKeys(obj) { unknown(); return Reflect.ownKeys(obj); } });
     const proc = new Proxy({
-      env, platform,
-      // Preserve architecture-dependent alternatives (e.g. macOS arm64)
-      // when the caller hasn't specified either part of the target.
+      env: varying(Object.create(null)), platform,
       get arch() { if (!arch) unknown(); return arch ?? process.arch; },
-      nextTick: process.nextTick, versions: { node: '24.15.0', electron: '40' },
-      getBuiltinModule: spec => builtin(spec), cwd: () => path.dirname(entry),
+      nextTick: (fn, ...args) => process.nextTick(() => invoke(() => fn(...args))),
+      versions: varying({ ...process.versions, electron: electronVersion }),
+      getBuiltinModule: spec => builtin(canonicalBuiltin(spec)), cwd: () => A.dirname(entry),
     }, readUnknown);
     const register = (_, callback) => {
-      if (typeof callback === 'function') handlers.push(callback);
+      if (typeof callback === 'function') handlers.push({ callback, owner: active });
       return electron.ipcMain;
     };
-    const noOp = { get: (obj, key) => obj[key] ?? mock };
+    const noOp = { get(obj, key) {
+      if (key in obj) return obj[key];
+      unknown();
+      return mock;
+    } };
     const electron = new Proxy({
       app: new Proxy({ whenReady: () => Promise.resolve() }, noOp),
       ipcMain: new Proxy({ handle: register, on: register, once: register, handleOnce: register }, noOp),
     }, noOp);
-    const context = vm.createContext({
-      ...clock, queueMicrotask, process: proc, Event, EventTarget, CustomEvent, URL, URLSearchParams,
-      TextDecoder, TextEncoder, Buffer, AbortController, AbortSignal, structuredClone,
-      console: new Proxy({}, { get: () => () => {} }), fetch: mock,
-      __meridianRead(value, captured) {
-        if (value === mock || captured) unknown();
-        return value;
+    const signal = new Proxy(AbortSignal, {
+      get(target, key) {
+        if (key !== 'timeout') return target[key];
+        return ms => {
+          const controller = new AbortController();
+          clock.setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
+          return controller.signal;
+        };
       },
-      __meridianImport: file => (spec, opts) => loadDynamic(file, spec, opts),
-    }, { codeGeneration: { strings: false, wasm: false } });
-    const global = vm.runInContext('globalThis', context);
-    global.globalThis = global.global = new Proxy(global, readUnknown);
-    global.Math.random = () => { unknown(); return 0.5; };
+    });
+    const substitutes = {
+      AbortSignal: signal,
+      ...clock, process: proc, queueMicrotask: fn => queueMicrotask(() => invoke(fn)),
+      Math: Object.assign(Object.create(Math), { random() { unknown(); return 0.5; } }),
+      console: new Proxy({}, { get: () => () => {} }), fetch: mock,
+      Function: mock, eval: mock, WebAssembly: mock,
+    };
+    const global = new Proxy(Object.assign(Object.create(null), substitutes, {
+      Event, EventTarget, CustomEvent, URL, URLSearchParams, TextDecoder, TextEncoder,
+      Buffer, AbortController, structuredClone, Object, Array, String, Number,
+      Boolean, Uint8Array, Promise, Map, Set, Error, TypeError, JSON, Symbol, Reflect,
+    }), readUnknown);
+    global.globalThis = global.global = global;
 
-    const builtin = spec => {
+    function builtin(spec) {
+      if (mocks.has(spec)) return mocks.get(spec);
       const name = spec.replace(/^node:/, '');
-      if (mocks.has(name)) return mocks.get(name);
       let value = mock;
       if (name.startsWith('electron')) value = electron;
       else if (name === 'process') value = proc;
       else if (name === 'timers') value = clock;
       else if (name === 'timers/promises') value = timerPromises;
-      else if (name === 'path') value = platform === 'win32' ? path.win32 : path.posix;
+      else if (name === 'os') value = varying({ EOL: platform === 'win32' ? '\r\n' : '\n', platform: () => platform });
+      else if (name === 'path') value = platform === 'win32' ? A.win32 : A.posix;
       else if (['path/posix', 'path/win32', 'url', 'events', 'buffer', 'string_decoder', 'util/types'].includes(name)) {
-        value = require('node:' + name);
+        value = hostRequire('node:' + name);
       } else if (name === 'util') {
-        const { promisify, callbackify, types, format, inspect, isDeepStrictEqual } = require('node:util');
+        const { promisify, callbackify, types, format, inspect, isDeepStrictEqual } = hostRequire('node:util');
         value = { promisify, callbackify, types, format, inspect, isDeepStrictEqual, TextEncoder, TextDecoder };
       } else if (name === 'module') {
-        value = { createRequire: base => makeRequire(String(base).startsWith('file:') ? url.fileURLToPath(base) : String(base)) };
+        value = { createRequire: base => makeRequire(String(base).startsWith('file:') ? String(base) : ge(String(base)).href) };
         value.Module = value;
       }
-      mocks.set(name, value);
+      mocks.set(spec, value);
       return value;
-    };
-    const resolve = (file, spec, common = false) => {
+    }
+
+    function resolve(parent, spec, common = false) {
       const missing = () => { throw error(common ? 'MODULE_NOT_FOUND' : 'ERR_MODULE_NOT_FOUND', spec); };
-      if (builtins.has(spec)) return spec;
+      if (isElectron40Builtin(spec)) return canonicalBuiltin(spec);
       if (!/^(?:\.{1,2}\/|\/|file:)/.test(spec)) {
         const pkg = spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/');
         return packages.has(pkg) ? spec : missing();
       }
-      const base = common ? path.resolve(path.dirname(file), spec)
-        : url.fileURLToPath(new URL(spec, url.pathToFileURL(file)));
-      const candidates = common ? [base, base + '.js', base + '.json', base + '.node'] : [base];
-      if (common) {
-        const pkg = files.get(path.join(base, 'package.json'));
-        const main = pkg && JSON.parse(pkg.source).main;
-        for (const root of main ? [path.resolve(base, main), path.join(base, main, 'index'), path.join(base, 'index')]
-          : [path.join(base, 'index')]) {
-          candidates.push(root, root + '.js', root + '.json', root + '.node');
-        }
+      if (!common) {
+        const url = new URL(spec, parent);
+        const file = ut(url);
+        if (aliases.has(file)) url.pathname = ge(aliases.get(file)).pathname;
+        return files.has(ut(url)) ? url.href : missing();
+      }
+      const base = A.resolve(A.dirname(ut(parent)), spec);
+      const candidates = [base, base + '.js', base + '.json', base + '.node'];
+      const pkg = files.get(A.join(base, 'package.json'));
+      const main = pkg && JSON.parse(pkg.source).main;
+      for (const root of main ? [A.resolve(base, main), A.join(base, main, 'index'), A.join(base, 'index')]
+        : [A.join(base, 'index')]) {
+        candidates.push(root, root + '.js', root + '.json', root + '.node');
       }
       for (const candidate of candidates) {
         const id = aliases.get(candidate) ?? candidate;
-        if (files.has(id)) return id;
+        if (files.has(id)) return ge(id).href;
       }
       return missing();
-    };
-    function makeRequire(file) {
+    }
+
+    function makeRequire(parent) {
       const req = spec => {
-        observe('require', file, String(spec));
-        return commonValue(resolve(file, spec, true));
+        observe('require', parent, String(spec));
+        const child = load(resolve(parent, spec, true));
+        if (child.pending) throw error('ERR_REQUIRE_ASYNC_MODULE', spec);
+        return child.common ? child.common.exports : child.namespace;
       };
       req.resolve = spec => {
-        observe('resolve', file, String(spec));
-        return resolve(file, spec, true);
+        observe('resolve', parent, String(spec));
+        return isElectron40Builtin(spec) ? spec : filename(resolve(parent, spec, true));
       };
       req.resolve.paths = () => { unknown(); return []; };
       return req;
     }
-    function commonValue(id) {
-      if (!files.has(id)) return builtin(id);
-      if (cjs.has(id)) return cjs.get(id).exports;
-      const { mode, source } = files.get(id);
-      if (mode === 'module') {
-        const mod = link(id);
-        if (mod.hasAsyncGraph()) throw error('ERR_REQUIRE_ASYNC_MODULE', id);
-        if (mod.status === 'linked') mod.evaluate().catch(failed);
-        return mod.namespace;
+
+    function compile(mod, data, bindings) {
+      const { id, file, namespace } = mod;
+      for (const fn of data.functions) {
+        const text = data.source.slice(fn.from, fn.to);
+        definitions.set(text, definitions.has(text) ? null : { ...fn, mod });
       }
-      const module = { exports: {}, filename: id, require: makeRequire(id) };
-      cjs.set(id, module);
-      try {
-        if (mode === 'json') module.exports = global.JSON.parse(source);
-        else if (mode === 'cjs') {
-          const fn = vm.compileFunction(source, ['exports', 'require', 'module', '__filename', '__dirname'],
-            { filename: id, parsingContext: context });
-          fn.call(module.exports, module.exports, module.require, module, id, path.dirname(id));
-        } else { unknown(); module.exports = mock; }
-        return module.exports;
-      } catch (err) { cjs.delete(id); throw err; }
-    }
-    function create(id) {
-      if (esm.has(id)) return esm.get(id);
-      const data = files.get(id);
-      let mod;
-      if (data?.mode === 'module') {
-        mod = new vm.SourceTextModule(data.source, {
-          identifier: id, context,
-          initializeImportMeta(meta) {
-            Object.assign(meta, {
-              url: url.pathToFileURL(id).href, filename: id, dirname: path.dirname(id), main: id === entry,
-              resolve(spec) {
-                observe('meta', id, String(spec));
-                if (builtins.has(spec)) return spec.startsWith('node:') ? spec : 'node:' + spec;
-                if (/^(?:\.{1,2}\/|\/|file:)/.test(spec)) return new URL(spec, meta.url).href;
-                return resolve(id, spec);
-              },
-            });
+      const rt = {
+        bindings,
+        step(start) {
+          step();
+          if (data.mutates.has(start)) unknown();
+        },
+        export: (key, get) => define(namespace, key, get),
+        load(spec, opts) {
+          const promise = loadDynamic(id, spec, opts);
+          // Observe unawaited imports without installing process listeners.
+          promise.catch(() => {});
+          return promise;
+        },
+        meta: {
+          url: id, filename: file, dirname: A.dirname(file), main: id === ge(entry).href,
+          resolve(spec) {
+            observe('meta', id, String(spec));
+            if (isElectron40Builtin(spec)) return canonicalBuiltin(spec);
+            if (/^(?:\.{1,2}\/|\/|file:)/.test(spec)) return new URL(spec, id).href;
+            return resolve(id, spec);
           },
+        },
+      };
+      const prefix = data.exports.map(([name, local]) =>
+        '__meridian_rt__.export(' + JSON.stringify(name) + ',()=>' + local + ');').join('');
+      // Function parameters outrank context extensions. Shadow them when
+      // an explicit import uses the same name, e.g. a promise setTimeout.
+      const shadows = data.imports.flatMap(dep => dep.bindings)
+        .filter(({ local }) => oracleParams.includes(local))
+        .map(({ local }) => 'const ' + local + '=__meridian_rt__.bindings.' + local + ';').join('');
+      const source = data.mode === 'cjs'
+        ? 'return function(exports,require,module,__filename,__dirname){\n' + data.source + '\n}'
+        : 'return (' + (data.async ? 'async ' : '') + 'function*(){"use strict";' + prefix +
+          'yield;\n' + shadows + data.source + '\n})()';
+      const factory = et.compileFunction(source, oracleParams, {
+        filename: file, contextExtensions: [substitutes, bindings],
+      });
+      return factory(global, global, proc, clock.setTimeout, clock.clearTimeout,
+        clock.setInterval, clock.clearInterval, clock.setImmediate, clock.clearImmediate, rt);
+    }
+
+    function initialize(mod) {
+      const { id, file, namespace } = mod;
+      const data = files.get(file);
+      if (data?.mode !== 'module') {
+        // CJS uses one exports object per file, with separate ESM namespace
+        // wrappers for different search strings and fragments.
+        if (data && id !== ge(file).href) mod.common = load(ge(file).href).common;
+        else if (!data) mod.common = { exports: builtin(id) };
+        else if (data.mode === 'json') mod.common = { exports: JSON.parse(data.source) };
+        else {
+          const common = mod.common = { exports: {}, filename: file, require: makeRequire(id) };
+          const fn = compile(mod, data, Object.create(null));
+          fn.call(common.exports, common.exports, common.require, common, file, A.dirname(file));
+        }
+        const value = mod.common.exports;
+        mod.namespace = new Proxy(namespace, {
+          get(_, key) {
+            if (key === 'default') return value;
+            if (key === 'then') return undefined;
+            return value?.[key];
+          },
+          ownKeys() { return [...new Set(['default', ...Object.keys(value ?? {})])]; },
+          getOwnPropertyDescriptor() { return { enumerable: true, configurable: true }; },
         });
-        esm.set(id, mod);
-        mod.linkRequests(mod.moduleRequests.map(({ specifier }) => create(resolve(id, specifier))));
-      } else {
-        const value = commonValue(id);
-        const names = new Set(['default', ...Object.keys(value ?? {}), ...(workerData.names.get(id) ?? [])]);
-        mod = new vm.SyntheticModule([...names], function () {
-          for (const name of names) this.setExport(name, name === 'default' ? value : value?.[name]);
-        }, { identifier: id, context });
-        esm.set(id, mod);
+        return;
       }
+
+      const bindings = Object.create(null);
+      const iterator = compile(mod, data, bindings);
+      const pending = [];
+      const start = iterator.next();
+      if (data.async) pending.push(start);
+      for (const dependency of data.imports) {
+        const child = load(resolve(id, dependency.spec));
+        if (child.pending) pending.push(child.pending);
+        for (const { name, local, exported } of dependency.bindings) {
+          const read = () => name === null ? child.namespace : child.namespace[name];
+          if (local) define(bindings, local, read);
+          else if (exported != null) define(namespace, exported, read);
+          else for (const key of Object.keys(child.namespace)) {
+            if (key !== 'default' && !Object.hasOwn(namespace, key)) define(namespace, key, () => child.namespace[key]);
+          }
+        }
+      }
+      if (pending.length) {
+        // A suspended initializer can resume outside the synchronous loader
+        // stack. Keep its static alternatives even after successful completion.
+        mod.unknown = true;
+        mod.pending = Promise.all(pending).then(() => iterator.next());
+      } else iterator.next();
+    }
+
+    function load(id) {
+      let mod = modules.get(id);
+      if (!mod) {
+        mod = { id, file: filename(id), deps: new Set(), namespace: Object.create(null), unknown: false };
+        modules.set(id, mod);
+        const parent = active;
+        active = mod;
+        try { initialize(mod); }
+        catch (err) {
+          mod.unknown = true;
+          mod.error = err;
+          if (mod.common) modules.delete(id);
+          throw err;
+        } finally {
+          active = parent;
+          parent?.deps.add(mod);
+        }
+      } else active?.deps.add(mod);
+      if (mod.error) throw mod.error;
+      if (mod.unknown) touchedUnknown = true;
       return mod;
     }
-    function link(id) {
-      const mod = create(id);
-      if (mod.status === 'unlinked') mod.instantiate();
-      return mod;
-    }
-    async function loadDynamic(file, input, opts) {
+
+    async function loadDynamic(parent, input, opts) {
       const spec = String(input);
       const attrs = opts?.with;
       const invalid = val => val !== undefined && (val === null || !['object', 'function'].includes(typeof val));
       const type = attrs != null && Object.prototype.propertyIsEnumerable.call(attrs, 'type') ? attrs.type : undefined;
       const badAttr = invalid(opts) || invalid(attrs) || Object.keys(attrs ?? {}).some(k => k !== 'type' || type !== 'json');
-      observe('import', file, spec, { importType: type === 'json' ? type : null, badAttr });
+      observe('import', parent, spec, { importType: type === 'json' ? type : null, badAttr });
       if (badAttr) throw error('ERR_IMPORT_ATTRIBUTE_UNSUPPORTED', spec);
-      const id = resolve(file, spec);
-      const json = files.get(id)?.mode === 'json';
+      const id = resolve(parent, spec);
+      const json = files.get(filename(id))?.mode === 'json';
       if (json !== (type === 'json')) throw error(json ? 'ERR_IMPORT_ATTRIBUTE_MISSING' : 'ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE', spec);
-      const mod = link(id);
-      await mod.evaluate();
+      const mod = load(id);
+      if (tainted(mod)) unknown();
+      await mod.pending;
       return mod.namespace;
     }
 
     const roots = new Set([entry]);
     for (const [id, data] of files) if (data.dynamic || data.registers || data.mayLoad) roots.add(id);
-    for (const id of roots) {
-      const data = files.get(id);
-      if (!data || esm.has(id) || cjs.has(id)) continue;
-      await drive(() => data.mode === 'cjs' ? commonValue(id) : link(id).evaluate(),
-        { file: id, start: -1, end: -1 });
+    for (const file of roots) {
+      const id = ge(file).href;
+      if (!files.has(file) || modules.has(id)) continue;
+      touchedUnknown = false;
+      await drive(() => load(id).pending);
+      if (touchedUnknown && modules.has(id)) modules.get(id).unknown = true;
     }
-    for (const handler of handlers) {
-      const definition = definitions.get(Function.prototype.toString.call(handler));
-      await drive(() => handler(mock, mock), definition);
+    for (const { callback, owner } of handlers.slice()) {
+      const fn = definitions.get(Function.prototype.toString.call(callback));
+      touchedUnknown = !fn || fn.inputs || fn.writes || tainted(fn.mod) || tainted(owner);
+      const run = fn?.inputs ? () => callback(mock, mock, mock) : () => callback();
+      await drive(run);
+      await drive(run);
+      if (!fn) continue;
+      const key = fn.mod.id + ':' + fn.start;
+      if (!statuses.has(key)) statuses.set(key, { file: fn.mod.id, start: fn.start, end: fn.end, seen: new Set() });
+      const status = statuses.get(key);
+      status.seen.add(platform);
+      status.unknown ||= touchedUnknown;
     }
   }
-  parentPort.postMessage({ kind: 'complete', entries: [...clean.values()].filter(v => !v.unknown && v.seen.size === platforms.length) });
-}
-
-async function runOracle(workerData) {
-  const edges = [];
-  const clean = new Map();
-  if (![...workerData.files.values()].some(mod => mod.dynamic)) return { edges, clean };
-  const worker = new Worker('(' + executeOracle.toString() + ')()', {
-    eval: true, workerData, env: {}, stdout: true, stderr: true,
-    execArgv: ['--experimental-vm-modules', '--permission', '--no-warnings'],
-    resourceLimits: { maxOldGenerationSizeMb: 128, stackSizeMb: 4 },
-  });
-  try {
-    await new Promise(resolve => {
-      // A non-yielding script or infinite microtask chain cannot stop its own
-      // clock. A partial trace adds evidence but never suppresses static edges.
-      const timer = setTimeout(done, 2500);
-      function done() { clearTimeout(timer); resolve(); }
-      worker.once('error', done);
-      worker.once('exit', done);
-      worker.on('message', message => {
-        if (message.kind === 'complete') {
-          for (const entry of message.entries) {
-            if (!clean.has(entry.file)) clean.set(entry.file, []);
-            clean.get(entry.file).push(entry);
-          }
-          done();
-        } else edges.push(message);
-      });
-    });
-  } finally {
-    await worker.terminate();
+  for (const fn of statuses.values()) {
+    if (fn.unknown || fn.seen.size !== platforms.length) continue;
+    if (!clean.has(fn.file)) clean.set(fn.file, []);
+    clean.get(fn.file).push(fn);
   }
   return { edges, clean };
 }
@@ -1215,17 +1376,44 @@ export async function verifyProductionBundles(Mt, options = {}) {
     );
   }
 
-  function builtinNamespaceForSpec(spec) {
-    if (/^(node:)?events$/.test(spec)) return { k: 'event_ctor', name: 'EventEmitter' };
-    if (/^(node:)?timers\/promises$/.test(spec)) return { k: 'timer_promises' };
-    if (spec === 'process' || spec === 'node:process') return { k: 'npos' };
-    if (spec === 'timers' || spec === 'node:timers') return { k: 'timers' };
-    if (spec === 'module' || spec === 'node:module') return { k: 'nmod' };
-    if (spec === 'path' || spec === 'node:path' || spec === 'path/posix' || spec === 'node:path/posix') {
-      return { k: 'npath' };
+  // The ESM namespace and its default (CommonJS) export have distinct
+  // identities. Both spellings of an ordinary builtin share each identity.
+  const builtinValues = new Map();
+  function builtinNamespaceForSpec(spec, common = false) {
+    if (!isElectron40Builtin(spec)) return null;
+    const name = canonicalBuiltin(spec);
+    const identity = (common ? 'require:' : 'import:') + name;
+    if (!builtinValues.has(identity)) {
+      const value = { ...builtinShape(name), identity };
+      if (!common) value.defaultExport = builtinNamespaceForSpec(name, true);
+      builtinValues.set(identity, value);
     }
-    if (spec === 'url' || spec === 'node:url') return { k: 'nurl' };
-    return null;
+    return builtinValues.get(identity);
+  }
+
+  function builtinShape(spec) {
+    switch (spec) {
+      case 'node:events': return { k: 'event_ctor', name: 'EventEmitter' };
+      case 'node:timers/promises': return { k: 'timer_promises' };
+      case 'node:process': return { k: 'npos' };
+      case 'node:timers': return { k: 'timers' };
+      case 'node:module': return { k: 'nmod' };
+      case 'node:path':
+      case 'node:path/posix': return { k: 'npath' };
+      case 'node:url': return { k: 'nurl' };
+      case 'node:buffer': return { k: 'buffer_module' };
+      case 'node:util': return { k: 'util_module' };
+      default: return { k: 'builtin' };
+    }
+  }
+
+  const namespaces = new Map();
+  function namespaceFor(values, href) {
+    if (!namespaces.has(href)) {
+      namespaces.set(href, { k: 'obj', identity: href, id: ++objSeq, fn: 0,
+        props: Array.from(values, ([key, val]) => ({ key, val })) });
+    }
+    return namespaces.get(href);
   }
 
   function enumerablePropsOf(v) {
@@ -1301,7 +1489,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
     return { entries: [], dyn: true };
   }
 
-  const schedulers = Z('queueMicrotask setTimeout setImmediate clearTimeout clearImmediate');
+  const schedulers = Z('queueMicrotask setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate');
+  const intrinsics = Z('Set Buffer Uint8Array TextEncoder Error TypeError AbortController AbortSignal');
   function propVal(target, key, modCtx) {
     if (!target || key === null) return { k: 'dyn' };
     if (target.k === 'choice') {
@@ -1311,6 +1500,30 @@ export async function verifyProductionBundles(Mt, options = {}) {
         acc = acc ? mergeBranchVals(acc, pv) : pv;
       }
       return acc ?? { k: 'dyn' };
+    }
+    if (key === 'default' && target.defaultExport) return target.defaultExport;
+    if (target.k === 'str' && ['startsWith', 'endsWith', 'includes'].includes(key)) {
+      return { k: 'string_test', op: key, text: target.v };
+    }
+    if (target.k === 'buffer_module' && key === 'Buffer' || target.k === 'util_module' && key === 'TextEncoder') {
+      return { k: 'intrinsic', name: key };
+    }
+    if (target.k === 'intrinsic' && target.name === 'Buffer' && ['from', 'alloc'].includes(key) ||
+        target.k === 'instance' && target.name === 'TextEncoder' && key === 'encode') return { k: 'bytes' };
+    if (target.k === 'intrinsic' && target.name === 'AbortSignal' && ['abort', 'timeout'].includes(key)) {
+      return { k: 'signal_factory', op: key };
+    }
+    if (target.k === 'instance' && target.name === 'AbortController') {
+      if (key === 'signal') return target.signal;
+      if (key === 'abort') return { k: 'abort', signal: target.signal };
+    }
+    if (target.k === 'events' && target.signal && key === 'aborted') return { k: 'prim', bool: target.aborted };
+    if (target.k === 'instance' && target.code && key === 'code') return { k: 'str', v: target.code };
+    if (target.k === 'instance' && target.name === 'Set' && target.items && key === 'has') {
+      return { k: 'set_has', items: target.items };
+    }
+    if (target.k === 'timer' && ['ref', 'unref', 'hasRef', 'refresh'].includes(key)) {
+      return { k: 'timer_method', target, op: key };
     }
     if (target.k === 'req') {
       if (key === 'resolve') return { k: 'reqres', base: target.base, dynBase: target.dynBase };
@@ -1400,7 +1613,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (schedulers.has(key)) return { k: 'schedule', op: key };
     }
     if (target.k === 'nglob') {
-      if (key === 'process') return { k: 'npos' };
+      if (intrinsics.has(key)) return { k: 'intrinsic', name: key };
+      if (key === 'structuredClone') return { k: 'clone' };
+      if (key === 'process') return builtinNamespaceForSpec('process', true);
       if (key === 'Object') return { k: 'nobj_ctor' };
       if (key === 'Reflect') return { k: 'nrefl' };
       if (key === 'URL') return { k: 'url_ctor' };
@@ -1604,7 +1819,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (['Number', 'String', 'Boolean'].includes(e.name)) return { k: 'coerce', op: e.name };
       if (['EventTarget', 'Event'].includes(e.name)) return { k: 'event_ctor', name: e.name };
       if (e.name === 'undefined') return { k: 'undef' };
-      if (e.name === 'process') return { k: 'npos' };
+      if (intrinsics.has(e.name)) return { k: 'intrinsic', name: e.name };
+      if (e.name === 'structuredClone') return { k: 'clone' };
+      if (e.name === 'process') return builtinNamespaceForSpec('process', true);
       if (e.name === 'Object') return { k: 'nobj_ctor' };
       if (e.name === 'Reflect') return { k: 'nrefl' };
       if (e.name === 'URL') return { k: 'url_ctor' };
@@ -1627,15 +1844,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const sp = opt?.k === 'str' ? opt.v : opt?.k === 'url' ? opt.href : null;
         let nsVal = sp ? builtinNamespaceForSpec(sp) : null;
         if (!nsVal && sp && modCtx?.resolveLocalImportedVal) {
-          const starMap = modCtx.resolveLocalImportedVal(modCtx.modHref, sp, '*');
-          if (starMap instanceof Map) {
-            nsVal = {
-              k: 'obj',
-              id: ++objSeq,
-              fn: 0,
-              props: Array.from(starMap, ([key, val]) => ({ key, val })),
-            };
-          }
+          nsVal = modCtx.resolveLocalImportedVal(modCtx.modHref, sp, '*ns*');
         }
         const curNs = nsVal ?? { k: 'dyn' };
         nsAcc = nsAcc ? mergeBranchVals(nsAcc, curNs) : curNs;
@@ -1803,12 +2012,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
       }
       if (cal?.k === 'req' && (cal.boundArg0 || arg0Known)) {
         const sp = cal.boundArg0?.k === 'str' ? cal.boundArg0.v : argVals[0]?.k === 'str' ? argVals[0].v : null;
-        const bn = sp ? builtinNamespaceForSpec(sp) : null;
+        const bn = sp ? builtinNamespaceForSpec(sp, true) : null;
         if (bn) return bn;
       }
       if (cal?.k === 'get_builtin' && arg0Known) {
         const sp = argVals[0]?.k === 'str' ? argVals[0].v : null;
-        const bn = sp ? builtinNamespaceForSpec(sp) : null;
+        const bn = sp ? builtinNamespaceForSpec(sp, true) : null;
         if (bn) return bn;
       }
       if (cal?.k === 'npath_fn') {
@@ -1894,9 +2103,29 @@ export async function verifyProductionBundles(Mt, options = {}) {
       const test = isShortCircuitSkip('||', evalExpr(e.argument, env, modCtx, depth + 1));
       if (test !== null) return { k: 'prim', bool: !test };
     }
+    if (e.type === Hn && e.operator === 'instanceof') {
+      const value = evalExpr(e.left, env, modCtx, depth + 1);
+      const ctor = evalExpr(e.right, env, modCtx, depth + 1);
+      const name = ctor.k === 'intrinsic' ? ctor.name : ctor.k === 'nprom_ctor' ? 'Promise'
+        : ctor.k === 'nobj_ctor' ? 'Object' : null;
+      if (!name || value.k === 'dyn' || value.k === 'choice') return { k: 'dyn' };
+      const kind = value.k === 'instance' ? value.name : value.k === 'prom' ? 'Promise' : null;
+      const object = !['prim', 'str', 'undef'].includes(value.k) && !value.identity?.startsWith('file:') &&
+        !value.identity?.startsWith('import:') && value.proto?.isNull !== true;
+      return { k: 'prim', bool: name === 'Object' ? object : kind === name ||
+        name === 'Error' && kind === 'TypeError' || name === 'Uint8Array' && kind === 'Buffer' };
+    }
     if (e.type === Hn && ['===', '!==', '==', '!=', '<', '>', '<=', '>='].includes(e.operator)) {
-      const l = primitive(evalExpr(e.left, env, modCtx, depth + 1));
-      const r = primitive(evalExpr(e.right, env, modCtx, depth + 1));
+      const left = evalExpr(e.left, env, modCtx, depth + 1);
+      const right = evalExpr(e.right, env, modCtx, depth + 1);
+      if (left === right && ['obj', 'arr', 'prom', 'timer'].includes(left.k) && ['===', '!==', '==', '!='].includes(e.operator)) {
+        return { k: 'prim', bool: !e.operator.startsWith('!') };
+      }
+      if (left.identity && right.identity && ['===', '!==', '==', '!='].includes(e.operator)) {
+        return { k: 'prim', bool: (left.identity === right.identity) !== e.operator.startsWith('!') };
+      }
+      const l = primitive(left);
+      const r = primitive(right);
       if (l !== unknownPrimitive && r !== unknownPrimitive) {
         const bool = { '===': l === r, '!==': l !== r, '==': l == r, '!=': l != r,
           '<': l < r, '>': l > r, '<=': l <= r, '>=': l >= r }[e.operator];
@@ -2613,7 +2842,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
     const isCjs = mode === 'cjs';
     const modPath = moduleFilePath ? A.resolve(moduleFilePath) : null;
     const modDir = modPath ? A.dirname(modPath) : null;
-    const modHref = modPath ? ge(modPath).href : null;
+    const modHref = resolveLocalImportedVal?.href ?? (modPath ? ge(modPath).href : null);
     const rootModCtx = {
       modPath, modDir, modHref, errors: [], resolveLocalImportedVal,
       get platform() { return target(); },
@@ -2658,7 +2887,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
             if (sp.type === qn) {
               if (sp.local?.name) {
                 importBindings.set(sp.local.name, { spec, importedName: 'default' });
-                if (bns) preboundImports.set(sp.local.name, bns);
+                if (bns) preboundImports.set(sp.local.name, bns.defaultExport);
                 else if (resolveLocalImportedVal) {
                   const rv = resolveLocalImportedVal(modHref, spec, 'default');
                   if (rv) preboundImports.set(sp.local.name, rv);
@@ -2670,15 +2899,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
                 importBindings.set(sp.local.name, { spec, importedName: '*ns*' });
                 if (bns) preboundImports.set(sp.local.name, bns);
                 else if (resolveLocalImportedVal) {
-                  const starMap = resolveLocalImportedVal(modHref, spec, '*');
-                  if (starMap instanceof Map) {
-                    preboundImports.set(sp.local.name, {
-                      k: 'obj',
-                      id: ++objSeq,
-                      fn: 0,
-                      props: Array.from(starMap, ([key, val]) => ({ key, val })),
-                    });
-                  }
+                  const ns = resolveLocalImportedVal(modHref, spec, '*ns*');
+                  if (ns) preboundImports.set(sp.local.name, ns);
                 }
               }
             } else if (sp.type === On) {
@@ -2995,7 +3217,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       delegatedMap: new Map(Array.from(g.delegatedMap, ([node, st]) => [node, { ...st }])),
     });
 
-    const createStateSnapshot = (lexStart, fnOwner) => {
+    const createStateSnapshot = (lexStart, fnOwner, includeClosures = false) => {
       const vars = [];
       const objs = new Map();
       const arrs = new Map();
@@ -3005,6 +3227,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
         if (cv.k === 'choice') {
           for (const opt of cv.vals) visitComposite(opt);
           return;
+        }
+        if (includeClosures && cv.k === 'fn') {
+          for (let sc = cv.env; sc && sc.f === fnOwner && !varMap.has(sc); sc = sc.p) visitScope(sc);
         }
         if (cv.k === 'gen' && !gens.has(cv)) {
           gens.set(cv, generatorState(cv));
@@ -4033,6 +4258,8 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
     // A pending promise has no result yet. 'maybe' denotes a *settled* join
     // with both fulfillment and rejection paths. Never read a pending value.
+    const makeSignal = () => ({ k: 'events', signal: true, aborted: false, listeners: [] });
+    const abortError = () => ({ k: 'instance', name: 'Error', code: 'ABORT_ERR' });
     const pendingPromise = () => ({ k: 'prom', state: 'pending' });
     const alternatives = (val) => val?.k === 'choice' ? val.vals : [val];
     const fulfilled = (val) => ({ k: 'prom', state: 'fulfilled', val: val ?? { k: 'undef' } });
@@ -4265,9 +4492,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
     // Timers advance a virtual clock only after the current microtask
     // checkpoint. Bound the entire entry, including recursively queued jobs.
+    let nextTimerId = 1;
     const timerDelay = (value) => {
       const ms = primitive(value);
-      return ms === unknownPrimitive ? 0 : Math.max(0, Number(ms) || 0);
+      return normalizeNodeTimeout(ms === unknownPrimitive ? undefined : ms);
     };
     const drainJobs = (stop = () => false) => {
       while (!stop() && jobsLeft > 0) {
@@ -4296,6 +4524,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const before = job.optional && job.env ? createStateSnapshot(job.env, job.fnOwner) : null;
         const savedDirty = activeDirty;
         activeDirty = new Map();
+        if (job.handle?.repeat) timers.push({ ...job, due: virtualTime + job.handle.delay });
         job.run();
         if (before) mergeStateSnapshots(before, [before, createStateSnapshot(job.env, job.fnOwner)]);
         activeDirty = savedDirty ? mergeDirty(savedDirty, activeDirty) : null;
@@ -4507,12 +4736,36 @@ export async function verifyProductionBundles(Mt, options = {}) {
           if (typeof spec !== 'string') continue;
           esmSpecs.push({ entryStart, spec, kind: 'meta', baseHref: base.modHref, basePath: base.modPath });
           const local = resolveLocalEsmSpec(base.modHref, spec);
-          if (local && callAstNode) callAstNode.__retVal = { k: 'str', v: local.urlHref };
+          const href = isElectron40Builtin(spec) ? canonicalBuiltin(spec) : local?.urlHref;
+          if (href && callAstNode) callAstNode.__retVal = { k: 'str', v: href };
         }
         return;
       }
-      if (calVal.k === 'coerce' && callAstNode && !hasUnknownSpread) {
+      if (calVal.k === 'set_has' && callAstNode && arg0Known) {
         const value = primitive(evalExpr(argNodes[0], env, activeModCtx));
+        if (value !== unknownPrimitive) callAstNode.__retVal = { k: 'prim', bool: calVal.items.includes(value) };
+        return;
+      }
+      if (calVal.k === 'string_test' && callAstNode && arg0Known) {
+        const arg = primitive(evalExpr(argNodes[0], env, activeModCtx));
+        if (typeof arg === 'string' && argNodes.length === 1) {
+          callAstNode.__retVal = { k: 'prim', bool: calVal.text[calVal.op](arg) };
+        }
+        return;
+      }
+      if (calVal.k === 'bytes' && callAstNode) {
+        callAstNode.__retVal = { k: 'instance', name: 'Uint8Array' };
+        return;
+      }
+      if (calVal.k === 'clone' && callAstNode && arg0Known) {
+        const value = evalExpr(argNodes[0], env, activeModCtx);
+        callAstNode.__retVal = value.k === 'obj' ? { ...value, id: ++objSeq, props: value.props.slice() }
+          : value.k === 'arr' ? { ...snapshotArrayVal(value), id: ++objSeq } : value;
+        return;
+      }
+      if (calVal.k === 'coerce' && callAstNode && !hasUnknownSpread) {
+        const arg = evalExpr(argNodes[0], env, activeModCtx);
+        const value = arg.k === 'timer' ? arg.id : primitive(arg);
         if (value !== unknownPrimitive || !argNodes.length) {
           callAstNode.__retVal = calVal.op === 'Number' ? { k: 'prim', num: argNodes.length ? Number(value) : 0 }
             : calVal.op === 'String' ? { k: 'str', v: argNodes.length ? String(value) : '' }
@@ -4818,7 +5071,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         let bnAcc = null;
         for (const sp of sps) {
           builtinProbes.push(sp);
-          const bn = builtinNamespaceForSpec(sp);
+          const bn = builtinNamespaceForSpec(sp, true);
           if (bn) bnAcc = bnAcc ? mergeBranchVals(bnAcc, bn) : bn;
         }
         if (bnAcc && callAstNode) callAstNode.__retVal = bnAcc;
@@ -4830,7 +5083,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         let bnAcc = null;
         for (const sp of sps) {
           handleRequireCall(calVal, sp);
-          let bn = builtinNamespaceForSpec(sp);
+          let bn = builtinNamespaceForSpec(sp, true);
           if (!bn && calVal.base && !calVal.dynBase && activeModCtx.resolveLocalImportedVal) {
             bn = activeModCtx.resolveLocalImportedVal(ge(calVal.base).href, sp, '*require*');
           }
@@ -5131,11 +5384,46 @@ export async function verifyProductionBundles(Mt, options = {}) {
         }
         return;
       }
+      if (calVal.k === 'abort' || calVal.k === 'signal_factory') {
+        const signal = calVal.signal ?? makeSignal();
+        const abort = () => {
+          if (signal.aborted) return;
+          signal.aborted = true;
+          const cancelled = timers.filter(job => job.signal === signal);
+          timers = timers.filter(job => job.signal !== signal);
+          for (const job of cancelled) settle(job.promise, rejected(abortError()));
+          for (const listener of signal.listeners) {
+            if (listener.name === 'abort' && callDepth < 16) {
+              dispatchCallee(listener.cb, [{ type: '__Val', __retVal: { k: 'event', type: 'abort' } }],
+                env, fnOwner, condDepth, callDepth + 1, {}, signal);
+            }
+          }
+        };
+        if (calVal.op === 'timeout') {
+          timers.push({ due: virtualTime + timerDelay(evalExpr(argNodes[0], env, activeModCtx)), run: abort });
+        } else abort();
+        if (callAstNode) callAstNode.__retVal = calVal.signal ? { k: 'undef' } : signal;
+        return;
+      }
+      if (calVal.k === 'timer_method') {
+        const handle = calVal.target;
+        if (calVal.op === 'ref' || calVal.op === 'unref') handle.refed = calVal.op === 'ref';
+        if (calVal.op === 'refresh' && !handle.cancelled) {
+          timers = timers.filter(t => t.handle !== handle);
+          timers.push({ ...handle.job, due: virtualTime + handle.delay, handle });
+        }
+        if (callAstNode) callAstNode.__retVal = calVal.op === 'hasRef' ? { k: 'prim', bool: handle.refed } : handle;
+        return;
+      }
       if (calVal.k === 'delay') {
         const promise = pendingPromise();
         const timeout = calVal.op === 'setTimeout';
         const value = evalExpr(argNodes[timeout ? 1 : 0], env, activeModCtx);
-        timers.push({ due: virtualTime + (timeout ? timerDelay(evalExpr(argNodes[0], env, activeModCtx)) : 0),
+        const opts = evalExpr(argNodes[timeout ? 2 : 1], env, activeModCtx);
+        const signal = propVal(opts, 'signal', activeModCtx);
+        if (signal.aborted) settle(promise, rejected(abortError()));
+        else timers.push({ signal, promise,
+          due: virtualTime + (timeout ? timerDelay(evalExpr(argNodes[0], env, activeModCtx)) : 0),
           run: () => resolveInto(promise, value) });
         if (callAstNode) callAstNode.__retVal = promise;
         return;
@@ -5143,12 +5431,19 @@ export async function verifyProductionBundles(Mt, options = {}) {
       if (calVal.k === 'schedule' && arg0Known) {
         const cb = evalExpr(argNodes[0], env, activeModCtx);
         const op = calVal.op;
-        if (op === 'clearTimeout' || op === 'clearImmediate') {
-          timers = timers.filter((job) => job.handle !== cb);
+        if (op.startsWith('clear')) {
+          const id = primitive(cb);
+          const handle = cb.k === 'timer' ? cb : id !== unknownPrimitive &&
+            timers.find(t => t.handle?.id === Number(id))?.handle;
+          if (handle && handle.immediate === (op === 'clearImmediate')) {
+            handle.cancelled = true;
+            timers = timers.filter(job => job.handle !== handle);
+          }
           return;
         }
         if (cb.k === 'fn') calledFnNodes.add(cb.node);
-        const args = op === 'queueMicrotask' ? [] : argNodes.slice(op === 'setTimeout' ? 2 : 1);
+        const timeout = op === 'setTimeout' || op === 'setInterval';
+        const args = op === 'queueMicrotask' ? [] : argNodes.slice(timeout ? 2 : 1);
         const job = { env, fnOwner, run: () =>
           dispatchCallee(cb, args, env, fnOwner, condDepth, 0, { __catchesSyncThrow: true })
         };
@@ -5156,8 +5451,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
           (op === 'nextTick' ? ticks : microtaskQueue).push(job);
           if (callAstNode) callAstNode.__retVal = { k: 'undef' };
         } else {
-          const delay = op === 'setTimeout' ? timerDelay(evalExpr(argNodes[1], env, activeModCtx)) : 0;
-          const handle = { k: 'timer' };
+          const delay = timeout ? timerDelay(evalExpr(argNodes[1], env, activeModCtx)) : 0;
+          const handle = { k: 'timer', id: nextTimerId++, refed: true, immediate: !timeout,
+            repeat: op === 'setInterval', job, delay };
           timers.push({ ...job, due: virtualTime + delay, handle });
           if (callAstNode) callAstNode.__retVal = handle;
         }
@@ -7003,6 +7299,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
           if (node.__retVal?.k !== 'obj') node.__retVal = instance;
           return;
         }
+        if (ctorVal?.k === 'intrinsic') {
+          node.__retVal = { k: 'instance', name: ctorVal.name };
+          if (ctorVal.name === 'AbortController') node.__retVal.signal = makeSignal();
+        }
         const isUrlCtor = ctorVal?.k === 'url_ctor';
         const isPromCtor = ctorVal?.k === 'nprom_ctor';
         const evalArgs = [];
@@ -7089,6 +7389,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
           node.__retVal = promise;
           return;
         }
+        if (ctorVal?.k === 'intrinsic' && ctorVal.name === 'Set' && node.arguments[0]?.type === mt) {
+          const items = node.arguments[0].elements.map(el => primitive(evalExpr(el, y, activeModCtx)));
+          if (!items.includes(unknownPrimitive)) node.__retVal.items = items;
+        }
         if (
           isUrlCtor &&
           firstUnknownSpreadIdx !== 0 &&
@@ -7128,6 +7432,11 @@ export async function verifyProductionBundles(Mt, options = {}) {
               }
             }
             if (urlAcc) node.__retVal = urlAcc;
+            if (urlAcc?.k === 'invalid_url' || urlAcc?.vals?.some(v => v.k === 'invalid_url')) {
+              const error = { k: 'instance', name: 'TypeError', code: 'ERR_INVALID_URL' };
+              node.__thrownInfo = { hasThrow: true, onlyThrow: urlAcc.k === 'invalid_url', rejVal: error };
+              recordThrowSite(error);
+            }
           }
         }
         return;
@@ -7242,8 +7551,10 @@ export async function verifyProductionBundles(Mt, options = {}) {
       activeModCtx = fnModCtx ?? rootModCtx;
       const useSharedOwnerSnap = !isRendererBundle && !declDead && (declEnv?.f ?? 0) === 0;
       const pass2Owner = useSharedOwnerSnap ? 0 : ++fnSeq;
-      const pass2OuterSnap = useSharedOwnerSnap && declEnv ? createStateSnapshot(declEnv, 0) : null;
+      const pass2OuterSnap = useSharedOwnerSnap && declEnv ? createStateSnapshot(declEnv, 0, true) : null;
       const prevQueue = microtaskQueue;
+      const prevDirty = activeDirty;
+      activeDirty = new Map();
       const prevHost = [timers, external, virtualTime, jobsLeft, ticks, inCheckpoint];
       ticks = [];
       inCheckpoint = false;
@@ -7254,7 +7565,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       const prevReactions = reactionLists;
       microtaskQueue = [];
       reactionLists = new Map();
-      try {
+      const runHandler = () => {
         const pEnv = { m: new Map(), p: declEnv, f: pass2Owner, d: 0 };
         if (fnNode.type === je && fnNode.id?.name) {
           pEnv.m.set(fnNode.id.name, { k: 'fn', node: fnNode, env: declEnv, modCtx: activeModCtx });
@@ -7277,7 +7588,19 @@ export async function verifyProductionBundles(Mt, options = {}) {
           }
         }
         drainJobs();
+      };
+      try {
+        runHandler();
+        // Retain module state across calls, then restore it for the next
+        // independent entry. Local variables get a fresh frame each time.
+        if (pass2OuterSnap && [...activeDirty.keys()].some(target =>
+          pass2OuterSnap.varMap.has(target) || pass2OuterSnap.objs.has(target) || pass2OuterSnap.arrs.has(target))) {
+          resolveLocalImportedVal?.mutates.add(fnNode.start);
+          clearAstAnnotations(fnNode);
+          runHandler();
+        }
       } finally {
+        activeDirty = prevDirty;
         microtaskQueue = prevQueue;
         [timers, external, virtualTime, jobsLeft, ticks, inCheckpoint] = prevHost;
         reactionLists = prevReactions;
@@ -7311,21 +7634,14 @@ export async function verifyProductionBundles(Mt, options = {}) {
         if (bns) {
           exportedValMap.set(exportedName, bns);
         } else if (resolveLocalImportedVal) {
-          const starMap = resolveLocalImportedVal(modHref, nsSpec, '*');
-          if (starMap instanceof Map) {
-            exportedValMap.set(exportedName, {
-              k: 'obj',
-              id: ++objSeq,
-              fn: 0,
-              props: Array.from(starMap, ([key, val]) => ({ key, val })),
-            });
-          }
+          const ns = resolveLocalImportedVal(modHref, nsSpec, '*ns*');
+          if (ns) exportedValMap.set(exportedName, ns);
         }
       }
       for (const [expName, { spec: reSpec, importedName: reImp }] of reExportMap) {
         const bns = builtinNamespaceForSpec(reSpec);
         if (bns) {
-          const pv = reImp === 'default' ? bns : propVal(bns, reImp, rootModCtx);
+          const pv = propVal(bns, reImp, rootModCtx);
           if (pv.k !== 'dyn') exportedValMap.set(expName, pv);
         } else if (resolveLocalImportedVal) {
           const rv = resolveLocalImportedVal(modHref, reSpec, reImp);
@@ -7366,7 +7682,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
   }
 
   function xe(code, mode, moduleFilePath = null, resolveLocalImportedVal = null) {
-    const cacheKey = `${mode}:${moduleFilePath ?? ''}:${code}`;
+    const cacheKey = `${mode}:${resolveLocalImportedVal?.href ?? moduleFilePath ?? ''}:${code}`;
     const rendererKey = moduleFilePath?.startsWith(A.join(K, 'dist') + A.sep) && !resolveLocalImportedVal
       ? JSON.stringify([options.platform, options.arch, mode, moduleFilePath, Vn.createHash('sha256').update(code).digest('hex')])
       : null;
@@ -7413,9 +7729,17 @@ export async function verifyProductionBundles(Mt, options = {}) {
         if (SYNTAX_PARSE_CACHE.size >= 64) SYNTAX_PARSE_CACHE.clear();
         SYNTAX_PARSE_CACHE.set(syntaxKey, parsedAst);
       }
-      if (resolveLocalImportedVal) files.set(moduleFilePath, oracleSource(parsedAst, code, mode, moduleFilePath));
+      if (resolveLocalImportedVal && !files.has(moduleFilePath)) {
+        files.set(moduleFilePath, oracleSource(parsedAst, code, mode));
+      }
       details = analyzeAst(parsedAst, mode, moduleFilePath, resolveLocalImportedVal);
-      if (resolveLocalImportedVal && details.mayLoad) files.get(moduleFilePath).mayLoad = true;
+      if (resolveLocalImportedVal) {
+        const data = files.get(moduleFilePath);
+        data.mayLoad ||= details.mayLoad;
+        data.async = details.hasTopLevelAwait;
+        data.mutates ??= new Set(data.functions.filter(fn => fn.writes).map(fn => fn.start));
+        for (const start of resolveLocalImportedVal.mutates) data.mutates.add(start);
+      }
       valid = true;
     } catch {
       valid = false;
@@ -7645,15 +7969,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
 
   function resolveLocalEsmSpec(baseUrlHref, spec) {
     if (!spec) return null;
-    if (spec.startsWith('/')) {
-      const p = A.resolve(spec);
-      if (!inAppPayload(p)) return { absTarget: null, urlHref: ge(p).href, outOfApp: true };
-      const c = G.existsSync(p) ? ce(p) : p;
-      return inAppPayload(c)
-        ? { absTarget: c, urlHref: ge(c).href }
-        : { absTarget: null, urlHref: ge(p).href, outOfApp: true };
-    }
-    if (!/^(?:\.\.?\/|file:)/i.test(spec)) return null;
+    if (!/^(?:\.\.?\/|\/|file:)/i.test(spec)) return null;
     try {
       const u = new URL(spec, baseUrlHref);
       if (u.protocol !== 'file:') return null;
@@ -7661,8 +7977,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
       const p = A.resolve(ut(u));
       if (!inAppPayload(p)) return { absTarget: null, urlHref: u.href, outOfApp: true };
       const c = G.existsSync(p) ? ce(p) : p;
+      if (c !== p) u.pathname = ge(c).pathname;
       return inAppPayload(c)
-        ? { absTarget: c, urlHref: ge(c).href }
+        ? { absTarget: c, urlHref: u.href }
         : { absTarget: null, urlHref: u.href, outOfApp: true };
     } catch {
       return null;
@@ -7758,7 +8075,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       return;
     }
     if (/\.(?:[mc]?js)$/i.test(absTarget)) {
-      ee(rel);
+      ee(rel, null, targetHref);
     } else {
       C.push(`${callerRel} (unsupported ESM file extension: '${specInfo.spec}')`);
     }
@@ -7783,7 +8100,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
     }
   }
 
-  function ee(relPath, fallbackMode = null) {
+  function ee(relPath, fallbackMode = null, href = null) {
     if (fallbackMode === 'invalid' || !We(relPath)) return false;
     const rawAbs = A.resolve(K, relPath);
     const realTarget = ce(rawAbs);
@@ -7793,12 +8110,13 @@ export async function verifyProductionBundles(Mt, options = {}) {
     }
     if (rawAbs !== realTarget) aliases.set(rawAbs, realTarget);
     const realRel = A.relative(K, realTarget).split(A.sep).join('/');
-    const realHref = ge(realTarget).href;
+    // CommonJS shares exports by real path, even across ESM URL variants.
     // Always determine Node/Electron module format from the canonical realpath target
     const fmt = /\.(?:[mc]?js)$/i.test(realTarget)
       ? nodeModuleFormatForRealTarget(realTarget)
       : (fallbackMode ?? 'cjs');
     if (fmt === 'invalid') return false;
+    const realHref = fmt === 'cjs' || !href ? ge(realTarget).href : href;
 
     const visitKey = `${fmt}:${realHref}`;
     if (visitedBackend.has(visitKey)) return visitedBackend.get(visitKey);
@@ -7825,22 +8143,26 @@ export async function verifyProductionBundles(Mt, options = {}) {
         const exports = backendCjsExports.get(href);
         if (exports) return exports.get('default');
         const esm = backendEsmGraph.get(href)?.exportedValMap;
-        return esm ? { k: 'obj', id: ++objSeq, fn: 0, props: [...esm].map(([key, val]) => ({ key, val })) } : null;
+        return esm ? namespaceFor(esm, href) : null;
       }
       const loc = resolveLocalEsmSpec(callerHref, spec);
       if (!loc?.absTarget || !/\.[mc]?js$/i.test(loc.absTarget)) return null;
       if (!ve(loc.absTarget)) return null;
       const depRel = A.relative(K, loc.absTarget).split(A.sep).join('/');
-      ee(depRel);
-      if (backendEsmGraph.get(loc.urlHref)?.mayLoad || backendCjsExports.has(loc.urlHref)) {
+      ee(depRel, null, loc.urlHref);
+      const common = backendCjsExports.get(ge(loc.absTarget).href);
+      if (backendEsmGraph.get(loc.urlHref)?.mayLoad || common) {
         resolveLocalImportedVal.mayLoad = true;
       }
-      const values = backendEsmGraph.get(loc.urlHref)?.exportedValMap ?? backendCjsExports.get(loc.urlHref);
+      const values = backendEsmGraph.get(loc.urlHref)?.exportedValMap ?? common;
       if (!values) return null;
+      if (importedName === '*ns*') return namespaceFor(values, loc.urlHref);
       if (importedName === '*') return values;
       const v = values.get(importedName);
       return v && v.k !== 'dyn' ? v : null;
     };
+    resolveLocalImportedVal.href = realHref;
+    resolveLocalImportedVal.mutates = new Set();
     if (fmt === 'auto') {
       const asCjs = xe(source, 'cjs', realTarget, resolveLocalImportedVal);
       if (asCjs.valid) {
@@ -7890,15 +8212,15 @@ export async function verifyProductionBundles(Mt, options = {}) {
       backendEsmGraph.set(realHref, analysis);
     }
 
-    dependencies.set(realTarget, { esmSpecs, cjsRequireSpecs, cjsResolveSpecs, requiredImports });
+    dependencies.set(realHref, { esmSpecs, cjsRequireSpecs, cjsResolveSpecs, requiredImports });
     if (effectiveMode === 'module' && valid) {
       backendEsmCheckList.push({ relPath: realRel, moduleUrlHref: realHref, requiredImports });
     }
     return valid;
   }
 
-  function validateEdges(realTarget, { esmSpecs, cjsRequireSpecs, cjsResolveSpecs, requiredImports }, clean) {
-    const realHref = ge(realTarget).href;
+  function validateEdges(realHref, { esmSpecs, cjsRequireSpecs, cjsResolveSpecs, requiredImports }, clean) {
+    const realTarget = ut(realHref);
     const realRel = A.relative(K, realTarget).split(A.sep).join('/');
     const keep = edge => edge.entryStart === undefined || !clean?.some(fn =>
       fn.start <= edge.entryStart && edge.entryStart <= fn.end);
@@ -8029,29 +8351,14 @@ export async function verifyProductionBundles(Mt, options = {}) {
   }
   walkBuiltDistElectron('dist-electron');
 
-  const names = new Map();
-  for (const [file, { requiredImports }] of dependencies) {
-    for (const ns of files.get(file)?.namespaces ?? []) {
-      const id = resolveLocalEsmSpec(ge(file).href, ns.spec)?.absTarget ?? ns.spec;
-      if (!names.has(id)) names.set(id, new Set());
-      for (const name of ns.names) names.get(id).add(name);
-    }
-    for (const { spec, importedName } of requiredImports) {
-      const id = resolveLocalEsmSpec(ge(file).href, spec)?.absTarget ?? spec;
-      if (!names.has(id)) names.set(id, new Set());
-      names.get(id).add(importedName);
-    }
-  }
   const { edges, clean } = await runOracle({
-    files, names, aliases, packages: prodAllowedPackages,
-    builtins: new Set([...Dt, ...[...Dt].map(id => 'node:' + id), ...tr,
-      'electron', 'electron/main', 'electron/renderer', 'electron/common']),
+    files, aliases, packages: prodAllowedPackages,
     entry: ce(A.resolve(K, rootPkg?.main ?? 'dist-electron/electron/main.js')),
     platforms: options.platform ? [options.platform] : ['linux', 'darwin', 'win32'],
     arch: options.arch ?? (options.platform ? process.arch : undefined),
   });
   for (const edge of edges) {
-    const { file, spec, kind } = edge;
+    const { file, kind } = edge;
     if (!dependencies.has(file)) dependencies.set(file, {
       esmSpecs: [], cjsRequireSpecs: [], cjsResolveSpecs: [], requiredImports: [],
     });
@@ -8060,7 +8367,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
     else if (kind === 'require') deps.cjsRequireSpecs.push(edge);
     else deps.cjsResolveSpecs.push(edge);
   }
-  for (const [file, deps] of dependencies) validateEdges(file, deps, clean.get(file));
+  for (const [href, deps] of dependencies) validateEdges(href, deps, clean.get(href));
 
   // Build bare ESM resolver (direct function if target root === current script root, else batch subprocess in K)
   let esmResolve = typeof options.esmResolve === 'function' ? options.esmResolve : null;
