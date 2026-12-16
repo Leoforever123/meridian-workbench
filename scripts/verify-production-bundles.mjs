@@ -117,6 +117,15 @@ function normalizeNodeTimeout(after) {
   return ms >= 1 && ms <= 2147483647 ? Math.trunc(ms) : 1;
 }
 
+// Electron 40.10.6 keeps the Timeout ref flag after cancellation or firing.
+// Only an Immediate must still be active to report a reference.
+function timerHasRef(handle, refed) {
+  return handle.immediate ? handle.active && refed : refed;
+}
+
+const signalTimeoutMessage = 'The operation was aborted due to timeout';
+const timerAbortMessage = 'The operation was aborted';
+
 // Both clocks deliver the same value on every tick, so buffering needs
 // just a count. A pending next() owns one tick, in request order.
 function intervalQueue(stop) {
@@ -946,7 +955,7 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
       const handle = {
         ref() { refed = true; return this; },
         unref() { refed = false; return this; },
-        hasRef() { return handle.active && refed; },
+        hasRef() { return timerHasRef(handle, refed); },
         [Symbol.dispose]() { cancel(immediate)(handle); },
         refresh() {
           if (handle.cancelled) return this;
@@ -981,7 +990,7 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
     };
     // Promise APIs validate inside the promise. Unlike callback timers they
     // require numeric delays and reject (rather than throw) invalid arguments.
-    const abortError = cause => Object.assign(new Error('The operation was aborted', { cause }),
+    const abortError = cause => Object.assign(new Error(timerAbortMessage, { cause }),
       { code: 'ABORT_ERR', name: 'AbortError' });
     const validateDelay = (immediate, ms, opts = {}) => {
       if (!immediate && typeof ms !== 'number') throw invalidTimerArgument('delay', 'number', ms);
@@ -1109,24 +1118,21 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
       app: new Proxy({ whenReady: () => Promise.resolve() }, noOp),
       ipcMain: new Proxy({ handle: register, on: register, once: register, handleOnce: register }, noOp),
     }, noOp);
-    // Keep native signal branding, synchronous events and composite subscriptions.
-    class ClockController extends AbortController {
-      abort(reason = abortError()) { super.abort(reason); }
-    }
+    // Native abort() supplies a DOMException for undefined and preserves explicit
+    // reasons by identity. Only promise timers wrap that reason in an AbortError.
     const signal = new Proxy(AbortSignal, {
       get(target, key) {
-        if (key === 'abort') return (reason = abortError()) => target.abort(reason);
         if (key === 'any') return sources => target.any([...sources]);
         if (key !== 'timeout') return target[key];
         return ms => {
           const controller = new AbortController();
-          clock.setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
+          clock.setTimeout(() => controller.abort(new DOMException(signalTimeoutMessage, 'TimeoutError')), ms);
           return controller.signal;
         };
       },
     });
     const substitutes = {
-      AbortSignal: signal, AbortController: ClockController,
+      AbortSignal: signal, AbortController, DOMException,
       ...clock, process: proc, queueMicrotask: fn => queueMicrotask(() => invoke(fn)),
       Math: Object.assign(Object.create(Math), { random() { unknown(); return 0.5; } }),
       console: new Proxy({}, { get: () => () => {} }), fetch: mock,
@@ -1631,7 +1637,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
   }
 
   const schedulers = Z('queueMicrotask setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate');
-  const errorTypes = Z('Error TypeError RangeError SyntaxError URIError ReferenceError EvalError AggregateError');
+  const errorTypes = Z('Error TypeError RangeError SyntaxError URIError ReferenceError EvalError AggregateError DOMException');
   const intrinsics = new Set([...Z('URLSearchParams Symbol Set Map Buffer Uint8Array ArrayBuffer TextEncoder AbortController AbortSignal'), ...errorTypes]);
   const classOf = value => value.k === 'instance' ? value.name
     : value.k === 'events' || value.k === 'event' ? value.name
@@ -4652,7 +4658,9 @@ export async function verifyProductionBundles(Mt, options = {}) {
     // with both fulfillment and rejection paths. Never read a pending value.
     const makeSignal = () => ({ k: 'events', name: 'AbortSignal', signal: true,
       aborted: { k: 'prim', bool: false }, reason: { k: 'undef' }, subscribers: [], listeners: [] });
-    const abortError = cause => ({ k: 'instance', name: 'Error', errorName: 'AbortError', code: 'ABORT_ERR', cause });
+    const signalException = (errorName, code, message) => ({ k: 'instance', name: 'DOMException', errorName, code, message });
+    const abortError = cause => ({ k: 'instance', name: 'Error', errorName: 'AbortError',
+      code: 'ABORT_ERR', message: timerAbortMessage, cause });
     const pendingPromise = () => ({ k: 'prom', state: 'pending' });
     const alternatives = (val) => val?.k === 'choice' ? val.vals : [val];
     const fulfilled = (val) => ({ k: 'prom', state: 'fulfilled', val: val ?? { k: 'undef' } });
@@ -5884,7 +5892,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
         };
         if (calVal.op === 'timeout') {
           timers.push({ due: virtualTime + timerDelay(input),
-            run: () => abort({ k: 'instance', name: 'Error', errorName: 'TimeoutError', code: 23 }) });
+            run: () => abort(signalException('TimeoutError', 23, signalTimeoutMessage)) });
         } else if (calVal.op === 'any') {
           const sources = arrayArgument(input);
           const { items, hasDynTail } = sources.k === 'arr' ? getArraySpreadInfo(sources) : { items: [], hasDynTail: true };
@@ -5900,7 +5908,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
               source.subscribers.push(signal);
             }
           }
-        } else abort(input.k === 'undef' ? abortError() : input);
+        } else abort(input.k === 'undef' ? signalException('AbortError', 20, 'This operation was aborted') : input);
         if (callAstNode) callAstNode.__retVal = calVal.signal ? { k: 'undef' } : signal;
         return;
       }
@@ -5914,7 +5922,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
           timers = timers.filter(t => t.handle !== handle);
           timers.push({ ...handle.job, due: virtualTime + handle.delay, handle });
         }
-        if (callAstNode) callAstNode.__retVal = op === 'hasRef' ? { k: 'prim', bool: handle.active && handle.refed }
+        if (callAstNode) callAstNode.__retVal = op === 'hasRef' ? { k: 'prim', bool: timerHasRef(handle, handle.refed) }
           : op === Symbol.toPrimitive ? { k: 'prim', num: handle.id } : op === Symbol.dispose ? { k: 'undef' } : handle;
         return;
       }
