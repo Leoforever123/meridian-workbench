@@ -1569,7 +1569,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
     expect((await verifyProductionBundles(root, linuxTarget)).missing.sort()).toEqual(expected);
   }, 35000);
 
-  it('checks both verifier layers, Arch staging and Electron against Round 37–39 IPC pairs', async () => {
+  it('checks both verifier layers, Arch staging and Electron against Round 37–40 IPC pairs', async () => {
     const tmp = makeTempDir('meridian-s5-r37-');
     cleanupDirs.push(tmp);
     const rel = 'dist-electron/electron';
@@ -1714,6 +1714,70 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       dynamicTable: ["const a={true:@M};const file=a[flag];if(file)await import(file)", "event,flag"],
       dynamicArray: ["const a=[];a[42]=@M;const file=a[index];if(file)await import(file)", "event,index"],
       timerMethods: "const h=setTimeout(()=>{},5),i=setImmediate(()=>{});await import(typeof h.refresh==='function'&&typeof h[Symbol.toPrimitive]==='function'&&i[Symbol.toPrimitive]===undefined&&i.close===undefined?@M:@V)",
+      // Round 40. The same handlers run in Electron, both verifier modes and Arch staging.
+      pending: "const {setInterval:repeat}=await import('node:timers/promises');const it=repeat(5,@M);const p=it.next();await it.return();const r=await p;await import(r.done?@V:r.value)",
+      options: "const {setTimeout:wait,setInterval:repeat}=await import('node:timers/promises');const c=new AbortController(),opt={};const it=repeat(1,@V,opt);opt.signal=c.signal;c.abort();const s=await it.next().then(r=>r.value,()=>@M);await it.return();await import(s)",
+      lazy: "const {setTimeout:wait,setInterval:repeat}=await import('node:timers/promises');const it=repeat(30,@V);await wait(90);const s=await Promise.race([it.next().then(r=>r.value),wait(1,@M)]);await it.return();await import(s)",
+      abortTicks: "const {setTimeout:wait,setInterval:repeat}=await import('node:timers/promises');const c=new AbortController(),it=repeat(10,@M,{signal:c.signal});await it.next();await wait(60);c.abort();const s=await it.next().then(r=>r.value,()=>@V);await it.return();await import(s)",
+      forAwait: ["if(action==='load'){const {setInterval:repeat}=await import('node:timers/promises');for await(const file of repeat(5,@M)){await import(file);break}}", "event,action"],
+      returnVal: ["if(action==='load'){const {setInterval:repeat}=await import('node:timers/promises');const it=repeat(5,@V);const r=await it.return(@M);await import(r.value)}", "event,action"],
+      mapAfterDone: ["if(action==='load'){const m=new Map();const it=m.keys();it.next();m.set('k',@V);await import(it.next().done?@M:@V)}", "event,action"],
+      mapDelete: ["if(action==='load'){const m=new Map([['a',@V],['b',@M]]);const it=m.values();it.next();m.delete('a');const r=it.next();await import(r.done?@V:r.value)}", "event,action"],
+      setDelete: ["if(action==='load'){const s=new Set([@V,@M]);const it=s.values();it.next();s.delete(@V);const r=it.next();await import(r.done?@V:r.value)}", "event,action"],
+      mapLive: ["if(action==='load'){const m=new Map([['a',@V]]);for(const [k,v] of m){if(k==='a')m.set('b',@M);if(k==='b')await import(v)}}", "event,action"],
+      mapDeleteLoop: ["if(action==='load'){const m=new Map([['a',@M],['b',@V]]);let file=@V;for(const [k,v] of m){file=v;if(k==='a')m.delete('b')}await import(file)}", "event,action"],
+      mapDestruct: ["if(action==='load'){const m=new Map([['a',@M]]);const [[k,v]]=m;await import(v)}", "event,action"],
+      mapForEach: ["if(action==='load'){const m=new Map([['k',@M]]);let file=@V;m.forEach(v=>file=v);await import(file)}", "event,action"],
+      setForEach: ["if(action==='load'){const s=new Set([@M]);let file=@V;s.forEach(v=>file=v);await import(file)}", "event,action"],
+      onAbort: ["if(action==='load'){const c=new AbortController(),s=AbortSignal.any([c.signal]);let file=@V;s.onabort=()=>{file=@M};c.abort();await import(file)}", "event,action"],
+      remove: ["if(action==='load'){const c=new AbortController(),s=AbortSignal.any([c.signal]);let file=@M;const f=()=>{file=@V};s.addEventListener('abort',f);s.removeEventListener('abort',f);c.abort();await import(file)}", "event,action"],
+      cloneSignal: ["if(action==='load'){const s=structuredClone(AbortSignal.abort());await import(s instanceof AbortSignal?@V:@M)}", "event,action"],
+      cloneErr: ["if(action==='load'){try{structuredClone({b:Buffer.alloc(1),f:()=>{}})}catch(e){if(e.name==='DataCloneError')await import(@M)}}", "event,action"],
+      sharedOrder: ["if(action==='load'&&m.values().next().value==='b')await import(@M)", "event,action", "const m=new Map([['a','a'],['b','b']]);export function reorder(){m.delete('a');m.set('a','a')}", 1, ["reorder"]],
+      sharedOrderSet: ["if(action==='load'&&s.values().next().value==='b')await import(@M)", "event,action", "const s=new Set(['a','b']);export function reorder(){s.delete('a');s.add('a')}", 1, ["reorder"]],
+      sharedIter: ["if(action==='load'){const r=i.next();if(r.value==='b')await import(@M)}", "event,action", "const m=new Map([['a','a'],['b','b']]);const i=m.values();", 2],
+      updated: ["if(++n===100)await import(files[n]);files[n+1]=@M", "", "let n=0;const files={};", 100],
+      mapIncrement: ["const n=m.get('n')+1;m.set('n',n);if(n===100)await import(files[n])", "", "const m=new Map([['n',0]]), files={5:@V,100:@M};", 100],
+      // Additional differential cases for persistent cells, live iteration and host APIs.
+      objectIncrement: ["const n=o.n+1;o.n=n;if(n===100)await import(files[n])", "", "const o={n:0},files={5:@V,100:@M};", 100],
+      arrayIncrement: ["const n=a[0]+1;a[0]=n;if(n===100)await import(files[n])", "", "const a=[0],files={5:@V,100:@M};", 100],
+      setLive: "const s=new Set(['a',@V]);let f=@V;for(const v of s){if(v==='a'){s.delete(@V);s.add(@M)}else f=v}await import(f)",
+      mapClearLive: "const m=new Map([[1,@V],[2,@V]]);let f=@V;for(const [k,v] of m){if(k===1){m.clear();m.set(3,@M)}else f=v}await import(f)",
+      mapSpread: "const m=new Map([[1,@V],[2,@M]]),i=m[Symbol.iterator]();const [first]=i;m.delete(first[0]);const [[k,f]]=[...i];await import(i.next().done&&k===2?f:@V)",
+      mapVisit: "const m=new Map([['a',@V],['b',@V]]);let f=@V;const ctx={file:@M};m.forEach(function(v,k,t){if(k==='a'){t.delete('b');t.set('c',this.file)}else f=v},ctx);await import(f)",
+      weakMap: "const m=new WeakMap(),k={},other={};m.set(k,@M);const f=m.get(k);await import(m.has(k)&&!m.has(other)&&m.delete(k)&&!m.has(k)&&m.get(k)===undefined?f:@V)",
+      weakSet: "const s=new WeakSet(),k={};s.add(k);await import(s.has(k)&&!s.has({})&&s.delete(k)&&!s.has(k)?@M:@V)",
+      onceSignal: "const t=new EventTarget(),c=new AbortController();let n=0;const f=()=>n++;t.addEventListener('x',f,{once:true});t.addEventListener('x',f);t.addEventListener('x',()=>n++,{signal:c.signal});c.abort();t.dispatchEvent(new Event('x'));t.dispatchEvent(new Event('x'));await import(n===1?@M:@V)",
+      removeDuring: "const t=new EventTarget();let f=@M;const g=()=>f=@V;t.addEventListener('x',()=>t.removeEventListener('x',g));t.addEventListener('x',g);t.dispatchEvent(new Event('x'));await import(f)",
+      abortOrder: "const c=new AbortController(),s=c.signal;let z='';s.addEventListener('abort',()=>z+='a');s.onabort=()=>z+='x';s.addEventListener('abort',()=>z+='c');s.onabort=null;const fn=()=>z+='b';s.onabort=fn;c.abort();await import(s.onabort===fn&&z==='abc'?@M:@V)",
+      abortTimeoutAny: "const {scheduler}=await import('node:timers/promises');const s=AbortSignal.any([AbortSignal.timeout(1)]);let f=@V;s.onabort=()=>f=@M;await scheduler.wait(20);await import(f)",
+      schedulerAbort: "const {scheduler}=await import('node:timers/promises');const c=new AbortController();const p=scheduler.wait(10,{signal:c.signal});c.abort(@M);await import(await p.then(()=>@V,e=>e.cause))",
+      cloneException: "try{structuredClone([()=>{}]);await import(@V)}catch(e){await import(e.name==='DataCloneError'&&e.code===25&&e instanceof DOMException&&e instanceof Error?@M:@V)}",
+      cloneCycle: "const k={f:@M},v={m:new Map([[k,k]]),s:new Set([k]),k};v.self=v;const x=structuredClone(v);await import(x.self===x&&x.m.get(x.k)===x.k&&x.s.has(x.k)?x.k.f:@V)",
+      cloneTransfer: "const b=new ArrayBuffer(1);const x=structuredClone({b},{transfer:[b]});await import(x.b instanceof ArrayBuffer?@M:@V)",
+      intervalQueue: "const {setInterval:repeat}=await import('node:timers/promises');const it=repeat(1,@M);const p=it.next(),q=it.next(),r=it.return('end');const end=await r;await import(!(await p).done&&end.done&&end.value==='end'&&(await it.next()).done?(await q).value:@V)",
+      intervalBreak: "const {setInterval:repeat}=await import('node:timers/promises');const it=repeat(2,@M);let f=@V;for await(const v of it){f=v;break}await import((await it.next()).done?f:@V)",
+      intervalOptions: "const {setInterval:repeat}=await import('node:timers/promises');let touched=false;const it=repeat(1,@V,{get signal(){touched=true}});await it.return();await import(touched?@V:@M)",
+      weakBad: "try{new WeakMap().set(1,@V);await import(@V)}catch(e){if(e instanceof TypeError)await import(@M)}",
+      weakBadSet: "try{new WeakSet(['a']);await import(@V)}catch(e){if(e instanceof TypeError)await import(@M)}",
+      cloneErrorObj: "const x=structuredClone(new TypeError('fail',{cause:@M}));await import(x.name==='TypeError'&&x.message==='fail'?x.cause:@V)",
+      cloneDomObj: "const x=structuredClone(new DOMException('foo','DataCloneError'));await import(x.name==='DataCloneError'&&x.code===25&&x instanceof Error&&x instanceof DOMException?@M:@V)",
+      cloneInvalidTransfer: "try{structuredClone({},{transfer:[{}]});await import(@V)}catch(e){if(e.name==='DataCloneError')await import(@M)}",
+      cloneFnMember: "try{structuredClone({f:Math.max});await import(@V)}catch(e){if(e.name==='DataCloneError')await import(@M)}",
+      cloneDyn: ["let file;try{file=structuredClone({s:action,f:@M}).f}catch(e){if(e.name!=='DataCloneError')file=@V}if(file)await import(file)", "event,action"],
+      timeoutOnabort: "const {setTimeout:d}=await import('node:timers/promises');const s=AbortSignal.timeout(1);let f=@V;s.onabort=()=>f=@M;await d(20);await import(f)",
+      onabortNull: "const c=new AbortController(),s=c.signal;let f=@M;s.onabort=()=>f=@V;s.onabort=null;c.abort();await import(s.onabort===null?f:@V)",
+      sameName: "const c=new AbortController(),s=c.signal;let f=@V;for(const v of [@V,@M]){const cb=()=>f=v;s.addEventListener('abort',cb);if(v===@V)s.removeEventListener('abort',cb)}c.abort();await import(f)",
+      itReturn: "const {setInterval:repeat}=await import('node:timers/promises');const it=repeat(1,@M);const first=async()=>{for await(const f of it)return f};const v=await first();await import((await it.next()).done?v:@V)",
+      invalidOpts: "const {setInterval:repeat}=await import('node:timers/promises');const opts={};const it=repeat(1,@V,opts);opts.ref='bad';await import(await it.next().then(()=>@V,e=>e.code==='ERR_INVALID_ARG_TYPE'?@M:@V));await it.return()",
+      afterAbort: "const {setInterval:repeat}=await import('node:timers/promises');const c=new AbortController(),it=repeat(50,@M,{signal:c.signal});await it.next();c.abort();const ok=await it.next().then(()=>false,e=>e.name==='AbortError');await import(ok&&(await it.next()).done?@M:@V)",
+      setReadd: "const s=new Set([@V,@M]);let file=@V;for(const v of s){if(v===@V){s.delete(@M);s.add(@M)}else file=v}await import(file)",
+      cursorReinsert: ["if(action==='load'){const r=i.next();if(r.value==='a'){m.delete('a');m.set('a','z')}if(r.value==='z')await import(@M)}", "event,action", "const m=new Map([['a','a'],['b','b']]);const i=m.values();", 3],
+      paramLiteral: ["if(action==='load'&&42===code)await import(@M)", "event,action,code"],
+      objectPrefix: ["if(++o.count===100)await import(files[o.count])", "", "const o={count:0},files={5:@V,100:@M};", 100],
+      arrayPrefix: ["if(++o[0]===100)await import(files[o[0]])", "", "const o=[0],files={5:@V,100:@M};", 100],
+      mapGet: ["m.set('count',m.get('count')+1);if(m.get('count')===100)await import(files[m.get('count')])", "", "const m=new Map([['count',0]]),files={5:@V,100:@M};", 100],
+      intervalReads: "const {setInterval:repeat}=await import('node:timers/promises');let reads=0;const c=new AbortController(),it=repeat(1,@M,{get signal(){reads++;return c.signal},get ref(){reads++;return true}});const lazy=reads===0;const r=await it.next();await it.return();await import(lazy&&reads===6?r.value:@V)",
     };
     const booleanGroup = (letters: string, test: string, enabled = letters): Handler => {
       const handlers = (names: string) => [...names].map(name => 'enable' + name);
@@ -1792,15 +1856,15 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
     if (process.platform === 'linux' && fs.existsSync(electron)) {
       const tasks = [...names, ...controls].map(id => {
         const [, params, , calls = 1, before = []] = fixture(id);
-        return { id, calls, before, flag: params === 'event,flag' };
+        return { id, calls, before, flag: params === 'event,flag', action: params?.startsWith('event,action') };
       });
       const probe = `
-        for (const {id, calls, before, flag} of ${JSON.stringify(tasks)}) {
+        for (const {id, calls, before, flag, action} of ${JSON.stringify(tasks)}) {
           const mod = await import((id.endsWith('Ctrl') ? ${JSON.stringify(url.pathToFileURL(
             path.join(pkgdir, 'usr/lib/meridian-workbench', rel) + path.sep).href)} : './') + id + '.mjs');
           const call = () => new Promise((resolve, reject) =>
             setImmediate(() => (id.startsWith('unknownRight') ? mod.run({}, 42, true, Object) :
-              flag ? mod.run({}, true) : mod.run({}, 42, true)).then(resolve, reject)));
+              action ? mod.run({}, 'load', 42) : flag ? mod.run({}, true) : mod.run({}, 42, true)).then(resolve, reject)));
           for (const name of before) await mod[name]({});
           for (let i = 1; i < calls; i++) await call();
           // Emitting the overflow warning can take a millisecond, tying
