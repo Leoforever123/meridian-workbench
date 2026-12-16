@@ -15,9 +15,13 @@ export interface VerifyProductionBundlesResult {
   };
 }
 
+export interface VerifyProductionBundlesOptions {
+  esmResolve?: ((spec: string) => string) | null;
+  platform?: string;
+  arch?: string;
+}
+
 export function verifyProductionBundles(
   targetRoot: string,
-  options?: {
-    esmResolve?: ((spec: string) => string) | null;
-  }
+  options?: VerifyProductionBundlesOptions
 ): Promise<VerifyProductionBundlesResult>;

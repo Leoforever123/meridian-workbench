@@ -1497,6 +1497,202 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
     270000
   );
 
+  it('checks Round 36 dynamic dependencies and reversed controls in isolated IPC handlers', async () => {
+    const tmp = makeTempDir('meridian-s5-r36-');
+    cleanupDirs.push(tmp);
+    const root = cloneBuiltWorkspace(tmp, 'handlers');
+    const rel = 'dist-electron/electron';
+    const cases = {
+      tickAwait: "let s=@M;await 0;process.nextTick(()=>s=@V);await 0;await import(s)",
+      tickNested: "let s=@M;await Promise.resolve().then(()=>process.nextTick(()=>s=@V));await import(s)",
+      tickImmediate: "const s=await new Promise(r=>setImmediate(()=>{queueMicrotask(()=>r(@V));process.nextTick(()=>r(@M))}));await import(s)",
+      tickTimer: "const s=await new Promise(r=>setTimeout(()=>{Promise.resolve().then(()=>r(@V));process.nextTick(()=>r(@M))},0));await import(s)",
+      delayStr: "const s=await new Promise(r=>{setTimeout(r,'25',@V);setTimeout(r,2,@M)});await import(s)",
+      eventTimer: "const t=new EventTarget();const s=await new Promise(r=>{t.addEventListener('ok',()=>r(@M));setTimeout(r,20,@V);t.dispatchEvent(new Event('ok'))});await import(s)",
+      eventMicro: "const t=new EventTarget();const s=await new Promise(r=>{t.addEventListener('ok',()=>r(@M));queueMicrotask(()=>r(@V));t.dispatchEvent(new Event('ok'))});await import(s)",
+      eventBefore: "let s=@V;const t=new EventTarget();const p=new Promise(r=>t.addEventListener('ok',()=>r(s)));s=@M;t.dispatchEvent(new Event('ok'));s=@V;await import(await p)",
+      eventNested: "const t=new EventTarget();const p=new Promise(r=>{function finish(){r(@M)} t.addEventListener('ok',()=>finish())});t.dispatchEvent(new Event('ok'));await import(await p)",
+      arrayGetter: "let s=@M;const o={get x(){return s}};const p={...o};s=@V;await import(p.x)",
+      getAwait: "let s=@M;const o={get x(){return s}};const f=async()=>({...o,y:await 0});const p=f();s=@V;await import((await p).x)",
+      compKey: "const k=1;const o={[k]:@M};await import(o[1])",
+      computedAwait: "const o={[await 1]:@M};await import(o[1])",
+      genThrow: "async function* g(){try{yield 0}catch(e){yield e}}const it=g();await it.next();await import((await it.throw(@M)).value)",
+      forOfKeys: "for(const k in ['a','b']){await 0;if(k==='1')await import(@M)}",
+      forEach: "for(const k in [1]){await import(@M)}",
+      forInLoop: "let s=@V;for(const k in [1]){await 0;s=@M}await import(s)",
+      loopUnknown2: "for(let i=0;i<Number('2');i++){await 0;if(i===1)await import(@M)}",
+      loopWhile0: "let i=0;while(i<Number('0')){return await import(@V)}await import(@M)",
+      loopSynchronous: "let s=@V;for(let i=0;i<2;i++){if(i===1)s=@M}await import(s)",
+      loopPush: "const arr=[@V];for (const s of arr){await 0;if(s===@V)arr.push(@M);else await import(s)}",
+      loopLength: "let s=@V;for(let i=0;i<130;i++){await 0;if(i===129)s=@M}await import(s)",
+      proto: "const x={__proto__:{enabled:true}};if(x.enabled)await import(@M)",
+      condObj: "const o={};Object.defineProperty(o,'ok',{value:true});if(o.ok)await import(@M)",
+      condKey: "const k=1;const o={[k]:@M};if(o[k])await import(@M)",
+      switchAwait: "const o={};Object.defineProperty(o,'ok',{value:true});switch(o.ok){case true:await import(@M);break;default:await import(@V)}",
+      gen9: "async function* g(){yield* [0,1,2,3,4,5,6,7,8]}for await(const x of g()){if(x===8)await import(@M)}",
+      gen9Explicit: "async function* g(){yield 1;yield 2;yield 3;yield 4;yield 5;yield 6;yield 7;yield 8;yield 9}for await(const x of g()){if(x===9)await import(@M)}",
+      gen9After: "let s=@V;async function* g(){yield* [0,1,2,3,4,5,6,7,8];s=@M}for await(const x of g()){}await import(s)",
+      genFinally: "let s=@V;async function* g(){try{yield 0}finally{s=@M}}const it=g();await it.next();try{await it.throw(1)}catch{}await import(s)",
+      forSyncNoAwait: "for(let i=0;i<2;i++){if(i===1)return import(@M)}",
+      forSyncInc: "let n=0;while(n++<2){if(n===2)return import(@M)}",
+      branchWithUnknown: "const {promise,resolve}=Promise.withResolvers();const c=Number('0');c && resolve(@V);resolve(@M);await import(await promise)",
+      branchNever: "const c=Number('0');c && await new Promise(()=>{});await import(@M)",
+      branchEarly: "const c=Number('0');c && await Promise.race([]);await import(@M)",
+      branchNull: "const {promise,resolve}=Promise.withResolvers();const c=Number('0');c ?? resolve(@V);resolve(@M);await import(await promise)",
+      thenableSpread: "let s=@V;const x={get then(){s=@M;return undefined}};const y={...x};await import(s)",
+      getOptional: "const o={get x(){return @M}};await import(o?.x)",
+      timerProm: "const {setTimeout:delay}=await import('node:timers/promises');let s=@V;setTimeout(()=>s=@M,1);await delay(30);await import(s)",
+    };
+    const expected: string[] = [];
+    const handlers = [];
+    for (const [name, body] of Object.entries(cases)) {
+      for (const reversed of [false, true]) {
+        const id = reversed ? name + 'Control' : name;
+        const absent = 'absent-' + id + '.mjs';
+        const code = body.replace(/@[MV]/g, (spec) =>
+          (spec === '@M') !== reversed ? JSON.stringify('./' + absent) : "'node:path'");
+        const file = path.join(root, rel, id + '.mjs');
+        handlers.push({ file, code });
+        fs.writeFileSync(file, `export async function run() { ${code} }\n`);
+        fs.appendFileSync(path.join(root, rel, 'main.js'),
+          `\nimport { run as r36_${id} } from './${id}.mjs'; ipcMain.handle('r36:${id}', r36_${id});\n`);
+        if (!reversed) expected.push(rel + '/' + absent);
+      }
+    }
+    expect((await verifyProductionBundles(root, linuxTarget)).missing.sort()).toEqual(expected.sort());
+    // Reading an external input forces the symbolic layer to contribute
+    // too. A wrong static alternative would now reject a reversed control.
+    for (const { file, code } of handlers) {
+      fs.writeFileSync(file, `export async function run() { void process.env.UNKNOWN; ${code} }\n`);
+    }
+    expect((await verifyProductionBundles(root, linuxTarget)).missing.sort()).toEqual(expected);
+  }, 35000);
+
+  it('uses V8 for concrete IPC handlers and keeps alternatives for symbolic inputs', async () => {
+    const tmp = makeTempDir('meridian-s5-oracle-');
+    cleanupDirs.push(tmp);
+    const root = cloneBuiltWorkspace(tmp, 'graph');
+    const rel = 'dist-electron/electron';
+    const dir = path.join(root, rel);
+    const marker = path.join(tmp, 'must-not-write');
+    fs.writeFileSync(path.join(dir, 'choice.json'), '{"name":"./json.mjs"}');
+    fs.writeFileSync(path.join(dir, 'pick.cjs'), `
+      module.exports = () => new Map([[1, './common.cjs']]).get(1);
+    `);
+    fs.writeFileSync(path.join(dir, 'oracle.mjs'), `
+      import {ipcMain} from 'electron';
+      import {createRequire} from 'node:module';
+      import {EventEmitter} from 'node:events';
+      import fs from 'node:fs';
+      const req = createRequire(import.meta.url);
+      ipcMain.on('concrete', async () => {
+        class Box { #name = './private.mjs'; get value(){ return this.#name } }
+        const box = new Proxy(new Box(), {get: (obj, key) => obj[key]});
+        if (new Set([1]).has(2)) await import('./unreachable.mjs');
+        await import(box.value);
+      });
+      ipcMain.once('control', async () => {
+        const table = new Map([[1,'node:path']]);
+        if (table.has(1)) await import(table.get(1));
+        else await import('./unreachable.mjs');
+      });
+      ipcMain.handle('catch', async () => {
+        try { req(req('./pick.cjs')()); }
+        catch (e) {
+          if (e.code === 'MODULE_NOT_FOUND') {
+            const m = await import('./choice.json', {with: {type: 'json'}});
+            await import(m.default.name);
+          }
+        }
+      });
+      ipcMain.handle('error', async () => {
+        try { await import('./initial.mjs'); }
+        catch (e) {
+          if (e.code === 'ERR_MODULE_NOT_FOUND') await import(['./fallback.mjs'].at(0));
+        }
+      });
+      ipcMain.handle('events', async () => {
+        const t = new EventEmitter();
+        const {promise,resolve} = Promise.withResolvers();
+        t.once('done',resolve);
+        t.emit('done','./event.mjs');
+        await import(await promise);
+      });
+      ipcMain.handle('io', async () => {
+        fs.writeFileSync(${JSON.stringify(marker)}, 'unwanted');
+        if (!fs.existsSync('unknown')) await import('./io.mjs');
+      });
+      ipcMain.handle('param', async (_, flag) => {
+        if (!flag) await import('./param.mjs');
+      });
+      ipcMain.handle('long', async () => {
+        let sum = 0;
+        for (let i = 0; i < 1000; ++i) sum += i;
+        if (sum === 499500) await import(new Set(['./long.mjs']).values().next().value);
+      });
+      ipcMain.handle('timers', async () => {
+        const p = new Promise(r => {
+          setTimeout(r, 50000, './unreachable.mjs');
+          setTimeout(() => {
+            queueMicrotask(() => r('./unreachable.mjs'));
+            process.nextTick(r, './timers.mjs');
+          }, 10000);
+        });
+        await import(await p);
+      });
+    `);
+    const expected = ['private.mjs', 'common.cjs', 'json.mjs', 'initial.mjs', 'fallback.mjs',
+      'event.mjs', 'io.mjs', 'param.mjs', 'long.mjs', 'timers.mjs'];
+    for (const [i, op] of ['&&', '||', '??', '&&=', '||=', '??='].entries()) {
+      const absent = 'symbol' + i + '.mjs';
+      expected.push(absent);
+      const values = [JSON.stringify('./' + absent), "'node:path'"];
+      if (!op.startsWith('&&')) values.reverse();
+      fs.writeFileSync(path.join(dir, 'logical' + i + '.mjs'), `
+        import {ipcMain} from 'electron';
+        ipcMain.handle('logical${i}', async () => {
+          const {promise, resolve} = Promise.withResolvers();
+          let x = process.env.MERIDIAN_SYMBOL;
+          x ${op} resolve(${values[0]});
+          resolve(${values[1]});
+          await import(await promise);
+        });
+      `);
+    }
+    const result = await verifyProductionBundles(root, linuxTarget);
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(result.missing.sort()).toEqual(expected.map(name => rel + '/' + name).sort());
+  }, 35000);
+
+  it('follows platform reads through imported ESM and CJS helpers with typed target options', async () => {
+    const tmp = makeTempDir('meridian-s5-platform-');
+    cleanupDirs.push(tmp);
+    const root = cloneBuiltWorkspace(tmp, 'platform');
+    const rel = 'dist-electron/electron';
+    const dir = path.join(root, rel);
+    fs.writeFileSync(path.join(dir, 'helper-plat.mjs'),
+      "export function os(){return process.platform} export const isWin=()=>process.platform==='win32'");
+    fs.writeFileSync(path.join(dir, 'helper-plat.cjs'), 'module.exports={os(){return process.platform}}');
+    const tests = {
+      imported: "os()==='win32'",
+      importedTest: 'isWin()',
+      cjs: "h.os()==='win32'",
+    };
+    for (const [name, check] of Object.entries(tests)) {
+      fs.writeFileSync(path.join(dir, name + '.mjs'), `
+        import {os, isWin} from './helper-plat.mjs';
+        import h from './helper-plat.cjs';
+        export async function run(){if(${check}) await import('./absent-${name}.mjs')}
+      `);
+      fs.appendFileSync(path.join(dir, 'main.js'),
+        `\nimport {run as probe_${name}} from './${name}.mjs'; ipcMain.handle('probe:${name}',probe_${name});\n`);
+    }
+    const expected = Object.keys(tests).map(name => `${rel}/absent-${name}.mjs`).sort();
+    expect((await verifyProductionBundles(root)).missing.sort()).toEqual(expected);
+    expect((await verifyProductionBundles(root, { platform: 'win32', arch: 'x64' })).missing.sort()).toEqual(expected);
+    expect((await verifyProductionBundles(root, linuxTarget)).missing).toEqual([]);
+  }, 35000);
+
   it(
     'covers Round 24 runtime & archive gates: unsettled/refd probe hangs, original-fs resolve round-trip, and cross-packaged ZIP reproducibility',
     async () => {
