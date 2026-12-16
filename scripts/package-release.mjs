@@ -677,6 +677,7 @@ Module._resolveFilename = function (request, parent, isMain, options) {
   const probeScript = `
 import fs from 'node:fs';
 import Module, { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
@@ -840,7 +841,7 @@ await import(pathToFileURL(path.join(appDir, 'src/dsh-plugin/zero-tool-guard.mjs
 await new Promise((resolve, reject) => {
   const w = new Worker(path.join(appDir, 'dist-electron/core/ledger-worker.js'), {
     execArgv: ['--require', guardCjsPath],
-    workerData: { dataDir: process.env.TMPDIR || '/tmp', dbFilename: ':memory:' },
+    workerData: { dataDir: os.tmpdir(), dbFilename: ':memory:' },
   });
   let settled = false;
   w.on('message', (m) => {
@@ -881,7 +882,7 @@ await new Promise((resolve, reject) => {
       if (prop === 'isPackaged') return true;
       if (prop === 'isReady') return () => false;
       if (prop === 'whenReady') return () => new Promise(() => {});
-      if (prop === 'getPath') return () => (process.env.TMPDIR || '/tmp');
+      if (prop === 'getPath') return () => os.tmpdir();
       if (prop === 'getAppPath') return () => appDir;
       if (prop === 'getVersion') return () => '0.1.0';
       if (prop === 'getName') return () => 'meridian-workbench';
@@ -1408,19 +1409,23 @@ function copyElectronRuntimeFromDir(srcElectronDir, dstRuntimeDir) {
   if (fs.existsSync(electronBin)) fs.chmodSync(electronBin, 0o755);
 }
 
+function resolveWindowsTar() {
+  // Git Bash puts GNU tar ahead of Windows' ZIP-capable libarchive tar on PATH.
+  const systemTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+  return fs.existsSync(systemTar) ? systemTar : 'tar.exe';
+}
+
 function extractZipPreservingLinks(zipPath, dstDir) {
   fs.mkdirSync(dstDir, { recursive: true });
   if (process.platform === 'darwin') {
     runChecked('ditto', ['-x', '-k', zipPath, dstDir]);
+  } else if (process.platform === 'win32') {
+    runChecked(resolveWindowsTar(), ['-xf', zipPath, '-C', dstDir]);
   } else {
     try {
       runChecked('bsdtar', ['-xf', zipPath, '-C', dstDir]);
     } catch {
-      if (process.platform === 'win32') {
-        runChecked('tar.exe', ['-xf', zipPath, '-C', dstDir]);
-      } else {
-        runChecked('unzip', ['-q', '-y', zipPath, '-d', dstDir]);
-      }
+      runChecked('unzip', ['-q', zipPath, '-d', dstDir]);
     }
   }
 }
@@ -1604,7 +1609,7 @@ function createDeterministicZipArchive(cwdDir, itemName, outZipPath, epochSec, t
       env: zipEnv,
     });
   } else if (process.platform === 'win32') {
-    runChecked('tar.exe', ['-a', '-cf', outZipPath, itemName], { cwd: cwdDir, env: zipEnv });
+    runChecked(resolveWindowsTar(), ['-a', '-cf', outZipPath, itemName], { cwd: cwdDir, env: zipEnv });
   } else {
     const listFile = path.join(tmpBase, `zip-entries-${crypto.randomBytes(4).toString('hex')}.txt`);
     const entries = [itemName, ...collectSortedRelativeEntries(path.join(cwdDir, itemName), itemName)];
@@ -2433,6 +2438,8 @@ async function packageFromElectronZip(opts, tmpBase, epochSec) {
 
     const plistPath = path.join(dstApp, 'Contents/Info.plist');
     if (fs.existsSync(plistPath)) {
+      // Electron may ship a binary plist. Convert it before editing as UTF-8.
+      if (process.platform === 'darwin') runChecked('plutil', ['-convert', 'xml1', plistPath]);
       let plist = fs.readFileSync(plistPath, 'utf8');
       plist = plist
         .replace(
@@ -2471,7 +2478,7 @@ async function packageFromElectronZip(opts, tmpBase, epochSec) {
         '-volname',
         'Meridian Workbench',
         '-srcfolder',
-        dstApp,
+        macStage,
         '-ov',
         '-format',
         'UDZO',

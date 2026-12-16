@@ -83,31 +83,30 @@ jobs:
 
       - name: Download official Electron runtime and package ${{ matrix.platform }}-${{ matrix.arch }}
         shell: bash
+        env:
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag || 'v0.1.0-alpha.0' }}
         run: |
           set -euo pipefail
-          TAG_NAME="${GITHUB_REF_NAME:-}"
-          if [[ ! "$TAG_NAME" =~ ^v ]]; then
-            TAG_NAME="${{ inputs.release_tag || 'v0.1.0-alpha.0' }}"
-          fi
           ELECTRON_TAG="$(node -e '
             const lock = require("./package-lock.json");
             const v = lock.packages?.["node_modules/electron"]?.version || process.env.ELECTRON_RELEASE_VERSION;
             process.stdout.write("v" + v);
           ')"
           ZIP_NAME="electron-${ELECTRON_TAG}-${{ matrix.platform }}-${{ matrix.arch }}.zip"
-          ZIP_PATH="${RUNNER_TEMP}/${ZIP_NAME}"
+          ZIP_PATH="${RUNNER_TEMP//\\//}/${ZIP_NAME}"
           curl -fsSL --retry 4 "https://github.com/electron/electron/releases/download/${ELECTRON_TAG}/${ZIP_NAME}" -o "${ZIP_PATH}"
-          EXTRA_ARCH_FLAG=()
+          # Bash 3.2 treats an empty array as unbound under set -u.
+          PKG_ARGS=(
+            --electron-zip "${ZIP_PATH}"
+            --platform "${{ matrix.platform }}"
+            --arch "${{ matrix.arch }}"
+            --release-tag "${TAG_NAME}"
+            --out-dir "./release"
+          )
           if [[ "${{ matrix.build_arch_pkg }}" == "1" ]]; then
-            EXTRA_ARCH_FLAG=(--with-arch-pkg)
+            PKG_ARGS+=(--with-arch-pkg)
           fi
-          node scripts/package-release.mjs \
-            --electron-zip "${ZIP_PATH}" \
-            --platform "${{ matrix.platform }}" \
-            --arch "${{ matrix.arch }}" \
-            --release-tag "${TAG_NAME}" \
-            --out-dir "./release" \
-            "${EXTRA_ARCH_FLAG[@]}"
+          node scripts/package-release.mjs "${PKG_ARGS[@]}"
           if [[ "${{ matrix.copy_pkgbuild }}" == "1" ]]; then
             cp packaging/arch/PKGBUILD ./release/PKGBUILD
           fi

@@ -144,6 +144,11 @@ function canonicalFileHref(parsed, file) {
   return canonical.href;
 }
 
+// CommonJS accepts native filesystem paths. ESM specifiers follow URL rules.
+function isRelativeCjsSpec(spec) {
+  return /^\.\.?(?:\/|$)/.test(spec) || (A.sep === '\\' && /^\.\.?\\/.test(spec));
+}
+
 const isCap = (v) =>
   v?.k === 'req' ||
   v?.k === 'reqres' ||
@@ -1255,7 +1260,10 @@ async function runOracle({ files, platforms, arch, entry, packages, aliases }) {
     function resolve(parent, spec, common = false, meta = false) {
       const missing = () => { throw error(common ? 'MODULE_NOT_FOUND' : 'ERR_MODULE_NOT_FOUND', spec); };
       if (isElectron40Builtin(spec)) return canonicalBuiltin(spec);
-      if (!/^(?:\.{1,2}\/|\/|file:)/.test(spec)) {
+      const local = common
+        ? isRelativeCjsSpec(spec) || A.isAbsolute(spec)
+        : /^(?:\.{1,2}\/|\/|file:)/.test(spec);
+      if (!local) {
         const pkg = spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/');
         return packages.has(pkg) ? spec : missing();
       }
@@ -9808,7 +9816,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
   }
 
   function resolveLocalCjsSpec(baseFile, spec, callerRel = 'dist-electron') {
-    if (!spec || !/^\.\.?(?:\/|$)/.test(spec)) return null;
+    if (!spec || !isRelativeCjsSpec(spec)) return null;
     const candidate = A.resolve(A.dirname(baseFile), spec);
     if (!inAppPayload(candidate)) {
       C.push(`${callerRel} (require outside packaged app payload: '${spec}')`);
@@ -9849,7 +9857,7 @@ export async function verifyProductionBundles(Mt, options = {}) {
       return tryDirIndex(dir);
     };
     let resolved;
-    if (spec.endsWith('/')) {
+    if (spec.endsWith('/') || spec.endsWith(A.sep)) {
       resolved = tryDir(candidate);
       if (!resolved) {
         C.push(`${A.relative(K, candidate).split(A.sep).join('/')}/`);
@@ -10065,12 +10073,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
       const spec = typeof reqEntry === 'string' ? reqEntry : reqEntry.spec;
       const baseFile = (typeof reqEntry === 'object' && reqEntry.base) || realTarget;
       const dynBase = typeof reqEntry === 'object' && !!reqEntry.dynBase;
-      if (/^\.\.?(?:\/|$)/.test(spec)) {
+      if (isRelativeCjsSpec(spec)) {
         if (!dynBase) {
           const target = resolveLocalCjsSpec(baseFile, spec, realRel);
           if (target) handleResolvedCjsLocalTarget(realRel, target);
         }
-      } else if (spec?.startsWith('/')) {
+      } else if (spec && A.isAbsolute(spec)) {
         const target = ce(A.resolve(spec));
         if (inAppPayload(target)) handleResolvedCjsLocalTarget(realRel, target);
         else C.push(`${realRel} (require outside packaged app payload: '${spec}')`);
@@ -10083,12 +10091,12 @@ export async function verifyProductionBundles(Mt, options = {}) {
       const spec = typeof resEntry === 'string' ? resEntry : resEntry.spec;
       const baseFile = (typeof resEntry === 'object' && resEntry.base) || realTarget;
       const dynBase = typeof resEntry === 'object' && !!resEntry.dynBase;
-      if (/^\.\.?(?:\/|$)/.test(spec)) {
+      if (isRelativeCjsSpec(spec)) {
         if (!dynBase) {
           const target = resolveLocalCjsSpec(baseFile, spec, realRel);
           if (target && !ve(target)) C.push(A.relative(K, target).split(A.sep).join('/'));
         }
-      } else if (spec?.startsWith('/')) {
+      } else if (spec && A.isAbsolute(spec)) {
         const target = ce(A.resolve(spec));
         if (!inAppPayload(target) || !ve(target)) {
           C.push(`${realRel} (require.resolve outside packaged app payload: '${spec}')`);
