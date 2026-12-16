@@ -1569,11 +1569,12 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
     expect((await verifyProductionBundles(root, linuxTarget)).missing.sort()).toEqual(expected);
   }, 35000);
 
-  it('checks both verifier layers, Arch staging and Electron against Round 37 IPC pairs', async () => {
+  it('checks both verifier layers, Arch staging and Electron against Round 37 and Round 38 IPC pairs', async () => {
     const tmp = makeTempDir('meridian-s5-r37-');
     cleanupDirs.push(tmp);
     const rel = 'dist-electron/electron';
-    const cases: Record<string, string | [string, string, string?]> = {
+    type Handler = [body: string, params?: string, prefix?: string, calls?: number, before?: string[]];
+    const cases: Record<string, string | Handler> = {
       delayMin: "const s=await new Promise(r=>{setTimeout(r,1,@M);setTimeout(r,0,@V)});await import(s)",
       delayFraction: "const s=await new Promise(r=>{setTimeout(r,2.9,@M);setTimeout(r,2.1,@V)});await import(s)",
       delayValue: "const s=await new Promise(r=>{setTimeout(r,2,@V);setTimeout(r,2147483648,@M)});await import(s)",
@@ -1584,7 +1585,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       flagCjs: ["if(cfg.enabled)await import(@M)", "", "import cfg from './config.cjs';"],
       flagVar: ["if(enabled)await import(@M)", "", "const {env}=process;const enabled=env.R37_FLAG;"],
       flagFn: ["if(enabled)await import(@M)", "", "function readFlag(){return process.env.R37_FLAG}const enabled=readFlag();"],
-      secondCall: ["if (seen) await import(@M); seen=true;", "", "let seen=false;"],
+      secondCall: ["if (seen) await import(@M); seen=true;", "", "let seen=false;", 2],
       nodeBuffer: "if (Buffer.from('test') instanceof Uint8Array) await import(@M)",
       electronVersion: "if (process.versions.electron.startsWith('40.')) await import(@M)",
       emitterError: "try {new URL('/')}catch(e){if (e instanceof TypeError) await import(@M)}",
@@ -1605,7 +1606,61 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       aborted: "const c=new AbortController();c.abort();await import(c.signal.aborted?@M:@V)",
       cancelPromise: "const {setTimeout:d}=await import('node:timers/promises');const c=new AbortController();const p=d(5,@V,{signal:c.signal});c.abort();await import(await p.catch(()=>@M))",
       alreadyAborted: "const {setTimeout:delay}=await import('node:timers/promises');try{await delay(1,0,{signal:AbortSignal.abort()});await import(@V)}catch(e){if(e.code==='ABORT_ERR')await import(@M)}",
-      secondClosure: ["if(f())await import(@M)", "", "const f=(()=>{let n=0;return ()=>++n===2})();"],
+      secondClosure: ["if(f())await import(@M)", "", "const f=(()=>{let n=0;return ()=>++n===2})();", 2],
+
+      // Round 38. Reverse the specifiers in the initializer as well as the body.
+      third: ["if(++n===3) await import(@M)", "", "let n=0;", 3],
+      thirdClosure: ["if(f())await import(@M)", "", "const f=(()=>{let n=0;return ()=>++n===3})();", 3],
+      cross: ["if (enabled) await import(@M)", "", "let enabled=false; export async function enable(){enabled=true}", 1, ["enable"]],
+      over: "const spec=await new Promise(r=>{setTimeout(r,40,@V);setTimeout(r,2147483647.5,@M)});await import(spec)",
+      overProm: "const {setTimeout:d}=await import('node:timers/promises');await import(await Promise.race([d(40,@V),d(2147483647.5,@M)]))",
+      overNode: "const {setTimeout:t}=await import('node:timers');const spec=await new Promise(r=>{t(r,40,@V);t(r,2147483647.5,@M)});await import(spec)",
+      immediate: "const i=setImmediate(()=>{});clearImmediate(i);await import(Number(i)>0?@V:@M)",
+      timerBigInt: "try{clearTimeout(setTimeout(()=>{},1n))}catch(e){if(e instanceof TypeError)await import(@M)}",
+      timerErr: "try{setTimeout(null,2)}catch(e){if(e instanceof TypeError)await import(@M)}",
+      bufEnv: "if(process.env.FLAG_R38 && Buffer.from('data') instanceof Buffer)await import(@M)",
+      bufArg: ["if(flag===true && Buffer.from('hi') instanceof Buffer)await import(@M)", "event,data,flag", "", 1],
+      bufInstance: ["if(flag===true && Buffer.alloc(1) instanceof Buffer)await import(@M)", "event,data,flag", "", 1],
+      abortArg: ["if(flag===true && new AbortController().signal instanceof AbortSignal)await import(@M)", "event,data,flag", "", 1],
+      fileEncoded: "const a=await import('./state.mjs'); const b=await import('./%73tate.mjs');await import(a===b?@M:@V)",
+      emptySearch: "const a=await import('./state.mjs'); const b=await import('./state.mjs?');await import(a===b?@M:@V)",
+      emptyHash: "const a=await import('./state.mjs'); const b=await import('./state.mjs#');await import(a===b?@M:@V)",
+      urlBoth: "const a=await import('./state.mjs?v=1#test'); const b=await import('./%73tate.mjs?v=1#test');await import(a===b?@M:@V)",
+      urlCanonical: "const b=await import('./%73tate.mjs?enabled');await import(b.data===42&&import.meta.resolve('./%73tate.mjs?enabled').endsWith('/state.mjs?enabled')?@M:@V)",
+
+      // The concrete oracle cannot reach these thresholds. Only the changing
+      // counter should widen, even when the same closure holds a lazy cache.
+      highCount: ["if(++n===25)await import(@M)", "", "let n=0;", 25],
+      highClosure: ["if(next())await import(@M)", "", "const next=(()=>{let n=0;return ()=>++n===50})();", 50],
+      lazyCache: ["if(!init){mod=@M;init=true}await import(mod)", "", "let init=false,mod=@V;"],
+      objectCache: ["if(!cache.init){cache.mod=@M;cache.init=true}if(++cache.n===25)await import(cache.mod)", "",
+        "const cache={n:0,init:false,mod:@V};", 25],
+      machine: ["if(stage===2)await import(@M)", "",
+        "let stage=0;export function finish(){if(stage===1)stage=2}export function begin(){stage=1}", 1, ["begin", "finish"]],
+      liveFlag: ["if(on&&state.on)await import(@M)", "",
+        "import {on} from './switch.mjs';import * as state from './switch.mjs';export {activate} from './switch.mjs';", 1, ["activate"]],
+      staticEncoded: ["await import(a===await import('./state.mjs')?@M:@V)", "", "import * as a from './%73tate.mjs?';"],
+      spaceHash: "const m=await import('./%61%20b.mjs?#a#b');await import(m.url===import.meta.resolve('./a b.mjs#a#b')&&m.file===import.meta.dirname+'/a b.mjs'?@M:@V)",
+      bufferChecks: "const b=Buffer.concat([Buffer.allocUnsafe(1)]);await import(Buffer.isBuffer(b)&&ArrayBuffer.isView(b)&&b instanceof Buffer&&b instanceof Uint8Array&&b instanceof Object?@M:@V)",
+      encoderChecks: "const u=new TextEncoder().encode('x');await import(!Buffer.isBuffer(u)&&ArrayBuffer.isView(u)&&u instanceof Uint8Array&&!(u instanceof Buffer)&&u instanceof Object?@M:@V)",
+      signalChecks: "const s=AbortSignal.abort();await import(s instanceof AbortSignal&&s instanceof EventTarget&&s instanceof Object?@M:@V)",
+      errorChecks: "const e=new RangeError();await import(e instanceof RangeError&&e instanceof Error&&e instanceof Object&&!(e instanceof TypeError)&&new SyntaxError() instanceof Error&&new URIError() instanceof Error&&new ReferenceError() instanceof Error?@M:@V)",
+      objectChecks: "await import([] instanceof Object&&(()=>{}) instanceof Object&&Promise.resolve() instanceof Object?@M:@V)",
+      unknownLeft: ["if(flag instanceof Object)await import(@M)", "flag"],
+      unknownRight: ["if({} instanceof ctor)await import(@M)", "evt,data,flag,ctor"],
+      clearImmediate: "const s=await new Promise(r=>{const i=setImmediate(r,@V);clearImmediate(i);setImmediate(r,@M)});await import(s)",
+      immediateNaN: "const i=setImmediate(()=>{});clearImmediate(i);await import(Number.isNaN(Number(i))?@M:@V)",
+      promiseImmediate: "const {setImmediate:f}=await import('node:timers/promises');await import(await f(@M))",
+      promiseInterval: "const {setInterval:d}=await import('node:timers/promises');const it=d(2147483647.5,@M);const k=await it.next();await it.return();await import(k.value)",
+      promiseBigInt: "const {setTimeout:d}=await import('node:timers/promises');await import(await d(1n,@V).catch(e=>e instanceof TypeError&&e.code==='ERR_INVALID_ARG_TYPE'?@M:@V))",
+      promiseOptions: "const {setImmediate:f}=await import('node:timers/promises');await import(await f(@V,{ref:42}).catch(e=>e.code==='ERR_INVALID_ARG_TYPE'?@M:@V))",
+      intervalError: "try{globalThis.setInterval(42,1n);await import(@V)}catch(e){if(e.code==='ERR_INVALID_ARG_TYPE')await import(@M)}",
+      immediateError: "try{setImmediate();await import(@V)}catch(e){if(e instanceof TypeError)await import(@M)}",
+      intervalOverflow: "const {setInterval:t,clearInterval:c}=await import('node:timers');const s=await new Promise(r=>{setTimeout(r,40,@V);const h=t(()=>{c(h);r(@M)},2147483647.5)});await import(s)",
+    };
+    const fixture = (id: string): Handler => {
+      const value = cases[id.replace(/Ctrl$/, '')];
+      return typeof value === 'string' ? [value] : value;
     };
     const names = Object.keys(cases);
     const controls = names.map(name => name + 'Ctrl');
@@ -1615,15 +1670,18 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       const dir = path.join(root, rel);
       fs.writeFileSync(path.join(dir, 'config.mjs'), "export const enabled=process.env.R37_FLAG==='1';");
       fs.writeFileSync(path.join(dir, 'config.cjs'), "module.exports={enabled:process.env.R37_FLAG==='1'};");
-      fs.writeFileSync(path.join(dir, 'state.mjs'), "export const enabled=import.meta.url.endsWith('?enabled');");
+      fs.writeFileSync(path.join(dir, 'state.mjs'), "export const data=42,enabled=import.meta.url.endsWith('?enabled');");
+      fs.writeFileSync(path.join(dir, 'a b.mjs'), "export const url=import.meta.url,file=import.meta.filename;");
+      fs.writeFileSync(path.join(dir, 'switch.mjs'), "export let on=false;export function activate(){on=true}");
       for (const id of ids) {
-        const value = cases[id.replace(/Ctrl$/, '')];
-        const [body, params = '', prefix = ''] = typeof value === 'string' ? [value] : value;
-        const code = body.replace(/@[MV]/g, spec => (spec === '@M') !== id.endsWith('Ctrl')
+        const [body, params = '', prefix = '', , before = []] = fixture(id);
+        const code = `${prefix}\nexport async function run(${params}){${body}}\n`.replace(/@[MV]/g, spec => (spec === '@M') !== id.endsWith('Ctrl')
           ? JSON.stringify('./absent-' + id + '.mjs') : "'node:path'");
-        fs.writeFileSync(path.join(dir, id + '.mjs'), `${prefix}\nexport async function run(${params}){${code}}\n`);
+        fs.writeFileSync(path.join(dir, id + '.mjs'), code);
+        const registrations = ['run', ...before].map(name =>
+          `ipcMain.handle('pair:${id}:${name}', pair_${id}.${name});`);
         fs.appendFileSync(path.join(dir, 'main.js'),
-          `\nimport {run as r37_${id}} from './${id}.mjs'; ipcMain.handle('r37:${id}', r37_${id});\n`);
+          `\nimport * as pair_${id} from './${id}.mjs';\n${registrations.join('\n')}\n`);
       }
       return root;
     };
@@ -1664,17 +1722,23 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
     expect(valid.status, valid.stderr).toBe(0);
     const electron = '/usr/lib/electron40/electron';
     if (process.platform === 'linux' && fs.existsSync(electron)) {
+      const tasks = [...names, ...controls].map(id => {
+        const [, , , calls = 1, before = []] = fixture(id);
+        return { id, calls, before };
+      });
       const probe = `
-        for (const id of ${JSON.stringify([...names, ...controls])}) {
-          const {run} = await import((id.endsWith('Ctrl') ? ${JSON.stringify(url.pathToFileURL(
+        for (const {id, calls, before} of ${JSON.stringify(tasks)}) {
+          const mod = await import((id.endsWith('Ctrl') ? ${JSON.stringify(url.pathToFileURL(
             path.join(pkgdir, 'usr/lib/meridian-workbench', rel) + path.sep).href)} : './') + id + '.mjs');
           const call = () => new Promise((resolve, reject) =>
-            setImmediate(() => run({}, 'foo', true).then(resolve, reject)));
-          if (id.startsWith('second')) await call();
+            setImmediate(() => (id.startsWith('unknownRight') ? mod.run({}, 42, true, Object) :
+              mod.run({}, 42, true)).then(resolve, reject)));
+          for (const name of before) await mod[name]({});
+          for (let i = 1; i < calls; i++) await call();
           // Emitting the overflow warning can take a millisecond, tying
           // the deadlines at registration. Sample the typical winner for
           // this one wall-clock race. Both virtual clocks must be exact.
-          const trials = id.startsWith('delayValue') ? 15 : 1;
+          const trials = id.startsWith('delayValue') ? 15 : id.startsWith('lazyCache') ? 8 : 1;
           let failures = 0;
           for (let i = 0; i < trials; i++) {
             try { await call(); }
@@ -1683,7 +1747,8 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
               failures++;
             }
           }
-          if ((failures > trials / 2) === id.endsWith('Ctrl')) {
+          if (id.startsWith('delayValue') ? (failures > trials / 2) === id.endsWith('Ctrl') :
+              failures !== (id.endsWith('Ctrl') ? 0 : trials)) {
             throw new Error(id + ' failed ' + failures + ' of ' + trials + ' times');
           }
         }
@@ -1691,7 +1756,7 @@ describe('Stage 5 — Production Bundle Verifier, Mach-O Entrypoint & Node/Elect
       `;
       const result = capture(tmp, electron, ['--no-warnings', '--input-type=module', '-e', probe], {
         cwd: path.join(root, rel), timeout: 15000,
-        env: { ...process.env, NODE_OPTIONS: '', ELECTRON_RUN_AS_NODE: '1', R37_FLAG: '1' },
+        env: { ...process.env, NODE_OPTIONS: '', ELECTRON_RUN_AS_NODE: '1', R37_FLAG: '1', FLAG_R38: '1' },
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.stdout.trim()).toMatch(/^40\./);
