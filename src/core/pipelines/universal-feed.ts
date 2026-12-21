@@ -20,7 +20,11 @@ const xml = new XMLParser({ ignoreAttributes: false, parseTagValue: false, trimV
 const array = <T>(value: T | T[] | undefined): T[] =>
   value == null ? [] : Array.isArray(value) ? value : [value];
 const text = (v: unknown): string =>
-  typeof v === 'string' ? v.trim() : v && typeof v === 'object' && '#text' in v ? text(v['#text']) : '';
+  typeof v === 'string'
+    ? v.trim()
+    : v && typeof v === 'object' && '#text' in v
+      ? text(v['#text'])
+      : '';
 
 function resolveLink(value: unknown, base: string) {
   if (!text(value)) return null;
@@ -80,14 +84,16 @@ const jsonFeed = z.object({
 });
 
 function detectMedium(mime: string, enclosure: string, url: string): Medium {
-  if (/^audio\//i.test(mime) || /\.(mp3|m4a|ogg|opus|wav)(?:[?#]|$)/i.test(enclosure)) return 'audio';
+  if (/^audio\//i.test(mime) || /\.(mp3|m4a|ogg|opus|wav)(?:[?#]|$)/i.test(enclosure))
+    return 'audio';
   if (
     /^video\//i.test(mime) ||
     /\.(mp4|webm|mov)(?:[?#]|$)/i.test(enclosure) ||
     /^https?:\/\/(?:(?:www\.)?(?:youtube\.com\/watch|bilibili\.com\/video)|youtu\.be\/)/i.test(url)
   )
     return 'video';
-  if (/application\/pdf/i.test(mime) || /\.pdf(?:[?#]|$)/i.test(enclosure || url)) return 'document';
+  if (/application\/pdf/i.test(mime) || /\.pdf(?:[?#]|$)/i.test(enclosure || url))
+    return 'document';
   return 'article';
 }
 
@@ -125,7 +131,13 @@ export function parseUniversalFeed(
       platform: audio ? 'podcast' : source.platform,
       canonicalExternalId: `${audio ? 'pod' : e.format}:${feedScope}::${guid}`,
       medium,
-      partition: audio ? 'podcast' : medium === 'video' ? 'video' : 'newsletter',
+      partition: audio
+        ? 'podcast'
+        : medium === 'video'
+          ? 'video'
+          : medium === 'document'
+            ? 'paper'
+            : 'newsletter',
       url,
       title: headline,
       author: e.author || title,
@@ -135,7 +147,8 @@ export function parseUniversalFeed(
       pdfUrl: medium === 'document' ? (enclosure ?? url) : null,
       durationSec: e.duration,
       tags: e.tags,
-      publishedAt: e.date && Number.isFinite(Date.parse(e.date)) ? new Date(e.date).toISOString() : '',
+      publishedAt:
+        e.date && Number.isFinite(Date.parse(e.date)) ? new Date(e.date).toISOString() : '',
     });
   }
   if (raw.trimStart().startsWith('{')) {
@@ -193,7 +206,8 @@ export function parseUniversalFeed(
 
 export async function discoverUniversalFeed(
   input: string,
-  opts: SafeFetchOptions = {}
+  opts: SafeFetchOptions = {},
+  onPreview?: (items: UpsertItemInput[]) => void
 ): Promise<UpsertSourceInput> {
   const url = input.replace(/^rsshub:\/\//i, 'https://rsshub.app/');
   if (!parseStrictPublicHttpsUrl(url)) throw new Error('Public HTTPS feed required');
@@ -218,6 +232,7 @@ export async function discoverUniversalFeed(
         platform: 'rss',
         title: new URL(siteUrl).hostname,
       });
+      onPreview?.(parsed.items);
       const audio = parsed.items.length && parsed.items.every((i) => i.medium === 'audio');
       const video = parsed.items.length && parsed.items.every((i) => i.medium === 'video');
       const paper = /^(?:export\.|rss\.)?arxiv\.org$/i.test(new URL(feedUrl).hostname);

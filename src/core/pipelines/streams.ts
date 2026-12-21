@@ -29,7 +29,7 @@ function streamPlan(ledger: MeridianDatabase, query: StreamQuery, now: Date, sin
       : '(s.id IS NOT NULL OR i.source_id IS NULL)'
   );
   if (scope.kind === 'medium') {
-    where.push('i.medium=?');
+    where.push(scope.medium === 'paper' ? "i.medium IN (?, 'document')" : 'i.medium=?');
     params.push(scope.medium);
   }
   if (scope.kind === 'venue') {
@@ -55,14 +55,22 @@ function streamPlan(ledger: MeridianDatabase, query: StreamQuery, now: Date, sin
         : `CASE WHEN i.published_at>='${midnight(now)}' THEN 'today'
         WHEN i.published_at>='${midnight(now, -1)}' THEN 'yesterday'
         WHEN i.published_at>='${midnight(now, -((now.getDay() + 6) % 7))}' THEN 'this_week' ELSE 'earlier' END`;
+  if (query.sourceGroup !== undefined && groupBy === 'source') {
+    where.push(group + '=?');
+    params.push(query.sourceGroup);
+  }
   const from = `FROM items i LEFT JOIN sources s ON s.id=(
     SELECT a.source_id FROM subscribed_items a WHERE a.item_id=i.id ${membership}
     ORDER BY a.source_id LIMIT 1) WHERE ${where.join(' AND ')}`;
-  return { group, from, params };
+  return { group, groupBy, from, params };
 }
 
-export function queryStream(ledger: MeridianDatabase, query: StreamQuery, now = new Date()): StreamPage {
-  const { group, from, params } = streamPlan(ledger, query, now);
+export function queryStream(
+  ledger: MeridianDatabase,
+  query: StreamQuery,
+  now = new Date()
+): StreamPage {
+  const { group, groupBy, from, params } = streamPlan(ledger, query, now);
   const counts = ledger.db
     .prepare(
       `SELECT ${group} AS key,COUNT(*) AS total,SUM(1-i.is_read) AS unread
@@ -98,6 +106,7 @@ export function queryStream(ledger: MeridianDatabase, query: StreamQuery, now = 
   }
   const last = rows[limit - 1];
   return {
+    ...(groupBy === 'source' ? { sourceGroups: counts.map((c) => String(c.key)) } : {}),
     groups: [...groups.values()],
     total: counts.reduce((s, c) => s + Number(c.total), 0),
     unread: counts.reduce((s, c) => s + Number(c.unread), 0),

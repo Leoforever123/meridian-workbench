@@ -31,6 +31,7 @@ export const streamQuery = z
   .object({
     scope: streamScope,
     groupBy: z.enum(['date', 'source', 'timeline']).optional(),
+    sourceGroup: z.string().max(4096).optional(),
     cursor: z.string().max(4096).nullable().optional(),
     limit: z.number().int().min(1).max(300).optional(),
     unreadOnly: z.boolean().optional(),
@@ -42,6 +43,7 @@ export const streamQuery = z
 export type StreamQuery = z.infer<typeof streamQuery>;
 export type StreamScope = StreamQuery['scope'];
 export interface StreamPage {
+  sourceGroups?: string[];
   groups: Array<{ key: string; total: number; unread: number; items: FeedItem[] }>;
   total: number;
   unread: number;

@@ -1,3 +1,4 @@
+import { useStrings } from '../i18n/index.js';
 import { Pause, Play, RotateCcw, RotateCw, Volume2, X } from 'lucide-react';
 import React from 'react';
 import type { FeedItem } from '../../shared/types.js';
@@ -19,6 +20,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
   playToggleNonce,
   onClose,
 }) => {
+  const t = useStrings();
   const audioRef = React.useRef<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = React.useState(false);
   const [currentTime, setCurrentTime] = React.useState(0);
@@ -47,7 +49,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
     audioRef.current.currentTime = clamped;
     setCurrentTime(clamped);
     void audioRef.current.play().catch(() => {
-      setAudioError('音频流需手动点击播放或检查网络连接');
+      setAudioError(t.audioError);
     });
   }, [seekRequest]);
 
@@ -76,7 +78,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
     if (el.paused) {
       setAudioError(null);
       void el.play().catch(() => {
-        setAudioError('播客音频流加载受阻，请检查网络或切换外置播放');
+        setAudioError(t.audioError);
       });
     } else {
       el.pause();
@@ -86,7 +88,8 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
   const skipBy = (deltaSec: number) => {
     const el = audioRef.current;
     if (!el) return;
-    const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration || 36000;
+    const maxDur =
+      Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration || 36000;
     const next = Math.max(0, Math.min(maxDur, el.currentTime + deltaSec));
     el.currentTime = next;
     setCurrentTime(next);
@@ -101,10 +104,11 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
     }
   };
 
-  const effectiveDuration = duration > 0 ? duration : Math.max(currentTime, episode.durationSec ?? 1);
+  const effectiveDuration =
+    duration > 0 ? duration : Math.max(currentTime, episode.durationSec ?? 1);
 
   return (
-    <footer className="podcast-audio-bar" aria-label="持久化播客音频播放栏">
+    <footer className="podcast-audio-bar" aria-label={t.audioBar}>
       <audio
         ref={audioRef}
         src={audioSrc}
@@ -118,7 +122,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
           }
           e.currentTarget.playbackRate = SPEED_STEPS[speedIdx]!;
         }}
-        onError={() => setAudioError('音频加载失败（可能受源站防盗链或网络限制）')}
+        onError={() => setAudioError(t.audioError)}
       />
 
       <div className="audio-transport-group">
@@ -126,7 +130,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
           type="button"
           className="btn btn-compact btn-primary"
           onClick={togglePlay}
-          aria-label={isPlaying ? '暂停播客' : '播放播客'}
+          aria-label={isPlaying ? t.pause : t.playAudio}
         >
           {isPlaying ? <Pause size={13} /> : <Play size={13} />}
         </button>
@@ -134,8 +138,8 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
           type="button"
           className="btn btn-compact audio-skip-btn"
           onClick={() => skipBy(-15)}
-          title="后退 15 秒"
-          aria-label="后退 15 秒"
+          title={t.rewind}
+          aria-label={t.rewind}
         >
           <RotateCcw size={12} />
           15s
@@ -144,8 +148,8 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
           type="button"
           className="btn btn-compact audio-skip-btn"
           onClick={() => skipBy(30)}
-          title="快进 30 秒"
-          aria-label="快进 30 秒"
+          title={t.forward}
+          aria-label={t.forward}
         >
           <RotateCw size={12} />
           30s
@@ -159,9 +163,9 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
         </div>
         <div className="audio-track-sub">
           {audioError ? (
-            <span style={{ color: 'var(--semantic-caution)' }}>{audioError}</span>
+            <span style={{ color: 'var(--semantic-caution)' }}>{t.audioError}</span>
           ) : (
-            episode.sourceTitle || episode.author || 'Podcast RSS Stream'
+            episode.sourceTitle || episode.author || t.podcast
           )}
         </div>
       </div>
@@ -173,7 +177,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
         <input
           type="range"
           className="audio-range"
-          aria-label="播客播放进度"
+          aria-label={t.progress}
           min={0}
           max={Math.max(1, Math.round(effectiveDuration))}
           value={Math.min(Math.round(effectiveDuration), Math.round(currentTime))}
@@ -195,7 +199,7 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
           type="button"
           className="btn btn-compact tabular"
           onClick={cycleSpeed}
-          title="切换播放倍速"
+          title={t.speed}
         >
           {SPEED_STEPS[speedIdx]}x
         </button>
@@ -206,8 +210,9 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
             audioRef.current?.pause();
             onClose();
           }}
-          aria-label="关闭播客播放栏"
-          title="收起播放栏"
+          data-testid="close-audio"
+          aria-label={t.closeAudio}
+          title={t.closeAudio}
         >
           <X size={14} />
         </button>

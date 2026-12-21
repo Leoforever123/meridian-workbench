@@ -5,7 +5,11 @@ import url from 'node:url';
 import { parseHTML } from 'linkedom';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { actions } from '../src/core/pipelines/actions.js';
+import { archiveMarkdown,renderMarkdown } from '../src/core/pipelines/notes.js';
+import { dictionaries } from '../src/renderer/i18n/index.js';
+import { queryStream,markGroupRead } from '../src/core/pipelines/streams.js';
 import { TelegramCredentialVault } from '../src/bridges/telegram-adapter.js';
 import { MeridianDatabase } from '../src/core/database.js';
 import { LedgerWorkerClient } from '../src/core/ledger-client.js';
@@ -38,6 +42,7 @@ function setupLinkedomGlobals(viewportWidth = 1440) {
   const dom = parseHTML(
     '<!doctype html><html lang="zh-CN" data-theme="dark"><body><div id="root"></div></body></html>'
   );
+  Object.defineProperty(dom.document, 'compatMode', { value: 'CSS1Compat', configurable: true });
   const win = dom.window as unknown as Window & typeof globalThis;
 
   Object.assign(win, {
@@ -143,6 +148,7 @@ function createBaseMockBridge() {
   };
 
   let settings: WorkbenchSettings = {
+    assistantOpen: window.innerWidth >= 1360,
     theme: 'dark',
     dshProvider: 'deepseek-account',
     dshModel: 'deepseek-flash',
@@ -383,6 +389,10 @@ function createBaseMockBridge() {
       for (const l of stageListeners) l(currentStage);
       return currentStage;
     },
+    setStageOcclusion: (count) => {
+      if (count) currentStage = { ...currentStage, visible: false, embeddedFocused: false };
+      return currentStage;
+    },
     syncStageGeometry: async (payload) => {
       geometryCalls.push({
         stageMode: payload.stageMode,
@@ -508,6 +518,677 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
 
+  it('provides matching, nonempty UI strings for both languages', () => {
+    const zh = dictionaries['zh-CN'],
+      en = dictionaries['en-US'];
+    expect(Object.keys(zh)).toEqual(Object.keys(en));
+    for (const key of Object.keys(en) as (keyof typeof en)[]) {
+      expect(zh[key].trim(), key).toBeTruthy();
+      expect(en[key].trim(), key).toBeTruthy();
+      expect(en[key], key).not.toMatch(/\p{Script=Han}/u);
+      expect(new Set(en[key].match(/\{\w+\}/g))).toEqual(new Set(zh[key].match(/\{\w+\}/g)));
+    }
+  });
+
+  async function phaseTwo() {
+    const { win, document } = setupLinkedomGlobals(1440);
+    const mock = createBaseMockBridge(),
+      { api } = mock;
+    const dir = makeTempDir('meridian-ui-');
+    cleanupDirs.push(dir);
+    const db = new MeridianDatabase(dir, ':memory:');
+    const today = new Date(2026, 10, 12, 12);
+    function add(
+      label: string,
+      offset: number,
+      index: number,
+      partition: 'paper' | 'newsletter' = 'newsletter'
+    ) {
+      const source = db.upsertSource({
+        title: label,
+        kind: partition,
+        canonicalHandle: label,
+        platform: label === 'Alpha' ? 'github' : 'rss',
+        feedUrl: 'https://example.org/' + label + '.xml',
+        siteUrl: 'https://example.org',
+      }).record;
+      const item = db.upsertItem({
+        sourceId: source.id,
+        canonicalExternalId: String(index),
+        platform: source.platform,
+        title: 'Kernel ' + index,
+        url: 'https://example.org/' + index,
+        summaryText: 'We propose kernel scheduling improvements. Breaking changes apply.',
+        partition,
+        venue: partition === 'paper' ? 'OSDI' : null,
+        publishedAt: new Date(2026, 10, 12 + offset, 10, 0, 0, -index).toISOString(),
+      });
+      return { source, item };
+    }
+    const first = add('Alpha', 0, 1),
+      second = add('Beta', 0, 2),
+      third = add('Alpha', 0, 3);
+    add('Alpha', -1, 4);
+    add('Gamma', -2, 5, 'paper');
+    add('Gamma', -8, 6, 'paper');
+    for (const [name, action] of Object.entries(actions)) {
+      Object.assign(api, { [name]: async (p: unknown = {}) => action.run(db, p) });
+    }
+    api.queryStream = async (q) => queryStream(db, q, today);
+    api.markGroupRead = async (p) => markGroupRead(db, p.query, p.groupKey, today);
+    api.getHighlights = api.refreshHighlights = async (q) => ({
+      locale: q.locale ?? 'zh-CN',
+      provenance: 'local_extractive',
+      markdown: '- Shared findings [1][2]\n- New evidence [2]\n- Test [1]',
+      citations: [first, second].map(({ item }) => ({
+        itemId: item.id,
+        title: item.title,
+        url: item.url,
+      })),
+    });
+    api.listSources = async () => db.listSources(false);
+    api.getItem = async (id) => db.getItemById(id);
+    api.markItemRead = async (id) => ({
+      item: db.markItemRead(id),
+      unreadCounts: db.getUnreadCounts(),
+    });
+    api.toggleItemStar = async (id) => ({ item: db.toggleItemStar(id) });
+    const base = api.bootstrap;
+    api.bootstrap = async () => ({ ...(await base()), settings: db.getWorkbenchSettings() });
+    api.saveWorkbenchSettings = async (patch) => db.saveWorkbenchSettings(patch);
+    const exports: string[] = [];
+    api.copyMarkdown = async (note) => {
+      exports.push(renderMarkdown(note));
+      return true;
+    };
+    api.saveMarkdown = async (note) => {
+      exports.push(renderMarkdown(note));
+      return '/notes/test.md';
+    };
+    api.chooseNotesDirectory = async () => {
+      db.saveWorkbenchSettings({ notesDirectory: dir });
+      return dir;
+    };
+    api.archiveMarkdown = async (note) => {
+      const file = await archiveMarkdown(dir, note);
+      exports.push(fs.readFileSync(file, 'utf8'));
+      return file;
+    };
+    win.meridian = api;
+    const { App } = await import('../src/renderer/App.js');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<App />));
+    const el = (selector: string) => {
+      const found = document.querySelector<HTMLElement>(selector);
+      expect(found, selector).toBeTruthy();
+      return found!;
+    };
+    const id = (name: string) => el('[data-testid="' + name + '"]');
+    const click = async (target: string | HTMLElement) =>
+      act(async () => {
+        (typeof target === 'string' ? id(target) : target).click();
+      });
+    const key = async (key: string) =>
+      act(async () => {
+        dispatchDomKeyDown(win, { key });
+      });
+    const change = async (target: HTMLElement, value: string | boolean, shiftKey = false) =>
+      act(async () => {
+        const propsKey = Object.keys(target).find((k) => k.startsWith('__reactProps$'))!;
+        const props = (target as unknown as Record<string, { onChange: (e: unknown) => void }>)[
+          propsKey
+        ];
+        props.onChange({ target: { value, checked: value }, nativeEvent: { shiftKey } });
+      });
+    return {
+      win,
+      document,
+      mock,
+      api,
+      db,
+      first,
+      second,
+      third,
+      click,
+      el,
+      id,
+      key,
+      change,
+      exports,
+      add,
+    };
+  }
+
+  it('switches locale live, keeps English chrome clean, and uses SQLite groups, filters, pagination and density', async () => {
+    const { document, db, click, el, id, change, add, first } = await phaseTwo();
+    try {
+      expect(el('h1').textContent).toBe('今天');
+      expect(id('highlights')).toBeTruthy();
+      expect(el('.stream-card-excerpt').textContent).toContain('看点：');
+      await click('nav-all');
+      for (const [k, v] of Object.entries({
+        today: '今天',
+        yesterday: '昨天',
+        this_week: '本周',
+        earlier: '更早',
+      }))
+        expect(id('group-' + k).textContent).toContain(v);
+      await click(el('.group-head button'));
+      expect(id('group-today').querySelector('.stream-card')).toBeNull();
+      await click(el('.group-head button'));
+      await click('mark-group');
+      expect(db.getItemById(first.item.id)?.isRead).toBe(true);
+      await click('filter-unread');
+      expect(document.querySelectorAll('.stream-card')).toHaveLength(3);
+      await click('filter-any');
+      await change(id('density'), 'compact');
+      expect(document.querySelector('.stream-card-excerpt')).toBeNull();
+      await change(id('density'), 'comfortable');
+      for (let i = 7; i < 68; i++) add('Alpha', -3, i);
+      await change(id('group'), 'timeline');
+      expect(document.querySelector('.group-head')).toBeNull();
+      expect(document.querySelectorAll('.stream-card')).toHaveLength(60);
+      await click('more');
+      expect(document.querySelectorAll('.stream-card')).toHaveLength(67);
+      await change(id('group'), 'source');
+      expect(id('subscribers').textContent).toContain('Beta');
+      await click(
+        Array.from(id('subscribers').querySelectorAll('button')).find(
+          (b) => b.textContent === 'Beta'
+        )!
+      );
+      expect(document.querySelectorAll('.stream-card')).toHaveLength(1);
+      await change(id('group'), 'date');
+      await click('item-' + first.item.id);
+      await change(el('.source-setting input'), true);
+      expect(db.listSources().find((s) => s.id === first.source.id)?.muteFromAll).toBe(true);
+      expect(document.querySelectorAll('.stream-card')).toHaveLength(3);
+      await click('language');
+      expect(document.documentElement.lang).toBe('en-US');
+      expect(document.title).toContain('All');
+      expect(db.getWorkbenchSettings().locale).toBe('en-US');
+      for (const target of [
+        'nav-today',
+        'hub-research',
+        'nav-paper',
+        'venue-OSDI',
+        'nav-messages',
+        'add',
+        'loginTab',
+        'bulkTab',
+      ]) {
+        await click(target);
+        expect(document.body.textContent, target).not.toMatch(/\p{Script=Han}/u);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('keeps cached discovery results when leaving an empty view and supports interest or open discovery', async () => {
+    const { db, api, mock, click, el, change, first } = await phaseTwo();
+    try {
+      mock.itemsByPartition.discovery = [{ ...first.item, partition: 'discovery' }];
+      const refresh = vi.spyOn(api, 'refreshDiscovery');
+      await click('nav-starred');
+      await click('nav-discovery');
+      expect(refresh).not.toHaveBeenCalled();
+      expect(el('.stream-card-title').textContent).toContain(first.item.title);
+      await change(el('.tuner-panel select'), 'research');
+      await change(el('.tuner-slider'), '79');
+      await click(el('.tuner-panel button.primary'));
+      expect(refresh.mock.calls[0][0].settings).toMatchObject({
+        mode: 'topic_guided',
+        topics: ['系统与 AI 科研'],
+        depthSlider: 79,
+      });
+      await change(el('.tuner-panel select'), '');
+      await click(el('.tuner-panel button.primary'));
+      expect(refresh.mock.calls[1][0].settings).toMatchObject({
+        mode: 'zero_topic_serendipity',
+        topics: [],
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('updates filtered counts without discarding the open reader', async () => {
+    const { document, db, click, el, first } = await phaseTwo();
+    try {
+      await click('filter-unread');
+      await click('item-' + first.item.id);
+      expect(document.querySelectorAll('.stream-card')).toHaveLength(2);
+      expect(el('.monograph-title').textContent).toBe(first.item.title);
+      await click('star-item');
+      await click('nav-starred');
+      expect(document.querySelectorAll('.stream-card')).toHaveLength(1);
+      await click('star-item');
+      expect(document.querySelectorAll('.stream-card')).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('grounds assistant answers in the chosen interest or selection and opens cited items', async () => {
+    const { db, api, click, el, id, first, second, change } = await phaseTwo();
+    try {
+      const contexts: unknown[] = [];
+      api.askCopilot = async (input) => {
+        contexts.push(input);
+        return {
+          provenance: 'local_extractive',
+          thread: [
+            {
+              id: 'answer',
+              role: 'assistant',
+              createdAt: new Date().toISOString(),
+              content: 'Compare [1] with [2]',
+              citations: [first, second].map(({ item }) => ({
+                title: item.title,
+                itemId: item.id,
+                url: item.url,
+              })),
+            },
+          ],
+        };
+      };
+      await change(id('select-' + first.item.id), true);
+      await change(id('select-' + second.item.id), true);
+      await click('assistant-toggle');
+      await click('context-selection');
+      await click(el('.quick-prompt-grid button'));
+      expect(contexts[0]).toMatchObject({
+        contextKind: 'selection',
+        itemIds: [first.item.id, second.item.id],
+      });
+      await click(el('.chat-bubble [data-testid=cite-2]'));
+      expect(el('.monograph-title').textContent).toBe(second.item.title);
+      await click('hub-research');
+      await click('context-hub');
+      await click(el('.quick-prompt-grid button'));
+      expect(contexts[1]).toMatchObject({ contextKind: 'hub', contextId: 'research' });
+      expect(el('.assistant-body [data-testid=weekly]')).toBeTruthy();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('searches beyond Today and opens a PDF document from Messages', async () => {
+    const { win, db, first, click, el, id, change } = await phaseTwo();
+    try {
+      const document = db.upsertItem({
+        sourceId: first.source.id,
+        canonicalExternalId: 'pdf',
+        platform: 'rss',
+        title: 'Constellation',
+        partition: 'newsletter',
+        medium: 'document',
+        url: 'https://example.org/page',
+        pdfUrl: 'https://example.org/preprint.pdf',
+        publishedAt: new Date(2026, 9, 12).toISOString(),
+      });
+      await click('nav-messages');
+      await act(async () => {
+        dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+      });
+      await change(el('#palette-search-field'), 'Constellation');
+      await click('search-result-' + document.id);
+      expect(el('.monograph-title').textContent).toBe('Constellation');
+      expect(id('extract')).toBeTruthy();
+      await click('nav-paper');
+      expect(id('item-' + document.id)).toBeTruthy();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('creates and edits interests, opens cited evidence, compares ranges and exports saved briefings', async () => {
+    const { document, db, click, el, id, key, change, first, second, third, exports } =
+      await phaseTwo();
+    try {
+      await click('cite-2');
+      expect(el('.monograph-title').textContent).toBe(second.item.title);
+      await click('export-highlights');
+      await click('export-copy');
+      expect(exports[0]).toContain('Shared findings');
+      await click('new-hub');
+      await change(id('hub-name'), 'Kernel');
+      for (const c of document.querySelectorAll<HTMLElement>('.checks input'))
+        await change(c, true);
+      await click('save-hub');
+      expect(el('h1').textContent).toBe('Kernel');
+      await click('edit-hub');
+      await change(id('hub-name'), 'Systems');
+      await click('hub-up');
+      await click('save-hub');
+      const hub = actions.listHubs.run(db, {}).find((h) => h.title === 'Systems')!;
+      expect(hub.sourceIds).toHaveLength(3);
+      expect(actions.listHubs.run(db, {})[1].id).toBe(hub.id);
+      await change(id('select-' + first.item.id), true);
+      await change(id('select-' + third.item.id), true, true);
+      expect(id('selection').textContent).toContain('已选 3 项');
+      await click('compare');
+      expect(id('result').querySelectorAll('tbody tr')).toHaveLength(3);
+      await click('export-result');
+      await click('export-file');
+      expect(exports[1]).toContain('对比分析');
+      await key('Escape');
+      for (const period of ['daily', 'weekly']) {
+        await click(period);
+        expect(id('result').textContent).toContain('Systems');
+        await key('Escape');
+      }
+      await click('history');
+      expect(el('.modal-card.history').querySelectorAll('.modal-body button')).toHaveLength(2);
+      await click(el('.history .modal-body button'));
+      await click('export-result');
+      await click('export-archive');
+      expect(db.getWorkbenchSettings().notesDirectory).toBeTruthy();
+      await act(async () => {
+        await vi.waitFor(() => expect(exports[2]).toContain('周报'));
+      });
+      await key('Escape');
+      await click('export-item');
+      await click('export-copy');
+      expect(exports[3]).toContain('https://example.org/');
+      await click('edit-hub');
+      await click('hub-remove');
+      await click('hub-remove');
+      expect(actions.listHubs.run(db, {}).some((h) => h.id === hub.id)).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('gates PDF actions, runs domain prompts and applies only enabled themes and custom actions', async () => {
+    const { document, db, click, el, id, key, change } = await phaseTwo();
+    try {
+      await click('release-item');
+      expect(id('result').textContent).toContain('GitHub');
+      await key('Escape');
+      await click('nav-paper');
+      await click('venue-OSDI');
+      expect(id('conference')).toBeTruthy();
+      expect(document.querySelector('[data-testid=extract]')).toBeNull();
+      await click('methods');
+      expect(id('result').textContent).toContain('研究方法');
+      await key('Escape');
+      await click('theme');
+      await click('theme-matcha');
+      expect(document.documentElement.getAttribute('data-theme')).toBe('matcha');
+      await click('open-packs');
+      await change(
+        id('manifest'),
+        JSON.stringify({
+          id: 'forest',
+          name: 'Forest',
+          version: '1.0.0',
+          actions: [{ id: 'note', title: 'Note', prompt: 'Compare kernel' }],
+          theme: { id: 'leaf', name: 'Leaf', tokens: { '--bg-canvas': '#abc' } },
+        })
+      );
+      await click('preview-pack');
+      await click('install-pack');
+      expect(id('pack-forest')).toBeTruthy();
+      await key('Escape');
+      await click('theme');
+      await click('theme-leaf');
+      expect(document.documentElement.style.getPropertyValue('--bg-canvas')).toBe('#abc');
+      await click('action-forest:note');
+      expect(id('result').textContent).toContain('Note');
+      await key('Escape');
+      await click('open-packs');
+      await click(el('[data-testid=pack-forest] button'));
+      expect(document.querySelector('[data-testid="action-forest:note"]')).toBeNull();
+      expect(db.getWorkbenchSettings().customThemeId).toBeNull();
+      await click(el('[data-testid=pack-forest] button:last-child'));
+      expect(document.querySelector('[data-testid=pack-forest]')).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+  it('waits for native occlusion, remembers drawer decisions and keeps keyboard focus and independent drafts', async () => {
+    const { mock, document, db, api, click, el, id, key, change, first, second, win } =
+      await phaseTwo();
+    try {
+      await click('assistant-toggle');
+      const textarea = () => el('#copilot-prompt-textarea') as HTMLTextAreaElement;
+      await change(textarea(), 'draft 1');
+      el('.reader-scroll').scrollTop = 300;
+      await key('j');
+      expect(document.activeElement).toBe(id('item-' + second.item.id));
+      expect(el('.reader-scroll').scrollTop).toBe(0);
+      expect(textarea().value).toBe('');
+      await change(textarea(), 'draft 2');
+      await key('k');
+      expect(document.activeElement).toBe(id('item-' + first.item.id));
+      expect(textarea().value).toBe('draft 1');
+      await click('context-global');
+      expect(textarea().value).toBe('');
+      await click('context-item');
+      expect(textarea().value).toBe('draft 1');
+      const resize = async (n: number) =>
+        act(async () => {
+          Object.assign(win, { innerWidth: n });
+          win.dispatchEvent(new Event('resize'));
+        });
+      await resize(1359);
+      expect(id('assistant').getAttribute('role')).toBe('dialog');
+      await key('Escape');
+      await resize(1360);
+      expect(document.querySelector('.copilot-pane')).toBeNull();
+      expect(db.getWorkbenchSettings().assistantOpen).toBe(false);
+      let unlock!: () => void;
+      const previous = api.setStageOcclusion;
+      Object.assign(api, {
+        setStageOcclusion: (n: number) =>
+          n
+            ? new Promise((resolve) => {
+                unlock = () => resolve(previous!(n));
+              })
+            : undefined,
+      });
+      await click('add');
+      expect(document.querySelector('[data-testid="wizard"]')).toBeNull();
+      await act(async () => unlock());
+      expect(id('wizard')).toBeTruthy();
+      await key('Escape');
+      api.setStageOcclusion = () => null;
+      await click('theme');
+      expect(document.querySelector('[data-testid="theme-menu"]')).toBeNull();
+      api.setStageOcclusion = previous;
+      mock.setMessages(
+        ['A', 'B'].map((name): MessageRecord => ({
+          id: name,
+          threadName: name,
+          platform: 'wechat',
+          senderName: name,
+          bridgeType: 'dbus_passive',
+          body: 'Message ' + name,
+          receivedAt: new Date().toISOString(),
+          isRedacted: false,
+          isUnread: true,
+          priority: 'normal',
+          aiDraftReply: null,
+          aiSummary: null,
+          aiProvenance: 'none',
+          dedupeKey: name,
+          meta: {},
+        }))
+      );
+      await click('nav-messages');
+      await change(id('message-draft'), 'reply A');
+      await click('message-B');
+      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('');
+      await click('message-A');
+      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('reply A');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('guides all three login flows, shows sync counts and confirms uncertain Spotify feeds', async () => {
+    const { db, api, click, id, key, document, first } = await phaseTwo();
+    try {
+      const logins: string[] = [];
+      api.getSessionStatus = async (platform) => ({
+        platform,
+        verification: 'unknown',
+        cookieHint: true,
+      });
+      api.openProviderLogin = async (platform) => {
+        logins.push(platform);
+        return {
+          committed: true,
+          activeTarget: 'media',
+          visible: true,
+          currentUrl: null,
+          embeddedFocused: false,
+          isLoading: false,
+          lastBlockedUrl: null,
+        };
+      };
+      api.syncSessionSubscriptions = async (platform) => ({
+        platform,
+        authenticated: true,
+        imported: 3,
+        updated: 2,
+        skipped: 1,
+        warnings: [],
+        ambiguous:
+          platform === 'spotify'
+            ? [
+                {
+                  candidateId: 'test',
+                  spotifyTitle: 'Show',
+                  spotifyPublisher: 'Station',
+                  options: [
+                    {
+                      title: 'Podcast',
+                      author: 'Station',
+                      feedUrl: 'https://example.org/feed',
+                      siteUrl: 'https://example.org',
+                      artworkUrl: null,
+                      confidence: 0.75,
+                    },
+                  ],
+                },
+              ]
+            : [],
+      });
+      await click('add');
+      await click('loginTab');
+      expect(id('wizard').textContent).toContain('检测到登录记录');
+      for (const p of ['bilibili', 'youtube', 'spotify']) {
+        await click('login-' + p);
+        expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+        await click('sync-login');
+        expect(id('wizard').textContent).toContain('导入 3 · 更新 2 · 跳过 1 · 失败 0');
+      }
+      expect(logins).toEqual(['bilibili', 'youtube', 'spotify']);
+      expect(id('wizard').textContent).toContain('确认播客订阅源');
+      const feeds: string[] = [];
+      api.resolveAmbiguousPodcast = async ({ feedUrl }) => {
+        feeds.push(feedUrl);
+        return { source: first.source, unreadCounts: db.getUnreadCounts() };
+      };
+      await click('resolve-podcast');
+      expect(feeds).toEqual(['https://example.org/feed']);
+      expect(id('wizard').textContent).not.toContain('确认播客订阅源');
+      await key('Escape');
+      await click('add');
+      expect(id('urlTab').getAttribute('aria-selected')).toBe('true');
+      await key('Escape');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('detects GitHub, Bilibili and YouTube inputs, preserves errors and submits only selected OPML feeds', async () => {
+    const { document, db, api, click, el, id, change } = await phaseTwo();
+    const { connectors, previewSource } = await import('../src/core/pipelines/registry.js');
+    const github = vi.spyOn(connectors, 'github').mockImplementation(async (source) => [
+      {
+        sourceId: source.id,
+        canonicalExternalId: 'github:owner/project/release',
+        title: 'Example release',
+        platform: 'github',
+        partition: 'newsletter',
+        url: 'https://github.com/owner/project/releases',
+        publishedAt: new Date().toISOString(),
+      },
+    ]);
+    try {
+      const { normalizeAddress } = await import('../src/renderer/components/SubscriptionWizard.js');
+      expect(
+        (await previewSource({ urlOrHandle: normalizeAddress('123456', false) })).platform
+      ).toBe('bilibili');
+      expect(
+        (await previewSource({ urlOrHandle: normalizeAddress('@alice', false) })).platform
+      ).toBe('github');
+      expect(
+        (await previewSource({ urlOrHandle: 'https://space.bilibili.com/123456/video?tid=0' }))
+          .canonicalHandle
+      ).toBe('uid:123456');
+      expect(normalizeAddress('@alice', true)).toBe('https://www.youtube.com/@alice');
+      expect(normalizeAddress('example.org/rss', false)).toBe('https://example.org/rss');
+      await click('add');
+      const address = el('#add-src-url') as HTMLInputElement;
+      const submit = () =>
+        act(async () => {
+          el('.sources-add-form').dispatchEvent(
+            new Event('submit', { bubbles: true, cancelable: true })
+          );
+        });
+      await change(address, 'bad');
+      await submit();
+      expect(address.value).toBe('bad');
+      expect(el('[role=alert]')).toBeTruthy();
+      await change(address, 'owner/project');
+      await submit();
+      expect(id('wizard').textContent).toContain('Example release');
+      await change(el('#add-src-kind'), 'document');
+      await change(el('.checks input'), true);
+      await change(el('.sources-add-form > label input[type=checkbox]'), true);
+      await submit();
+      const source = db.listSources().find((s) => s.canonicalHandle === 'github:owner/project:releases')!;
+      expect(source).toMatchObject({ muteFromAll: true, config: { medium: 'document' } });
+      const hub = queryStream(db, { scope: { kind: 'hub', hubId: 'research' } });
+      expect(hub.groups[0].items[0]).toMatchObject({ title: 'Example release', medium: 'document' });
+      expect(queryStream(db, { scope: { kind: 'all' } }).total).toBe(6);
+      await expect(actions.subscribeSource.run(db, {
+        urlOrHandle: 'owner/missing',
+        hubIds: ['missing-hub'],
+      })).rejects.toThrow();
+      expect(db.listSources().some((s) => s.canonicalHandle.includes('owner/missing'))).toBe(false);
+      let selected = '';
+      api.importOpmlOrCsv = async (_, content) => {
+        selected = content;
+        return {
+          totalParsed: 1,
+          imported: 1,
+          skipped: 0,
+          updated: 0,
+          unreadCounts: db.getUnreadCounts(),
+        };
+      };
+      await click('bulkTab');
+      await change(
+        el('#opml-csv-textarea'),
+        '<opml version="2.0"><body><outline text="A" xmlUrl="https://example.org/alpha"/><outline text="B" xmlUrl="https://example.org/bravo"/></body></opml>'
+      );
+      await click(el('#sources-batch-import-btn'));
+      expect(document.querySelectorAll('.checks input')).toHaveLength(2);
+      await change(el('.checks input'), false);
+      await click(el('#sources-batch-import-btn'));
+      expect(selected).not.toContain('/alpha');
+      expect(selected).toContain('/bravo');
+    } finally {
+      github.mockRestore();
+      db.close();
+    }
+  });
   it('mounts at 1280px compact viewport without blocking drawer (P2-01), supports empty-stream sign-in stage (P1-06), toggles native mode with b while unfocused (P1-23), and closes native stage on partition switch (P1-05)', async () => {
     const { win, document } = setupLinkedomGlobals(1280);
     const harness = createBaseMockBridge();
@@ -592,16 +1273,15 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       dispatchDomKeyDown(win, { key: '3' });
     });
     const openImportBtn = Array.from(document.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('导入或登录订阅')
+      (b.textContent ?? '').includes('添加订阅与账号')
     );
     expect(openImportBtn).toBeDefined();
     await act(async () => {
       openImportBtn!.click();
     });
 
-    const syncBiliBtn = Array.from(document.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('同步 B 站已登录关注')
-    );
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="loginTab"]')!.click());
+    const syncBiliBtn = document.querySelector<HTMLButtonElement>('[data-testid="sync-bilibili"]')!;
     expect(syncBiliBtn).toBeDefined();
     await act(async () => {
       syncBiliBtn!.click();
@@ -609,7 +1289,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
 
     // Even with zero podcast items, the authentication stage mounts `#stage-embed-slot`!
     expect(document.getElementById('stage-embed-slot')).not.toBeNull();
-    expect(document.body.textContent).toContain('正在登录 BILIBILI 持久化会话');
+    expect(document.body.textContent).toContain('我已登录，立即同步订阅');
   });
 
   it('prevents stale Discovery & Copilot responses from overwriting switched selections (P1-18), enforces nested overlay Escape/IME order & Command Palette focus sync (P1-24..P1-26)', async () => {
@@ -725,13 +1405,11 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     expect(document.body.textContent).not.toContain('STALE DISCOVERY ITEM');
 
     // 3. Nested overlays: open Settings, open Command Palette on top (`Ctrl+K`), test composing Escape (`keyCode: 229`) vs real Escape (`P1-24`, `P1-25`)
-    const settingsBtn = Array.from(document.querySelectorAll('button')).find((b) =>
-      (b.getAttribute('title') ?? '').includes('工作台与隐私安全设置')
-    )!;
+    const settingsBtn = document.querySelector<HTMLButtonElement>('#rail-open-settings-btn')!;
     await act(async () => {
       settingsBtn.click();
     });
-    expect(document.querySelector('[aria-label="工作台与隐私安全设置"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="settings"]')).not.toBeNull();
 
     await act(async () => {
       dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
@@ -749,7 +1427,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     // Focusing a specific Command Palette button (`nav-podcast`) synchronizes active selection (`P1-26`)
     const podcastCmdBtn = Array.from(
       paletteDialog!.querySelectorAll<HTMLButtonElement>('.palette-item')
-    ).find((b) => (b.textContent ?? '').includes('播客电台'))!;
+    ).find((b) => (b.textContent ?? '').includes('音频'))!;
     await act(async () => {
       podcastCmdBtn.focus();
       podcastCmdBtn.dispatchEvent(new Event('focusin', { bubbles: true }));
@@ -761,7 +1439,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       dispatchDomKeyDown(paletteDialog!, { key: 'Escape' });
     });
     expect(document.querySelector('[aria-label="全局命令面板"]')).toBeNull();
-    expect(document.querySelector('[aria-label="工作台与隐私安全设置"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="settings"]')).not.toBeNull();
   });
 
   it('verifies provenance grounding after PDF extraction (P0-03, P1-20, P1-22), arXiv venue filters (P1-21), verified Telegram reply destination & filtered incoming messages (P0-02, P1-27), and worker Copilot purge cancellation (P1-19)', async () => {
@@ -897,10 +1575,10 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     // 1. Both `arXiv Systems` and `arXiv AI` filter pills exist (`P1-21`)
     expect(document.body.textContent).toContain('arXiv Systems');
     expect(document.body.textContent).toContain('arXiv AI');
-    // 2. Historical Flash digest still displays `DSH Live · V4.1-Flash` despite active model being V4-Pro (`P1-20`)
-    expect(document.body.textContent).toContain('DSH Live · V4.1-Flash');
+    // 2. Historical Flash digest still displays `DeepSeek 生成 · V4.1-Flash` despite active model being V4-Pro (`P1-20`)
+    expect(document.body.textContent).toContain('DeepSeek 生成 · V4.1-Flash');
     // 3. Stale abstract digest after PDF extraction is explicitly flagged & has ZERO PDF jump buttons (`P0-03`, `P1-22`)
-    expect(document.body.textContent).toContain('生成于全文提取前 (Abstract-Only 基准)');
+    expect(document.body.textContent).toContain('生成于全文提取前');
     expect(document.querySelectorAll('.digest-callout .transcript-seek-btn')).toHaveLength(0);
 
     // Switch to Messages (`7`):
@@ -909,7 +1587,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     });
     // Select WeChat filter pill -> emit incoming Telegram message -> WeChat stream MUST NOT show Telegram (`P1-27`)
     const wxFilterPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-      (b) => b.textContent === 'WeChat'
+      (b) => b.textContent === '微信'
     )!;
     await act(async () => {
       wxFilterPill.click();
@@ -1138,7 +1816,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     );
     expect(jumpBtns).toHaveLength(1);
     expect(jumpBtns[0]!.textContent).toBe('[p. 1]');
-    articleRoot.unmount();
+    await act(async()=>articleRoot.unmount());
     articleContainer.remove();
 
     // Mount full `<App />` at 1280px compact viewport
@@ -1187,7 +1865,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     await act(async () => {
       dispatchDomKeyDown(win, { key: '5' });
     });
-    const selectedStreamCard = document.querySelector<HTMLButtonElement>('.stream-card.selected');
+    const selectedStreamCard = document.querySelector<HTMLButtonElement>('.stream-card[aria-pressed="true"]');
     expect(selectedStreamCard?.getAttribute('aria-pressed')).toBe('true');
     expect(document.body.textContent).toContain('送检 14/18 个非空页，单页采样上限 1,700 字符');
     expect(document.querySelectorAll('.digest-callout .transcript-seek-btn')).toHaveLength(1);
@@ -1208,9 +1886,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         meridianPdfUrl: `meridian-pdf://local/${'b'.repeat(64)}.pdf`,
       };
     };
-    const extractBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      (b.textContent ?? '').includes('提取 PDF 全文')
-    );
+    const extractBtn = document.querySelector<HTMLButtonElement>('[data-testid="extract-only"]')!;
     if (extractBtn) {
       await act(async () => {
         extractBtn.click();
@@ -1268,9 +1944,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
             unreadCounts: { all: 3, video: 0, podcast: 1, newsletter: 0, paper: 2, discovery: 0, messages: 1 },
           });
       });
-    const refreshBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => (b.textContent ?? '').includes('刷新全部订阅')
-    )!;
+    const refreshBtn = document.querySelector<HTMLButtonElement>('#rail-sync-all-btn')!;
     await act(async () => {
       refreshBtn.click();
     });
@@ -1306,12 +1980,11 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     const savedBuffer = (globalThis as Record<string, unknown>).Buffer;
     (globalThis as Record<string, unknown>).Buffer = undefined;
     try {
-      const openSourcesBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-        (b) => (b.textContent ?? '').includes('订阅接入与同步')
-      )!;
+      const openSourcesBtn = document.querySelector<HTMLButtonElement>('[data-testid="add"]')!;
       await act(async () => {
         openSourcesBtn.click();
       });
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
 
       const setTextareaValue = async (val: string) => {
         const ta = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
@@ -1607,14 +2280,12 @@ process.exit(0);
     await act(async () => {
       blankCard.click();
     });
-    const combinedBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      (b.textContent ?? '').includes('提取 PDF 并生成全文拆解')
-    )!;
+    const combinedBtn = document.querySelector<HTMLButtonElement>('[data-testid="extract"]')!;
     await act(async () => {
       combinedBtn.click();
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(document.querySelector('.toast-banner')?.textContent).toContain('摘要生成失败: DSH 沙箱连接中断');
+    expect(document.querySelector('.toast-banner')?.textContent).toContain('摘要生成失败');
     expect(document.querySelector('.toast-banner')?.textContent).not.toContain(
       '已基于公开摘要元数据生成提炼'
     );
@@ -1626,7 +2297,7 @@ process.exit(0);
         releaseItemADigest = () => resolve({ item: paperBlankPdf });
       });
     const runDigestBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => (b.textContent ?? '').includes('DSH 深度摘要')
+      (b) => (b.textContent ?? '').includes('生成摘要')
     )!;
     await act(async () => {
       runDigestBtn.click();
@@ -1679,12 +2350,8 @@ process.exit(0);
       });
     };
 
-    const embedTabBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      (b.textContent ?? '').includes('内嵌无痕原版 PDF')
-    )!;
-    const readerTabBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      (b.textContent ?? '').includes('学术导读与页级拆解')
-    )!;
+    const embedTabBtn = document.querySelector<HTMLButtonElement>('[data-testid="embed"]')!;
+    const readerTabBtn = document.querySelector<HTMLButtonElement>('[data-testid="read"]')!;
 
     // Start Nav A (suspended), return to reader, start Nav B (resolves), then reject Nav A with `ERR_ABORTED`
     await act(async () => {
@@ -1744,14 +2411,14 @@ process.exit(0);
     });
     const syncSpotifyOpt = Array.from(
       document.querySelectorAll<HTMLButtonElement>('.palette-item')
-    ).find((b) => (b.textContent ?? '').includes('同步 Spotify 播客'))!;
+    ).find((b) => (b.textContent ?? '').includes('Spotify'))!;
     await act(async () => {
       syncSpotifyOpt.click();
       await new Promise((r) => setTimeout(r, 20));
     });
     // PDF stage MUST still own `#stage-embed-slot` (`meridian-pdf-ephemeral`, NOT `persist:meridian-media`)!
     expect(document.getElementById('stage-embed-slot')).toBeTruthy();
-    expect(document.body.textContent).toContain('meridian-pdf-ephemeral');
+    expect(document.getElementById('stage-embed-slot')?.dataset.target).toBe('pdf');
     expect(document.body.textContent).toContain('1 条同步提示');
 
     // 5. `P1-17`: Retry Spotify warning -> clean retry clears diagnostic banner; then Telegram error routes `重试同步` to `syncTelegramNow`
@@ -1821,9 +2488,7 @@ process.exit(0);
     expect(document.body.textContent).not.toContain('条同步提示');
 
     // 6. `P1-24` & `P1-26`: Open Settings -> focus `#setting-dsh-model` -> open Command Palette (`Ctrl+K`) -> mixed pointer hover on `#palette-opt-3` syncs DOM focus -> Escape restores `#setting-dsh-model`!
-    const settingsBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      (b.textContent ?? '').includes('设置与密钥保险箱')
-    )!;
+    const settingsBtn = document.querySelector<HTMLButtonElement>('#rail-open-settings-btn')!;
     await act(async () => {
       settingsBtn.focus();
       settingsBtn.click();
@@ -2163,7 +2828,7 @@ process.exit(0);
     });
     const runSpotCmd = () =>
       Array.from(document.querySelectorAll<HTMLButtonElement>('.palette-item')).find((b) =>
-        (b.textContent ?? '').includes('同步 Spotify 播客')
+        (b.textContent ?? '').includes('Spotify')
       )!;
     await act(async () => {
       runSpotCmd().click();
@@ -2199,7 +2864,7 @@ process.exit(0);
           });
       });
     const postLoginSyncBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => (b.textContent ?? '').includes('已完成登录，立即同步订阅')
+      (b) => (b.textContent ?? '').includes('我已登录，立即同步订阅')
     )!;
     await act(async () => {
       postLoginSyncBtn.click();
@@ -2249,7 +2914,16 @@ process.exit(0);
         unreadCounts: { all: 5, video: 1, podcast: 0, newsletter: 1, paper: 3, discovery: 0, messages: 0 },
       };
     };
-    harness.api.addSource = async () => ({
+    harness.api.previewSource = async () => ({
+      kind: 'newsletter',
+      platform: 'rss',
+      canonicalHandle: 'flaky',
+      siteUrl: 'https://flaky.example.com',
+      title: 'Flaky Source',
+      documents: false,
+      sampleItems: [],
+    });
+    harness.api.subscribeSource = async () => ({
       source: {
         id: 'src_specific_retry_42',
         kind: 'newsletter',
@@ -2286,6 +2960,7 @@ process.exit(0);
       await Promise.resolve();
     });
     const addForm = document.querySelector('.sources-add-form') as HTMLFormElement;
+    await act(async()=>{addForm.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}))})
     const formPropsKey = Object.keys(addForm).find((k) => k.startsWith('__reactProps$'));
     await act(async () => {
       await (
@@ -2344,7 +3019,7 @@ process.exit(0);
       await new Promise((r) => setTimeout(r, 15));
     });
     const quickPromptBtns = () =>
-      Array.from(document.querySelectorAll<HTMLButtonElement>('.copilot-pane .filter-pill'));
+      Array.from(document.querySelectorAll<HTMLButtonElement>('.quick-prompt-grid .filter-pill'));
     await act(async () => {
       quickPromptBtns()[0]!.click();
       await new Promise((r) => setTimeout(r, 10));
@@ -2765,7 +3440,7 @@ process.exit(0);
 
     // Call 2: Start post-login sync from auth stage #1 (suspended)
     const postLoginSyncBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => (b.textContent ?? '').includes('已完成登录，立即同步订阅')
+      (b) => (b.textContent ?? '').includes('我已登录，立即同步订阅')
     )!;
     expect(postLoginSyncBtn).toBeTruthy();
     await act(async () => {
@@ -2775,7 +3450,7 @@ process.exit(0);
 
     // Close auth stage #1 while Call 2 is suspended
     const returnReaderBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => (b.textContent ?? '').includes('返回阅读器')
+      (b) => (b.textContent ?? '').includes('返回工作台')
     )!;
     await act(async () => {
       returnReaderBtn.click();
@@ -2804,7 +3479,7 @@ process.exit(0);
     });
     const openVideoEmbedBtn = Array.from(
       document.querySelectorAll<HTMLButtonElement>('button')
-    ).find((b) => (b.textContent ?? '').includes('原生画质播放'))!;
+    ).find((b) => (b.textContent ?? '').includes('播放视频'))!;
     await act(async () => {
       openVideoEmbedBtn.click();
       await new Promise((r) => setTimeout(r, 20));
@@ -2850,6 +3525,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
     const opmlTextarea = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
     const taPropsKey = Object.keys(opmlTextarea).find((k) => k.startsWith('__reactProps$'))!;
     await act(async () => {
@@ -3060,7 +3736,7 @@ process.exit(0);
       await new Promise((r) => setTimeout(r, 15));
     });
     const playYtBtn2 = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => (b.textContent ?? '').includes('原生画质播放')
+      (b) => (b.textContent ?? '').includes('播放视频')
     )!;
     await act(async () => {
       playYtBtn2.click();
@@ -3088,6 +3764,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
     const opmlTa2 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
     const opmlTa2Key = Object.keys(opmlTa2).find((k) => k.startsWith('__reactProps$'))!;
     await act(async () => {
@@ -3231,9 +3908,7 @@ process.exit(0);
 
     // 7. Round-8 `P1-04` (filter-driven reader transition) & `P1-17` A & B (immediate initial import commit + generation-guarded refresh):
     // Close current video stage back to reader mode, ensure `videoItem` is starred while `groundedPaperAfterDigest` is unstarred (first in `all`):
-    const closeBackBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => (b.textContent ?? '').includes('AI 摘要与笔记') || (b.textContent ?? '').includes('返回阅读器')
-    );
+    const closeBackBtn = document.querySelector<HTMLButtonElement>('[data-testid="read"]')!;
     if (closeBackBtn) {
       await act(async () => {
         closeBackBtn.click();
@@ -3288,7 +3963,7 @@ process.exit(0);
       await new Promise((r) => setTimeout(r, 15));
     });
     const biliOpt = Array.from(document.querySelectorAll<HTMLElement>('.palette-item')).find((el) =>
-      (el.textContent ?? '').includes('B 站')
+      (el.textContent ?? '').includes('Bilibili')
     )!;
     await act(async () => {
       biliOpt.click();
@@ -3344,6 +4019,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
     const opmlTa3 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
     const opmlTa3Key = Object.keys(opmlTa3).find((k) => k.startsWith('__reactProps$'))!;
     await act(async () => {
@@ -3472,7 +4148,7 @@ process.exit(0);
         await new Promise((r) => setTimeout(r, 15));
       });
       const opt = Array.from(document.querySelectorAll<HTMLElement>('.palette-item')).find((el) =>
-        (el.textContent ?? '').includes('B 站')
+        (el.textContent ?? '').includes('Bilibili')
       )!;
       await act(async () => {
         opt.click();
@@ -3559,7 +4235,7 @@ process.exit(0);
       await new Promise((r) => setTimeout(r, 15));
     });
     const biliPaletteOpt2 = Array.from(document.querySelectorAll<HTMLElement>('.palette-item')).find(
-      (el) => (el.textContent ?? '').includes('B 站')
+      (el) => (el.textContent ?? '').includes('Bilibili')
     )!;
     await act(async () => {
       biliPaletteOpt2.click();
@@ -3568,7 +4244,7 @@ process.exit(0);
 
     const wxFilterPill = Array.from(
       document.querySelectorAll<HTMLButtonElement>('.filter-pill')
-    ).find((b) => (b.textContent ?? '').trim() === 'WeChat')!;
+    ).find((b) => (b.textContent ?? '').trim() === '微信')!;
     await act(async () => {
       wxFilterPill.click();
       await new Promise((r) => setTimeout(r, 20));
@@ -3583,7 +4259,7 @@ process.exit(0);
     });
     // User MUST still be on `通信桥接` (`messages`), NOT hijacked into video embed stage!
     expect(document.getElementById('stage-embed-slot')).toBeNull();
-    expect(document.querySelector('.stream-heading')?.textContent).toContain('通信桥接');
+    expect(document.querySelector('.stream-head h1')?.textContent).toContain('消息');
 
     // 2) WeChat -> Telegram filter change also advances `navigationSeq`!
     const tgFilterPill = Array.from(
@@ -3656,6 +4332,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
     const opmlTa4 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
     const opmlTa4Key = Object.keys(opmlTa4).find((k) => k.startsWith('__reactProps$'))!;
     await act(async () => {
@@ -3730,6 +4407,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
     const opmlTa5 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
     const opmlTa5Key = Object.keys(opmlTa5).find((k) => k.startsWith('__reactProps$'))!;
     await act(async () => {
@@ -3915,6 +4593,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
     for (let idx = 1; idx <= 9; idx += 1) {
       const ta = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
       const taKey = Object.keys(ta).find((k) => k.startsWith('__reactProps$'))!;

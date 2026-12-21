@@ -303,6 +303,7 @@ async function dispatch(
       let imported = 0;
       let updated = 0;
       let skipped = 0;
+      let failed = 0;
       const ambiguous = [];
       const warnings: string[] = [];
       const toSync = [];
@@ -372,7 +373,7 @@ async function dispatch(
               warnings.push(`未找到高置信度公开 RSS（可能为 Spotify 独占节目）：${title}`);
             }
           } catch (err) {
-            skipped++;
+            failed++;
             warnings.push(`${title}: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
@@ -380,6 +381,7 @@ async function dispatch(
 
       if (params.skipInitialSync !== true) {
         const batchRes = await syncSourcesBatched(toSync);
+        failed += batchRes.syncErrors.length;
         for (const err of batchRes.syncErrors) {
           warnings.push(err);
         }
@@ -390,6 +392,7 @@ async function dispatch(
         imported,
         updated,
         skipped,
+        failed,
         ambiguous,
         warnings,
         unreadCounts: db.getUnreadCounts(),
@@ -467,7 +470,7 @@ async function dispatch(
       const itemId = String(params.itemId);
       const item = db.getItemById(itemId);
       if (!item) throw new Error(`Paper item not found: ${itemId}`);
-      const pdfUrl = item.pdfUrl || (item.url.endsWith('.pdf') ? item.url : null);
+      const pdfUrl = item.pdfUrl || (/\.pdf(?:[?#]|$)/i.test(item.url) ? item.url : null);
       if (!pdfUrl) {
         throw new Error('该论文记录暂无直链 PDF，可切换至「内嵌阅读原版」在会议论文页查看或下载');
       }
@@ -683,6 +686,8 @@ async function dispatch(
           id: `a_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
           role: 'assistant',
           content: res.answer,
+          pdfPath: item?.localPdfPath,
+          suppliedPages: grounded?.suppliedPages,
           citations: result.citations,
           provenance: res.provenance,
           modelId: res.provenance === 'dsh_live' ? settings.dshModel : 'local-extractive',
@@ -807,7 +812,7 @@ async function dispatch(
         durationSec: 1480,
         summaryText: '深入解析 CachyOS BORE 调度器、eBPF sched_ext 与 Electron 40 原生持久化登录视图联动。',
         contentMd:
-          '## 视频技术要点\n\n- **零拷贝环形缓冲**：通过 `BPF_MAP_TYPE_RINGBUF` 降低内核态到用户态切换开销。\n- **持久化画质会话**：内嵌独立 `persist:meridian-media` 分区保留大会员高码率状态。',
+          '## 视频技术要点\n\n- **零拷贝环形缓冲**：通过 `BPF_MAP_TYPE_RINGBUF` 降低内核态到用户态切换开销。\n- **视频画质**：保留登录状态后，可继续使用会员高清画质。',
       });
 
       const wsjPod = upsertVisualFixtureIfUnprotected({
@@ -876,7 +881,7 @@ async function dispatch(
       if (nlItem) {
         db.saveItemDigest(
           nlItem.id,
-          '- **数学透明性**：将深度、时效与新颖度投影至三维单位单纯形 $\\Delta^2$，权重恒和为 `1.00`。\n- **隐私护盾**：第三方外部图片默认拦截追踪请求，需用户显式点击加载。',
+          '- **推荐偏好**：深度、时效与新颖度的权重合计为 100%。\n- **图片隐私**：点击后才会加载外部图片。',
           'dsh_live',
           'deepseek-flash'
         );

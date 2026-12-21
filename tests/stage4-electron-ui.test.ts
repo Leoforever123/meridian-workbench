@@ -809,17 +809,21 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
     for (const [themeLabel, vars] of [
       ['CSS Obsidian Dark', darkVars],
       ['CSS Archival Paper', paperVars],
+      ['CSS Matcha', parseCssThemeVariables(tokensCss, "[data-theme='matcha']")],
     ] as const) {
       const surfaces = [
         ['--bg-canvas', vars['--bg-canvas']!],
         ['--bg-surface-1', vars['--bg-surface-1']!],
         ['--bg-surface-2', vars['--bg-surface-2']!],
         ['--bg-inset', vars['--bg-inset']!],
+        ['--accent-signal-soft', vars['--accent-signal-soft']!],
       ];
       const readableFgs = [
         '--ink-primary',
         '--ink-secondary',
         '--ink-tertiary',
+        '--ink-muted',
+        '--accent-signal',
         '--accent-signal-text',
         '--semantic-verified',
         '--semantic-caution',
@@ -859,7 +863,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
     expect(workbenchCss).toMatch(
       /button,\s*input,\s*select,\s*textarea\s*\{[^}]*font-family:\s*inherit;/
     );
-    expect(workbenchCss).toContain('grid-template-columns: 56px 300px minmax(360px, 1fr);');
+    expect(workbenchCss).toContain('grid-template-rows: 52px minmax(0, 1fr);');
 
     // Simplex largest-remainder formatting always sums to exact 1.00 even when all sliders are 0 (`P2-03`)
     const zeroWeights = formatSimplexWeightStrings(computeSimplexWeights(0, 0, 0));
@@ -918,6 +922,9 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       'src/renderer/components/MessagingInbox.tsx',
       'src/renderer/components/Overlays.tsx',
       'src/renderer/components/PodcastAudioBar.tsx',
+      'src/renderer/components/Research.tsx',
+      'src/renderer/components/SubscriptionWizard.tsx',
+      'src/renderer/i18n/index.ts',
     ];
     for (const relPath of rendererFiles) {
       const src = fs.readFileSync(path.join(repoRoot, relPath), 'utf8');

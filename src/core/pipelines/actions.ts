@@ -1,9 +1,9 @@
 import path from 'node:path';
 import { z } from 'zod';
-import { LocaleSchema } from '../../shared/types.js';
+import { LocaleSchema, MediumSchema, type SourceRecord } from '../../shared/types.js';
 import { id, ids, highlightQuery, hubInput, streamQuery } from '../../shared/workbench.js';
-import type { MeridianDatabase } from '../database.js';
-import { connectors, previewSource } from './registry.js';
+import type { MeridianDatabase, UpsertItemInput } from '../database.js';
+import { connectors, previewSource, fetchSource } from './registry.js';
 import { previewOpml } from './universal-feed.js';
 import { syncSingleSource } from './seeds.js';
 import { deleteHub, getHub, hubMessages, listHubs, reorderHubs, saveHub } from './hubs.js';
@@ -46,34 +46,75 @@ function action<S extends z.ZodTypeAny, T>(
 ) {
   return {
     schema,
-    run: (db: MeridianDatabase, raw: unknown, upgrade?: Upgrade) => fn(db, schema.parse(raw), upgrade),
+    run: (db: MeridianDatabase, raw: unknown, upgrade?: Upgrade) =>
+      fn(db, schema.parse(raw), upgrade),
   };
 }
 
 export const actions = {
   listConnectors: action(empty, () => Object.keys(connectors)),
-  previewSource: action(source, (_, p) => previewSource(p)),
-  subscribeSource: action(source, async (db, p) => {
-    const stored =
-      !p.githubMode && db.listSources(true).find((s) => s.feedUrl === p.urlOrHandle && !s.subscribed);
-    const input = stored ? { ...stored, title: p.title || stored.title } : await previewSource(p);
-    const old = input.feedUrl
-      ? db.listSources(true).find((s) => s.feedUrl === input.feedUrl)
-      : undefined;
-    const { record } = db.upsertSource({
-      ...input,
-      platform: old?.platform ?? input.platform,
-      canonicalHandle: old?.canonicalHandle ?? input.canonicalHandle,
-      subscribed: true,
-      enabled: true,
+  previewSource: action(source, async (_, p) => {
+    // Website discovery has already parsed the feed. Only platform handles need a sample fetch.
+    let entries: UpsertItemInput[] | undefined;
+    const input = await previewSource(p, {}, (items) => {
+      entries = items;
     });
-    const syncRes = await syncSingleSource(db, record);
-    return {
-      source: db.listSources().find((s) => s.id === record.id)!,
-      syncRes,
-      unreadCounts: db.getUnreadCounts(),
+    const temporary: SourceRecord = {
+      id: 'preview',
+      feedUrl: null,
+      avatarUrl: null,
+      meta: {},
+      createdAt: '',
+      lastSyncedAt: null,
+      lastError: null,
+      subscribed: false,
+      enabled: false,
+      ...input,
     };
+    const samples: UpsertItemInput[] =
+      entries ?? (await fetchSource(temporary, { timeoutMs: 8000 }).catch(() => []));
+    const documents = !!samples.length && samples.every((item) => item.medium === 'document');
+    return { ...input, documents, sampleItems: samples.slice(0, 3).map(({ title }) => title) };
   }),
+  subscribeSource: action(
+    source.extend({
+      medium: MediumSchema.optional(),
+      hubIds: ids.optional(),
+      muteFromAll: z.boolean().optional(),
+    }),
+    async (db, p) => {
+      const stored =
+        !p.githubMode &&
+        db.listSources(true).find((s) => s.feedUrl === p.urlOrHandle && !s.subscribed);
+      const input = stored ? { ...stored, title: p.title || stored.title } : await previewSource(p);
+      const old = input.feedUrl
+        ? db.listSources(true).find((s) => s.feedUrl === input.feedUrl)
+        : undefined;
+      const record = db.transaction(() => {
+        const { record } = db.upsertSource({
+          ...input,
+          ...(p.medium ? { config: { ...old?.config, ...input.config, medium: p.medium } } : {}),
+          muteFromAll: p.muteFromAll ?? input.muteFromAll,
+          platform: old?.platform ?? input.platform,
+          canonicalHandle: old?.canonicalHandle ?? input.canonicalHandle,
+          subscribed: true,
+          enabled: true,
+        });
+        for (const hubId of p.hubIds ?? []) {
+          db.db
+            .prepare('INSERT OR IGNORE INTO hub_sources(hub_id,source_id) VALUES(?,?)')
+            .run(hubId, record.id);
+        }
+        return record;
+      });
+      const syncRes = await syncSingleSource(db, record);
+      return {
+        source: db.listSources().find((s) => s.id === record.id)!,
+        syncRes,
+        unreadCounts: db.getUnreadCounts(),
+      };
+    }
+  ),
   previewOpml: action(z.object({ content: z.string().max(5000000) }).strict(), (_, p) =>
     previewOpml(p.content)
   ),
@@ -102,7 +143,9 @@ export const actions = {
     empty,
     (db) =>
       db.db
-        .prepare('SELECT id,platform,thread_name AS threadName FROM bridge_sources ORDER BY thread_name')
+        .prepare(
+          'SELECT id,platform,thread_name AS threadName FROM bridge_sources ORDER BY thread_name'
+        )
         .all() as Array<{ id: string; platform: string; threadName: string }>
   ),
   listHubMessages: action(hub, (db, p) => hubMessages(db, p.hubId)),
@@ -170,6 +213,8 @@ export const actions = {
 type ActionMap = typeof actions;
 export type LedgerApi = {
   [K in keyof ActionMap]: (
-    ...args: {} extends z.input<ActionMap[K]['schema']> ? [] : [payload: z.input<ActionMap[K]['schema']>]
+    ...args: {} extends z.input<ActionMap[K]['schema']>
+      ? []
+      : [payload: z.input<ActionMap[K]['schema']>]
   ) => Promise<Awaited<ReturnType<ActionMap[K]['run']>>>;
 };

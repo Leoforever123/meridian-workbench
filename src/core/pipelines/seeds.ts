@@ -1,3 +1,4 @@
+import { MediumSchema } from '../../shared/types.js';
 import type { SeedSyncReport, SourceRecord } from '../../shared/types.js';
 import type { MeridianDatabase, UpsertSourceInput } from '../database.js';
 import type { SafeFetchOptions } from '../ssrf-fetcher.js';
@@ -126,7 +127,22 @@ export async function syncSingleSource(
   try {
     const items = await fetchSource(source, fetchOpts);
     db.transaction(() => {
-      for (const item of items) db.upsertItem(item, false);
+      const override = MediumSchema.safeParse(source.config?.medium);
+      for (const item of items) {
+        if (override.success) {
+          item.medium = override.data;
+          item.partition = (
+            {
+              article: 'newsletter',
+              audio: 'podcast',
+              video: 'video',
+              paper: 'paper',
+              document: 'paper',
+            } as const
+          )[override.data];
+        }
+        db.upsertItem(item, false);
+      }
     });
     db.markSourceSynced(source.id, null);
     return { sourceId: source.id, count: items.length, error: null };

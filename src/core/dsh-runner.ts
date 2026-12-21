@@ -1841,7 +1841,12 @@ export async function askCopilotWithDsh(options: {
   signal?: AbortSignal;
   onProgress?: (ev: DshProgressEvent) => void;
   spawnImpl?: SpawnProcessFn;
-}): Promise<{ answer: string; provenance: AiProvenance; fallbackReason?: string }> {
+}): Promise<{
+  answer: string;
+  provenance: AiProvenance;
+  fallbackReason?: string;
+  suppliedPages?: number[];
+}> {
   const historyBlock = options.history
     .slice(-6)
     .map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 600)}`)
@@ -1920,7 +1925,7 @@ export async function askCopilotWithDsh(options: {
             copilotSuppliedPageNumbers
           )
         : res.text;
-    return { answer: cleaned, provenance: 'dsh_live' };
+    return { answer: cleaned, suppliedPages: copilotSuppliedPageNumbers, provenance: 'dsh_live' };
   }
 
   return {

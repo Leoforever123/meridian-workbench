@@ -1,3 +1,5 @@
+import { useStrings } from '../i18n/index.js';
+import type { Citation } from '../../shared/workbench.js';
 import React from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import rehypeKatex from 'rehype-katex';
@@ -84,7 +86,36 @@ function createRemarkVerifiedCitationsPlugin(
   };
 }
 
+// Only indices in plain text with a matching returned reference become controls.
+function itemReferences(count: number) {
+  return () => (tree: MdastNodeLike) => {
+    function visit(parent: MdastNodeLike) {
+      if (!parent.children || SKIP_CITATION_NODE_TYPES.has(parent.type)) return;
+      parent.children = parent.children.flatMap((node): MdastNodeLike[] => {
+        if (node.type !== 'text' || !node.value) {
+          visit(node);
+          return [node];
+        }
+        return node.value
+          .split(/(\[\d+\])/)
+          .filter(Boolean)
+          .map((value) => {
+            const index = /^\[(\d+)\]$/.exec(value)?.[1];
+            return index && Number(index) > 0 && Number(index) <= count
+              ? {
+                  type: 'itemRef',
+                  data: { hName: 'meridian-item-ref', hProperties: { 'data-index': index } },
+                }
+              : { type: 'text', value };
+          });
+      });
+    }
+    visit(tree);
+  };
+}
 export interface MarkdownArticleProps {
+  citations?: Citation[];
+  onCite?: (id: string) => void;
   markdown: string;
   className?: string;
   /** Non-zero ONLY when PDF extraction & digest grounding are verified (`P1-22`) */
@@ -98,12 +129,15 @@ export interface MarkdownArticleProps {
 
 export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
   markdown,
+  citations = [],
+  onCite,
   className,
   verifiedPdfPageCount = 0,
   allowedPdfPages,
   onJumpToPdfPage,
   allowRemoteImages = false,
 }) => {
+  const t = useStrings();
   const [revealedImages, setRevealedImages] = React.useState<Record<string, boolean>>({});
 
   React.useEffect(() => {
@@ -128,16 +162,33 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
         ? [
             remarkGfm,
             remarkMath,
+            itemReferences(citations.length),
             createRemarkVerifiedCitationsPlugin(effectiveMaxPage, allowedPdfPages),
           ]
-        : [remarkGfm, remarkMath],
+        : [remarkGfm, remarkMath, itemReferences(citations.length)],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [effectiveMaxPage, allowedPagesKey]
+    [effectiveMaxPage, allowedPagesKey, citations.length]
   );
 
   const components = React.useMemo<Components>(
     () =>
       ({
+        'meridian-item-ref': (props: Record<string, unknown>) => {
+          const i = Number(props['data-index']);
+          const ref = citations[i - 1];
+          return ref && onCite ? (
+            <button
+              className="cite"
+              title={ref.title}
+              data-testid={'cite-' + i}
+              onClick={() => onCite(ref.itemId)}
+            >
+              [{i}]
+            </button>
+          ) : (
+            <span>[{i}]</span>
+          );
+        },
         'meridian-page-ref': (props: Record<string, unknown>) => {
           const pageNumber = Number(props['data-page']);
           const label = typeof props['data-label'] === 'string' ? props['data-label'] : '';
@@ -157,7 +208,7 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
               type="button"
               className="transcript-seek-btn"
               style={{ margin: '0 2px', padding: '1px 6px' }}
-              title={`在无痕内嵌 PDF 视图中跳转至第 ${pageNumber} 页（共 ${effectiveMaxPage} 页）`}
+              title={t.page.replace('{n}', String(pageNumber))}
               onClick={(ev) => {
                 ev.preventDefault();
                 onJumpToPdfPage(pageNumber);
@@ -186,50 +237,59 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
             </a>
           );
         },
-      img({ src, alt }: { src?: string; alt?: string }) {
-        if (!src || !src.startsWith('https://')) {
-          return null;
-        }
-        if (!allowRemoteImages && !revealedImages[src]) {
-          let host = '远程图片';
-          try {
-            host = new URL(src).hostname;
-          } catch {
-            // ignore
+        img({ src, alt }: { src?: string; alt?: string }) {
+          if (!src || !src.startsWith('https://')) {
+            return null;
           }
+          if (!allowRemoteImages && !revealedImages[src]) {
+            let host = t.image;
+            try {
+              host = new URL(src).hostname;
+            } catch {
+              // ignore
+            }
+            return (
+              <button
+                type="button"
+                className="btn btn-compact"
+                style={{
+                  margin: '6px 0',
+                  maxWidth: '100%',
+                  height: 'auto',
+                  minHeight: '28px',
+                  padding: '5px 10px',
+                  whiteSpace: 'normal',
+                  textAlign: 'left',
+                  wordBreak: 'break-word',
+                }}
+                onClick={() => setRevealedImages((prev) => ({ ...prev, [src]: true }))}
+                title={t.remote}
+              >
+                {t.image} ({alt ? `${alt.slice(0, 28)} · ` : ''}
+                {host})
+              </button>
+            );
+          }
+          return <img src={src} alt={alt ?? ''} loading="lazy" referrerPolicy="no-referrer" />;
+        },
+        table({ children }: { children?: React.ReactNode }) {
           return (
-            <button
-              type="button"
-              className="btn btn-compact"
-              style={{
-                margin: '6px 0',
-                maxWidth: '100%',
-                height: 'auto',
-                minHeight: '28px',
-                padding: '5px 10px',
-                whiteSpace: 'normal',
-                textAlign: 'left',
-                wordBreak: 'break-word',
-              }}
-              onClick={() => setRevealedImages((prev) => ({ ...prev, [src]: true }))}
-              title={`隐私保护：默认拦截第三方图片自动请求 (${host})，点击按需加载`}
-            >
-              加载外部插图 ({alt ? `${alt.slice(0, 28)} · ` : ''}
-              {host})
-            </button>
+            <div className="markdown-table-wrap">
+              <table>{children}</table>
+            </div>
           );
-        }
-        return <img src={src} alt={alt ?? ''} loading="lazy" referrerPolicy="no-referrer" />;
-      },
-      table({ children }: { children?: React.ReactNode }) {
-        return (
-          <div className="markdown-table-wrap">
-            <table>{children}</table>
-          </div>
-        );
-      },
+        },
       }) as unknown as Components,
-    [allowRemoteImages, effectiveMaxPage, onJumpToPdfPage, revealedImages]
+    [
+      t,
+      citations,
+      onCite,
+      allowedPagesSet,
+      allowRemoteImages,
+      effectiveMaxPage,
+      onJumpToPdfPage,
+      revealedImages,
+    ]
   );
 
   return (

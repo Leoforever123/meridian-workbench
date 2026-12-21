@@ -67,10 +67,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function captureNativeImg(
-  win: BrowserWindow,
-  label: string
-): Promise<Electron.NativeImage> {
+async function captureNativeImg(win: BrowserWindow, label: string): Promise<Electron.NativeImage> {
   await sleep(180);
   return Promise.race([
     win.webContents.capturePage(),
@@ -288,10 +285,10 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     // ignore if debugger already attached
   }
 
-  // Wait up to 45s for React workbench initial bootstrap & live seed sync to settle
+  // Wait up to 45s for React workbench to load its local seeds and interests
   for (let i = 0; i < 180; i += 1) {
     const ready = await win.webContents.executeJavaScript(
-      `Boolean(document.querySelector('.left-rail') && !document.body.innerText.includes('正在校验 SQLite'))`
+      `Boolean(document.querySelector('[data-testid="hub-research"]'))`
     );
     if (ready) break;
     await sleep(250);
@@ -310,7 +307,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     mode: 0o600,
   });
 
-  await ledgerClient.call('seedVisualGateFixtures', { localPdfPath, pdfSha }).catch(() => undefined);
+  await ledgerClient.call('seedVisualGateFixtures', { localPdfPath, pdfSha });
 
   // Trigger a live Linux D-Bus self-test notification so Messages has a real OS round-trip record too!
   const dbusTest = await bridgeManager.triggerDbusSelfTest().catch((err: unknown) => ({
@@ -319,29 +316,52 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     detail: String(err),
   }));
 
-  const clickNavKey = async (labelSubstring: string) => {
-    await win.webContents.executeJavaScript(`
-      (() => {
-        const btn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
-          (b.textContent || '').includes(${JSON.stringify(labelSubstring)})
-        );
-        if (btn) btn.click();
-      })()
-    `);
-    await sleep(320);
+  const click = async (selector: string) => {
+    const found = await win.webContents.executeJavaScript(
+      `(()=>{const el=document.querySelector(${JSON.stringify(selector)});if(!el)return false;el.click();return true})()`
+    );
+    if (!found) throw new Error('Missing control ' + selector);
+    await sleep(170);
   };
-
-  const setTheme = async (theme: 'dark' | 'paper') => {
-    await win.webContents.executeJavaScript(`
-      (async () => {
-        const cur = document.documentElement.getAttribute('data-theme') || 'dark';
-        if (cur !== ${JSON.stringify(theme)}) {
-          const btn = document.querySelector('[aria-label="切换明暗阅读主题"]');
-          if (btn) btn.click();
-        }
-      })()
-    `);
-    await sleep(260);
+  const testId = (id: string) => click('[data-testid="' + id + '"]');
+  const openRail = async () => {
+    if (!(await win.webContents.executeJavaScript("Boolean(document.querySelector('.left-rail'))")))
+      await testId('sidebar');
+  };
+  const positions: Record<string, number[]> = {};
+  const checkBar = async (name: string) => {
+    const xy: number[] = await win.webContents.executeJavaScript(`(()=>{
+     const bar=document.querySelector('[data-testid="topbar"]')
+     if(bar.offsetHeight!==52) throw Error('Top bar height')
+     return ['sidebar','add','language','theme','assistant-toggle'].flatMap(id=>{
+       const el=bar.querySelector('[data-testid="'+id+'"]'),r=el.getBoundingClientRect()
+       if(r.width<24||r.height<24||r.right>innerWidth+1||r.top<0||getComputedStyle(el).visibility==='hidden')throw Error(id+' outside top bar')
+       return [r.x,r.y,r.width,r.height]
+     })})()`);
+    const width = await win.webContents.executeJavaScript('window.innerWidth');
+    const base = (positions[width] ??= xy);
+    if (xy.some((v, i) => Math.abs(v - base[i]) > 1)) throw Error('Top bar moved on ' + name);
+    positions[width + '-' + name] = xy;
+  };
+  const clickNavKey = async (id: string) => {
+    await openRail();
+    await testId('nav-' + id);
+    await checkBar(id);
+  };
+  const setTheme = async (theme: 'dark' | 'paper' | 'matcha') => {
+    await testId('theme');
+    await testId('theme-' + theme);
+    if (
+      (await win.webContents.executeJavaScript('document.documentElement.dataset.theme')) !== theme
+    )
+      throw Error('Theme change failed');
+  };
+  const assistant = async (open: boolean) => {
+    const active = await win.webContents.executeJavaScript(
+      "document.getElementById('toolbar-toggle-copilot-btn').getAttribute('aria-pressed')==='true'"
+    );
+    if (active !== open) await testId('assistant-toggle');
+    await checkBar('assistant-' + open);
   };
 
   const screenshots: Array<{ filename: string; bytes: number; width: number; height: number }> = [];
@@ -352,9 +372,30 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   await sleep(280);
   await setTheme('dark');
 
+  await checkBar('today');
+  for (const locale of ['en-US', 'zh-CN']) {
+    await testId('language');
+    const chrome = await win.webContents.executeJavaScript(`({
+      locale:document.documentElement.lang, title:document.title,
+      labels:[...document.querySelectorAll('.topbar,.left-rail,.stream-head')].map(el=>el.textContent).join(' ')
+    })`);
+    const saved = await ledgerClient.call<{ workbench: { locale: string } }>('getSettings', {});
+    if (
+      chrome.locale !== locale ||
+      saved.workbench.locale !== locale ||
+      (locale === 'en-US'
+        ? /\p{Script=Han}/u.test(chrome.labels) || !chrome.title.includes('Today')
+        : !chrome.title.includes('今天'))
+    )
+      throw new Error('Locale mismatch in chrome or ledger: ' + locale);
+    await checkBar(locale);
+  }
+  await testId('hub-research');
+  await checkBar('hub');
+  await assistant(true);
   // Force UI refresh from ledger
-  await clickNavKey('视频平台');
-  await clickNavKey('全部订阅流');
+  await clickNavKey('video');
+  await clickNavKey('all');
   screenshots.push(await capturePng(win, outDir, '01-dark-1440-all-stream.png'));
   const mainStreamTextSpecs: TextAuditSpec[] = [
     { label: 'streamCardTitle', selector: '.stream-card .stream-card-title' },
@@ -377,30 +418,29 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     mainStreamBorderSpecs
   );
 
+  await setTheme('matcha');
+  const matchaAudit = await runContextStyleAudit(
+    win,
+    'matcha-1440',
+    mainStreamTextSpecs,
+    mainStreamBorderSpecs
+  );
+  await clickNavKey('today');
+  screenshots.push(await capturePng(win, outDir, '01b-matcha-today.png'));
+  await setTheme('dark');
   // Videos partition
-  await clickNavKey('视频平台');
+  await clickNavKey('video');
+  await click('[data-external-id="vg-fixture:bili:BV1MeridianVisual01"]');
+  await testId('embed');
+  await checkBar('video-stage');
+  await testId('read');
   screenshots.push(await capturePng(win, outDir, '02-dark-1440-videos-partition.png'));
 
   // Podcasts partition + open persistent 56px bottom PodcastAudioBar
-  await clickNavKey('播客电台');
-  await win.webContents.executeJavaScript(`
-    (() => {
-      const card = Array.from(document.querySelectorAll('.stream-card')).find((c) =>
-        (c.textContent || '').includes('Sovereign Local-First AI')
-      );
-      if (card) card.click();
-    })()
-  `);
+  await clickNavKey('podcast');
+  await click('[data-external-id="vg-fixture:wsj:visual-gate-ep1"]');
   await sleep(220);
-  await win.webContents.executeJavaScript(`
-    (() => {
-      const playBtn = Array.from(document.querySelectorAll('button')).find((b) =>
-        (b.textContent || '').includes('在底部播放栏收听')
-      );
-      if (playBtn) playBtn.click();
-    })()
-  `);
-  await sleep(280);
+  await testId('play-audio');
   const audioBarMetrics = await win.webContents.executeJavaScript(`
     (() => {
       const bar = document.querySelector('.podcast-audio-bar');
@@ -412,40 +452,23 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   screenshots.push(await capturePng(win, outDir, '03-dark-1440-podcast-audiobar.png'));
 
   // Newsletters partition (GFM table + code + KaTeX math + click-to-load remote image shield)
-  await clickNavKey('专栏与博客');
-  await win.webContents.executeJavaScript(`
-    (() => {
-      const card = Array.from(document.querySelectorAll('.stream-card')).find((c) =>
-        (c.textContent || '').includes('Editorial Monograph')
-      );
-      if (card) card.click();
-    })()
-  `);
+  await clickNavKey('newsletter');
+  await click('[data-external-id="vg-fixture:nl:visual-gate-monograph"]');
   await sleep(260);
   screenshots.push(await capturePng(win, outDir, '04-dark-1440-newsletter-gfm-katex.png'));
 
   // Frontier Papers partition (venue pills + page-grounded [p. 1] digest)
-  await clickNavKey('前沿论文');
-  await win.webContents.executeJavaScript(`
-    (() => {
-      const card = Array.from(document.querySelectorAll('.stream-card')).find((c) =>
-        (c.textContent || '').includes('MeridianFS')
-      );
-      if (card) card.click();
-    })()
-  `);
+  await clickNavKey('paper');
+  await click('[data-external-id="vg-fixture:osdi26:meridian-ebpf"]');
   await sleep(260);
   screenshots.push(await capturePng(win, outDir, '05-dark-1440-paper-grounded-digest.png'));
 
   // Switch Paper to Embedded Ephemeral PDFium stage (`meridian-pdf://local/<sha256>.pdf`)
-  await win.webContents.executeJavaScript(`
-    (() => {
-      const embedTab = Array.from(document.querySelectorAll('[role="tab"]')).find((b) =>
-        (b.textContent || '').includes('内嵌无痕原版 PDF')
-      );
-      if (embedTab) embedTab.click();
-    })()
-  `);
+  await testId('venue-OSDI');
+  await checkBar('venue');
+  await click('[data-external-id="vg-fixture:osdi26:meridian-ebpf"]');
+  await testId('embed');
+  await checkBar('pdf-stage');
   for (let i = 0; i < 40; i += 1) {
     const pdfHasExtensionFrame = mediaViews.pdfView.webContents.mainFrame.framesInSubtree.some(
       (f) => f.url.startsWith('chrome-extension://')
@@ -518,10 +541,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   });
 
   const composedStage = composeChildOntoHostPng(hostPdfStageImg, pdfChildImg, pdfViewDipBounds);
-  fs.writeFileSync(
-    path.join(outDir, '06c-dark-1440-composed-pdfium-stage.png'),
-    composedStage.png
-  );
+  fs.writeFileSync(path.join(outDir, '06c-dark-1440-composed-pdfium-stage.png'), composedStage.png);
   screenshots.push({
     filename: '06c-dark-1440-composed-pdfium-stage.png',
     bytes: composedStage.png.length,
@@ -561,7 +581,11 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     win,
     'dark-1440-command-palette',
     [
-      { label: 'paletteSearchPlaceholder', selector: '.palette-search-input', pseudo: '::placeholder' },
+      {
+        label: 'paletteSearchPlaceholder',
+        selector: '.palette-search-input',
+        pseudo: '::placeholder',
+      },
       { label: 'paletteOptionItem', selector: '.palette-item' },
     ],
     [{ label: 'paletteSearchBorder', selector: '.palette-search-input' }]
@@ -579,14 +603,19 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const pdfStageSnapAfterPalette = mediaViews.getSnapshot();
 
   // Verify native view occlusion across Sources Modal, Settings Modal, AND nested Settings + Command Palette!
-  await win.webContents.executeJavaScript(`
-    (() => {
-      const btn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
-        (b.textContent || '').includes('订阅接入与同步')
-      );
-      if (btn) btn.click();
-    })()
-  `);
+  for (const id of ['theme', 'open-packs', 'new-hub', 'export-item']) {
+    await testId(id);
+    if (
+      mediaViews.getSnapshot().visible ||
+      !(await win.webContents.executeJavaScript("Boolean(document.querySelector('[role=dialog]'))"))
+    )
+      throw Error('Unprotected surface ' + id);
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+    await sleep(180);
+    if (!mediaViews.getSnapshot().visible) throw Error('Stage not restored ' + id);
+  }
+  await testId('add');
   for (let i = 0; i < 25; i += 1) {
     if (!mediaViews.getSnapshot().visible) break;
     await sleep(60);
@@ -727,6 +756,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     })()
   `);
 
+  await assistant(false);
   // Also test 1280px compact Copilot Drawer occlusion + nested overlay focus ownership (`P1-24`, Gap 6) over active PDF stage!
   win.setContentSize(1280, 860);
   await sleep(300);
@@ -788,12 +818,13 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   win.setContentSize(1440, 920);
   await sleep(260);
 
+  await assistant(true);
   // Autonomous Discovery partition
-  await clickNavKey('自主推荐');
+  await clickNavKey('discovery');
   screenshots.push(await capturePng(win, outDir, '08-dark-1440-discovery-simplex.png'));
 
   // Linux Messaging Bridge inbox
-  await clickNavKey('通信桥接');
+  await clickNavKey('messages');
   screenshots.push(await capturePng(win, outDir, '09-dark-1440-messages-bridge.png'));
 
   // Sources & Import Modal: focus rail trigger (`Gap 6`), audit placeholder + SC 1.4.11 border contrast,
@@ -813,15 +844,10 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     'dark-1440-sources-modal',
     [
       { label: 'sourcesUrlPlaceholder', selector: '#add-src-url', pseudo: '::placeholder' },
-      { label: 'sourcesOpmlPlaceholder', selector: '#opml-csv-textarea', pseudo: '::placeholder' },
-      { label: 'standardButton', selector: '[aria-label="订阅源同步与导入管理"] .btn' },
+
+      { label: 'standardButton', selector: '[data-testid="urlTab"]' },
     ],
-    [
-      { label: 'sourcesKindSelectBorder', selector: '#add-src-kind' },
-      { label: 'sourcesUrlInputBorder', selector: '#add-src-url' },
-      { label: 'sourcesFormatSelectBorder', selector: '#import-format-select' },
-      { label: 'sourcesOpmlTextareaBorder', selector: '#opml-csv-textarea' },
-    ]
+    [{ label: 'sourcesUrlInputBorder', selector: '#add-src-url' }]
   );
 
   // Capture clean empty-placeholder screenshot first (`10-dark-1440-sources-modal-a11y.png`) and audit focus non-obscuration (`Gap 6`)
@@ -834,6 +860,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
       const st = getComputedStyle(urlInput);
       return {
+        urlInputHasLabel: Boolean(document.querySelector('label[for="add-src-url"]')),
+        urlPlaceholderColor: getComputedStyle(urlInput,'::placeholder').color,
         activeId: document.activeElement?.id ?? null,
         outlineWidth: st.outlineWidth,
         notObscured: hit === urlInput || Boolean(urlInput.contains(hit)),
@@ -892,6 +920,16 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     }
   };
 
+  await testId('bulkTab');
+  const darkBulkAudit = await runContextStyleAudit(
+    win,
+    'dark-opml',
+    [{ label: 'OPML', selector: '#opml-csv-textarea', pseudo: '::placeholder' }],
+    [
+      { label: 'format', selector: '#import-format-select' },
+      { label: 'OPML', selector: '#opml-csv-textarea' },
+    ]
+  );
   // Gap 3 Step A: Focus `#sources-file-picker-btn` and send REAL native Chromium `Enter` and `Space` keyboard input events!
   await win.webContents.executeJavaScript(`
     (() => {
@@ -1043,6 +1081,11 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   win.webContents.focus();
   await dispatchNativeCdpKeyPress('Enter');
 
+  await sleep(200);
+  await win.webContents.executeJavaScript(
+    "document.getElementById('sources-batch-import-btn').focus()"
+  );
+  await dispatchNativeCdpKeyPress('Enter');
   let opmlImportClearedOnKeyboardSubmit = false;
   for (let i = 0; i < 100; i += 1) {
     const curVal = (await win.webContents.executeJavaScript(
@@ -1058,14 +1101,11 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const sourcesModalAuditDark = await win.webContents.executeJavaScript(`
     (() => {
       const fileBtn = document.getElementById('sources-file-picker-btn');
-      const urlInput = document.querySelector('#add-src-url');
       const opmlArea = document.querySelector('#opml-csv-textarea');
       return {
         rendererBufferIsUndefined: typeof window.Buffer === 'undefined',
         filePickerIsButton: fileBtn?.tagName === 'BUTTON',
-        urlInputHasLabel: Boolean(document.querySelector('label[for="add-src-url"]')),
         opmlAreaHasLabel: Boolean(document.querySelector('label[for="opml-csv-textarea"]')),
-        urlPlaceholderColor: urlInput ? getComputedStyle(urlInput, '::placeholder').color : null,
         opmlPlaceholderColor: opmlArea ? getComputedStyle(opmlArea, '::placeholder').color : null,
       };
     })()
@@ -1099,15 +1139,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
 
   // Switch to Archival Paper (`paper`) theme at 1440x920
   await setTheme('paper');
-  await clickNavKey('前沿论文');
-  await win.webContents.executeJavaScript(`
-    (() => {
-      const card = Array.from(document.querySelectorAll('.stream-card')).find((c) =>
-        (c.textContent || '').includes('MeridianFS')
-      );
-      if (card) card.click();
-    })()
-  `);
+  await clickNavKey('paper');
+  await click('[data-external-id="vg-fixture:osdi26:meridian-ebpf"]');
   await sleep(240);
   screenshots.push(await capturePng(win, outDir, '11-paper-1440-editorial-papers.png'));
   const paper1440Audit = await runContextStyleAudit(
@@ -1118,15 +1151,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   );
 
   // Audit Settings Telegram Vault placeholders & SC 1.4.11 control borders in Archival Paper theme (`P1-28`)
-  await win.webContents.executeJavaScript(`
-    (() => {
-      const settingsBtn = Array.from(document.querySelectorAll('.rail-nav-btn')).find((b) =>
-        (b.textContent || '').includes('设置与密钥保险箱')
-      );
-      if (settingsBtn) settingsBtn.click();
-    })()
-  `);
-  await sleep(260);
+  await click('#rail-open-settings-btn');
   const paperVaultPlaceholderAudit = await win.webContents.executeJavaScript(`
     (() => Boolean(document.querySelector('#tg-bot-token-input') && document.querySelector('#tg-chat-id-input')))()
   `);
@@ -1136,7 +1161,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     [
       { label: 'tgBotTokenPlaceholder', selector: '#tg-bot-token-input', pseudo: '::placeholder' },
       { label: 'tgChatIdPlaceholder', selector: '#tg-chat-id-input', pseudo: '::placeholder' },
-      { label: 'primaryButton', selector: '[aria-label="工作台与隐私安全设置"] .btn-primary' },
+      { label: 'primaryButton', selector: '[data-testid="settings"] .primary' },
     ],
     [
       { label: 'tgBotTokenBorder', selector: '#tg-bot-token-input' },
@@ -1148,10 +1173,11 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(220);
 
-  // Resize to 1280x860 compact viewport -> Copilot drawer automatically collapses (`occlusionCount === 0`)
+  // Explicit close must survive resizing.
+  await assistant(false);
   win.setContentSize(1280, 860);
   await sleep(340);
-  await clickNavKey('专栏与博客');
+  await clickNavKey('newsletter');
   const compact1280ClosedState = await win.webContents.executeJavaScript(`
     (() => ({
       innerWidth: window.innerWidth,
@@ -1172,7 +1198,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(220);
 
-  // Constrained 860x720 (`<1040px` 56px icon-only rail + 300px stream + fluid reader)
+  // Constrained 860x720 (`<1040px` collapsible rail + 320px stream + fluid reader)
   win.setContentSize(860, 720);
   await sleep(340);
   await setTheme('paper');
@@ -1191,10 +1217,10 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   screenshots.push(await capturePng(win, outDir, '15-paper-860-icon-rail-reflow.png'));
 
   // Helper measuring outer modal bounds AND internal control horizontal fit (`Gap 4`)
-  const measureModalInternalFit = async (dialogAriaLabel: string) => {
+  const measureModalInternalFit = async (dialogId: string) => {
     return (await win.webContents.executeJavaScript(`
       (() => {
-        const dialog = document.querySelector(${JSON.stringify(`[aria-label="${dialogAriaLabel}"]`)});
+        const dialog = document.querySelector(${JSON.stringify(`[data-testid="${dialogId}"]`)});
         const body = dialog?.querySelector('.modal-body');
         if (!dialog || !body) {
           return {
@@ -1251,6 +1277,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   await setTheme('dark');
   win.webContents.setZoomFactor(2.0);
   await sleep(380);
+  await click('.stream-card');
+  await checkBar('zoom');
   const zoom200State = await win.webContents.executeJavaScript(`
     (() => {
       const r = document.querySelector('.reader-scroll');
@@ -1281,10 +1309,10 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
 
   // Broaden 200% zoom check across Discovery tuner (`17`), Sources modal, and Settings modal!
   await setTheme('paper');
-  await clickNavKey('自主推荐');
+  await clickNavKey('discovery');
   await win.webContents.executeJavaScript(`
     (() => {
-      const closeAudio = document.querySelector('.podcast-audio-bar [aria-label="关闭音频播放栏"]');
+      const closeAudio = document.querySelector('.podcast-audio-bar [data-testid="close-audio"]');
       if (closeAudio) closeAudio.click();
     })()
   `);
@@ -1404,25 +1432,28 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   `);
 
   // Check BOTH SourcesImportModal AND SettingsModal internal control bounds at 200% zoom (`Gap 4`)
-  await win.webContents.executeJavaScript(`document.getElementById('rail-open-sources-btn')?.click()`);
+  await testId('add');
   await sleep(200);
-  const zoom200SourcesModalAudit = await measureModalInternalFit('订阅源同步与导入管理');
+  const zoom200SourcesModalAudit = await measureModalInternalFit('wizard');
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(160);
 
-  await win.webContents.executeJavaScript(`document.getElementById('rail-open-settings-btn')?.click()`);
+  await openRail();
+  await click('#rail-open-settings-btn');
   await sleep(200);
-  const zoom200SettingsModalAudit = await measureModalInternalFit('工作台与隐私安全设置');
+  const zoom200SettingsModalAudit = await measureModalInternalFit('settings');
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(160);
 
   // 320px CSS Viewport Single-Column Reflow (`WCAG 2.2 SC 1.4.10 Reflow`: 640x920 physical @ 2.0 zoom = 320x460 CSS px!)
   await setTheme('dark');
-  await clickNavKey('专栏与博客');
+  await clickNavKey('newsletter');
   win.setContentSize(640, 920);
   await sleep(380);
+  await click('.stream-card');
+  await checkBar('narrow');
   const reflow320State = await win.webContents.executeJavaScript(`
     (() => {
       const r = document.querySelector('.reader-scroll');
@@ -1440,17 +1471,18 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   screenshots.push(await capturePng(win, outDir, '18-dark-320px-wcag-reflow.png'));
 
   // Open SourcesImportModal AND SettingsModal at 320px CSS width to verify single-column form stacking (`Gap 4`)
-  await win.webContents.executeJavaScript(`document.getElementById('rail-open-sources-btn')?.click()`);
+  await testId('add');
   await sleep(220);
-  const reflow320SourcesModalAudit = await measureModalInternalFit('订阅源同步与导入管理');
+  const reflow320SourcesModalAudit = await measureModalInternalFit('wizard');
   screenshots.push(await capturePng(win, outDir, '19-dark-320px-sources-modal-reflow.png'));
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(160);
 
-  await win.webContents.executeJavaScript(`document.getElementById('rail-open-settings-btn')?.click()`);
+  await openRail();
+  await click('#rail-open-settings-btn');
   await sleep(220);
-  const reflow320SettingsModalAudit = await measureModalInternalFit('工作台与隐私安全设置');
+  const reflow320SettingsModalAudit = await measureModalInternalFit('settings');
   screenshots.push(await capturePng(win, outDir, '20-dark-320px-settings-modal-reflow.png'));
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
@@ -1519,6 +1551,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     paletteFocusAudit,
     sourcesModalAuditDark: {
       ...sourcesModalAuditDark,
+      urlInputHasLabel: sourcesInitialFocusAudit.urlInputHasLabel,
+      urlPlaceholderColor: sourcesInitialFocusAudit.urlPlaceholderColor,
       fileInputTriggeredByKeyboardEnter: hitsAfterKeyboardEnter >= 1,
       fileInputTriggeredByKeyboardSpace: hitsAfterKeyboardSpace >= 2,
       emptyImportRetainedInput: Boolean(badCsvRetentionAudit),
@@ -1533,7 +1567,10 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     darkSourcesInputAudit,
     darkSettingsInputAudit,
     paper1440Audit,
+    matchaAudit,
+    darkBulkAudit,
     paperSettingsInputAudit,
+    positions,
     compact1280ClosedState,
     constrained860State,
     zoom200State,
@@ -1555,6 +1592,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     darkSourcesInputAudit,
     darkSettingsInputAudit,
     paper1440Audit,
+    matchaAudit,
+    darkBulkAudit,
     paperSettingsInputAudit,
   ];
 
@@ -1586,7 +1625,9 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   }
 
   if (pdfSessionCookies.length !== 0) {
-    throw new Error(`Expected 0 cookies in meridian-pdf-ephemeral, got ${pdfSessionCookies.length}`);
+    throw new Error(
+      `Expected 0 cookies in meridian-pdf-ephemeral, got ${pdfSessionCookies.length}`
+    );
   }
   if (pdfRangeRes.status !== 206 || !pdfRangeText.startsWith('%PDF-1.4')) {
     throw new Error(`Expected 206 Partial Content PDF range response, got ${pdfRangeRes.status}`);
@@ -1626,9 +1667,9 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   if (compact1280ClosedState.copilotDrawerMounted) {
     throw new Error('Expected Copilot drawer closed at 1280px compact viewport');
   }
-  if (constrained860State.railWidth !== 56 || constrained860State.streamWidth !== 300) {
+  if (constrained860State.railWidth !== null || constrained860State.streamWidth !== 320) {
     throw new Error(
-      `Expected 56px rail + 300px stream at 860px, got rail=${constrained860State.railWidth}, stream=${constrained860State.streamWidth}`
+      `Expected collapsed rail + 320px stream at 860px, got rail=${constrained860State.railWidth}, stream=${constrained860State.streamWidth}`
     );
   }
   if (
@@ -1724,6 +1765,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   if (
     !sourcesModalAuditDark.rendererBufferIsUndefined ||
     !sourcesModalAuditDark.filePickerIsButton ||
+    !sourcesInitialFocusAudit.urlInputHasLabel ||
+    !sourcesModalAuditDark.opmlAreaHasLabel ||
     hitsAfterKeyboardEnter < 1 ||
     hitsAfterKeyboardSpace < 2 ||
     !badCsvRetentionAudit ||

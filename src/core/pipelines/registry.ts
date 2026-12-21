@@ -53,7 +53,8 @@ export function fetchSource(s: SourceRecord, opts: SafeFetchOptions) {
 
 export async function previewSource(
   input: { urlOrHandle: string; title?: string; githubMode?: GitHubMode },
-  opts: SafeFetchOptions = {}
+  opts: SafeFetchOptions = {},
+  onPreview?: (items: UpsertItemInput[]) => void
 ): Promise<UpsertSourceInput> {
   const value = input.urlOrHandle.trim();
   const youtube = canonicalizeYouTubeFeedOrChannelUrl(value);
@@ -69,7 +70,7 @@ export async function previewSource(
     };
   if (!value.startsWith('@') && parseYouTubeHandleCandidate(value))
     return resolveYouTubeHandleToSource(value, input.title, opts);
-  const uid = /^(?:uid:|https:\/\/space\.bilibili\.com\/)(\d{3,16})\/?$/.exec(value)?.[1];
+  const uid = /^(?:uid:|https:\/\/space\.bilibili\.com\/)(\d{3,16})(?:[/?#].*)?$/.exec(value)?.[1];
   if (uid)
     return {
       kind: 'video',
@@ -83,6 +84,6 @@ export async function previewSource(
   const source =
     input.githubMode || /^(@|https:\/\/github\.com\/|[\w-]+\/[\w.-]+$)/i.test(value)
       ? githubSource(value, input.githubMode)
-      : await discoverUniversalFeed(value, opts);
+      : await discoverUniversalFeed(value, opts, onPreview);
   return { ...source, title: input.title?.trim() || source.title };
 }

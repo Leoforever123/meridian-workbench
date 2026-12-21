@@ -207,7 +207,7 @@ function registerVerifiedIpcHandler<TSchema extends z.ZodTypeAny, TResult>(
   });
 }
 
-function registerAllIpcHandlers(): void {
+function registerAllIpcHandlers(isVisualGate: boolean): void {
   const requireLedger = (): LedgerWorkerClient => {
     if (!ledgerClient) {
       throw new Error('Ledger worker not initialized');
@@ -340,7 +340,9 @@ function registerAllIpcHandlers(): void {
       detail: 'Checking DSH…',
     };
     if (!dshSnapshot) backgroundHealth();
-    if (!startupSync || forceSync) {
+    // The disposable visual ledger has its own discovery fixtures. A background
+    // refresh can otherwise replace them midway through the zoom audit.
+    if ((!isVisualGate && !startupSync) || forceSync) {
       progress({ platform: 'feeds', phase: 'starting' });
       startupSync = ledger
         .call<{ report: SeedSyncReport; unreadCounts: Record<PartitionId, number> }>('syncAllSources')
@@ -1153,7 +1155,7 @@ export async function bootMeridianApp(): Promise<void> {
     }
   );
 
-  registerAllIpcHandlers();
+  registerAllIpcHandlers(activeVisualGateOutDir !== null);
   const win = await createWorkbenchWindow(pdfCacheDir, activeVisualGateOutDir !== null);
   await bridgeManager.start().catch((err) => {
     console.warn('[Meridian BridgeManager startup warning]', err);

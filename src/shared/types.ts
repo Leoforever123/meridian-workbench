@@ -221,6 +221,7 @@ export interface SessionSyncReport {
   loginStageOpened?: boolean;
   superseded?: boolean;
   stageResetToReader?: boolean;
+  failed?: number;
   failureKind?: 'unauthenticated' | 'invalid_surface' | 'blocked';
   imported: number;
   updated: number;
@@ -239,6 +240,8 @@ export interface SeedSyncReport {
 }
 
 export interface CopilotMessage {
+  pdfPath?: string | null;
+  suppliedPages?: number[];
   id: string;
   citations?: import('./workbench.js').Citation[];
   originalId?: string;

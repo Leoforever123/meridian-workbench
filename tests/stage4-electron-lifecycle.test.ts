@@ -535,6 +535,18 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     });
     expect(stale.visible).toBe(false);
     expect(manager.setStageOcclusion(0, 5).visible).toBe(true);
+    // A nested palette closes before the underlying drawer. A delayed unobscured
+    // geometry report must never bring PDFium above that drawer.
+    expect(manager.setStageOcclusion(2).visible).toBe(false);
+    expect(manager.setStageOcclusion(1).visible).toBe(false);
+    manager.syncGeometry({
+      rect: { x: 400, y: 80, width: 700, height: 600, visible: true },
+      stageMode: 'embed',
+      activeTarget: 'pdf',
+      occlusionCount: 0,
+    });
+    expect(manager.pdfView.getVisible()).toBe(false);
+    expect(manager.setStageOcclusion(0).visible).toBe(true);
     const viewsBeforeBg = createdViews.length;
     const origWithBg = manager.withBackgroundMediaDocument.bind(manager);
     vi.spyOn(manager, 'withBackgroundMediaDocument').mockImplementation(async (targetUrl, fn) => {
