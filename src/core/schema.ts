@@ -1362,4 +1362,148 @@ export function initializeDatabaseSchema(db: DatabaseSync, isMemory = false): vo
       }
     }
   }
+
+  for (const [version, migrate] of phaseOneMigrations) {
+    if (db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(version)) continue;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      migrate(db);
+      db.prepare('INSERT INTO schema_migrations(version) VALUES (?)').run(version);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
 }
+
+export function seedHubMemberships(db: DatabaseSync): void {
+  db.exec(`
+    INSERT OR IGNORE INTO hub_sources(hub_id,source_id)
+    SELECT h.id, s.id FROM interest_hubs h JOIN sources s ON
+      (h.id='research' AND (s.kind='paper' OR s.title LIKE '%Two Minute Papers%'))
+      OR (h.id='frontier' AND (s.kind='newsletter' OR s.platform='github' OR s.title LIKE '%Fireship%'));
+  `);
+}
+
+const phaseOneMigrations: Array<[number, (db: DatabaseSync) => void]> = [
+  [
+    19,
+    (db) => {
+      ensureColumnExists(db, 'sources', 'connector_id', "TEXT NOT NULL DEFAULT 'auto'");
+      ensureColumnExists(
+        db,
+        'sources',
+        'mute_from_all',
+        'INTEGER NOT NULL DEFAULT 0 CHECK(mute_from_all IN (0,1))'
+      );
+      ensureColumnExists(db, 'sources', 'config_json', "TEXT NOT NULL DEFAULT '{}'");
+      ensureColumnExists(
+        db,
+        'items',
+        'medium',
+        "TEXT NOT NULL DEFAULT 'article' CHECK(medium IN ('article','paper','audio','video','document'))"
+      );
+      ensureColumnExists(db, 'items', 'pages_count', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumnExists(db, 'items', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+      db.exec(`
+      UPDATE sources SET connector_id = CASE WHEN platform IN ('youtube','bilibili','usenix','arxiv','github')
+        THEN platform WHEN kind='podcast' THEN 'podcast' ELSE 'universal' END WHERE connector_id='auto';
+      UPDATE items SET medium = CASE WHEN partition='paper' OR platform IN ('arxiv','usenix') THEN 'paper'
+        WHEN partition='podcast' THEN 'audio' WHEN partition='video' OR platform IN ('youtube','bilibili') THEN 'video'
+        WHEN pdf_url IS NOT NULL THEN 'document' ELSE 'article' END,
+        pages_count=CASE WHEN json_valid(pages_json) THEN json_array_length(pages_json) ELSE 0 END;
+      CREATE TABLE IF NOT EXISTS interest_hubs(
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, title_en TEXT, description TEXT NOT NULL DEFAULT '',
+        position INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE IF NOT EXISTS hub_sources(
+        hub_id TEXT REFERENCES interest_hubs ON DELETE CASCADE,
+        source_id TEXT REFERENCES sources ON DELETE CASCADE,
+        PRIMARY KEY(hub_id,source_id));
+      CREATE TABLE IF NOT EXISTS item_sources(
+        item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL REFERENCES sources ON DELETE CASCADE, PRIMARY KEY(item_id,source_id));
+      INSERT OR IGNORE INTO item_sources SELECT id,source_id FROM items WHERE source_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_item_sources_source ON item_sources(source_id,item_id);
+      CREATE INDEX IF NOT EXISTS idx_items_medium_pub ON items(medium,published_at DESC,id);
+      CREATE INDEX IF NOT EXISTS idx_items_pub ON items(published_at DESC,id);
+      CREATE INDEX IF NOT EXISTS idx_items_venue ON items(venue COLLATE NOCASE,published_at DESC);
+      CREATE VIEW IF NOT EXISTS subscribed_items AS
+        SELECT m.item_id,s.id AS source_id,s.title,s.mute_from_all
+        FROM item_sources m JOIN sources s ON s.id=m.source_id WHERE s.subscribed=1;
+      CREATE TRIGGER IF NOT EXISTS item_membership_insert AFTER INSERT ON items BEGIN
+        INSERT OR IGNORE INTO item_sources SELECT NEW.id,NEW.source_id WHERE NEW.source_id IS NOT NULL;
+        UPDATE items SET pages_count=CASE WHEN json_valid(NEW.pages_json) THEN json_array_length(NEW.pages_json) ELSE 0 END
+          WHERE id=NEW.id AND NEW.pages_json!='[]';
+      END;
+      CREATE TRIGGER IF NOT EXISTS item_membership_update AFTER UPDATE OF source_id ON items
+      WHEN NEW.source_id IS NOT NULL BEGIN
+        INSERT INTO item_sources VALUES (NEW.id,NEW.source_id) ON CONFLICT DO NOTHING;
+      END;
+      CREATE TRIGGER IF NOT EXISTS update_page_count AFTER UPDATE OF pages_json ON items
+      WHEN NEW.pages_json IS NOT OLD.pages_json BEGIN
+        UPDATE items SET pages_count=CASE WHEN json_valid(NEW.pages_json) THEN json_array_length(NEW.pages_json) ELSE 0 END
+          WHERE id=NEW.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS item_revision AFTER UPDATE ON items
+      WHEN NEW.title IS NOT OLD.title OR NEW.author IS NOT OLD.author OR NEW.summary_text IS NOT OLD.summary_text
+        OR NEW.content_md IS NOT OLD.content_md OR NEW.pages_json IS NOT OLD.pages_json
+        OR NEW.transcript_json IS NOT OLD.transcript_json OR NEW.url IS NOT OLD.url
+        OR NEW.medium IS NOT OLD.medium OR NEW.published_at IS NOT OLD.published_at
+      BEGIN UPDATE items SET revision=OLD.revision+1 WHERE id=NEW.id; END;
+      CREATE TABLE IF NOT EXISTS bridge_sources(
+        id TEXT PRIMARY KEY, platform TEXT NOT NULL, thread_name TEXT NOT NULL, UNIQUE(platform,thread_name));
+      CREATE TABLE IF NOT EXISTS hub_bridge_sources(
+        hub_id TEXT REFERENCES interest_hubs ON DELETE CASCADE,
+        bridge_source_id TEXT REFERENCES bridge_sources ON DELETE CASCADE,
+        PRIMARY KEY(hub_id,bridge_source_id));
+    `);
+      ensureColumnExists(
+        db,
+        'messages',
+        'bridge_source_id',
+        'TEXT REFERENCES bridge_sources(id) ON DELETE SET NULL'
+      );
+      db.exec(`
+      INSERT OR IGNORE INTO bridge_sources SELECT platform||':'||thread_name,platform,thread_name FROM messages;
+      UPDATE messages SET bridge_source_id=platform||':'||thread_name WHERE bridge_source_id IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_messages_bridge ON messages(bridge_source_id,received_at DESC);
+      CREATE TRIGGER IF NOT EXISTS message_membership AFTER INSERT ON messages WHEN NEW.bridge_source_id IS NULL BEGIN
+        INSERT OR IGNORE INTO bridge_sources VALUES (NEW.platform||':'||NEW.thread_name,NEW.platform,NEW.thread_name);
+        UPDATE messages SET bridge_source_id=NEW.platform||':'||NEW.thread_name WHERE id=NEW.id;
+      END;
+      INSERT OR IGNORE INTO interest_hubs(id,title,title_en,position) VALUES
+        ('research','系统与 AI 科研','Systems & AI Research',0),
+        ('frontier','开发者与开源前沿','Developer & Open-Source Frontier',1);
+    `);
+      seedHubMemberships(db);
+    },
+  ],
+  [
+    20,
+    (db) =>
+      db.exec(`
+    CREATE TABLE IF NOT EXISTS syntheses(
+      scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, kind TEXT NOT NULL, locale TEXT NOT NULL,
+      input_hash TEXT NOT NULL, result_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY(scope_kind,scope_id,kind,locale,input_hash));
+    CREATE TABLE IF NOT EXISTS briefings(
+      id TEXT PRIMARY KEY, hub_id TEXT NOT NULL, period TEXT NOT NULL CHECK(period IN ('daily','weekly')),
+      locale TEXT NOT NULL, created_at TEXT NOT NULL, result_json TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_briefings_hub ON briefings(hub_id,created_at DESC);
+    CREATE TRIGGER IF NOT EXISTS immutable_briefings BEFORE UPDATE ON briefings
+      BEGIN SELECT RAISE(ABORT,'Briefing history is immutable'); END;
+    -- copilot_threads.context_kind already accepts hub, venue and selection.
+  `),
+  ],
+  [
+    21,
+    (db) =>
+      db.exec(`
+    CREATE TABLE IF NOT EXISTS plugins(
+      id TEXT PRIMARY KEY, manifest_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, builtin INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS themes(
+      id TEXT PRIMARY KEY, manifest_json TEXT NOT NULL, plugin_id TEXT REFERENCES plugins(id) ON DELETE CASCADE);
+  `),
+  ],
+];

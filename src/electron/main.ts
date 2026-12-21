@@ -1,3 +1,7 @@
+import { actions } from '../core/pipelines/actions.js';
+import { archiveMarkdown, noteName, renderMarkdown } from '../core/pipelines/notes.js';
+import { markdownInput } from '../shared/workbench.js';
+import type { Provider, SessionStatus, SyncProgress } from '../shared/ipc-contract.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
@@ -54,7 +58,12 @@ import {
   stripPdfResponseCookieHeaders,
   validateExternalHttpsUrl,
 } from './security-policy.js';
-import { runAuthenticatedSessionSync } from './session-sync.js';
+import {
+  cookieNames,
+  getSessionStatus,
+  providerLoginUrls,
+  runAuthenticatedSessionSync,
+} from './session-sync.js';
 import { runVisualGateSuite } from './visual-gate-driver.js';
 
 // Register `meridian-pdf://` before `app.whenReady()` so Chromium's built-in PDFium viewer can stream it cleanly
@@ -170,7 +179,7 @@ export function registerMeridianPdfProtocol(pdfSession: Session, pdfCacheDir: st
   );
 }
 
-function assertTrustedMainFrameSender(event: IpcMainInvokeEvent): void {
+function assertTrustedMainFrameSender(event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>): void {
   const win = mainWindow;
   const ok = isVerifiedMainFrameSenderSnapshot({
     windowDestroyed: !win || win.isDestroyed(),
@@ -215,6 +224,104 @@ function registerAllIpcHandlers(): void {
     });
   };
 
+  for (const [name, { schema }] of Object.entries(actions)) {
+    registerVerifiedIpcHandler(`meridian:v2:${name}`, schema, (payload) =>
+      requireLedger().call(name, payload, forwardDshProgress)
+    );
+  }
+
+  ipcMain.on?.('meridian:stage:occlusion', (event, raw) => {
+    try {
+      assertTrustedMainFrameSender(event);
+      const { occlusionCount, revision } = IpcSchemas.stageOcclusion.parse(raw);
+      event.returnValue = mediaViews?.setStageOcclusion(occlusionCount, revision) ?? null;
+    } catch {
+      event.returnValue = null;
+    }
+  });
+
+  registerVerifiedIpcHandler('meridian:notes:copy', markdownInput, (input) => {
+    clipboard.writeText(renderMarkdown(input));
+    return true;
+  });
+  registerVerifiedIpcHandler('meridian:notes:save', markdownInput, async (input) => {
+    const result = await dialog.showSaveDialog({
+      defaultPath: noteName(input.title) + '.md',
+      filters: [{ name: 'Markdown', extensions: ['md'] }],
+    });
+    if (result.canceled || !result.filePath) return null;
+    if (!/\.md$/i.test(result.filePath)) throw new Error('Choose a Markdown file');
+    await fs.promises.writeFile(result.filePath, renderMarkdown(input), 'utf8');
+    return result.filePath;
+  });
+  registerVerifiedIpcHandler('meridian:notes:choose', IpcSchemas.empty, async () => {
+    const result = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
+    if (result.canceled || !result.filePaths.length) return null;
+    const notesDirectory = await fs.promises.realpath(result.filePaths[0]);
+    await requireLedger().call('saveWorkbenchSettings', { settings: { notesDirectory } });
+    return notesDirectory;
+  });
+  registerVerifiedIpcHandler('meridian:notes:archive', markdownInput, async (input) => {
+    const { workbench } = await requireLedger().call<{ workbench: WorkbenchSettings }>('getSettings');
+    return archiveMarkdown(workbench.notesDirectory ?? null, input);
+  });
+
+  const statuses = new Map<Provider, SessionStatus['verification']>();
+  let watchedCookies: Electron.Cookies | undefined;
+  const onCookieChange = (_event: Electron.Event, cookie: Electron.Cookie) => {
+    for (const platform of Object.keys(cookieNames) as Provider[]) {
+      if (!cookieNames[platform].includes(cookie.name)) continue;
+      const host = new URL(providerLoginUrls[platform]).hostname;
+      const domain = cookie.domain?.replace(/^\./, '');
+      if (!domain || !(host === domain || host.endsWith('.' + domain))) continue;
+      if (statuses.get(platform) !== 'checking')
+        void publishStatus(platform, 'unknown').catch(() => undefined);
+    }
+  };
+  const status = (platform: Provider) => {
+    if (!mediaViews) throw new Error('Media stage manager unavailable');
+    const cookies = mediaViews.mediaSession.cookies;
+    if (cookies && watchedCookies !== cookies) {
+      watchedCookies?.removeListener('changed', onCookieChange);
+      watchedCookies = cookies;
+      watchedCookies.on('changed', onCookieChange);
+      mainWindow?.once('closed', () => cookies.removeListener('changed', onCookieChange));
+    }
+    return getSessionStatus(platform, mediaViews.mediaSession, statuses.get(platform));
+  };
+  const publishStatus = async (platform: Provider, state: SessionStatus['verification']) => {
+    statuses.set(platform, state);
+    const snapshot = await status(platform);
+    if (statuses.get(platform) === state) sendToMainWindow('meridian:event:sessionStatus', snapshot);
+  };
+  registerVerifiedIpcHandler('meridian:session:status', IpcSchemas.syncSession, ({ platform }) =>
+    status(platform)
+  );
+  registerVerifiedIpcHandler('meridian:session:login', IpcSchemas.syncSession, async ({ platform }) => {
+    if (!mediaViews) throw new Error('Media stage manager unavailable');
+    const snap = await mediaViews.safeLoadMediaURL(providerLoginUrls[platform], {
+      allowGoogleAuth: platform === 'youtube',
+      timeoutMs: 25000,
+    });
+    await publishStatus(platform, 'unknown');
+    return snap;
+  });
+  const progress = (event: SyncProgress) => sendToMainWindow('meridian:event:syncProgress', event);
+  let startupSync: Promise<void> | undefined;
+  let dshSnapshot: DshStatusInfo | undefined;
+  let checkGeneration = 0;
+  function backgroundHealth() {
+    const generation = ++checkGeneration;
+    void requireLedger()
+      .call<DshStatusInfo>('getDshStatus')
+      .then((info) => {
+        if (generation !== checkGeneration) return;
+        dshSnapshot = info;
+        sendToMainWindow('meridian:event:dshStatus', info);
+      })
+      .catch((error) => console.warn('[Meridian DSH]', error));
+  }
+
   registerVerifiedIpcHandler('meridian:bootstrap', IpcSchemas.bootstrap, async ({ forceSync }) => {
     const ledger = requireLedger();
     const base = await ledger.call<{
@@ -223,7 +330,23 @@ function registerAllIpcHandlers(): void {
       settings: WorkbenchSettings;
       discoverySettings: DiscoverySettings;
     }>('bootstrap', { forceSync: Boolean(forceSync) });
-    const dshStatus = await ledger.call<DshStatusInfo>('getDshStatus', {});
+    const dshStatus = dshSnapshot ?? {
+      available: false,
+      version: null,
+      zeroToolVerified: false,
+      provider: base.settings.dshProvider,
+      model: base.settings.dshModel,
+      accountReady: false,
+      detail: 'Checking DSH…',
+    };
+    if (!dshSnapshot) backgroundHealth();
+    if (!startupSync || forceSync) {
+      progress({ platform: 'feeds', phase: 'starting' });
+      startupSync = ledger
+        .call<{ report: SeedSyncReport; unreadCounts: Record<PartitionId, number> }>('syncAllSources')
+        .then((result) => progress({ platform: 'feeds', phase: 'completed', ...result }))
+        .catch(() => progress({ platform: 'feeds', phase: 'failed' }));
+    }
     return {
       ...base,
       bridgeHealth: bridgeManager!.getHealthSnapshot(),
@@ -246,7 +369,13 @@ function registerAllIpcHandlers(): void {
     'meridian:sources:add',
     IpcSchemas.addSource,
     async ({ kind, urlOrHandle, title }) => {
+      if (/^(?:https:\/\/github\.com\/|[\w-]+\/[\w.-]+$|rsshub:\/\/)/i.test(urlOrHandle)) {
+        return requireLedger().call('subscribeSource', { urlOrHandle, title });
+      }
       const prepared = prepareManualSourceAddition(kind, urlOrHandle, title);
+      if (prepared.source?.platform === 'rss') {
+        return requireLedger().call('subscribeSource', { urlOrHandle, title });
+      }
       return requireLedger().call('addSource', prepared);
     }
   );
@@ -286,7 +415,36 @@ function registerAllIpcHandlers(): void {
       if (!mediaViews) {
         throw new Error('Media stage manager unavailable');
       }
-      return runAuthenticatedSessionSync(platform, mediaViews, requireLedger());
+      progress({ platform, phase: 'starting' });
+      await publishStatus(platform, 'checking');
+      try {
+        progress({ platform, phase: 'fetching' });
+        const report = await runAuthenticatedSessionSync(
+          platform,
+          mediaViews,
+          requireLedger(),
+          (count) => progress({ platform, phase: 'importing', count })
+        );
+        await publishStatus(
+          platform,
+          report.authenticated
+            ? 'verified'
+            : report.failureKind === 'unauthenticated'
+              ? 'unauthenticated'
+              : 'failed'
+        );
+        progress({
+          platform,
+          phase: report.authenticated ? 'completed' : 'failed',
+          count: report.imported + report.updated,
+          unreadCounts: report.unreadCounts,
+        });
+        return report;
+      } catch (error) {
+        await publishStatus(platform, 'failed');
+        progress({ platform, phase: 'failed' });
+        throw error;
+      }
     }
   );
 
@@ -610,17 +768,9 @@ function registerAllIpcHandlers(): void {
     }
   );
 
-  registerVerifiedIpcHandler(
-    'meridian:copilot:ask',
-    IpcSchemas.askCopilot,
-    async ({ contextKind, contextId, question }) => {
-      return requireLedger().call(
-        'askCopilot',
-        { contextKind, contextId, question },
-        forwardDshProgress
-      );
-    }
-  );
+  registerVerifiedIpcHandler('meridian:copilot:ask', IpcSchemas.askCopilot, async (payload) => {
+    return requireLedger().call('askCopilot', payload, forwardDshProgress);
+  });
 
   registerVerifiedIpcHandler('meridian:copilot:purgeHistory', IpcSchemas.empty, async () => {
     return requireLedger().call('purgeCopilotHistory', {});
@@ -634,10 +784,25 @@ function registerAllIpcHandlers(): void {
     'meridian:settings:saveWorkbench',
     IpcSchemas.saveWorkbenchSettings,
     async ({ settings }) => {
+      const { workbench: before } = await requireLedger().call<{ workbench: WorkbenchSettings }>(
+        'getSettings'
+      );
+      if (settings.notesDirectory && settings.notesDirectory !== before.notesDirectory)
+        throw new Error('Choose the notes directory using the native dialog');
       const saved = await requireLedger().call<WorkbenchSettings>('saveWorkbenchSettings', {
         settings,
       });
-      await bridgeManager?.applySettings(saved);
+      if (
+        before.whatsappSidecarEnabled !== saved.whatsappSidecarEnabled ||
+        before.whatsappSidecarUrl !== saved.whatsappSidecarUrl ||
+        JSON.stringify(before.telegramPublicChannels) !== JSON.stringify(saved.telegramPublicChannels)
+      ) {
+        await bridgeManager?.applySettings(saved);
+      }
+      if (before.dshModel !== saved.dshModel || before.dshProvider !== saved.dshProvider) {
+        dshSnapshot = undefined;
+        backgroundHealth();
+      }
       return saved;
     }
   );

@@ -1899,7 +1899,7 @@ export async function askCopilotWithDsh(options: {
   }
 
   const res = await executeZeroToolDshPrompt({
-    instruction: `你是 Meridian 个人研究工作台的 AI 副驾驶。结合下方当前选中内容或全局订阅账本摘要，直接、严谨地回答用户问题：「${options.question.slice(
+    instruction: `Use ${options.settings.locale ?? "zh-CN"} for the answer. 你是 Meridian 个人研究工作台的 AI 副驾驶。结合下方当前选中内容或全局订阅账本摘要，直接、严谨地回答用户问题：「${options.question.slice(
       0,
       1000
     )}」。如果引用了已提取的 PDF 页面，请用 [p. N] 标注真实页码（仅限输入中实际出现的页码）。`,

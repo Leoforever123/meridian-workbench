@@ -41,6 +41,7 @@
   color-scheme: dark;
 }
 
+[data-theme='matcha'],
 [data-theme='paper'] {
   --bg-canvas: #f5f3ed;
   --bg-surface-1: #fcfbf8;

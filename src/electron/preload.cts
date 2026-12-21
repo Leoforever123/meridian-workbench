@@ -4,7 +4,7 @@ import type {
   CssSlotRectPayload,
   DshUiProgressPayload,
   GlobalShortcutAction,
-  MeridianBridgeApi,
+  WorkbenchApi,
   StageStateSnapshotPayload,
   TelegramCredentialsInput,
   TelegramVaultStatusPayload,
@@ -53,7 +53,9 @@ export function isTrustedPreloadLocationForTarget(
   }
   if (expectedTarget.startsWith('file://')) {
     const cleanHref = loc.href.split('#')[0] ?? '';
-    return loc.protocol === 'file:' && cleanHref === expectedTarget && (!loc.search || loc.search === '');
+    return (
+      loc.protocol === 'file:' && cleanHref === expectedTarget && (!loc.search || loc.search === '')
+    );
   }
   if (/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(expectedTarget)) {
     return (
@@ -71,7 +73,79 @@ function isTrustedWorkbenchDocumentLocation(): boolean {
   return isTrustedPreloadLocationForTarget(loc, argv);
 }
 
-const meridianApi: MeridianBridgeApi = Object.freeze({
+const revisionBase = Date.now() * 1000;
+let stageRevision = 0;
+function nextRevision(revision?: number) {
+  if (revision !== undefined) {
+    stageRevision = Math.max(revision, stageRevision);
+    return revisionBase + revision;
+  }
+  return revisionBase + ++stageRevision;
+}
+
+function subscribe<T>(channel: string, listener: (value: T) => void) {
+  const wrapped = (_event: Electron.IpcRendererEvent, value: T) => {
+    if (isTrustedWorkbenchDocumentLocation()) listener(value);
+  };
+  ipcRenderer.on(channel, wrapped);
+  return () => {
+    ipcRenderer.removeListener(channel, wrapped);
+  };
+}
+
+// Sandboxed preloads cannot require local modules. Keep this allowlist checked
+// against the worker's method names and signatures at compile time.
+const meridianApi = Object.freeze<WorkbenchApi>({
+  listConnectors: () => ipcRenderer.invoke('meridian:v2:listConnectors', {}),
+  previewSource: (payload) => ipcRenderer.invoke('meridian:v2:previewSource', payload),
+  subscribeSource: (payload) => ipcRenderer.invoke('meridian:v2:subscribeSource', payload),
+  previewOpml: (payload) => ipcRenderer.invoke('meridian:v2:previewOpml', payload),
+  setSourceMuted: (payload) => ipcRenderer.invoke('meridian:v2:setSourceMuted', payload),
+  listHubs: () => ipcRenderer.invoke('meridian:v2:listHubs', {}),
+  getHub: (payload) => ipcRenderer.invoke('meridian:v2:getHub', payload),
+  createHub: (payload) => ipcRenderer.invoke('meridian:v2:createHub', payload),
+  updateHub: (payload) => ipcRenderer.invoke('meridian:v2:updateHub', payload),
+  setHubSources: (payload) => ipcRenderer.invoke('meridian:v2:setHubSources', payload),
+  deleteHub: (payload) => ipcRenderer.invoke('meridian:v2:deleteHub', payload),
+  reorderHubs: (payload) => ipcRenderer.invoke('meridian:v2:reorderHubs', payload),
+  listBridgeSources: () => ipcRenderer.invoke('meridian:v2:listBridgeSources', {}),
+  listHubMessages: (payload) => ipcRenderer.invoke('meridian:v2:listHubMessages', payload),
+  listVenues: () => ipcRenderer.invoke('meridian:v2:listVenues', {}),
+  queryStream: (payload) => ipcRenderer.invoke('meridian:v2:queryStream', payload),
+  markGroupRead: (payload) => ipcRenderer.invoke('meridian:v2:markGroupRead', payload),
+  getHighlights: (payload) => ipcRenderer.invoke('meridian:v2:getHighlights', payload),
+  refreshHighlights: (payload) => ipcRenderer.invoke('meridian:v2:refreshHighlights', payload),
+  getItemTakeaways: (payload) => ipcRenderer.invoke('meridian:v2:getItemTakeaways', payload),
+  compareItems: (payload) => ipcRenderer.invoke('meridian:v2:compareItems', payload),
+  generateBriefing: (payload) => ipcRenderer.invoke('meridian:v2:generateBriefing', payload),
+  listBriefings: (payload) => ipcRenderer.invoke('meridian:v2:listBriefings', payload),
+  getBriefing: (payload) => ipcRenderer.invoke('meridian:v2:getBriefing', payload),
+  deleteBriefing: (payload) => ipcRenderer.invoke('meridian:v2:deleteBriefing', payload),
+  runDomainAction: (payload) => ipcRenderer.invoke('meridian:v2:runDomainAction', payload),
+  extractPaperBatch: (payload) => ipcRenderer.invoke('meridian:v2:extractPaperBatch', payload),
+  previewPlugin: (payload) => ipcRenderer.invoke('meridian:v2:previewPlugin', payload),
+  installPlugin: (payload) => ipcRenderer.invoke('meridian:v2:installPlugin', payload),
+  listPlugins: () => ipcRenderer.invoke('meridian:v2:listPlugins', {}),
+  setPluginEnabled: (payload) => ipcRenderer.invoke('meridian:v2:setPluginEnabled', payload),
+  removePlugin: (payload) => ipcRenderer.invoke('meridian:v2:removePlugin', payload),
+  exportInterestPack: (payload) => ipcRenderer.invoke('meridian:v2:exportInterestPack', payload),
+  importTheme: (payload) => ipcRenderer.invoke('meridian:v2:importTheme', payload),
+  listThemes: () => ipcRenderer.invoke('meridian:v2:listThemes', {}),
+  getSessionStatus: (platform) => ipcRenderer.invoke('meridian:session:status', { platform }),
+  openProviderLogin: (platform) => ipcRenderer.invoke('meridian:session:login', { platform }),
+  onSessionStatus: (listener) => subscribe('meridian:event:sessionStatus', listener),
+  onSyncProgress: (listener) => subscribe('meridian:event:syncProgress', listener),
+  onDshStatus: (listener) => subscribe('meridian:event:dshStatus', listener),
+  copyMarkdown: (input) => ipcRenderer.invoke('meridian:notes:copy', input),
+  saveMarkdown: (input) => ipcRenderer.invoke('meridian:notes:save', input),
+  archiveMarkdown: (input) => ipcRenderer.invoke('meridian:notes:archive', input),
+  chooseNotesDirectory: () => ipcRenderer.invoke('meridian:notes:choose', {}),
+  setStageOcclusion(occlusionCount, revision) {
+    return ipcRenderer.sendSync('meridian:stage:occlusion', {
+      occlusionCount,
+      revision: nextRevision(revision),
+    });
+  },
   bootstrap(forceSync = false): Promise<BootstrapResponsePayload> {
     return ipcRenderer.invoke('meridian:bootstrap', { forceSync });
   },
@@ -80,11 +154,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     return ipcRenderer.invoke('meridian:sources:list', { includeUnsubscribed });
   },
 
-  addSource(payload: {
-    kind: SourceKind;
-    urlOrHandle: string;
-    title?: string;
-  }): Promise<{
+  addSource(payload: { kind: SourceKind; urlOrHandle: string; title?: string }): Promise<{
     source: SourceRecord;
     syncRes: { sourceId: string; count: number; error: string | null };
     unreadCounts: Record<PartitionId, number>;
@@ -129,9 +199,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     return ipcRenderer.invoke('meridian:sources:importOpmlOrCsv', { format, content });
   },
 
-  syncSessionSubscriptions(
-    platform: 'bilibili' | 'youtube' | 'spotify'
-  ): Promise<SessionSyncReport> {
+  syncSessionSubscriptions(platform: 'bilibili' | 'youtube' | 'spotify'): Promise<SessionSyncReport> {
     return ipcRenderer.invoke('meridian:sources:syncSession', { platform });
   },
 
@@ -204,9 +272,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     return ipcRenderer.invoke('meridian:discovery:refresh', payload);
   },
 
-  saveDiscoverySettings(
-    settings: Partial<DiscoverySettings>
-  ): Promise<DiscoverySettings> {
+  saveDiscoverySettings(settings: Partial<DiscoverySettings>): Promise<DiscoverySettings> {
     return ipcRenderer.invoke('meridian:discovery:saveSettings', { settings });
   },
 
@@ -263,9 +329,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     return ipcRenderer.invoke('meridian:bridges:telegramVaultStatus', {});
   },
 
-  saveTelegramVault(
-    credentials: TelegramCredentialsInput
-  ): Promise<TelegramVaultStatusPayload> {
+  saveTelegramVault(credentials: TelegramCredentialsInput): Promise<TelegramVaultStatusPayload> {
     return ipcRenderer.invoke('meridian:bridges:saveTelegramVault', { credentials });
   },
 
@@ -293,21 +357,13 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
   },
 
   getCopilotThread(
-    contextKind: 'item' | 'global',
+    contextKind: import('../shared/workbench.js').QuestionInput['contextKind'],
     contextId: string
   ): Promise<CopilotMessage[]> {
     return ipcRenderer.invoke('meridian:copilot:getThread', { contextKind, contextId });
   },
 
-  askCopilot(payload: {
-    contextKind: 'item' | 'global';
-    contextId: string;
-    question: string;
-  }): Promise<{
-    thread: CopilotMessage[];
-    provenance: 'none' | 'dsh_live' | 'local_extractive';
-    fallbackReason?: string;
-  }> {
+  askCopilot(payload) {
     return ipcRenderer.invoke('meridian:copilot:ask', payload);
   },
 
@@ -322,9 +378,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     return ipcRenderer.invoke('meridian:settings:get', {});
   },
 
-  saveWorkbenchSettings(
-    settings: Partial<WorkbenchSettings>
-  ): Promise<WorkbenchSettings> {
+  saveWorkbenchSettings(settings: Partial<WorkbenchSettings>): Promise<WorkbenchSettings> {
     return ipcRenderer.invoke('meridian:settings:saveWorkbench', { settings });
   },
 
@@ -332,10 +386,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     return ipcRenderer.invoke('meridian:dsh:status', {});
   },
 
-  loadEmbeddedStage(
-    target: 'media' | 'pdf',
-    url: string
-  ): Promise<StageStateSnapshotPayload> {
+  loadEmbeddedStage(target: 'media' | 'pdf', url: string): Promise<StageStateSnapshotPayload> {
     return ipcRenderer.invoke('meridian:stage:loadEmbedded', { target, url });
   },
 
@@ -345,8 +396,12 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     activeTarget: 'media' | 'pdf' | null;
     occlusionCount: number;
     navigationSeq?: number;
+    revision?: number;
   }): Promise<StageStateSnapshotPayload> {
-    return ipcRenderer.invoke('meridian:stage:syncGeometry', payload);
+    return ipcRenderer.invoke('meridian:stage:syncGeometry', {
+      ...payload,
+      revision: nextRevision(payload.revision),
+    });
   },
 
   closeEmbeddedStage(): Promise<StageStateSnapshotPayload> {
@@ -368,9 +423,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
     };
   },
 
-  onBridgeHealth(
-    listener: (health: Record<MessagePlatform, BridgeHealth>) => void
-  ): () => void {
+  onBridgeHealth(listener: (health: Record<MessagePlatform, BridgeHealth>) => void): () => void {
     const wrapped = (
       _event: Electron.IpcRendererEvent,
       health: Record<MessagePlatform, BridgeHealth>
@@ -385,10 +438,7 @@ const meridianApi: MeridianBridgeApi = Object.freeze({
   },
 
   onIncomingMessage(
-    listener: (payload: {
-      record: MessageRecord;
-      unreadCounts?: Record<PartitionId, number>;
-    }) => void
+    listener: (payload: { record: MessageRecord; unreadCounts?: Record<PartitionId, number> }) => void
   ): () => void {
     const wrapped = (
       _event: Electron.IpcRendererEvent,

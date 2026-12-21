@@ -407,6 +407,12 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
 
     const pendingPdfLoad = manager.safeLoadPdfURL(`meridian-pdf://local/${sha}.pdf#page=2`);
     await enteredClearStorage;
+    expect(manager.pdfView.getVisible()).toBe(false);
+    manager.syncGeometry({
+      rect: { x: 50, y: 10, width: 600, height: 500, visible: true },
+      stageMode: 'embed', activeTarget: 'pdf', occlusionCount: 0, revision: 1,
+    });
+    expect(manager.pdfView.getVisible()).toBe(false);
     // User closes embedded stage while storage clear is deterministically suspended
     manager.closeEmbeddedStage();
     expect(manager.pdfView.getVisible()).toBe(false);
@@ -521,6 +527,14 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(manager.getSnapshot().activeTarget).toBe('pdf');
 
     const { syncSpotifySavedPodcasts } = await import('../src/electron/session-sync.js');
+    expect(manager.pdfView.getVisible()).toBe(true);
+    expect(manager.setStageOcclusion(1, 4).visible).toBe(false);
+    const stale = manager.syncGeometry({
+      rect: { x: 1, y: 1, width: 200, height: 100, visible: true },
+      stageMode: 'embed', activeTarget: 'pdf', occlusionCount: 0, revision: 3,
+    });
+    expect(stale.visible).toBe(false);
+    expect(manager.setStageOcclusion(0, 5).visible).toBe(true);
     const viewsBeforeBg = createdViews.length;
     const origWithBg = manager.withBackgroundMediaDocument.bind(manager);
     vi.spyOn(manager, 'withBackgroundMediaDocument').mockImplementation(async (targetUrl, fn) => {
@@ -2045,11 +2059,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       meta: { chatId: '2002', botId: '222222222' },
     });
 
-    const mockLedger = {
-      call: async (method: string, params: Record<string, unknown>) => {
-        if (method === 'getSettings') {
-          return {
-            workbench: {
+    const readSettings = async () => ({
               theme: 'dark',
               dshProvider: 'deepseek-account',
               dshModel: 'deepseek-flash',
@@ -2057,9 +2067,16 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
               whatsappSidecarEnabled: false,
               whatsappSidecarUrl: 'http://127.0.0.1:18440',
               telegramPublicChannels: ['telegram'],
-            },
-          };
-        }
+            });
+    const healthChecks = vi.fn(() => new Promise<never>(() => {}));
+    const networkSync = vi.fn(() => new Promise<never>(() => {}));
+    const mockLedger = {
+      call: async (method: string, params: Record<string, unknown>) => {
+        if (method === 'getDshStatus') return healthChecks();
+        if (method === 'syncAllSources') return networkSync();
+        if (method === 'bootstrap') return { settings: await readSettings(), seedReport: {totalItems: 2} };
+        if (method === 'saveWorkbenchSettings') return {...await readSettings(), ...params.settings as object};
+        if (method === 'getSettings') return {workbench: await readSettings()};
         if (method === 'getMessage') {
           return storedMessages.get(String(params.messageId)) ?? null;
         }
@@ -2096,6 +2113,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     };
 
     const mockBridgeMgr = Object.assign(new EventEmitter(), {
+      applySettings: vi.fn(),
       start: async () => {},
       stop: async () => {},
       getHealthSnapshot: () => ({}),
@@ -2259,6 +2277,21 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     win.webContents.mainFrame.url = mainMod.allowedDistIndexFileUrl;
 
     const trustedEvent = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
+    // Neither provider resolves in this fixture. Bootstrap still returns the local ledger.
+    const snapshot = await ipcHandlers.get('meridian:bootstrap')!(trustedEvent, {});
+    expect(snapshot).toMatchObject({seedReport:{totalItems:2},dshStatus:{available:false}});
+    expect(healthChecks).toHaveBeenCalledTimes(1);
+    expect(networkSync).toHaveBeenCalledTimes(1);
+    const saveSettings = ipcHandlers.get('meridian:settings:saveWorkbench')!;
+    await saveSettings(trustedEvent,{settings:{theme:'matcha',locale:'en-US',density:'compact',groupBy:'timeline'}});
+    await saveSettings(trustedEvent,{settings:{telegramPublicChannels:['telegram'],dshModel:'deepseek-flash'}});
+    expect(healthChecks).toHaveBeenCalledTimes(1);
+    expect(mockBridgeMgr.applySettings).not.toHaveBeenCalled();
+    await saveSettings(trustedEvent,{settings:{telegramPublicChannels:[],dshModel:'deepseek-v4-pro'}});
+    expect(healthChecks).toHaveBeenCalledTimes(2);
+    expect(mockBridgeMgr.applySettings).toHaveBeenCalledTimes(1);
+    await expect(ipcHandlers.get('meridian:v2:queryStream')!(trustedEvent,{scope:{kind:'hub'}})).rejects.toThrow();
+
     const saveVaultHandler = ipcHandlers.get('meridian:bridges:saveTelegramVault')!;
     const syncTgHandler = ipcHandlers.get('meridian:bridges:syncTelegram')!;
     const sendTgReplyHandler = ipcHandlers.get('meridian:bridges:sendTelegramBotReply')!;

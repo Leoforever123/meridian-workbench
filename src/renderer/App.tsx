@@ -470,7 +470,15 @@ export const App: React.FC = () => {
     });
   }, [copilotIsDrawer, isCommandPaletteOpen, isSettingsModalOpen, isSourcesModalOpen]);
 
-  const occlusionCount = overlayOrder.length;
+  const occlusionCount = [
+    copilotIsDrawer,
+    isSourcesModalOpen,
+    isSettingsModalOpen,
+    isCommandPaletteOpen,
+  ].filter(Boolean).length;
+  React.useLayoutEffect(() => {
+    api.setStageOcclusion?.(occlusionCount);
+  }, [api, occlusionCount]);
   const topmostOverlay =
     overlayOrder.length > 0 ? overlayOrder[overlayOrder.length - 1]! : null;
 
@@ -486,10 +494,30 @@ export const App: React.FC = () => {
     else if (id === 'copilot-drawer') setIsCopilotOpen(false);
   }, []);
 
-  // Apply `data-theme="dark" | "paper"` immediately to `<html>`
   React.useEffect(() => {
-    document.documentElement.setAttribute('data-theme', settings.theme);
-  }, [settings.theme]);
+    const root = document.documentElement;
+    root.setAttribute('data-theme', settings.theme);
+    root.lang = settings.locale ?? 'zh-CN';
+    const themeId = settings.customThemeId ?? (settings.theme === 'matcha' ? 'matcha' : null);
+    if (!themeId || !api.listThemes) return;
+    let cancelled = false;
+    const applied: string[] = [];
+    void api
+      .listThemes()
+      .then((themes) => {
+        const theme = themes.find((t) => t.id === themeId);
+        if (!theme || cancelled) return;
+        for (const [name, value] of Object.entries(theme.tokens)) {
+          root.style.setProperty(name, value);
+          applied.push(name);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      for (const name of applied) root.style.removeProperty(name);
+    };
+  }, [api, settings.theme, settings.customThemeId, settings.locale]);
 
   // Track `< 1360px` drawer viewport breakpoint
   React.useEffect(() => {
@@ -512,6 +540,25 @@ export const App: React.FC = () => {
     () => items.find((it) => it.id === selectedItemId) ?? items[0] ?? null,
     [items, selectedItemId]
   );
+  // Hydrate only the open card. A list refresh or new selection cancels a stale detail response.
+  React.useEffect(() => {
+    if (!selectedItem || selectedItem.revision === undefined || selectedItem.detailLoaded) return;
+    let cancelled = false;
+    void api
+      .getItem(selectedItem.id)
+      .then((detail) => {
+        if (!detail || cancelled) return;
+        setItems((prev) => prev.map((card) =>
+          card === selectedItem
+            ? { ...card, contentMd: detail.contentMd, transcript: detail.transcript, detailLoaded: true }
+            : card
+        ));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [api, selectedItem]);
   const selectedItemIdLiveRef = React.useRef<string | null>(null);
   selectedItemIdLiveRef.current = selectedItem?.id ?? null;
 
@@ -665,6 +712,20 @@ export const App: React.FC = () => {
   React.useEffect(() => {
     void runBootstrap(false);
 
+    const unsubDsh = api.onDshStatus?.(setDshStatus);
+    const unsubFeeds = api.onSyncProgress?.((event) => {
+      if (event.platform !== 'feeds' || event.phase !== 'completed') return;
+      if (event.unreadCounts) setUnreadCounts(event.unreadCounts);
+      if (event.report) updateSyncDiagnosticGroup('syncAll', event.report.errors, { kind: 'syncAll' });
+      void reloadItems();
+      void api
+        .listSources(false)
+        .then((list) => {
+          setSources(list);
+          setLastSyncedAt(deriveLatestSourceSyncTimestamp(list));
+        })
+        .catch(() => undefined);
+    });
     const unsubProgress = api.onDshProgress((p) => {
       if (p.scope === 'digest' && p.targetId) {
         const itemId = p.targetId;
@@ -705,6 +766,8 @@ export const App: React.FC = () => {
     });
 
     return () => {
+      unsubDsh?.();
+      unsubFeeds?.();
       unsubProgress();
       unsubHealth();
       unsubIncoming();
@@ -1561,6 +1624,17 @@ export const App: React.FC = () => {
           return;
         }
         if (!report.authenticated) {
+          if (
+            report.failureKind === 'unauthenticated' &&
+            !report.loginStageOpened &&
+            !report.superseded &&
+            api.openProviderLogin &&
+            stageNavSeqRef.current === syncStartNavSeq
+          ) {
+            const login = await api.openProviderLogin(platform);
+            if (!isDiagnosticGroupCurrent(diagKey, opGen)) return;
+            report.loginStageOpened = login.committed === true;
+          }
           const shouldOpenLoginStage =
             report.loginStageOpened === true ||
             (report.loginStageOpened === undefined && report.failureKind === undefined);
@@ -1774,8 +1848,9 @@ export const App: React.FC = () => {
       try {
         const saved = await api.saveWorkbenchSettings(patch);
         setSettings(saved);
-        const nextDsh = await api.getDshStatus();
-        setDshStatus(nextDsh);
+        if (!api.onDshStatus && (patch.dshModel !== undefined || patch.dshProvider !== undefined)) {
+          setDshStatus(await api.getDshStatus());
+        }
         if (announceSuccess) {
           showToast('设置已保存并立即生效');
         }

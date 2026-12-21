@@ -1,8 +1,8 @@
 # Maintainer: Leo <https://github.com/Leoforever123/meridian-workbench>
 pkgname=meridian-workbench
-pkgver=0.1.0alpha.0
+pkgver=0.2.0
 pkgrel=1
-_releasetag="v0.1.0-alpha.0"
+_releasetag="v0.2.0"
 pkgdesc="Local-first sovereign personal research, media, and messaging workbench powered by Electron 40+ and DeepSeek Harness"
 arch=('x86_64' 'aarch64')
 url="https://github.com/Leoforever123/meridian-workbench"

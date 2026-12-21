@@ -65,6 +65,13 @@ import {
   shouldSuppressWorkbenchSingleKeyShortcut,
 } from '../src/renderer/design-tokens.js';
 
+// These DOM snapshots have no browser event loop or outstanding network loads.
+// Yield between scroll samples without waiting for a live page to render. The
+// delayed-scroll fixture below deliberately uses the real timer.
+function staticDomReader(...args: string[]) {
+  return new Function('setTimeout', ...args).bind(null, queueMicrotask);
+}
+
 function makeTempDir(prefix: string): string {
   const base =
     process.env.MERIDIAN_TMP_DIR ?? (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
@@ -1061,7 +1068,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
     // 6. `P1-11`: Execute `STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS` against real DOM with recommendations & wrong path
     const runSpotifyReaderOnDom = async (pathname: string, bodyHtml: string) => {
       const dom = parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`);
-      const fn = new Function(
+      const fn = staticDomReader(
         'location',
         'document',
         `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -1402,7 +1409,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
     // 3. `P1-11`: Spotify `/collection/podcasts` requires positive saved-library identification and rejects "You might also like"
     const runSpotifyReader = async (bodyHtml: string) => {
       const dom = parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`);
-      const fn = new Function(
+      const fn = staticDomReader(
         'location',
         'document',
         `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -4455,7 +4462,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       const runYouTubeDomReader = async (bodyHtml: string) => {
         const fullHtml = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>${bodyHtml}</body></html>`;
         const dom = parseHTML(fullHtml);
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           'window',
@@ -4805,7 +4812,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       // 4. `P1-11` Round-12 Spotify A & B:
       const runSpotifyDomReaderR12 = async (bodyHtml: string) => {
         const dom = parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`);
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -5016,7 +5023,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       const runYtDomR13 = async (bodyHtml: string) => {
         const fullHtml = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>${bodyHtml}</body></html>`;
         const dom = parseHTML(fullHtml);
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           'window',
@@ -5204,7 +5211,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       // 4. `P1-11-A` & `P1-11-B`: Spotify identifier normalization & multi-grid independent section ownership
       const runSpDomR13 = async (bodyHtml: string) => {
         const dom = parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`);
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -5620,7 +5627,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             }
           },
         });
-        const fn1 = new Function(
+        const fn1 = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -5661,7 +5668,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             }
           },
         });
-        const fn2 = new Function(
+        const fn2 = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -5873,7 +5880,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       const runYtDomR15 = async (bodyHtml: string, customDoc?: unknown) => {
         const fullHtml = `<!doctype html><html><head><script>"LOGGED_IN":true</script></head><body>${bodyHtml}</body></html>`;
         const dom = customDoc ? { document: customDoc } : parseHTML(fullHtml);
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           'window',
@@ -6022,7 +6029,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       // 3. `P1-11-B`: Spotify closed boundaries in neutral wrappers, internally-headed sibling grids, and container-scoped revocation
       const runSpDomR15 = async (bodyHtml: string) => {
         const dom = parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`);
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -6131,7 +6138,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             }
           },
         });
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -6170,7 +6177,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             }
           },
         });
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -6489,7 +6496,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               </ytd-page-manager>
             </ytd-app>
           </body></html>`).document;
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           'window',
@@ -6547,7 +6554,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                     getURL: () => 'https://www.youtube.com/feed/channels',
                     executeJavaScript: async (script: string) => {
                       const parsed = parseHTML(fullHtml);
-                      const runner = new Function(
+                      const runner = staticDomReader(
                         'location',
                         'document',
                         'window',
@@ -6654,7 +6661,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       //    same-grid saved + promotional duplicate show IDs, virtualized grid unmounting, and 250-cap duplicate ownership!
       const runSpDomR16 = async (bodyHtml: string, customDoc?: Document) => {
         const doc = customDoc ?? parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`).document;
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -7033,7 +7040,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               </ytd-page-manager>
             </ytd-app>
           </body></html>`).document;
-        const runner = new Function(
+        const runner = staticDomReader(
           'location',
           'document',
           'window',
@@ -7130,7 +7137,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   getURL: () => 'https://www.youtube.com/feed/channels',
                   executeJavaScript: async (script: string) => {
                     const parsed = parseHTML(combinedHtml);
-                    const runner = new Function(
+                    const runner = staticDomReader(
                       'location',
                       'document',
                       'window',
@@ -7222,7 +7229,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       //    connected anchor reparenting vs virtualized disconnection, and 500-card O(N) inline heading check!
       const runSpDomR17 = async (bodyHtml: string, customDoc?: Document) => {
         const doc = customDoc ?? parseHTML(`<!doctype html><html><body>${bodyHtml}</body></html>`).document;
-        const runner = new Function(
+        const runner = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -7263,7 +7270,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
                   const parsed = parseHTML(`<!doctype html><html><body>${nestedGridHtml}</body></html>`);
-                  const runner = new Function(
+                  const runner = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -7616,7 +7623,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   getURL: () => 'https://www.youtube.com/feed/channels',
                   executeJavaScript: async (script: string) => {
                     const parsed = parseHTML(combinedYtHtml);
-                    const runner = new Function(
+                    const runner = staticDomReader(
                       'location',
                       'document',
                       'window',
@@ -7685,7 +7692,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             return tcDesc!.get!.call(sharedH);
           },
         });
-        const ytRunner = new Function(
+        const ytRunner = staticDomReader(
           'location',
           'document',
           'window',
@@ -7735,7 +7742,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 getURL: () => 'https://www.youtube.com/feed/channels',
                 executeJavaScript: async (script: string) => {
                   const parsed = parseHTML(html401);
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     'window',
@@ -7772,7 +7779,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       // 3. P1-11-B, P2-02 & P2-05: Spotify section `<header><h2>Recommended</h2></header>`, unmounted-grid moved-anchor revocation,
       //    memoized neutral wrapper child enumeration, and 251 -> 250 truncation disclosure!
       {
-        const spRunner = new Function(
+        const spRunner = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -8114,7 +8121,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             </ytd-section-list-renderer>
           </ytd-browse>
         </body></html>`);
-        const ytRunner = new Function(
+        const ytRunner = staticDomReader(
           'location',
           'document',
           'window',
@@ -8141,7 +8148,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       // 3. P1-11-B & P2-01: Spotify `hidden` & `aria-hidden="true"` `aria-labelledby` roots, `<header aria-label="Recommended"><h2>Recommended</h2></header>`,
       //    `<a href="/browse"><h2>Featured Podcasts</h2></a>`, and O(1) cached shared `aria-labelledby` root traversal!
       {
-        const spRunner = new Function(
+        const spRunner = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -8270,7 +8277,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                       currentYtUrl = 'https://www.youtube.com/feed/explore';
                     },
                   });
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     'window',
@@ -8330,7 +8337,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => currentSpUrl,
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -8507,7 +8514,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -8750,7 +8757,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       // 2. P1-10-B: YouTube `<header aria-label="Recommended"><h2>Channels</h2></header>`, `<header aria-labelledby="yt-hid-rec"><h2>Channels</h2></header>`,
       //    `<a role="heading" aria-level="2">Recommended</a>`, and `<header role="heading"><h2 aria-label="Recommended">Channels</h2></header>`
       {
-        const ytRunner = new Function(
+        const ytRunner = staticDomReader(
           'location',
           'document',
           'window',
@@ -8816,7 +8823,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       // 3. P1-11-B & P2-01: Spotify `<a role="heading">Recommended</a>`, `<header role="heading">Recommended</header>`,
       //    inline `<a href="/browse"><h2>Recommended</h2></a>` inside `showsGrid`, AND O(1) cached label normalization!
       {
-        const spRunner = new Function(
+        const spRunner = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -8936,7 +8943,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                       liveLoggedIn = false;
                     },
                   });
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     'window',
@@ -8988,7 +8995,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                       ytSubpathUrl = 'https://www.youtube.com/feed/channels/explore';
                     },
                   });
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     'window',
@@ -9049,7 +9056,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -9110,7 +9117,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -9173,7 +9180,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -9509,7 +9516,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 getURL: () => 'https://www.youtube.com/feed/channels',
                 executeJavaScript: async (script: string) => {
                   const parsed = parseHTML(ytNestedHdrHtml);
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     'window',
@@ -9547,7 +9554,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       // 3. P1-11-B & P2-01: Spotify `<header><a href="/browse" aria-label="Recommended"><h2>Podcasts</h2></a></header>`
       //    (both sibling section and inline inside `showsGrid`) AND O(1) zero-copy consecutive inline heading state!
       {
-        const spRunner = new Function(
+        const spRunner = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -9625,13 +9632,13 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       // 4. P1-10/11-C & P2-05: Hidden-followed-by-visible login controls (YouTube & Spotify),
       //    collection viewport replaced inside surviving neutral wrapper, and active scroller selection past hidden historical `<main>`!
       {
-        const ytRunner = new Function(
+        const ytRunner = staticDomReader(
           'location',
           'document',
           'window',
           `return (${STATIC_YOUTUBE_CHANNELS_DOM_READER_JS.trim().replace(/;$/, '')});`
         );
-        const spRunner = new Function(
+        const spRunner = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -9716,7 +9723,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -10068,7 +10075,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 getURL: () => 'https://www.youtube.com/feed/channels',
                 executeJavaScript: async (script: string) => {
                   const parsed = parseHTML(ytMixedHdrHtml);
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     'window',
@@ -10109,7 +10116,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       // 3. P1-11-B & P2-01: Spotify `<div data-testid="recommendations"><h2>Podcasts</h2></div>` before unidentified grid,
       //    inline recommendation header with featured-show link, AND 160-level nested decorative wrappers linear `hasAttribute('inert')` checks!
       {
-        const spRunner = new Function(
+        const spRunner = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -10190,7 +10197,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
 
       // 4. P1-10/11-C & P2-05: Retained-host live qualification checks + enclosing-`<main>` viewport virtualization + `overflow: hidden` / `text-overflow: ellipsis` wrappers!
       {
-        const spRunner = new Function(
+        const spRunner = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -10227,7 +10234,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -10287,7 +10294,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -10667,7 +10674,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 getURL: () => 'https://www.youtube.com/feed/channels',
                 executeJavaScript: async (script: string) => {
                   const parsed = parseHTML(ytR23Html);
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     'window',
@@ -10754,7 +10761,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
                   const parsed = parseHTML(spR23MixedHtml);
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -10792,7 +10799,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         ]);
 
         // P2-01: 320-level nested `<div><span data-testid="ornament">decorative</span>` wrappers -> linear `inert` AND zero quadratic `querySelectorAll` matches!
-        const spRunner = new Function(
+        const spRunner = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -10907,7 +10914,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -10973,7 +10980,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 fn({
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (script: string) => {
-                    const r = new Function(
+                    const r = staticDomReader(
                       'location',
                       'document',
                       `return (${script.trim().replace(/;$/, '')});`
@@ -11044,7 +11051,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               },
             },
           });
-          const runnerWithWindow = new Function(
+          const runnerWithWindow = staticDomReader(
             'location',
             'document',
             'window',
@@ -11367,7 +11374,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 getURL: () => 'https://www.youtube.com/feed/channels',
                 executeJavaScript: async (script: string) => {
                   const parsed = parseHTML(ytR24Html);
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     'window',
@@ -11453,7 +11460,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
                   const parsed = parseHTML(spR24CardAndBareHtml);
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -11507,7 +11514,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             return origIncludes.call(this, searchElement, fromIndex);
           });
         try {
-          const spRunner = new Function(
+          const spRunner = staticDomReader(
             'location',
             'document',
             `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -11570,7 +11577,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 fn({
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (script: string) => {
-                    const r = new Function(
+                    const r = staticDomReader(
                       'location',
                       'document',
                       `return (${script.trim().replace(/;$/, '')});`
@@ -11629,7 +11636,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             },
           },
         });
-        const runnerWin = new Function(
+        const runnerWin = staticDomReader(
           'location',
           'document',
           'window',
@@ -11689,7 +11696,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -11983,7 +11990,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 getURL: () => 'https://www.youtube.com/feed/channels',
                 executeJavaScript: async (script: string) => {
                   const parsed = parseHTML(ytR25Html);
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     'window',
@@ -12072,7 +12079,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
                   const parsed = parseHTML(spR25Html);
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -12160,7 +12167,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 fn({
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (script: string) => {
-                    const r = new Function(
+                    const r = staticDomReader(
                       'location',
                       'document',
                       `return (${script.trim().replace(/;$/, '')});`
@@ -12225,7 +12232,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             },
           },
         });
-        const spRunner = new Function(
+        const spRunner = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -12268,7 +12275,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -12356,7 +12363,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -12657,7 +12664,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       {
         const evalSp = async (htmlBody: string) => {
           const dom = parseHTML(`<!doctype html><html><body>${htmlBody}</body></html>`);
-          const fn = new Function(
+          const fn = staticDomReader(
             'location',
             'document',
             `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -12755,7 +12762,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
             },
           },
         });
-        const fnSim = new Function(
+        const fnSim = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -12824,7 +12831,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 fn({
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (script: string) => {
-                    const r = new Function(
+                    const r = staticDomReader(
                       'location',
                       'document',
                       `return (${script.trim().replace(/;$/, '')});`
@@ -12901,7 +12908,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
               fn({
                 getURL: () => 'https://open.spotify.com/collection/podcasts',
                 executeJavaScript: async (script: string) => {
-                  const r = new Function(
+                  const r = staticDomReader(
                     'location',
                     'document',
                     `return (${script.trim().replace(/;$/, '')});`
@@ -13131,7 +13138,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       {
         const evalSp = async (htmlBody: string) => {
           const dom = parseHTML(`<!doctype html><html><body>${htmlBody}</body></html>`);
-          const fn = new Function(
+          const fn = staticDomReader(
             'location',
             'document',
             `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -13245,7 +13252,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           });
         }
         try {
-          const fnDeep = new Function(
+          const fnDeep = staticDomReader(
             'location',
             'document',
             `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -13605,7 +13612,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       {
         const evalSp = async (htmlBody: string) => {
           const dom = parseHTML(`<!doctype html><html><body>${htmlBody}</body></html>`);
-          const fn = new Function(
+          const fn = staticDomReader(
             'location',
             'document',
             `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -19136,7 +19143,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
           grid(`<h2>Your Shows</h2>${card('Saved')}`),
           `<h2>Your Shows</h2>${grid(card('Saved'))}`,
         ];
-        const fn = new Function(
+        const fn = staticDomReader(
           'location',
           'document',
           `return (${STATIC_SPOTIFY_PODCAST_COLLECTION_READER_JS.trim().replace(/;$/, '')});`
@@ -19169,7 +19176,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (code: string) => {
                     const dom = parseHTML(prodHtml);
-                    const runner = new Function(
+                    const runner = staticDomReader(
                       'location',
                       'document',
                       `return (${code.trim().replace(/;$/, '')});`
@@ -19270,7 +19277,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 cb({
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (code: string) => {
-                    const runner = new Function(
+                    const runner = staticDomReader(
                       'location',
                       'document',
                       `return (${code.trim().replace(/;$/, '')});`
@@ -19421,7 +19428,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 cb({
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (code: string) => {
-                    const runner = new Function(
+                    const runner = staticDomReader(
                       'location',
                       'document',
                       `return (${code.trim().replace(/;$/, '')});`
@@ -19580,7 +19587,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 cb({
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (code: string) => {
-                    const runner = new Function(
+                    const runner = staticDomReader(
                       'location',
                       'document',
                       `return (${code.trim().replace(/;$/, '')});`
@@ -19727,7 +19734,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 cb({
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (code: string) => {
-                    const runner = new Function(
+                    const runner = staticDomReader(
                       'location',
                       'document',
                       `return (${code.trim().replace(/;$/, '')});`
@@ -19838,7 +19845,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 cb({
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (code: string) => {
-                    const runner = new Function(
+                    const runner = staticDomReader(
                       'location',
                       'document',
                       `return (${code.trim().replace(/;$/, '')});`
@@ -19964,7 +19971,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
                 cb({
                   getURL: () => 'https://open.spotify.com/collection/podcasts',
                   executeJavaScript: async (code: string) => {
-                    const runner = new Function(
+                    const runner = staticDomReader(
                       'location',
                       'document',
                       `return (${code.trim().replace(/;$/, '')});`

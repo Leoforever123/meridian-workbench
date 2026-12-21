@@ -489,6 +489,9 @@ export class MediaViewsManager {
   private desiredGeometryTarget: 'media' | 'pdf' | null = null;
   private stageMode: 'reader' | 'embed' = 'reader';
   private occlusionCount = 0;
+  private overlayCount = 0;
+  private geometryRevision = -1;
+  private pdfPending = false;
   private navigationSeq = 0;
   private foregroundTargetEpoch = 0;
   private lastRendererNavSeq: number | null = null;
@@ -1185,9 +1188,14 @@ export class MediaViewsManager {
     this.cancelInFlightMediaLoadWait();
     this.pendingMediaMainFrameUrl = null;
     this.pendingMediaMainFrameSeq = 0;
+    // Hold the native view hidden through async admission and all intervening resize events.
+    this.pdfPending = true;
+    this.recomputeAndApplyBounds();
     const allowed = await isAllowedPdfUrlAsync(rawUrl, this.pdfCacheDir);
     if (!allowed) {
       if (this.navigationSeq === seq) {
+        this.pdfPending = false;
+        this.recomputeAndApplyBounds();
         this.recordBlockedNavigation(rawUrl);
       }
       throw new Error(`Blocked PDF navigation outside allowlist: ${rawUrl.slice(0, 140)}`);
@@ -1232,9 +1240,10 @@ export class MediaViewsManager {
       return this.getSnapshot();
     }
 
+    this.pdfPending = false;
     this.recomputeAndApplyBounds();
     this.emitSnapshot();
-    return this.getSnapshot();
+    return { ...this.getSnapshot(), committed: true };
   }
 
   /**
@@ -1338,13 +1347,28 @@ export class MediaViewsManager {
     }
   }
 
+  setStageOcclusion(occlusionCount: number, revision?: number): StageStateSnapshot {
+    if (revision !== undefined && revision <= this.geometryRevision) return this.getSnapshot();
+    if (revision !== undefined) this.geometryRevision = revision;
+    this.overlayCount = occlusionCount;
+    this.occlusionCount = occlusionCount;
+    this.recomputeAndApplyBounds();
+    if (occlusionCount && !this.mainWindow.isDestroyed()) this.mainWindow.webContents.focus();
+    this.emitSnapshot();
+    return this.getSnapshot();
+  }
+
   syncGeometry(payload: {
+    revision?: number;
     rect: CssSlotRect;
     stageMode: 'reader' | 'embed';
     activeTarget: 'media' | 'pdf' | null;
     occlusionCount: number;
     navigationSeq?: number;
   }): StageStateSnapshot {
+    if (payload.revision !== undefined && payload.revision <= this.geometryRevision)
+      return this.getSnapshot();
+    if (payload.revision !== undefined) this.geometryRevision = payload.revision;
     const wasOccludedOrReader = this.occlusionCount > 0 || this.stageMode !== 'embed';
     this.lastRect = payload.rect;
     if (typeof payload.navigationSeq === 'number') {
@@ -1382,7 +1406,7 @@ export class MediaViewsManager {
       this.desiredGeometryTarget = payload.activeTarget;
     }
     this.stageMode = payload.stageMode;
-    this.occlusionCount = payload.occlusionCount;
+    this.occlusionCount = Math.max(this.overlayCount, payload.occlusionCount);
     const isNowOccludedOrReader = this.occlusionCount > 0 || this.stageMode !== 'embed';
 
     if (!wasOccludedOrReader && isNowOccludedOrReader && !this.mainWindow.isDestroyed()) {
@@ -1450,7 +1474,7 @@ export class MediaViewsManager {
       this.pdfView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
       this.mediaView.setBounds(dip.bounds);
       this.mediaView.setVisible(true);
-    } else if (this.activeTarget === 'pdf' && targetMatchesDesired && dip.visible) {
+    } else if (this.activeTarget === 'pdf' && !this.pdfPending && targetMatchesDesired && dip.visible) {
       this.mediaFocused = false;
       this.mediaView.setVisible(false);
       this.mediaView.setBounds({ x: 0, y: 0, width: 0, height: 0 });

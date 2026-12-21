@@ -1,0 +1,620 @@
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import type http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
+import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { MeridianDatabase, type UpsertItemInput } from '../src/core/database.js';
+import { SCHEMA_V1_SQL, initializeDatabaseSchema } from '../src/core/schema.js';
+import type { SafeFetchOptions } from '../src/core/ssrf-fetcher.js';
+import { actions } from '../src/core/pipelines/actions.js';
+import { syncSingleSource } from '../src/core/pipelines/seeds.js';
+import { listHubs, saveHub, reorderHubs, deleteHub } from '../src/core/pipelines/hubs.js';
+import { queryStream, markGroupRead } from '../src/core/pipelines/streams.js';
+import {
+  discoverUniversalFeed,
+  parseUniversalFeed,
+  previewOpml,
+} from '../src/core/pipelines/universal-feed.js';
+import { githubSource, parseGitHubFeed } from '../src/core/pipelines/github.js';
+import {
+  answerQuestion,
+  compareItems,
+  generateBriefing,
+  getBriefing,
+  highlights,
+  listBriefings,
+  runDomainAction,
+  validReferences,
+} from '../src/core/pipelines/synthesis.js';
+import { itemTakeaway } from '../src/core/pipelines/takeaways.js';
+import { archiveMarkdown, renderMarkdown } from '../src/core/pipelines/notes.js';
+import {
+  exportInterestPack,
+  installPlugin,
+  listPlugins,
+  listThemes,
+  previewPlugin,
+  removePlugin,
+  setPluginEnabled,
+} from '../src/core/pipelines/plugins.js';
+import { getSessionStatus, runAuthenticatedSessionSync } from '../src/electron/session-sync.js';
+import { LedgerWorkerClient } from '../src/core/ledger-client.js';
+import type { StreamQuery } from '../src/shared/workbench.js';
+import type { FeedItem } from '../src/shared/types.js';
+
+let db: MeridianDatabase;
+let dir: string;
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-phase1-'));
+  db = new MeridianDatabase(dir, ':memory:');
+});
+afterEach(() => {
+  db.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const now = new Date(2026, 10, 12, 12);
+const at = (offset: number) => new Date(2026, 10, 12 + offset, 10).toISOString();
+function source(title: string) {
+  const feedUrl = `https://example.org/${title}.xml`;
+  return db.upsertSource({
+    kind: 'newsletter',
+    platform: 'rss',
+    canonicalHandle: 'rss:' + feedUrl,
+    feedUrl,
+    siteUrl: 'https://example.org',
+    title,
+  }).record;
+}
+function add(id: string, sourceId: string, extra: Partial<UpsertItemInput> = {}) {
+  return db.upsertItem({
+    sourceId,
+    canonicalExternalId: id,
+    title: 'Kernel ' + id,
+    platform: 'rss',
+    partition: 'newsletter',
+    url: 'https://example.org/' + id,
+    publishedAt: at(0),
+    summaryText: 'Scheduling reduces latency for ' + id + '. Other details.',
+    ...extra,
+  });
+}
+function network(responses: string[], statusCode = 200): SafeFetchOptions {
+  return {
+    lookupImpl: (async () => [
+      { address: '93.184.216.34', family: 4 },
+    ]) as unknown as SafeFetchOptions['lookupImpl'],
+    requestImpl: ((_: unknown, cb: (r: http.IncomingMessage) => void) => {
+      const req = new EventEmitter() as http.ClientRequest;
+      req.end = (() => {
+        queueMicrotask(() =>
+          cb(
+            Object.assign(Readable.from([Buffer.from(responses.shift() ?? '')]), {
+              statusCode,
+              headers: {},
+            }) as http.IncomingMessage
+          )
+        );
+        return req;
+      }) as typeof req.end;
+      req.destroy = () => req;
+      return req;
+    }) as SafeFetchOptions['requestImpl'],
+  };
+}
+
+describe('Ledger upgrades and membership', () => {
+  it('upgrades populated v18 in place, preserves FTS, pages, messages, settings, threads and starter edits', () => {
+    const raw = new DatabaseSync(path.join(dir, 'meridian.sqlite'));
+    raw.exec(SCHEMA_V1_SQL);
+    for (let v = 1; v <= 18; v++) raw.prepare('INSERT INTO schema_migrations(version) VALUES(?)').run(v);
+    raw.exec(`INSERT INTO sources(id,kind,platform,canonical_handle,title,site_url) VALUES('s','paper','arxiv','arxiv','Lab','https://arxiv.org');
+      INSERT INTO items(id,source_id,platform,canonical_external_id,partition,title,url,published_at,is_read,is_starred,pages_json,transcript_json)
+      VALUES('i','s','arxiv','x','paper','Kernel','https://arxiv.org','2026-10-02',1,1,'[{"page":1,"text":"Preserved"}]','[{"startSec":0,"text":"Intro"}]');
+      INSERT INTO messages(id,platform,bridge_type,thread_name,sender_name,body,received_at,dedupe_key)
+        VALUES('m','telegram','public','Lab','Ada','hello','2026-10-02','m1');
+      INSERT INTO app_settings(key,value_json) VALUES('workbench','{"theme":"paper"}');`);
+    raw
+      .prepare(
+        "INSERT INTO copilot_threads(id,context_kind,context_id,model_id,messages_json) VALUES('t','item','i','m',?)"
+      )
+      .run(
+        JSON.stringify([
+          { id: 'a', role: 'user', content: 'original', createdAt: new Date().toISOString() },
+        ])
+      );
+    raw.close();
+    const upgraded = new MeridianDatabase(dir);
+    try {
+      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(21);
+      expect(upgraded.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(upgraded.getItemPages('i')[0].text).toBe('Preserved');
+      expect(upgraded.getItemById('i')?.transcript[0].text).toBe('Intro');
+      expect(upgraded.listItems({ searchQuery: 'Kernel' })[0]).toMatchObject({
+        isRead: true,
+        isStarred: true,
+        medium: 'paper',
+        pagesCount: 1,
+        transcript: [],
+        detailLoaded: false,
+      });
+      upgraded.db.exec("UPDATE items SET title='Scheduler' WHERE id='i'");
+      expect(upgraded.listItems({ searchQuery: 'Scheduler' })).toHaveLength(1);
+      expect(upgraded.getMessageById('m')).toMatchObject({
+        body: 'hello',
+        bridgeSourceId: 'telegram:Lab',
+      });
+      expect(upgraded.getCopilotMessages('item', 'i')[0].content).toBe('original');
+      expect(upgraded.getWorkbenchSettings()).toMatchObject({
+        theme: 'paper',
+        locale: 'zh-CN',
+        density: 'comfortable',
+        landingView: 'today',
+        groupBy: 'date',
+        assistantOpen: false,
+      });
+      expect(listHubs(upgraded)[0].sourceIds).toEqual(['s']);
+      deleteHub(upgraded, 'frontier');
+      saveHub(upgraded, { title: 'Edited', sourceIds: [] }, 'research');
+      initializeDatabaseSchema(upgraded.db);
+      expect(listHubs(upgraded)).toMatchObject([{ title: 'Edited', sourceIds: [] }]);
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it('rolls back an interrupted migration including its column additions', () => {
+    const raw = new DatabaseSync(':memory:');
+    try {
+      raw.exec(SCHEMA_V1_SQL);
+      raw.exec('CREATE TABLE interest_hubs(wrong INTEGER)');
+      expect(() => initializeDatabaseSchema(raw, true)).toThrow();
+      expect(raw.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(18);
+      expect(
+        raw.prepare("SELECT name FROM pragma_table_info('items') WHERE name='medium'").get()
+      ).toBeUndefined();
+    } finally {
+      raw.close();
+    }
+  });
+
+  it('keeps shared items subscribed through either source and excludes starred unsubscribed items in every query', () => {
+    const a = source('A'),
+      b = source('B');
+    const item = add('shared', a.id, { venue: 'OSDI' });
+    db.toggleItemStar(item.id);
+    const hub = saveHub(db, { title: 'Shared', sourceIds: [a.id] });
+    add('shared', b.id);
+    db.unsubscribeSource(b.id);
+    expect(db.listItems()[0].sourceId).toBe(a.id);
+    const scopes: StreamQuery['scope'][] = [
+      { kind: 'all' },
+      { kind: 'today' },
+      { kind: 'medium', medium: 'article' },
+      { kind: 'venue', venue: 'OSDI' },
+      { kind: 'source', sourceId: a.id },
+      { kind: 'hub', hubId: hub.id },
+    ];
+    for (const scope of scopes) expect(queryStream(db, { scope }, now).total).toBe(1);
+    db.unsubscribeSource(a.id);
+    for (const scope of scopes) expect(queryStream(db, { scope }, now).total).toBe(0);
+    for (const filter of [
+      {},
+      { venue: 'OSDI' },
+      { partition: 'newsletter' as const },
+      { starredOnly: true },
+      { searchQuery: 'Kernel' },
+    ])
+      expect(db.listItems(filter)).toEqual([]);
+    expect(db.getUnreadCounts()).toMatchObject({ all: 0, newsletter: 0 });
+    expect(source('A')).toMatchObject({ id: a.id, subscribed: true, enabled: true });
+    expect(db.listItems()[0].isStarred).toBe(true);
+  });
+
+  it('re-syncs undated RSS without changing its original timestamp or revision and does not read blobs for cards', async () => {
+    const s = source('Undated');
+    const raw =
+      '<rss version="2.0"><channel><title>Lab</title><item><title>Kernel</title><guid>1</guid><link>https://example.org/post</link></item></channel></rss>';
+    expect(await syncSingleSource(db, s, network([raw]))).toMatchObject({ count: 1, error: null });
+    db.db.prepare('UPDATE items SET published_at=?').run(at(-8));
+    const before = db.listItems()[0];
+    db.unsubscribeSource(s.id);
+    await syncSingleSource(db, source('Undated'), network([raw]));
+    expect(db.listItems()[0]).toMatchObject({ publishedAt: at(-8), revision: before.revision });
+    db.savePaperExtraction(before.id, 'pdf', [{ page: 1, text: 'x'.repeat(100000) }]);
+    db.saveItemTranscript(before.id, 'timed', [{ startSec: 0, text: 'a'.repeat(100000) }]);
+    expect(JSON.stringify(db.listItems()).length).toBeLessThan(2000);
+    expect(db.getItemById(before.id)?.transcript[0].text.length).toBe(100000);
+  });
+
+  it('paginates ties, groups across local midnight and marks off-page members atomically while respecting mute', () => {
+    const a = source('Alpha'),
+      b = source('Beta');
+    [0, 0, -1, -2, -9].forEach((offset, i) => add(String(i), a.id, { publishedAt: at(offset) }));
+    add('six', b.id);
+    const hub = saveHub(db, { title: 'All', sourceIds: [a.id, b.id] });
+    expect(() => saveHub(db, { title: 'Bad', sourceIds: ['missing'] }, hub.id)).toThrow();
+    expect(reorderHubs(db, [hub.id, 'research', 'frontier'])[0].title).toBe('All');
+    actions.setSourceMuted.run(db, { sourceId: b.id, muteFromAll: true });
+    expect(db.getUnreadCounts()).toMatchObject({ all: 5, newsletter: 6 });
+    expect(queryStream(db, { scope: { kind: 'today' } }, now).unread).toBe(2);
+    const query: StreamQuery = { scope: { kind: 'hub', hubId: hub.id }, groupBy: 'date' };
+    expect(queryStream(db, query, now).groups.map((g) => g.key)).toEqual([
+      'today',
+      'yesterday',
+      'this_week',
+      'earlier',
+    ]);
+    const page = queryStream(db, { ...query, limit: 1 }, now);
+    expect(page).toMatchObject({ total: 6, unread: 6, groups: [{ key: 'today', total: 3, unread: 3 }] });
+    const next = queryStream(db, { ...query, limit: 2, cursor: page.nextCursor }, now);
+    expect(next.groups[0].items.map((i) => i.id)).not.toContain(page.groups[0].items[0].id);
+    expect(markGroupRead(db, { ...query, limit: 1 }, 'today', now).changed).toBe(3);
+    expect(
+      queryStream(db, { ...query, groupBy: 'source' }, now).groups.find((g) => g.key === 'Alpha')
+    ).toMatchObject({ total: 5, unread: 3 });
+    expect(
+      queryStream(db, { ...query, groupBy: 'timeline', searchQuery: 'Kernel' }, now).groups
+    ).toHaveLength(1);
+    expect(markGroupRead(db, { ...query, groupBy: 'source' }, 'Alpha', now).changed).toBe(3);
+    expect(db.getUnreadCounts().all).toBe(0);
+  });
+});
+
+describe('Connectors', () => {
+  it('discovers relative HTML alternates, JSON Feed 1.1, audio, Atom, documents, RSSHub and nested OPML', async () => {
+    const json = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Audio',
+      items: [
+        {
+          id: 'j',
+          title: 'Show',
+          content_text: 'Notes',
+          attachments: [
+            { url: 'https://example.org/a.mp3', mime_type: 'audio/mpeg', duration_in_seconds: 30 },
+          ],
+        },
+      ],
+    });
+    const html =
+      '<html><head><link rel="alternate" type="application/feed+json" href="../news.json"></head></html>';
+    const resolved = await discoverUniversalFeed(
+      'https://example.org/blog/index',
+      network([html, json])
+    );
+    expect(resolved).toMatchObject({ kind: 'podcast', feedUrl: 'https://example.org/news.json' });
+    const s = db.upsertSource(resolved).record;
+    expect(parseUniversalFeed(json, s).items[0]).toMatchObject({
+      medium: 'audio',
+      durationSec: 30,
+      partition: 'podcast',
+    });
+    const rss =
+      '<rss><channel><title>News</title><item><title>Paper</title><enclosure type="application/pdf" url="/doc.pdf"/></item></channel></rss>';
+    const rsshub = await discoverUniversalFeed('rsshub://news/blog', network([rss]));
+    expect(rsshub).toMatchObject({ kind: 'newsletter', feedUrl: 'https://rsshub.app/news/blog' });
+    expect(parseUniversalFeed(rss, s).items[0]).toMatchObject({
+      medium: 'document',
+      pdfUrl: 'https://example.org/doc.pdf',
+    });
+    const atom =
+      '<feed><entry><id>f</id><title>Article</title><link href="/post"/><author><name>Ada</name></author></entry></feed>';
+    expect(parseUniversalFeed(atom, s).items[0]).toMatchObject({
+      medium: 'article',
+      url: 'https://example.org/post',
+      author: 'Ada',
+    });
+    await expect(
+      discoverUniversalFeed('https://example.org', network(['<html><body>no feed</body></html>']))
+    ).rejects.toThrow();
+    const opml =
+      '<opml><body><outline text="Group"><outline text="A" xmlUrl="https://example.org/f"/><outline xmlUrl="https://example.org/f"/></outline></body></opml>';
+    expect(previewOpml(opml)).toMatchObject({
+      sources: [{ feedUrl: 'https://example.org/f' }],
+      skipped: 1,
+    });
+  });
+  it('normalizes GitHub owner, repository, Atom and activity, and exposes rate-limit feedback', async () => {
+    expect(githubSource('owner/repo')).toEqual(
+      githubSource('https://github.com/owner/repo/releases.atom')
+    );
+    expect(githubSource('owner/repo', 'commits').feedUrl).toContain('/commits.atom');
+    expect(githubSource('@owner', 'organization').feedUrl).toContain('/orgs/owner/events');
+    const s = db.upsertSource(githubSource('@owner')).record;
+    expect(
+      parseGitHubFeed('[{"id":"1","type":"PushEvent","repo":{"name":"owner/repo"}}]', s)[0]
+    ).toMatchObject({ medium: 'article', metrics: { repository: 'owner/repo' } });
+    const release = db.upsertSource(githubSource('owner/repo')).record;
+    const xml =
+      '<feed><entry><title>v2</title><link href="https://github.com/owner/repo/releases/tag/v2"/><content>Breaking changes</content></entry></feed>';
+    expect(parseGitHubFeed(xml, release)[0]).toMatchObject({
+      title: 'v2',
+      platform: 'github',
+      metrics: { kind: 'releases' },
+    });
+    expect((await syncSingleSource(db, s, network(['{}'], 429))).error).toMatch(/rate limit/i);
+  });
+});
+
+describe('Bilingual evidence and actions', () => {
+  it('grounds hub answers in older body-only matches and supplies PDF passages to the model', async () => {
+    const feed = source('Lab');
+    const hub = saveHub(db, { title: 'Lab', sourceIds: [feed.id] });
+    const old = add('older', feed.id, {
+      contentMd: 'Introduction. '.repeat(2500) + 'Sapphire reduced scheduling delays.',
+      publishedAt: at(-100),
+      pages: [
+        { page: 1, text: 'We propose sampling. ' + 'Measurements. '.repeat(2500) },
+        { page: 2, text: 'Limitations include selection bias.' },
+      ],
+    });
+    for (let i = 0; i < 55; i++) add('recent' + i, feed.id);
+    const question = {
+      contextKind: 'hub' as const,
+      contextId: hub.id,
+      question: 'What is Sapphire?',
+      locale: 'en-US' as const,
+    };
+    const local = await answerQuestion(db, question);
+    expect(local.citations[0].itemId).toBe(old.id);
+    expect(local.markdown).toContain('Sapphire reduced scheduling delays');
+    let sent = '';
+    await answerQuestion(db, question, async (_, text) => {
+      sent = text;
+      return 'Result [1]';
+    });
+    expect(sent).toContain('Sapphire reduced scheduling delays');
+    await runDomainAction(db, 'paper-methodology', [old.id], 'en-US', async (_, text) => {
+      sent = text;
+      return null;
+    });
+    expect(sent).toContain('We propose sampling');
+    expect(sent).toContain('Limitations include selection bias');
+  });
+
+  it.each(['zh-CN', 'en-US'] as const)(
+    'grounds highlights and all four action suites in %s',
+    async (locale) => {
+      const first = source('Alpha'),
+        second = source('Beta');
+      const hub = saveHub(db, { title: '实验室', titleEn: 'Lab', sourceIds: [first.id, second.id] });
+      const a = add('Paper', first.id, {
+        partition: 'paper',
+        venue: 'OSDI',
+        pages: [{ page: 1, text: 'We propose sampling. Limitations include drift.' }],
+      });
+      const b = add('release', second.id, {
+        venue: 'OSDI',
+        contentMd: 'Breaking change removes v1 support.',
+      });
+      add('update', second.id, { venue: 'OSDI' });
+      add('elsewhere', source('Other').id);
+      const scope = { kind: 'hub' as const, hubId: hub.id };
+      for (const target of [
+        scope,
+        { kind: 'today' as const },
+        { kind: 'venue' as const, venue: 'OSDI' },
+      ]) {
+        const result = await highlights(db, { scope: target, locale }, undefined, now);
+        expect(result.provenance).toBe('local_extractive');
+        expect(result.markdown.split('\n')).toHaveLength(result.citations.length);
+        expect(validReferences(result.markdown, result.citations.length)).toBe(true);
+        expect(result.markdown).toMatch(/\[\d+\]\[\d+\]/);
+        if (target.kind !== 'today')
+          expect(result.citations.map((c) => c.title)).not.toContain('Kernel elsewhere');
+      }
+      const takeaway = itemTakeaway(db, a, locale);
+      expect(takeaway).toContain(locale === 'zh-CN' ? '看点' : 'Why it matters');
+      expect(takeaway).not.toContain('Other details');
+      expect(itemTakeaway(db, db.markItemRead(a.id)!, locale)).toBe(takeaway);
+      const updated = add('Paper', first.id, {
+        summaryText: 'Latency improves by 4%.',
+        partition: 'paper',
+      });
+      expect(itemTakeaway(db, updated, locale)).not.toEqual(takeaway);
+      const compare = await compareItems(db, [a.id, b.id], locale);
+      expect(compare.markdown).toContain('| --- |');
+      expect(compare.markdown).toContain(locale === 'zh-CN' ? '对比分析' : 'Comparison');
+      expect(compare.citations.map((c) => c.itemId)).toEqual([a.id, b.id]);
+      const methods = await runDomainAction(db, 'paper-methodology', [a.id], locale);
+      expect(methods.markdown).toContain('propose sampling');
+      expect(methods.markdown).toContain('drift');
+      expect(methods.markdown).toContain(locale === 'zh-CN' ? '局限性' : 'Limitations');
+      expect((await runDomainAction(db, 'github-breaking-changes', [b.id], locale)).markdown).toContain(
+        'removes v1'
+      );
+      for (const period of ['daily', 'weekly'] as const) {
+        const briefing = await generateBriefing(db, hub.id, period, locale, undefined, now);
+        expect(getBriefing(db, briefing.id)).toEqual(briefing);
+        expect(briefing.markdown).toContain(locale === 'zh-CN' ? '按来源追踪' : 'Source notes');
+        expect(briefing.citations).toHaveLength(3);
+        expect(() =>
+          db.db.prepare("UPDATE briefings SET locale='other' WHERE id=?").run(briefing.id)
+        ).toThrow(/immutable/);
+      }
+      const history = listBriefings(db, hub.id);
+      expect(history).toHaveLength(2);
+      expect(actions.deleteBriefing.run(db, { id: history[0].id })).toBe(true);
+      expect(getBriefing(db, history[0].id)).toBeNull();
+      const note = { ...compare, title: '../work: notes' };
+      const [path1, path2] = await Promise.all([archiveMarkdown(dir, note), archiveMarkdown(dir, note)]);
+      expect(path.dirname(path1)).toBe(dir);
+      expect(path1).not.toBe(path2);
+      expect(fs.readFileSync(path2, 'utf8')).toEqual(renderMarkdown(note));
+      expect(renderMarkdown(note)).toMatch(/^---\ntitle:/);
+      expect(renderMarkdown(note)).toContain('[1](<https://example.org/Paper>)');
+    }
+  );
+
+  it('checks cross-source coverage, isolates bridge messages and rejects model references outside the evidence', async () => {
+    const a = source('One'),
+      b = source('Two');
+    const m = db.upsertMessage({
+      platform: 'telegram',
+      bridgeType: 'public',
+      threadName: 'Lab',
+      senderName: 'Ada',
+      body: 'Private note',
+      dedupeKey: 'abc',
+    }).record;
+    const h = saveHub(db, {
+      title: 'Lab',
+      sourceIds: [a.id, b.id],
+      bridgeSourceIds: [m.bridgeSourceId!],
+    });
+    const old = add('rare', a.id, { publishedAt: at(-9) });
+    for (let i = 0; i < 60; i++) add('frequent' + i, b.id);
+    const scope = { kind: 'hub' as const, hubId: h.id };
+    const input = { scope, locale: 'en-US' as const };
+    const local = await highlights(db, input, async () => '- Fiction [99]', now);
+    expect(local.citations.map((c) => c.itemId)).toContain(old.id);
+    expect(local.provenance).toBe('local_extractive');
+    const upgraded = await highlights(
+      db,
+      input,
+      async () => '- Evidence [1][2]\n- Second [2]\n- Third [3]',
+      now
+    );
+    expect(upgraded.provenance).toBe('dsh_live');
+    expect(await highlights(db, input, undefined, now)).toEqual(upgraded);
+    db.unsubscribeSource(a.id);
+    expect((await highlights(db, input, undefined, now)).citations.map((c) => c.itemId)).not.toContain(
+      old.id
+    );
+    let sent = '';
+    const response = await answerQuestion(
+      db,
+      { contextKind: 'hub', contextId: h.id, question: 'What changed?' },
+      async (_, content) => {
+        sent = content;
+        return 'Finding [1]';
+      }
+    );
+    expect(sent).not.toContain('Private note');
+    expect(response.markdown).toContain('Private note');
+    expect(response.citations.map((c) => c.itemId)).not.toContain(old.id);
+    expect(validReferences('[0][1]', 2)).toBe(false);
+    expect(validReferences('[2](https://example.org)', 2)).toBe(false);
+  });
+
+  it('validates declarative manifests, disallows CSS injection and toggles actions and themes together', async () => {
+    const builtin = listPlugins(db);
+    expect(builtin.map((p) => p.manifest.name)).toEqual([
+      'Academic Research Pack',
+      'Developer & GitHub Frontier Pack',
+    ]);
+    expect(exportInterestPack(db, { pluginId: 'academic' })).toEqual(builtin[0].manifest);
+    expect(listThemes(db)[0].name).toBe('Matcha');
+    const manifest = {
+      id: 'demo',
+      name: 'Example',
+      version: '1.0.0',
+      actions: [{ id: 'ask', title: 'Check', prompt: 'Extract latency results' }],
+      theme: { id: 'leaf', name: 'Leaf', tokens: { '--bg-canvas': '#abcdef' } },
+    };
+    for (const tokens of [
+      { body: '#fff' },
+      { '--bg-canvas': 'url(https://example.org)' },
+      { '--ink-primary': '@import "a.css"' },
+      { '--ink-primary': '#fff;display:none' },
+    ])
+      expect(() => previewPlugin({ ...manifest, theme: { ...manifest.theme, tokens } })).toThrow();
+    expect(() => previewPlugin({ ...manifest, script: 'console.log(1)' })).toThrow();
+    expect(() =>
+      previewPlugin({ ...manifest, sources: [{ title: 'bad', url: 'file:///data' }] })
+    ).toThrow();
+    installPlugin(db, JSON.stringify(manifest));
+    expect(listThemes(db)).toHaveLength(2);
+    const item = add('Latency', source('RSS').id);
+    const custom = await runDomainAction(db, 'demo:ask', [item.id], 'en-US');
+    expect(custom.markdown).toContain('Check');
+    expect(custom.markdown).toContain('latency');
+    setPluginEnabled(db, 'demo', false);
+    expect(() => runDomainAction(db, 'demo:ask', [item.id], 'en-US')).toThrow(/disabled/);
+    expect(listThemes(db)).toHaveLength(1);
+    expect(removePlugin(db, 'demo')).toBe(true);
+    expect(db.db.prepare('SELECT count(*) n FROM themes').get()?.n).toBe(0);
+    setPluginEnabled(db, 'developer', false);
+    expect(listPlugins(db)[1].enabled).toBe(false);
+  });
+
+  it('keeps cookie hints separate from verification and never opens login during an explicit sync', async () => {
+    const mediaSession = {
+      cookies: { get: async () => [{ name: 'SESSDATA', value: 'placeholder' }] },
+      fetch: async () => new Response(JSON.stringify({ code: -101, data: { isLogin: false } })),
+    };
+    const status = await getSessionStatus('bilibili', mediaSession);
+    expect(status).toEqual({ platform: 'bilibili', cookieHint: true, verification: 'unknown' });
+    let opened = false;
+    const report = await runAuthenticatedSessionSync(
+      'bilibili',
+      {
+        mediaSession,
+        safeLoadMediaURL: async () => {
+          opened = true;
+        },
+      } as never,
+      {} as never
+    );
+    expect(report.authenticated).toBe(false);
+    expect(opened).toBe(false);
+  });
+
+  it('serves local bootstrap, batch preview/import, selections, threads and partial extraction errors through the real worker', async () => {
+    const ledger = new MeridianDatabase(dir);
+    const item = ledger.upsertItem({
+      sourceId: null,
+      platform: 'manual',
+      canonicalExternalId: 'local',
+      partition: 'paper',
+      publishedAt: at(0),
+      title: 'Paper',
+      url: 'https://example.org',
+    });
+    ledger.close();
+    const worker = new LedgerWorkerClient(path.resolve('dist-electron/core/ledger-worker.js'), dir);
+    try {
+      const boot = await worker.call('bootstrap');
+      expect(boot).toMatchObject({
+        seedReport: { syncedSources: 0, totalItems: 1 },
+        settings: { locale: 'zh-CN' },
+      });
+      const xml = '<opml><body><outline text="News" xmlUrl="https://example.org/news"/></body></opml>';
+      expect(await worker.call('previewOpml', { content: xml })).toMatchObject({
+        sources: [{ title: 'News' }],
+      });
+      expect(
+        await worker.call('importOpmlOrCsv', { content: xml, format: 'opml', skipInitialSync: true })
+      ).toMatchObject({ imported: 1 });
+      const cards = await worker.call<FeedItem[]>('listItems');
+      expect(cards[0].takeaway).toContain('看点');
+      const context = { contextKind: 'selection', contextId: 'selected' };
+      const result = await worker.call('askCopilot', {
+        ...context,
+        itemIds: [item.id],
+        locale: 'en-US',
+        question: 'Compare',
+      });
+      expect(result).toMatchObject({ citations: [{ itemId: item.id }], provenance: 'local_extractive' });
+      expect(await worker.call('getCopilotThread', context)).toMatchObject([
+        { role: 'user' },
+        { role: 'assistant', citations: [{ itemId: item.id }] },
+      ]);
+      const extracted = await worker.call('extractPaperBatch', { itemIds: [item.id, 'missing'] });
+      expect(extracted).toEqual(
+        [item.id, 'missing'].map((itemId) => ({
+          itemId,
+          pagesCount: 0,
+          error: expect.stringContaining('PDF'),
+        }))
+      );
+      await expect(worker.call('queryStream', { scope: { kind: 'source' } })).rejects.toThrow();
+    } finally {
+      await worker.shutdown();
+    }
+  });
+});

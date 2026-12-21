@@ -1,3 +1,5 @@
+import type { LedgerApi } from '../core/pipelines/actions.js';
+import type { MarkdownInput, QuestionInput, Citation } from './workbench.js';
 import type {
   BridgeHealth,
   CopilotMessage,
@@ -14,10 +16,7 @@ import type {
   WorkbenchSettings,
 } from './types.js';
 
-export type GlobalShortcutAction =
-  | 'toggle-command-palette'
-  | 'toggle-copilot'
-  | 'escape-embedded-focus';
+export type GlobalShortcutAction = 'toggle-command-palette' | 'toggle-copilot' | 'escape-embedded-focus';
 
 export interface CssSlotRectPayload {
   x: number;
@@ -78,14 +77,10 @@ export interface BootstrapResponsePayload {
   dshStatus: DshStatusInfo;
 }
 
-export interface MeridianBridgeApi {
+export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi> {
   bootstrap(forceSync?: boolean): Promise<BootstrapResponsePayload>;
   listSources(includeUnsubscribed?: boolean): Promise<SourceRecord[]>;
-  addSource(payload: {
-    kind: SourceKind;
-    urlOrHandle: string;
-    title?: string;
-  }): Promise<{
+  addSource(payload: { kind: SourceKind; urlOrHandle: string; title?: string }): Promise<{
     source: SourceRecord;
     syncRes: { sourceId: string; count: number; error: string | null };
     unreadCounts: Record<PartitionId, number>;
@@ -119,9 +114,7 @@ export interface MeridianBridgeApi {
     failedSourceIds?: string[];
     unreadCounts: Record<PartitionId, number>;
   }>;
-  syncSessionSubscriptions(
-    platform: 'bilibili' | 'youtube' | 'spotify'
-  ): Promise<SessionSyncReport>;
+  syncSessionSubscriptions(platform: 'bilibili' | 'youtube' | 'spotify'): Promise<SessionSyncReport>;
   resolveAmbiguousPodcast(payload: {
     title: string;
     feedUrl: string;
@@ -167,9 +160,7 @@ export interface MeridianBridgeApi {
     settings: DiscoverySettings;
     unreadCounts: Record<PartitionId, number>;
   }>;
-  saveDiscoverySettings(
-    settings: Partial<DiscoverySettings>
-  ): Promise<DiscoverySettings>;
+  saveDiscoverySettings(settings: Partial<DiscoverySettings>): Promise<DiscoverySettings>;
   listMessages(platform?: MessagePlatform): Promise<MessageRecord[]>;
   markMessageRead(messageId: string): Promise<{
     message: MessageRecord | null;
@@ -199,9 +190,7 @@ export interface MeridianBridgeApi {
     errors: string[];
   }>;
   getTelegramVaultStatus(): Promise<TelegramVaultStatusPayload>;
-  saveTelegramVault(
-    credentials: TelegramCredentialsInput
-  ): Promise<TelegramVaultStatusPayload>;
+  saveTelegramVault(credentials: TelegramCredentialsInput): Promise<TelegramVaultStatusPayload>;
   clearTelegramVault(): Promise<TelegramVaultStatusPayload>;
   sendTelegramBotReply(payload: {
     messageId: string;
@@ -217,14 +206,11 @@ export interface MeridianBridgeApi {
     remoteConfirmed: boolean;
   }>;
   getCopilotThread(
-    contextKind: 'item' | 'global',
+    contextKind: QuestionInput['contextKind'],
     contextId: string
   ): Promise<CopilotMessage[]>;
-  askCopilot(payload: {
-    contextKind: 'item' | 'global';
-    contextId: string;
-    question: string;
-  }): Promise<{
+  askCopilot(payload: QuestionInput): Promise<{
+    citations?: Citation[];
     thread: CopilotMessage[];
     provenance: 'none' | 'dsh_live' | 'local_extractive';
     fallbackReason?: string;
@@ -234,33 +220,52 @@ export interface MeridianBridgeApi {
     workbench: WorkbenchSettings;
     discovery: DiscoverySettings;
   }>;
-  saveWorkbenchSettings(
-    settings: Partial<WorkbenchSettings>
-  ): Promise<WorkbenchSettings>;
+  saveWorkbenchSettings(settings: Partial<WorkbenchSettings>): Promise<WorkbenchSettings>;
   getDshStatus(): Promise<DshStatusInfo>;
-  loadEmbeddedStage(
-    target: 'media' | 'pdf',
-    url: string
-  ): Promise<StageStateSnapshotPayload>;
+  loadEmbeddedStage(target: 'media' | 'pdf', url: string): Promise<StageStateSnapshotPayload>;
   syncStageGeometry(payload: {
     rect: CssSlotRectPayload;
     stageMode: 'reader' | 'embed';
     activeTarget: 'media' | 'pdf' | null;
     occlusionCount: number;
     navigationSeq?: number;
+    revision?: number;
   }): Promise<StageStateSnapshotPayload>;
   closeEmbeddedStage(): Promise<StageStateSnapshotPayload>;
   openExternalSafe(url: string): Promise<{ opened: boolean }>;
   onDshProgress(listener: (payload: DshUiProgressPayload) => void): () => void;
-  onBridgeHealth(
-    listener: (health: Record<MessagePlatform, BridgeHealth>) => void
-  ): () => void;
+  onBridgeHealth(listener: (health: Record<MessagePlatform, BridgeHealth>) => void): () => void;
   onIncomingMessage(
-    listener: (payload: {
-      record: MessageRecord;
-      unreadCounts?: Record<PartitionId, number>;
-    }) => void
+    listener: (payload: { record: MessageRecord; unreadCounts?: Record<PartitionId, number> }) => void
   ): () => void;
   onStageState(listener: (state: StageStateSnapshotPayload) => void): () => void;
   onGlobalShortcut(listener: (action: GlobalShortcutAction) => void): () => void;
 }
+
+export type Provider = 'bilibili' | 'youtube' | 'spotify';
+export interface SessionStatus {
+  platform: Provider;
+  cookieHint: boolean;
+  verification: 'unknown' | 'checking' | 'verified' | 'unauthenticated' | 'failed';
+}
+export interface SyncProgress {
+  platform: Provider | 'feeds';
+  phase: 'starting' | 'fetching' | 'importing' | 'completed' | 'failed';
+  count?: number;
+  unreadCounts?: Record<PartitionId, number>;
+  report?: SeedSyncReport;
+}
+
+export interface NativeApi {
+  getSessionStatus(platform: Provider): Promise<SessionStatus>;
+  openProviderLogin(platform: Provider): Promise<StageStateSnapshotPayload>;
+  setStageOcclusion(occlusionCount: number, revision?: number): StageStateSnapshotPayload | null;
+  onSyncProgress(listener: (payload: SyncProgress) => void): () => void;
+  onSessionStatus(listener: (payload: SessionStatus) => void): () => void;
+  onDshStatus(listener: (payload: DshStatusInfo) => void): () => void;
+  copyMarkdown(input: MarkdownInput): Promise<boolean>;
+  saveMarkdown(input: MarkdownInput): Promise<string | null>;
+  chooseNotesDirectory(): Promise<string | null>;
+  archiveMarkdown(input: MarkdownInput): Promise<string>;
+}
+export type WorkbenchApi = MeridianBridgeApi & NativeApi & LedgerApi;

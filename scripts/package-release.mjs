@@ -23,7 +23,7 @@ function parseArgs(argv) {
     electronZip: null,
     electronDir: '/usr/lib/electron40',
     outDir: path.join(rootDir, 'release'),
-    releaseTag: process.env.MERIDIAN_RELEASE_TAG || `v${pkgJson.version}-alpha.0`,
+    releaseTag: process.env.MERIDIAN_RELEASE_TAG || `v${pkgJson.version || "0.2.0"}`,
     stageArchPkgdir: null,
     withArchPkg: false,
   };
@@ -53,7 +53,7 @@ function parseArgs(argv) {
   --arch <x64|arm64>                    Target CPU architecture
   --electron-zip <path>                 Path to official prebuilt electron-v40.*-<platform>-<arch>.zip
   --electron-dir <path>                 Local system Electron 40 directory (default: /usr/lib/electron40)
-  --release-tag <tag>                   Release version tag (default: v0.1.0-alpha.0)
+  --release-tag <tag>                   Release version tag (default: v0.2.0)
   --out-dir <dir>                       Output directory for release artifacts (default: ./release)
   --stage-arch-pkgdir <dir>             Stage Arch Linux PKGBUILD pkgdir layout
   --with-arch-pkg                       Also build native Arch .pkg.tar.zst alongside --electron-zip`);
@@ -884,7 +884,7 @@ await new Promise((resolve, reject) => {
       if (prop === 'whenReady') return () => new Promise(() => {});
       if (prop === 'getPath') return () => os.tmpdir();
       if (prop === 'getAppPath') return () => appDir;
-      if (prop === 'getVersion') return () => '0.1.0';
+      if (prop === 'getVersion') return () => '0.2.0';
       if (prop === 'getName') return () => 'meridian-workbench';
       if (prop === 'then') return undefined;
       return makeProxy();

@@ -1,14 +1,8 @@
 import type { SeedSyncReport, SourceRecord } from '../../shared/types.js';
-import type { MeridianDatabase, UpsertItemInput, UpsertSourceInput } from '../database.js';
-import { safeFetchText, type SafeFetchOptions } from '../ssrf-fetcher.js';
-import {
-  fetchUsenixVenuePapers,
-  parseArxivAtomXml,
-  parseNewsletterFeedXml,
-  parsePaperRssOrAtomFeedXml,
-  parsePodcastRssXml,
-  parseYouTubeAtomXml,
-} from './connectors.js';
+import type { MeridianDatabase, UpsertSourceInput } from '../database.js';
+import type { SafeFetchOptions } from '../ssrf-fetcher.js';
+import { seedHubMemberships } from '../schema.js';
+import { fetchSource } from './registry.js';
 import { runDiscoveryRefresh } from './discovery.js';
 
 export const DEFAULT_SEED_SOURCES: UpsertSourceInput[] = [
@@ -130,57 +124,10 @@ export async function syncSingleSource(
   fetchOpts: SafeFetchOptions = {}
 ): Promise<{ sourceId: string; count: number; error: string | null }> {
   try {
-    let items: UpsertItemInput[] = [];
-
-    if (source.platform === 'youtube' && source.feedUrl) {
-      const res = await safeFetchText(source.feedUrl, fetchOpts);
-      items = parseYouTubeAtomXml(res.text, source.id);
-    } else if (source.platform === 'bilibili') {
-      if (!source.feedUrl) {
-        throw new Error('Bilibili source requires an RSSHub feedUrl or authenticated session sync');
-      }
-      const res = await safeFetchText(source.feedUrl, { ...fetchOpts, timeoutMs: 8000 });
-      const parsed = parseNewsletterFeedXml(res.text, source);
-      items = parsed.map((p) => ({
-        ...p,
-        platform: 'bilibili',
-        partition: 'video',
-        mediaUrl: p.url,
-      }));
-    } else if (source.kind === 'podcast' && source.feedUrl) {
-      const res = await safeFetchText(source.feedUrl, fetchOpts);
-      items = await parsePodcastRssXml(res.text, source, fetchOpts);
-    } else if (source.kind === 'newsletter' && source.feedUrl) {
-      const res = await safeFetchText(source.feedUrl, fetchOpts);
-      items = parseNewsletterFeedXml(res.text, source);
-    } else if (source.platform === 'usenix') {
-      const venueShort = (source.meta.venueShort === 'NSDI' ? 'NSDI' : 'OSDI') as
-        | 'OSDI'
-        | 'NSDI';
-      items = await fetchUsenixVenuePapers(venueShort, source.id, fetchOpts);
-    } else if (source.platform === 'arxiv' && source.feedUrl) {
-      const res = await safeFetchText(source.feedUrl, fetchOpts);
-      items = parseArxivAtomXml(res.text, source.id, 'arXiv Systems');
-    } else if (source.kind === 'paper' && source.feedUrl) {
-      const res = await safeFetchText(source.feedUrl, fetchOpts);
-      items = parsePaperRssOrAtomFeedXml(res.text, source);
-    } else if (source.kind === 'video' && source.feedUrl) {
-      const res = await safeFetchText(source.feedUrl, fetchOpts);
-      const parsed = parseNewsletterFeedXml(res.text, source);
-      items = parsed.map((p) => ({
-        ...p,
-        partition: 'video',
-        mediaUrl: p.url,
-      }));
-    } else {
-      throw new Error(
-        `不支持的订阅源类型或缺少订阅地址 (${source.kind}/${source.platform})`
-      );
-    }
-
-    for (const item of items) {
-      db.upsertItem(item);
-    }
+    const items = await fetchSource(source, fetchOpts);
+    db.transaction(() => {
+      for (const item of items) db.upsertItem(item, false);
+    });
     db.markSourceSynced(source.id, null);
     return { sourceId: source.id, count: items.length, error: null };
   } catch (err) {
@@ -194,15 +141,7 @@ export async function ensureSeedSourcesAndSync(
   db: MeridianDatabase,
   options: { forceSync?: boolean; fetchOpts?: SafeFetchOptions } = {}
 ): Promise<SeedSyncReport> {
-  const existingSources = db.listSources(true);
-  let seededSources = 0;
-  if (existingSources.length === 0) {
-    for (const seed of DEFAULT_SEED_SOURCES) {
-      const res = db.upsertSource(seed);
-      if (res.created) seededSources++;
-    }
-  }
-
+  const seededSources = ensureLocalSeeds(db);
   const activeSources = db.listSources(false).filter((s) => s.enabled);
   const existingItemCount = db.listItems({ partition: 'all', limit: 10 }).length;
 
@@ -237,4 +176,13 @@ export async function ensureSeedSourcesAndSync(
 
   const totalItems = db.countVisibleLedgerItems();
   return { seededSources, syncedSources, totalItems, upsertedItems, errors };
+}
+
+export function ensureLocalSeeds(db: MeridianDatabase) {
+  if (db.listSources(true).length) return 0;
+  return db.transaction(() => {
+    for (const seed of DEFAULT_SEED_SOURCES) db.upsertSource(seed);
+    seedHubMemberships(db.db);
+    return DEFAULT_SEED_SOURCES.length;
+  });
 }

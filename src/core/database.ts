@@ -1,9 +1,12 @@
+import { seedPlugins } from './pipelines/plugins.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   type AiProvenance,
+  type Medium,
+  type ResolvedSettings,
   type CopilotMessage,
   type DiscoveryMeta,
   type DiscoverySettings,
@@ -41,7 +44,15 @@ export const DEFAULT_DISCOVERY_SETTINGS: DiscoverySettings = {
   runDshFilter: true,
 };
 
-export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
+export const DEFAULT_WORKBENCH_SETTINGS: ResolvedSettings = {
+  locale: 'zh-CN',
+  groupBy: 'date',
+  density: 'comfortable',
+  landingView: 'today',
+  customThemeId: null,
+  notesDirectory: null,
+  sidebarCollapsed: false,
+  assistantOpen: false,
   theme: 'dark',
   dshProvider: 'deepseek-account',
   dshModel: 'deepseek-flash',
@@ -171,6 +182,9 @@ function filterNonExpiredCopilotMessages(
 }
 
 export interface UpsertSourceInput {
+  connectorId?: string;
+  muteFromAll?: boolean;
+  config?: Record<string, unknown>;
   kind: SourceKind;
   platform: string;
   canonicalHandle: string;
@@ -184,6 +198,7 @@ export interface UpsertSourceInput {
 }
 
 export interface UpsertItemInput {
+  medium?: Medium;
   sourceId: string | null;
   platform: string;
   canonicalExternalId: string;
@@ -209,6 +224,19 @@ export interface UpsertItemInput {
   discovery?: DiscoveryMeta | null;
 }
 
+// One row per item even when several subscribed sources expose the same work.
+// Standalone items (discovery and locally imported documents) have no membership.
+export function visibleItem(unmuted = false): string {
+  return `(i.source_id IS NULL OR EXISTS (SELECT 1 FROM subscribed_items a WHERE a.item_id=i.id
+    ${unmuted ? 'AND a.mute_from_all=0' : ''}))`;
+}
+
+export const CARD_COLUMNS = `i.id, i.medium, i.revision, i.platform, i.canonical_external_id, i.partition,
+  i.venue, i.title, i.author, i.url, i.media_url, i.pdf_url, i.local_pdf_path, i.thumbnail_url,
+  i.published_at, i.duration_sec, i.summary_text, i.fulltext_status, i.pages_count, i.transcript_kind,
+  i.tags_json, i.metrics_json, i.discovery_json, i.ai_digest_md, i.ai_provenance, i.ai_model_id,
+  i.ai_grounding_json, i.is_read, i.is_starred, i.created_at, s.id AS source_id, s.title AS source_title`;
+
 export class MeridianDatabase {
   readonly db: DatabaseSync;
   readonly dbPath: string;
@@ -232,6 +260,7 @@ export class MeridianDatabase {
     verifyRuntimeAndSqliteCapabilities(this.dbPath);
     this.db = new DatabaseSync(this.dbPath);
     initializeDatabaseSchema(this.db, isMemory);
+    seedPlugins(this);
     this.pruneOldCopilotThreads(COPILOT_RETENTION_DAYS);
     this.lastAutoPruneAtMs = Date.now();
   }
@@ -246,6 +275,18 @@ export class MeridianDatabase {
     this.pruneOldCopilotThreads(COPILOT_RETENTION_DAYS);
     this.lastAutoPruneAtMs = nowMs;
     return true;
+  }
+
+  transaction<T>(run: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = run();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   close(): void {
@@ -281,22 +322,15 @@ export class MeridianDatabase {
       }
     }
 
-    const subscribedInt =
-      input.subscribed === undefined
-        ? existing
-          ? existing.subscribed
-          : 1
-        : input.subscribed
-          ? 1
-          : 0;
+    const subscribedInt = input.subscribed === false ? 0 : 1;
     const enabledInt = input.enabled === false ? 0 : 1;
 
     this.db
       .prepare(
         `INSERT INTO sources (
           id, kind, platform, canonical_handle, title, feed_url, site_url, avatar_url,
-          subscribed, enabled, meta_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          subscribed, enabled, meta_json, connector_id, mute_from_all, config_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(platform, canonical_handle) DO UPDATE SET
           kind = excluded.kind,
           title = excluded.title,
@@ -305,7 +339,10 @@ export class MeridianDatabase {
           avatar_url = COALESCE(excluded.avatar_url, sources.avatar_url),
           subscribed = excluded.subscribed,
           enabled = excluded.enabled,
-          meta_json = excluded.meta_json`
+          meta_json = excluded.meta_json,
+          connector_id = COALESCE(?, sources.connector_id),
+          mute_from_all = COALESCE(?, sources.mute_from_all),
+          config_json = COALESCE(?, sources.config_json)`
       )
       .run(
         targetId,
@@ -318,7 +355,18 @@ export class MeridianDatabase {
         input.avatarUrl ?? null,
         subscribedInt,
         enabledInt,
-        JSON.stringify(input.meta ?? {})
+        JSON.stringify(input.meta ?? {}),
+        input.connectorId ??
+          (['youtube', 'bilibili', 'usenix', 'arxiv', 'github'].includes(input.platform)
+            ? input.platform
+            : input.kind === 'podcast'
+              ? 'podcast'
+              : 'universal'),
+        Number(input.muteFromAll ?? false),
+        JSON.stringify(input.config ?? {}),
+        input.connectorId ?? null,
+        input.muteFromAll === undefined ? null : Number(input.muteFromAll),
+        input.config ? JSON.stringify(input.config) : null
       );
 
     const row = this.db
@@ -351,11 +399,7 @@ export class MeridianDatabase {
       .prepare(
         `SELECT COUNT(*) AS cnt
          FROM items i
-         LEFT JOIN sources s ON s.id = i.source_id
-         WHERE i.partition = 'discovery'
-            OR i.is_starred = 1
-            OR i.source_id IS NULL
-            OR s.subscribed = 1`
+         WHERE ${visibleItem()}`
       )
       .get() as { cnt: number };
     return Number(row?.cnt ?? 0);
@@ -369,7 +413,10 @@ export class MeridianDatabase {
     return rows.map((r) => this.mapSourceRow(r));
   }
 
-  upsertItem(input: UpsertItemInput): FeedItem {
+  // Bulk sync never needs the full record it just wrote.
+  upsertItem(input: UpsertItemInput, hydrate: false): void;
+  upsertItem(input: UpsertItemInput): FeedItem;
+  upsertItem(input: UpsertItemInput, hydrate = true): FeedItem | void {
     const existing = this.db
       .prepare('SELECT id FROM items WHERE platform = ? AND canonical_external_id = ?')
       .get(input.platform, input.canonicalExternalId) as { id: string } | undefined;
@@ -409,11 +456,12 @@ export class MeridianDatabase {
           id, source_id, platform, canonical_external_id, partition, venue, title, author,
           url, media_url, pdf_url, local_pdf_path, thumbnail_url, published_at, duration_sec,
           summary_text, content_md, fulltext_status, pages_json, transcript_kind, transcript_json,
-          tags_json, metrics_json, discovery_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          tags_json, metrics_json, discovery_json, medium
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(platform, canonical_external_id) DO UPDATE SET
           source_id = COALESCE(excluded.source_id, items.source_id),
           partition = excluded.partition,
+          medium = excluded.medium,
           venue = COALESCE(excluded.venue, items.venue),
           title = excluded.title,
           author = COALESCE(excluded.author, items.author),
@@ -422,7 +470,7 @@ export class MeridianDatabase {
           pdf_url = COALESCE(excluded.pdf_url, items.pdf_url),
           local_pdf_path = COALESCE(excluded.local_pdf_path, items.local_pdf_path),
           thumbnail_url = COALESCE(excluded.thumbnail_url, items.thumbnail_url),
-          published_at = excluded.published_at,
+          published_at = CASE WHEN ? THEN excluded.published_at ELSE items.published_at END,
           duration_sec = COALESCE(excluded.duration_sec, items.duration_sec),
           summary_text = CASE WHEN length(excluded.summary_text) > 0 THEN excluded.summary_text ELSE items.summary_text END,
           content_md = CASE WHEN length(excluded.content_md) >= length(items.content_md) THEN excluded.content_md ELSE items.content_md END,
@@ -461,7 +509,9 @@ export class MeridianDatabase {
         input.pdfUrl ?? null,
         input.localPdfPath ?? null,
         input.thumbnailUrl ?? null,
-        input.publishedAt,
+        Number.isFinite(Date.parse(input.publishedAt))
+          ? new Date(input.publishedAt).toISOString()
+          : new Date().toISOString(),
         input.durationSec ?? null,
         summary,
         contentMd,
@@ -471,18 +521,31 @@ export class MeridianDatabase {
         JSON.stringify(input.transcript ?? []),
         JSON.stringify(input.tags ?? []),
         JSON.stringify(input.metrics ?? {}),
-        input.discovery ? JSON.stringify(input.discovery) : null
+        input.discovery ? JSON.stringify(input.discovery) : null,
+        input.medium ??
+          (input.partition === 'paper' || ['arxiv', 'usenix'].includes(input.platform)
+            ? 'paper'
+            : input.partition === 'video' || ['youtube', 'bilibili'].includes(input.platform)
+              ? 'video'
+              : input.partition === 'podcast'
+                ? 'audio'
+                : input.pdfUrl
+                  ? 'document'
+                  : 'article'),
+        Number(Number.isFinite(Date.parse(input.publishedAt)))
       );
 
-    return this.getItemById(targetId)!;
+    if (hydrate) return this.getItemById(targetId)!;
   }
 
-  getItemById(itemId: string): FeedItem | null {
+  getItemById(itemId: string, projection: 'full' | 'card' = 'full'): FeedItem | null {
     const row = this.db
       .prepare(
-        `SELECT i.*, s.title AS source_title
+        `SELECT ${CARD_COLUMNS}${projection === 'full' ? ', i.content_md, i.transcript_json' : ''}
          FROM items i
-         LEFT JOIN sources s ON s.id = i.source_id
+         LEFT JOIN sources s ON s.id = COALESCE(
+           (SELECT source_id FROM subscribed_items WHERE item_id=i.id
+            ORDER BY mute_from_all, source_id LIMIT 1), i.source_id)
          WHERE i.id = ?`
       )
       .get(itemId) as Record<string, unknown> | undefined;
@@ -512,7 +575,17 @@ export class MeridianDatabase {
       return [];
     }
     const limit = Math.min(Math.max(options.limit ?? 150, 1), 500);
-    const clauses: string[] = [];
+    const all =
+      (!options.partition || options.partition === 'all') && !options.venue && !options.searchQuery;
+    const clauses: string[] = [visibleItem(all)];
+    // Preserve short show-note previews for v0.1 podcast callers. octet_length
+    // reads the SQLite record header without materializing large transcript values.
+    const projection =
+      options.partition === 'podcast'
+        ? `${CARD_COLUMNS}, CASE WHEN octet_length(i.transcript_json)<=4096 THEN i.transcript_json END AS transcript_json`
+        : CARD_COLUMNS;
+    const sourceJoin = `LEFT JOIN sources s ON s.id = (SELECT a.source_id FROM subscribed_items a
+      WHERE a.item_id=i.id ${all ? 'AND a.mute_from_all=0' : ''} ORDER BY a.source_id LIMIT 1)`;
     const params: Array<string | number> = [];
 
     if (options.partition && options.partition !== 'all') {
@@ -538,7 +611,7 @@ export class MeridianDatabase {
           "(i.partition != 'discovery' OR COALESCE(json_extract(i.discovery_json, '$.dshVerdict'), 'not_run') != 'filtered_out')"
         );
       }
-      clauses.push('(i.is_starred = 1 OR i.source_id IS NULL OR s.subscribed = 1)');
+
     }
 
     if (options.venue && options.venue !== 'all') {
@@ -558,10 +631,10 @@ export class MeridianDatabase {
       const ftsClauses = ['items_fts MATCH ?', ...clauses];
       const rows = this.db
         .prepare(
-          `SELECT i.*, s.title AS source_title
+          `SELECT ${projection}
            FROM items_fts f
            JOIN items i ON i.rowid = f.rowid
-           LEFT JOIN sources s ON s.id = i.source_id
+           ${sourceJoin}
            WHERE ${ftsClauses.join(' AND ')}
            ORDER BY bm25(items_fts) ASC, i.published_at DESC, i.canonical_external_id ASC
            LIMIT ?`
@@ -580,9 +653,9 @@ export class MeridianDatabase {
 
     const rows = this.db
       .prepare(
-        `SELECT i.*, s.title AS source_title
+        `SELECT ${projection}
          FROM items i
-         LEFT JOIN sources s ON s.id = i.source_id
+         ${sourceJoin}
          ${whereSql}
          ${orderBySql}
          LIMIT ?`
@@ -603,8 +676,7 @@ export class MeridianDatabase {
       .prepare(
         `SELECT i.title, i.summary_text, i.tags_json
          FROM items i
-         JOIN sources s ON s.id = i.source_id
-         WHERE i.partition != 'discovery' AND s.subscribed = 1
+         WHERE i.partition != 'discovery' AND i.source_id IS NOT NULL AND ${visibleItem()}
          ORDER BY i.published_at DESC
          LIMIT ?`
       )
@@ -626,11 +698,10 @@ export class MeridianDatabase {
       .prepare(
         `SELECT 1
          FROM items i
-         LEFT JOIN sources s ON s.id = i.source_id
          WHERE i.platform = ?
            AND i.canonical_external_id = ?
            AND i.partition != 'discovery'
-           AND (i.is_starred = 1 OR s.subscribed = 1)`
+           AND i.source_id IS NOT NULL AND ${visibleItem()}`
       )
       .get(platform, rawId);
     return Boolean(hit);
@@ -641,9 +712,8 @@ export class MeridianDatabase {
       .prepare(
         `SELECT i.canonical_external_id, i.url, i.pdf_url, i.title, i.metrics_json
          FROM items i
-         LEFT JOIN sources s ON s.id = i.source_id
          WHERE i.partition != 'discovery'
-           AND (i.is_starred = 1 OR s.subscribed = 1)`
+           AND i.source_id IS NOT NULL AND ${visibleItem()}`
       )
       .all() as Array<{
       canonical_external_id: string;
@@ -945,14 +1015,13 @@ export class MeridianDatabase {
   getUnreadCounts(): Record<PartitionId, number> {
     const itemRows = this.db
       .prepare(
-        `SELECT i.partition, COUNT(*) AS cnt
+        `SELECT i.partition, COUNT(*) AS cnt, SUM(${visibleItem(true)}) AS unmuted
          FROM items i
-         LEFT JOIN sources s ON s.id = i.source_id
          WHERE i.is_read = 0
-           AND (i.partition = 'discovery' OR i.is_starred = 1 OR i.source_id IS NULL OR s.subscribed = 1)
+           AND ${visibleItem()}
          GROUP BY i.partition`
       )
-      .all() as Array<{ partition: ItemPartition; cnt: number }>;
+      .all() as Array<{ partition: ItemPartition; unmuted: number; cnt: number }>;
 
     const counts: Record<PartitionId, number> = {
       all: 0,
@@ -966,7 +1035,7 @@ export class MeridianDatabase {
     for (const r of itemRows) {
       counts[r.partition] = Number(r.cnt);
       if (r.partition !== 'discovery') {
-        counts.all += Number(r.cnt);
+        counts.all += Number(r.unmuted);
       }
     }
     const msgRow = this.db
@@ -974,6 +1043,10 @@ export class MeridianDatabase {
       .get() as { cnt: number };
     counts.messages = Number(msgRow.cnt);
     return counts;
+  }
+
+  get locale() {
+    return this.getWorkbenchSettings().locale ?? DEFAULT_WORKBENCH_SETTINGS.locale;
   }
 
   getWorkbenchSettings(): WorkbenchSettings {
@@ -994,7 +1067,7 @@ export class MeridianDatabase {
     return WorkbenchSettingsSchema.parse(merged);
   }
 
-  saveWorkbenchSettings(patch: Partial<WorkbenchSettings>): WorkbenchSettings {
+  saveWorkbenchSettings(patch: Partial<WorkbenchSettings>): ResolvedSettings {
     const current = this.getWorkbenchSettings();
     const candidateUrl =
       patch.whatsappSidecarUrl !== undefined
@@ -1178,6 +1251,9 @@ export class MeridianDatabase {
       kind: row.kind as SourceKind,
       platform: String(row.platform),
       canonicalHandle: String(row.canonical_handle),
+      connectorId: String(row.connector_id),
+      config: safeJsonParse(String(row.config_json), {}),
+      muteFromAll: Boolean(row.mute_from_all),
       title: String(row.title),
       feedUrl: row.feed_url ? String(row.feed_url) : null,
       siteUrl: String(row.site_url),
@@ -1191,8 +1267,7 @@ export class MeridianDatabase {
     };
   }
 
-  private mapItemRow(row: Record<string, unknown>): FeedItem {
-    const pages = safeJsonParse<PaperPage[]>(String(row.pages_json ?? '[]'), []);
+  mapItemRow(row: Record<string, unknown>): FeedItem {
     return {
       id: String(row.id),
       sourceId: row.source_id ? String(row.source_id) : null,
@@ -1216,7 +1291,10 @@ export class MeridianDatabase {
       summaryText: String(row.summary_text ?? ''),
       contentMd: String(row.content_md ?? ''),
       fulltextStatus: (row.fulltext_status as FulltextStatus) ?? 'abstract_only',
-      pagesCount: pages.length,
+      pagesCount: Number(row.pages_count),
+      medium: row.medium as Medium,
+      revision: Number(row.revision),
+      detailLoaded: Object.hasOwn(row, 'content_md'),
       transcriptKind: (row.transcript_kind as TranscriptKind) ?? 'none',
       transcript: safeJsonParse<TranscriptSegment[]>(String(row.transcript_json ?? '[]'), []),
       tags: safeJsonParse<string[]>(String(row.tags_json ?? '[]'), []),
@@ -1244,6 +1322,7 @@ export class MeridianDatabase {
       id: String(row.id),
       platform: row.platform as MessagePlatform,
       bridgeType: String(row.bridge_type),
+      bridgeSourceId: row.bridge_source_id ? String(row.bridge_source_id) : null,
       threadName: String(row.thread_name),
       senderName: String(row.sender_name),
       body: String(row.body),

@@ -1,3 +1,4 @@
+import { contextKind, questionInput } from '../shared/workbench.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
@@ -708,17 +709,11 @@ export const IpcSchemas = {
     .strict(),
   getCopilotThread: z
     .object({
-      contextKind: z.enum(['item', 'global']),
+      contextKind,
       contextId: z.string().min(1).max(256),
     })
     .strict(),
-  askCopilot: z
-    .object({
-      contextKind: z.enum(['item', 'global']),
-      contextId: z.string().min(1).max(256),
-      question: z.string().min(1).max(8000),
-    })
-    .strict(),
+  askCopilot: questionInput,
   saveWorkbenchSettings: z
     .object({
       settings: WorkbenchSettingsSchema.extend({
@@ -735,6 +730,12 @@ export const IpcSchemas = {
       url: z.string().min(1).max(4096),
     })
     .strict(),
+  stageOcclusion: z
+    .object({
+      occlusionCount: z.number().int().min(0).max(100),
+      revision: z.number().int().nonnegative().safe().optional(),
+    })
+    .strict(),
   syncStageGeometry: z
     .object({
       rect: z
@@ -749,6 +750,7 @@ export const IpcSchemas = {
       stageMode: z.enum(['reader', 'embed']),
       activeTarget: z.enum(['media', 'pdf']).nullable(),
       occlusionCount: z.number().int().min(0).max(100),
+      revision: z.number().int().nonnegative().safe().optional(),
       navigationSeq: z.number().int().min(0).max(1_000_000_000).optional(),
     })
     .strict(),

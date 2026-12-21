@@ -13,20 +13,10 @@ export type PartitionId = z.infer<typeof PartitionSchema>;
 
 export type ItemPartition = Exclude<PartitionId, 'all' | 'messages'>;
 
-export const SourceKindSchema = z.enum([
-  'video',
-  'podcast',
-  'newsletter',
-  'paper',
-  'discovery',
-]);
+export const SourceKindSchema = z.enum(['video', 'podcast', 'newsletter', 'paper', 'discovery']);
 export type SourceKind = z.infer<typeof SourceKindSchema>;
 
-export const FulltextStatusSchema = z.enum([
-  'abstract_only',
-  'markdown_full',
-  'pdf_extracted',
-]);
+export const FulltextStatusSchema = z.enum(['abstract_only', 'markdown_full', 'pdf_extracted']);
 export type FulltextStatus = z.infer<typeof FulltextStatusSchema>;
 
 export const TranscriptKindSchema = z.enum(['none', 'timed', 'untimed_guide']);
@@ -35,7 +25,15 @@ export type TranscriptKind = z.infer<typeof TranscriptKindSchema>;
 export const AiProvenanceSchema = z.enum(['none', 'dsh_live', 'local_extractive']);
 export type AiProvenance = z.infer<typeof AiProvenanceSchema>;
 
+export const MediumSchema = z.enum(['video', 'article', 'audio', 'paper', 'document']);
+export type Medium = z.infer<typeof MediumSchema>;
+export const LocaleSchema = z.enum(['zh-CN', 'en-US']);
+export type Locale = z.infer<typeof LocaleSchema>;
+
 export interface SourceRecord {
+  connectorId?: string;
+  muteFromAll?: boolean;
+  config?: Record<string, unknown>;
   id: string;
   kind: SourceKind;
   platform: string;
@@ -94,6 +92,10 @@ export interface ItemDigestGrounding {
 }
 
 export interface FeedItem {
+  medium?: Medium;
+  revision?: number;
+  detailLoaded?: boolean;
+  takeaway?: string;
   id: string;
   sourceId: string | null;
   sourceTitle?: string;
@@ -148,6 +150,7 @@ export interface BridgeHealth {
 }
 
 export interface MessageRecord {
+  bridgeSourceId?: string | null;
   id: string;
   platform: MessagePlatform;
   bridgeType: string;
@@ -177,7 +180,15 @@ export const DiscoverySettingsSchema = z.object({
 export type DiscoverySettings = z.infer<typeof DiscoverySettingsSchema>;
 
 export const WorkbenchSettingsSchema = z.object({
-  theme: z.enum(['dark', 'paper']),
+  theme: z.enum(['dark', 'paper', 'matcha']),
+  locale: LocaleSchema.default('zh-CN'),
+  groupBy: z.enum(['date', 'source', 'timeline']).default('date'),
+  density: z.enum(['comfortable', 'compact']).default('comfortable'),
+  landingView: z.enum(['today', 'all']).default('today'),
+  customThemeId: z.string().min(1).max(100).nullable().default(null),
+  notesDirectory: z.string().min(1).max(4096).nullable().default(null),
+  sidebarCollapsed: z.boolean().default(false),
+  assistantOpen: z.boolean().default(false),
   dshProvider: z.enum(['deepseek-account', 'deepseek-official']),
   dshModel: z.enum(['deepseek-flash', 'deepseek-v4-pro']),
   imCloudAiConsent: z.boolean(),
@@ -185,7 +196,9 @@ export const WorkbenchSettingsSchema = z.object({
   whatsappSidecarUrl: z.string(),
   telegramPublicChannels: z.array(z.string()),
 });
-export type WorkbenchSettings = z.infer<typeof WorkbenchSettingsSchema>;
+export type WorkbenchSettings = z.input<typeof WorkbenchSettingsSchema>;
+
+export type ResolvedSettings = z.output<typeof WorkbenchSettingsSchema>;
 
 export interface AmbiguousPodcastCandidate {
   candidateId: string;
@@ -227,6 +240,7 @@ export interface SeedSyncReport {
 
 export interface CopilotMessage {
   id: string;
+  citations?: import('./workbench.js').Citation[];
   originalId?: string;
   role: 'user' | 'assistant';
   content: string;

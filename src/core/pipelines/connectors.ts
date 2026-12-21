@@ -41,10 +41,10 @@ function readXmlText(node: unknown): string {
 }
 
 function normalizeIsoDate(raw: string | undefined | null, fallbackIso?: string): string {
-  if (!raw) return fallbackIso ?? new Date().toISOString();
+  if (!raw) return fallbackIso ?? '';
   const parsed = Date.parse(raw);
   return Number.isNaN(parsed)
-    ? fallbackIso ?? new Date().toISOString()
+    ? fallbackIso ?? ''
     : new Date(parsed).toISOString();
 }
 
@@ -74,7 +74,7 @@ export function canonicalizeFeedHandleUrl(rawUrl: string): string {
   }
 }
 
-function resolveCasePreservingFeedScope(
+export function resolveCasePreservingFeedScope(
   source: Pick<SourceRecord, 'id' | 'siteUrl'> & { canonicalHandle?: string }
 ): string {
   const raw = (source.canonicalHandle || source.id || source.siteUrl).trim();

@@ -1,3 +1,8 @@
+import { actions } from './pipelines/actions.js';
+import { type Upgrade, answerQuestion } from './pipelines/synthesis.js';
+import { questionInput } from '../shared/workbench.js';
+import { previewOpml } from './pipelines/universal-feed.js';
+import { itemTakeaway } from './pipelines/takeaways.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,7 +33,6 @@ import {
   triageMessageWithConsentGate,
 } from './dsh-runner.js';
 import {
-  parseOpmlSubscriptionsWithStats,
   parseYouTubeHandleCandidate,
   parseYouTubeTakeoutCsvWithStats,
   resolveSpotifyShowToPodcastRss,
@@ -36,7 +40,7 @@ import {
 } from './pipelines/connectors.js';
 import { runDiscoveryRefresh } from './pipelines/discovery.js';
 import { downloadAndExtractPaperPdf } from './pipelines/pdf-grounding.js';
-import { ensureSeedSourcesAndSync, syncSingleSource } from './pipelines/seeds.js';
+import { ensureLocalSeeds, ensureSeedSourcesAndSync, syncSingleSource } from './pipelines/seeds.js';
 
 const initData = (workerData ?? {}) as {
   dataDir: string;
@@ -144,16 +148,57 @@ async function syncSourcesBatched(
   return { syncedOk, syncFailed, syncErrors, failedSourceIds };
 }
 
+let health: Awaited<ReturnType<typeof getDshRuntimeStatus>> | undefined;
+let checking: Promise<NonNullable<typeof health>> | undefined;
+function checkDsh() {
+  const settings = db.getWorkbenchSettings();
+  if (!checking) {
+    const request = getDshRuntimeStatus(settings)
+      .then((status) => {
+        if (checking === request) health = status;
+        return status;
+      })
+      .finally(() => {
+        if (checking === request) checking = undefined;
+      });
+    checking = request;
+  }
+  return checking;
+}
+
+function upgradeFor(requestId: number): Upgrade | undefined {
+  if (!health?.available || !health.zeroToolVerified || !health.accountReady) return undefined;
+  const settings = db.getWorkbenchSettings();
+  return async (instruction, untrustedContent, signal) => {
+    const result = await executeZeroToolDshPrompt({
+      instruction,
+      untrustedContent,
+      signal,
+      settings,
+      timeoutMs: 30000,
+      onProgress: (ev) => emitProgress(requestId, { ...ev, scope: 'copilot' }),
+    });
+    return result.ok ? result.text : null;
+  };
+}
+
 async function dispatch(
   requestId: number,
   method: string,
   params: Record<string, unknown> = {}
 ): Promise<unknown> {
+  if (Object.hasOwn(actions, method)) {
+    return actions[method as keyof typeof actions].run(db, params, upgradeFor(requestId));
+  }
   switch (method) {
     case 'bootstrap': {
-      const seedReport = await ensureSeedSourcesAndSync(db, {
-        forceSync: Boolean(params.forceSync),
-      });
+      const seedReport = {
+        seededSources: ensureLocalSeeds(db),
+        syncedSources: 0,
+        totalItems: db.countVisibleLedgerItems(),
+        upsertedItems: 0,
+        errors: [],
+      };
       return {
         seedReport,
         unreadCounts: db.getUnreadCounts(),
@@ -179,7 +224,7 @@ async function dispatch(
       ) {
         input = await resolveYouTubeHandleToSource(input.siteUrl, input.title);
       }
-      const { record } = db.upsertSource(input);
+      const { record } = db.upsertSource({ ...input, subscribed: true, enabled: true });
       const syncRes = await syncSingleSource(db, record);
       return { source: record, syncRes, unreadCounts: db.getUnreadCounts() };
     }
@@ -213,7 +258,7 @@ async function dispatch(
       const { sources: parsed, skipped } =
         format === 'youtube_csv'
           ? parseYouTubeTakeoutCsvWithStats(content)
-          : parseOpmlSubscriptionsWithStats(content);
+          : previewOpml(content);
       if (parsed.length === 0) {
         throw new Error(
           `未解析到任何有效订阅源（共跳过 ${skipped} 项无效输入），请核对 OPML XML 或 YouTube Takeout CSV 格式`
@@ -351,19 +396,26 @@ async function dispatch(
       };
     }
 
-    case 'listItems':
-      return db.listItems({
-        partition: params.partition as PartitionId | undefined,
-        venue: params.venue as string | undefined,
-        unreadOnly: Boolean(params.unreadOnly),
-        starredOnly: Boolean(params.starredOnly),
-        includeFilteredDiscovery: Boolean(params.includeFilteredDiscovery),
-        searchQuery: params.searchQuery as string | undefined,
-        limit: params.limit as number | undefined,
-      });
+    case 'listItems': {
+      const locale = db.locale;
+      return db
+        .listItems({
+          partition: params.partition as PartitionId | undefined,
+          venue: params.venue as string | undefined,
+          unreadOnly: Boolean(params.unreadOnly),
+          starredOnly: Boolean(params.starredOnly),
+          includeFilteredDiscovery: Boolean(params.includeFilteredDiscovery),
+          searchQuery: params.searchQuery as string | undefined,
+          limit: params.limit as number | undefined,
+        })
+        .map((item) => ({ ...item, takeaway: itemTakeaway(db, item, locale) }));
+    }
 
-    case 'getItem':
-      return db.getItemById(String(params.itemId));
+    case 'getItem': {
+      const item = db.getItemById(String(params.itemId));
+      if (item) item.takeaway = itemTakeaway(db, item, db.locale);
+      return item;
+    }
 
     case 'markItemRead': {
       const item = db.markItemRead(String(params.itemId), params.isRead !== false);
@@ -581,11 +633,7 @@ async function dispatch(
 
       try {
         const settings = db.getWorkbenchSettings();
-        const item = contextKind === 'item' ? db.getItemById(contextId) : null;
-        const pages = item ? db.getItemPages(item.id) : [];
-        const recentItems = contextKind === 'global' ? db.listItems({ partition: 'all', limit: 12 }) : [];
-        const history = db.getCopilotMessages(contextKind, contextId);
-
+        const query = questionInput.parse(params);
         const userMsg: CopilotMessage = {
           id: `u_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
           role: 'user',
@@ -593,21 +641,34 @@ async function dispatch(
           createdAt: new Date().toISOString(),
         };
 
-        const res = await askCopilotWithDsh({
-          question,
-          item,
-          pages,
-          recentItems,
-          history,
-          settings,
-          signal: aborter.signal,
-          onProgress: (ev) =>
-            emitProgress(requestId, {
-              ...ev,
-              scope: 'copilot',
-              targetId: `${contextKind}:${contextId}`,
-            }),
-        });
+        // Preserve the bounded PDF page and timed transcript context for item questions.
+        const item = contextKind === 'item' ? db.getItemById(contextId) : null;
+        const result = await answerQuestion(
+          db,
+          query,
+          item ? undefined : upgradeFor(requestId),
+          aborter.signal
+        );
+        const grounded = item
+          ? await askCopilotWithDsh({
+              item,
+              question,
+              pages: db.getItemPages(item.id),
+              history: db.getCopilotMessages(contextKind, contextId),
+              settings: { ...settings, locale: query.locale ?? db.locale },
+              signal: aborter.signal,
+              onProgress: (ev) =>
+                emitProgress(requestId, {
+                  ...ev,
+                  scope: 'copilot',
+                  targetId: `${contextKind}:${contextId}`,
+                }),
+            })
+          : undefined;
+        const res =
+          grounded && (grounded.provenance === 'dsh_live' || (query.locale ?? db.locale) === 'zh-CN')
+            ? grounded
+            : { answer: result.markdown, provenance: result.provenance };
 
         // Never recreate purged Copilot threads if `purgeCopilotHistory` ran while analysis was in flight!
         if (aborter.signal.aborted || copilotPurgeGeneration !== startPurgeGen) {
@@ -622,6 +683,7 @@ async function dispatch(
           id: `a_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
           role: 'assistant',
           content: res.answer,
+          citations: result.citations,
           provenance: res.provenance,
           modelId: res.provenance === 'dsh_live' ? settings.dshModel : 'local-extractive',
           createdAt: new Date().toISOString(),
@@ -631,7 +693,12 @@ async function dispatch(
           userMsg,
           assistantMsg,
         ]);
-        return { thread, provenance: res.provenance, fallbackReason: res.fallbackReason };
+        return {
+          thread,
+          provenance: res.provenance,
+          citations: result.citations,
+          fallbackReason: grounded?.fallbackReason,
+        };
       } finally {
         activeCopilotAborters.delete(aborter);
       }
@@ -657,7 +724,12 @@ async function dispatch(
 
     case 'saveWorkbenchSettings': {
       const patch = (params.settings ?? {}) as Partial<WorkbenchSettings>;
+      const before = db.getWorkbenchSettings();
       const saved = db.saveWorkbenchSettings(patch);
+      if (before.dshModel !== saved.dshModel || before.dshProvider !== saved.dshProvider) {
+        checking = undefined;
+        health = undefined;
+      }
       // Immediately cancel any in-flight cloud IM operations when consent is turned off!
       if (!saved.imCloudAiConsent) {
         for (const aborter of activeImCloudAborters) {
@@ -672,7 +744,7 @@ async function dispatch(
       return db.saveDiscoverySettings(params.settings as Partial<DiscoverySettings>);
 
     case 'getDshStatus':
-      return getDshRuntimeStatus(db.getWorkbenchSettings());
+      return checkDsh();
 
     case 'seedVisualGateFixtures': {
       if (resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) === null) {

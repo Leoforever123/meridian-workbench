@@ -1,4 +1,4 @@
-import type { MeridianBridgeApi } from '../shared/ipc-contract.js';
+import type { MeridianBridgeApi, WorkbenchApi } from '../shared/ipc-contract.js';
 import type { AiProvenance, BridgeStatusState } from '../shared/types.js';
 
 declare global {
@@ -7,8 +7,8 @@ declare global {
   }
 }
 
-export function getMeridianApi(): MeridianBridgeApi {
-  return window.meridian;
+export function getMeridianApi(): WorkbenchApi {
+  return window.meridian as WorkbenchApi;
 }
 
 export function formatShortTimestamp(isoString: string | null | undefined): string {

@@ -1,3 +1,4 @@
+import type { Provider, SessionStatus } from '../shared/ipc-contract.js';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import type { LedgerWorkerClient } from '../core/ledger-client.js';
@@ -4995,6 +4996,7 @@ export const STATIC_YOUTUBE_CHANNELS_DOM_READER_JS = `
 `;
 
 async function tryOpenForegroundLoginStage(
+  autoLogin: boolean,
   mediaViews: Pick<MediaViewsManager, 'safeLoadMediaURL'>,
   loginUrl: string,
   label: string,
@@ -5007,6 +5009,7 @@ async function tryOpenForegroundLoginStage(
   errorNote?: string;
 }> {
   try {
+    if (!autoLogin) return { opened: false, failureKind: 'unauthenticated' };
     const snap = await withBoundedDeadline(
       mediaViews.safeLoadMediaURL(loginUrl, {
         allowGoogleAuth: options.allowGoogleAuth,
@@ -5041,7 +5044,9 @@ async function tryOpenForegroundLoginStage(
 export async function syncBilibiliFollowings(
   mediaViews: Pick<MediaViewsManager, 'mediaSession' | 'safeLoadMediaURL'> &
     Partial<Pick<MediaViewsManager, 'getNavigationEpoch'>>,
-  ledger: Pick<LedgerWorkerClient, 'call'>
+  ledger: Pick<LedgerWorkerClient, 'call'>,
+  autoLogin = true,
+  onImport?: (count: number) => void
 ): Promise<SessionSyncReport> {
   const startEpoch =
     typeof mediaViews.getNavigationEpoch === 'function'
@@ -5087,7 +5092,7 @@ export async function syncBilibiliFollowings(
     navData?.mid !== undefined && navData?.mid !== null ? String(navData.mid).trim() : '';
 
   if (navEnv.code === -101 || navData?.isLogin !== true || !/^\d+$/.test(midStr)) {
-    const loginAttempt = await tryOpenForegroundLoginStage(
+    const loginAttempt = await tryOpenForegroundLoginStage(autoLogin,
       mediaViews,
       'https://passport.bilibili.com/login',
       '打开 Bilibili 登录视图',
@@ -5313,6 +5318,7 @@ export async function syncBilibiliFollowings(
     }
   }
 
+  onImport?.(entries.length);
   const report = await ledger.call<SessionSyncReport>('importSessionExtractedFollowings', {
     platform: 'bilibili',
     entries,
@@ -5327,7 +5333,9 @@ export async function syncBilibiliFollowings(
 export async function syncYouTubeSubscriptions(
   mediaViews: Pick<MediaViewsManager, 'mediaSession' | 'mediaView' | 'safeLoadMediaURL'> &
     Partial<Pick<MediaViewsManager, 'getNavigationEpoch' | 'withBackgroundMediaDocument'>>,
-  ledger: Pick<LedgerWorkerClient, 'call'>
+  ledger: Pick<LedgerWorkerClient, 'call'>,
+  autoLogin = true,
+  onImport?: (count: number) => void
 ): Promise<SessionSyncReport> {
   let expectedEpoch =
     typeof mediaViews.getNavigationEpoch === 'function'
@@ -5349,7 +5357,7 @@ export async function syncYouTubeSubscriptions(
     const allowGoogleAuth = isGoogleAuthFlowUrl(loc);
     const targetAuthUrl =
       loc && isAllowedMediaUrl(loc, { allowGoogleAuth }) ? loc : feedChannelsUrl;
-    const loginAttempt = await tryOpenForegroundLoginStage(
+    const loginAttempt = await tryOpenForegroundLoginStage(autoLogin,
       mediaViews,
       targetAuthUrl,
       '打开 YouTube 登录重定向视图',
@@ -5384,7 +5392,7 @@ export async function syncYouTubeSubscriptions(
     throw new Error(`YouTube 订阅页请求异常 (HTTP ${htmlRes.status})，请稍后重试或使用 OPML/Takeout 导入`);
   }
   if (htmlRes.status === 401 || htmlRes.status === 403) {
-    const loginAttempt = await tryOpenForegroundLoginStage(
+    const loginAttempt = await tryOpenForegroundLoginStage(autoLogin,
       mediaViews,
       feedChannelsUrl,
       '打开 YouTube 未授权登录视图',
@@ -5551,7 +5559,7 @@ export async function syncYouTubeSubscriptions(
   }
 
   if (parsed.signedOut) {
-    const loginAttempt = await tryOpenForegroundLoginStage(
+    const loginAttempt = await tryOpenForegroundLoginStage(autoLogin,
       mediaViews,
       feedChannelsUrl,
       '打开 YouTube 登录引导视图',
@@ -5762,6 +5770,7 @@ export async function syncYouTubeSubscriptions(
     channelId,
     title,
   }));
+  onImport?.(finalEntries.length);
   const report = await ledger.call<SessionSyncReport>('importSessionExtractedFollowings', {
     platform: 'youtube',
     entries: finalEntries,
@@ -5776,7 +5785,9 @@ export async function syncYouTubeSubscriptions(
 export async function syncSpotifySavedPodcasts(
   mediaViews: Pick<MediaViewsManager, 'mediaView' | 'safeLoadMediaURL'> &
     Partial<Pick<MediaViewsManager, 'withBackgroundMediaDocument' | 'getNavigationEpoch'>>,
-  ledger: Pick<LedgerWorkerClient, 'call'>
+  ledger: Pick<LedgerWorkerClient, 'call'>,
+  autoLogin = true,
+  onImport?: (count: number) => void
 ): Promise<SessionSyncReport> {
   const startEpoch =
     typeof mediaViews.getNavigationEpoch === 'function'
@@ -5912,7 +5923,7 @@ export async function syncSpotifySavedPodcasts(
 
   if (inspectRes.outcome === 'login_redirect') {
     const loginAttempt = usedBackgroundView
-      ? await tryOpenForegroundLoginStage(mediaViews, collectionUrl, '打开 Spotify 登录视图', {
+      ? await tryOpenForegroundLoginStage(autoLogin, mediaViews, collectionUrl, '打开 Spotify 登录视图', {
           expectedEpoch: startEpoch,
         })
       : {
@@ -5963,7 +5974,7 @@ export async function syncSpotifySavedPodcasts(
   if (inspectRes.outcome === 'signed_out_or_invalid') {
     if (inspectRes.signedOut) {
       const loginAttempt = usedBackgroundView
-        ? await tryOpenForegroundLoginStage(mediaViews, collectionUrl, '打开 Spotify 登录引导页', {
+        ? await tryOpenForegroundLoginStage(autoLogin, mediaViews, collectionUrl, '打开 Spotify 登录引导页', {
             expectedEpoch: startEpoch,
           })
         : {
@@ -6009,6 +6020,7 @@ export async function syncSpotifySavedPodcasts(
     };
   }
 
+  onImport?.(inspectRes.entries.length);
   const report = await ledger.call<SessionSyncReport>('importSessionExtractedFollowings', {
     platform: 'spotify',
     entries: inspectRes.entries,
@@ -6037,13 +6049,35 @@ export async function syncSpotifySavedPodcasts(
 export async function runAuthenticatedSessionSync(
   platform: 'bilibili' | 'youtube' | 'spotify',
   mediaViews: MediaViewsManager,
-  ledger: LedgerWorkerClient
+  ledger: LedgerWorkerClient,
+  onImport?: (count: number) => void
 ): Promise<SessionSyncReport> {
   if (platform === 'bilibili') {
-    return syncBilibiliFollowings(mediaViews, ledger);
+    return syncBilibiliFollowings(mediaViews, ledger, false, onImport);
   }
   if (platform === 'youtube') {
-    return syncYouTubeSubscriptions(mediaViews, ledger);
+    return syncYouTubeSubscriptions(mediaViews, ledger, false, onImport);
   }
-  return syncSpotifySavedPodcasts(mediaViews, ledger);
+  return syncSpotifySavedPodcasts(mediaViews, ledger, false, onImport);
+}
+
+
+export const providerLoginUrls: Record<Provider, string> = {
+  bilibili: 'https://passport.bilibili.com/login',
+  youtube: 'https://www.youtube.com/feed/channels',
+  spotify: 'https://open.spotify.com/collection/podcasts',
+};
+export const cookieNames = {
+  bilibili: ['SESSDATA'],
+  youtube: ['SID', 'SAPISID', '__Secure-3PAPISID'],
+  spotify: ['sp_dc'],
+};
+export async function getSessionStatus(
+  platform: Provider,
+  session: Pick<SessionFetchLike, 'cookies'>,
+  verification: SessionStatus['verification'] = 'unknown'
+): Promise<SessionStatus> {
+  const cookies = await session.cookies?.get({ url: providerLoginUrls[platform] }).catch(() => []);
+  const cookieHint = Boolean(cookies?.some((c) => cookieNames[platform].includes(c.name) && c.value));
+  return { platform, cookieHint, verification };
 }
