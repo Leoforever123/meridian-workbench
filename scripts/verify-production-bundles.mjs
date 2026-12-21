@@ -56,7 +56,17 @@ function literal(node) {
 
 const nameOf = (node) => node?.name ?? literal(node);
 const isRelative = (spec) => /^\.{1,2}(?:\/|$)/.test(spec);
-const contained = (base, target) => target.startsWith(base + path.sep);
+
+// Resolve Windows 8.3 temp paths consistently and preserve casing below the drive.
+function realPath(file) {
+  const resolved = fs.realpathSync.native(file);
+  return process.platform === 'win32' ? resolved.replace(/^[a-z]:/, (drive) => drive.toUpperCase()) : resolved;
+}
+
+function contained(base, target) {
+  const rel = path.relative(base, target);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
 
 // Only prune direct target guards. An unknown condition always retains both branches.
 function targetGuard(node, options) {
@@ -198,7 +208,11 @@ export async function verifyProductionBundles(targetRoot, options = {}) {
       missing: ['package.json', 'dist/index.html', ...required],
       specs: { esm: [], cjs: [], esmDetails: [] },
     };
-  const realRoot = fs.realpathSync.native(root);
+  const realRoot = realPath(root);
+
+  function matchesRealPath(file, rel) {
+    return path.relative(realRoot, realPath(file)) === path.normalize(rel);
+  }
 
   function check(file, renderer = false) {
     const rel = relative(file);
@@ -210,12 +224,12 @@ export async function verifyProductionBundles(targetRoot, options = {}) {
       return false;
     }
     try {
-      const stat = fs.statSync(file);
-      if (!stat.isFile() || !stat.size) throw new Error();
-      if (fs.realpathSync(file) !== path.resolve(realRoot, rel)) {
+      const stat = fs.lstatSync(file);
+      if (stat.isSymbolicLink() || !matchesRealPath(file, rel)) {
         missing(`${rel} (symlink)`);
         return false;
       }
+      if (!stat.isFile() || !stat.size) throw new Error();
       return true;
     } catch {
       missing(rel);
@@ -246,9 +260,9 @@ export async function verifyProductionBundles(targetRoot, options = {}) {
   for (const dep of dependencies) {
     try {
       if (!/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(dep)) throw new Error();
-      const file = absolute(`node_modules/${dep}/package.json`);
-      if (fs.realpathSync(file) !== path.join(realRoot, 'node_modules', dep, 'package.json'))
-        throw new Error();
+      const rel = `node_modules/${dep}/package.json`;
+      const file = absolute(rel);
+      if (fs.lstatSync(file).isSymbolicLink() || !matchesRealPath(file, rel)) throw new Error();
       const manifest = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
       if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error();
     } catch {
@@ -532,11 +546,11 @@ export async function verifyProductionBundles(targetRoot, options = {}) {
     for (const spec of set) {
       try {
         const file = isEsm ? fileURLToPath(resolveEsm(spec)) : ownRequire.resolve(spec);
-        const stat = fs.statSync(file);
+        const stat = fs.lstatSync(file);
         if (
           !stat.isFile() ||
           !stat.size ||
-          !contained(path.join(realRoot, 'node_modules'), fs.realpathSync(file))
+          !contained(path.join(realRoot, 'node_modules'), realPath(file))
         ) {
           throw new Error('empty or escaped dependency');
         }
@@ -556,7 +570,7 @@ export async function verifyProductionBundles(targetRoot, options = {}) {
 if (
   process.argv[1] &&
   fs.existsSync(process.argv[1]) &&
-  fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1])
+  realPath(fileURLToPath(import.meta.url)) === realPath(process.argv[1])
 ) {
   const { missing } = await verifyProductionBundles(process.argv[2] || process.cwd());
   if (missing.length) {
