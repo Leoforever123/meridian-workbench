@@ -210,6 +210,10 @@ export function exportInterestPack(
     .listSources()
     .filter((s) => hub.sourceIds.includes(s.id))
     .map((s) => {
+      if (s.platform === 'bilibili') {
+        const uid = /^uid:(\d+)$/.exec(s.canonicalHandle)?.[1];
+        return { title: s.title, url: uid ? `https://space.bilibili.com/${uid}/video` : s.siteUrl };
+      }
       if (s.platform !== 'github') return { title: s.title, url: s.feedUrl || s.siteUrl };
       const [, name, githubMode, ref] = s.canonicalHandle.split(':');
       const input = String(s.config?.name || name);

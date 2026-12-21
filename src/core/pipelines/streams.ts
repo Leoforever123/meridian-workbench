@@ -1,3 +1,4 @@
+import { sourceDisplayLabels } from '../../shared/reading.js';
 import { z } from 'zod';
 import { buildSafeFts5Query, CARD_COLUMNS, type MeridianDatabase } from '../database.js';
 import type { StreamPage, StreamQuery } from '../../shared/workbench.js';
@@ -114,28 +115,10 @@ export function queryStream(
   const sourceLabels: Record<string, string> = {};
   if (groupBy === 'source') {
     const sources = ledger.listSources(query.scope.kind === 'starred');
-    const titles = new Map<string, number>();
-    const labels = new Map<string, string>();
-    for (const source of sources) titles.set(source.title, (titles.get(source.title) ?? 0) + 1);
-    for (const source of sources) {
-      let name = source.title;
-      if (titles.get(name)! > 1) {
-        const url = source.feedUrl || source.siteUrl;
-        const host = URL.canParse(url) ? new URL(url).hostname : source.platform;
-        name += ' · ' + host;
-      }
-      labels.set(source.id, name);
-    }
-    const duplicates = new Set<string>();
-    const seen = new Set<string>();
-    for (const name of labels.values()) {
-      if (seen.has(name)) duplicates.add(name);
-      seen.add(name);
-    }
+    const labels = sourceDisplayLabels(sources);
     for (const { key } of counts) {
       const id = String(key);
-      const name = labels.get(id) ?? id.replace(/^standalone:/, '');
-      sourceLabels[id] = duplicates.has(name) ? name + ' · ' + id.slice(-8) : name;
+      sourceLabels[id] = labels.get(id) ?? id.replace(/^standalone:/, '');
     }
   }
   return {

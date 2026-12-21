@@ -441,6 +441,30 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       win.setContentSize(1440, 920);
       win.webContents.setZoomFactor(1);
       await sleep(300);
+      for (const hub of ['research', 'frontier']) {
+        await testId('hub-' + hub);
+        await waitFor(
+          () => evaluate(`document.querySelectorAll('.stream-list [data-external-id]').length >= 2`),
+          hub + ' starter items'
+        );
+        screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-hub-${hub}.png`));
+        if (hub === 'research') {
+          await click('.actions summary');
+          screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-quick-actions.png`));
+          await click('.actions summary');
+          await testId('edit-hub');
+          screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-edit-hub.png`));
+          await key('Escape');
+        }
+      }
+      await clickNavKey('today');
+      await testId('add');
+      await click('[data-testid="wizard"] details summary');
+      screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-manage.png`));
+      await key('Escape');
+      await testId('open-packs');
+      screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-packs.png`));
+      await key('Escape');
     }
   }
   await testId('language');
@@ -1696,7 +1720,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     nodeVersion: process.versions.node,
     dbusSelfTest: dbusTest,
     pdfRuntime: {
-      url: `meridian-pdf://local/${pdfSha}.pdf#page=1`,
+      url: pdfStageSnapBeforeModal.currentUrl,
       ephemeralCookieCount: pdfSessionCookies.length,
       rangeStatus: pdfRangeRes.status,
       rangeHeaderEcho: pdfRangeRes.headers.get('content-range'),

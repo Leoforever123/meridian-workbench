@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { FeedItem, Locale } from '../../shared/types.js';
 import type { Analysis, Briefing, HighlightQuery, QuestionInput } from '../../shared/workbench.js';
 import type { MeridianDatabase } from '../database.js';
-import { briefingRange, isGitHubRelease, sourceName } from '../../shared/reading.js';
+import { briefingRange, isGitHubRelease, skipGreeting, sourceName } from '../../shared/reading.js';
 import { getHub, hubMessages } from './hubs.js';
 import { midnight, streamEvidence } from './streams.js';
 import { cleanText, excerpt, itemTakeaway } from './takeaways.js';
@@ -93,7 +93,7 @@ function sharedTopic(a: FeedItem, b: FeedItem) {
   return tokens(a).find(
     (token) =>
       words.has(token.toLowerCase()) &&
-      !/^(this|that|from|with|into|have|were|they|their|more|than|using|about|which)$/i.test(token)
+      !/^(this|that|from|with|into|have|were|they|their|more|than|using|about|which|research)$/i.test(token)
   );
 }
 
@@ -103,7 +103,7 @@ function localHighlights(items: FeedItem[], locale: Locale) {
   return items
     .slice(0, 5)
     .map((item, i) => {
-      const summary = excerpt(item.summaryText || item.title);
+      const summary = excerpt(skipGreeting(item.summaryText), cleanText(item.title));
       const other = items.findIndex(
         (b, j) => j !== i && label(b, locale) !== label(item, locale) && sharedTopic(item, b)
       );
@@ -116,7 +116,9 @@ function localHighlights(items: FeedItem[], locale: Locale) {
         return `- ${zh ? '关注' : 'Watch'} **${label(item, locale)}** · ${summary} [${i + 1}]`;
       const paired = items[partner];
       const topic = sharedTopic(item, paired);
-      const lead = topic ? `**${topic}** · ` : '';
+      const heading =
+        topic && /^[a-z-]+$/.test(topic) ? topic[0].toUpperCase() + topic.slice(1) : topic;
+      const lead = heading ? `**${heading}** · ` : '';
       return `- ${lead}${first}${zh ? '。对照' : ' — compare with '}${label(paired, locale)} · ${excerpt(paired.title)} [${i + 1}][${partner + 1}]`;
     })
     .join('\n');
@@ -134,6 +136,7 @@ export async function highlights(
     scope.kind === 'today' ? midnight(now) : scope.kind === 'hub' ? scope.hubId : scope.venue;
   const items = streamEvidence(db, { ...query, groupBy: 'source' }, now, undefined, 10);
   const hash = createHash('sha256')
+    .update('highlights:v2')
     .update(JSON.stringify([query, items.map((i) => [i.id, i.revision, label(i, locale)])]))
     .digest('hex');
   const args = [scope.kind, scopeId, locale, hash];

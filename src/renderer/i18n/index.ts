@@ -1,4 +1,4 @@
-import { sourceName } from '../../shared/reading.js';
+import { skipGreeting, sourceName, takeawaySentence } from '../../shared/reading.js';
 import { createContext, useContext } from 'react';
 import type { FeedItem, Locale } from '../../shared/types.js';
 import type { InterestHub } from '../../shared/workbench.js';
@@ -349,15 +349,10 @@ export function byline(item: FeedItem, t: Strings) {
   );
 }
 export function takeaway(item: FeedItem, t: Strings) {
-  return (
-    t.why +
-    clean(
-      (item.takeaway || item.summaryText || item.title).replace(
-        /^(?:看点|Why it matters)\s*[·—:：]\s*/i,
-        ''
-      )
-    )
-  );
+  // Loaded cards retain the previous locale's text when the language switches.
+  const cached = item.takeaway?.replace(/^(?:看点|Why it matters)\s*[·—:：]\s*/i, '');
+  const body = skipGreeting(cached || '') || skipGreeting(item.summaryText) || item.title;
+  return t.why + takeawaySentence(clean(body), t === dictionaries['en-US'] ? 'en-US' : 'zh-CN');
 }
 export function timestamp(iso: string, locale: Locale) {
   const time = new Date(iso);

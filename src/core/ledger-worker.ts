@@ -40,7 +40,12 @@ import {
 } from './pipelines/connectors.js';
 import { runDiscoveryRefresh } from './pipelines/discovery.js';
 import { downloadAndExtractPaperPdf } from './pipelines/pdf-grounding.js';
-import { ensureLocalSeeds, ensureSeedSourcesAndSync, syncSingleSource } from './pipelines/seeds.js';
+import {
+  confirmSpotifyCandidate,
+  ensureLocalSeeds,
+  ensureSeedSourcesAndSync,
+  syncSingleSource,
+} from './pipelines/seeds.js';
 
 const initData = (workerData ?? {}) as {
   dataDir: string;
@@ -209,6 +214,9 @@ async function dispatch(
 
     case 'listSources':
       return db.listSources(Boolean(params.includeUnsubscribed));
+
+    case 'confirmSpotifyCandidate':
+      return confirmSpotifyCandidate(db, params.source as UpsertSourceInput);
 
     case 'addSource': {
       let input = params.source as UpsertSourceInput;
@@ -783,6 +791,7 @@ async function dispatch(
       }
       const localPdfPath = String(params.localPdfPath ?? '');
       const nowIso = new Date().toISOString();
+      const seedIds = new Map(db.listSources().map((s) => [s.canonicalHandle, s.id]));
 
       // Guard helper: never overwrite an existing starred or AI-digested item record even on identity or URL collision
       const isProtectedItemConflict = (input: UpsertItemInput): boolean => {
@@ -804,7 +813,7 @@ async function dispatch(
       };
 
       upsertVisualFixtureIfUnprotected({
-        sourceId: null,
+        sourceId: seedIds.get('uid:25876945') ?? null,
         platform: 'bilibili',
         canonicalExternalId: 'vg-fixture:bili:BV1MeridianVisual01',
         partition: 'video',
@@ -820,7 +829,7 @@ async function dispatch(
       });
 
       const wsjPod = upsertVisualFixtureIfUnprotected({
-        sourceId: null,
+        sourceId: seedIds.get('rss:https://video-api.wsj.com/podcast/rss/wsj/the-journal') ?? null,
         platform: 'podcast',
         canonicalExternalId: 'vg-fixture:wsj:visual-gate-ep1',
         partition: 'podcast',
@@ -850,7 +859,7 @@ async function dispatch(
       }
 
       const nlItem = upsertVisualFixtureIfUnprotected({
-        sourceId: null,
+        sourceId: seedIds.get('rss:https://blog.bytebytego.com/feed') ?? null,
         platform: 'rss',
         canonicalExternalId: 'vg-fixture:nl:visual-gate-monograph',
         partition: 'newsletter',
@@ -892,7 +901,7 @@ async function dispatch(
       }
 
       const osdiItem = upsertVisualFixtureIfUnprotected({
-        sourceId: null,
+        sourceId: seedIds.get('venue:osdi') ?? null,
         platform: 'usenix',
         canonicalExternalId: 'vg-fixture:osdi26:meridian-ebpf',
         partition: 'paper',
@@ -928,7 +937,7 @@ async function dispatch(
       }
 
       upsertVisualFixtureIfUnprotected({
-        sourceId: null,
+        sourceId: seedIds.get('query:cs.os+cs.ni+cs.dc+cs.ai') ?? null,
         platform: 'arxiv',
         canonicalExternalId: 'vg-fixture:arxiv:2612.04096',
         partition: 'paper',

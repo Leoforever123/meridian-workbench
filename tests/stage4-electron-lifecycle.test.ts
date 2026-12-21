@@ -439,7 +439,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     });
     expect(occludedPopupRes).toEqual({ action: 'deny' });
     await new Promise((r) => setTimeout(r, 15));
-    expect(manager.getSnapshot().currentUrl).toBe(`meridian-pdf://local/${sha}.pdf`);
+    expect(manager.getSnapshot().currentUrl).toBe(`meridian-pdf://local/${sha}.pdf#navpanes=0&view=FitH`);
     manager.syncGeometry({
       rect: { x: 400, y: 80, width: 700, height: 600, visible: true },
       stageMode: 'embed',
@@ -499,7 +499,9 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     releaseLoad2();
     const finalLoad2Snap = await load2Promise;
     expect(finalLoad2Snap.activeTarget).toBe('pdf');
-    expect(finalLoad2Snap.currentUrl).toBe(`meridian-pdf://local/${sha2}.pdf#page=1`);
+    expect(finalLoad2Snap.currentUrl).toBe(`meridian-pdf://local/${sha2}.pdf#page=1&navpanes=0&view=FitH`);
+    const explicitPanes = `meridian-pdf://local/${sha2}.pdf#page=2&navpanes=1`;
+    expect((await manager.safeLoadPdfURL(explicitPanes)).currentUrl).toBe(explicitPanes);
 
     // 4d. `P1-04` Race B: Reader geometry submitted before async PDF admission finishes MUST cancel pending admission
     manager.closeEmbeddedStage();

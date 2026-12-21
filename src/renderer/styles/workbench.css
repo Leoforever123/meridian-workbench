@@ -987,6 +987,34 @@ button.warning,
 .actions {
   margin-bottom: 24px;
 }
+.domain-actions:empty {
+  display: none;
+}
+.stream-list > .domain-actions {
+  padding: 10px 14px;
+}
+.domain-actions button,
+.actions button:not(.primary),
+.actions summary {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.actions summary {
+  padding: 5px 8px;
+}
+.actions details[open] summary {
+  margin-bottom: 6px;
+}
+.domain-actions button:enabled:hover,
+.actions button:not(.primary):enabled:hover,
+.actions summary:hover {
+  border-color: var(--accent-signal-text);
+  background: var(--accent-signal-soft);
+  color: var(--ink-primary);
+}
 .actions button,
 summary {
   font-size: 12px;

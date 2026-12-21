@@ -1,4 +1,5 @@
 import type { FeedItem, Locale } from '../../shared/types.js';
+import { skipGreeting, takeawaySentence } from '../../shared/reading.js';
 import type { MeridianDatabase } from '../database.js';
 
 export function cleanText(raw: string) {
@@ -19,7 +20,7 @@ export function excerpt(raw: string, fallback = '', pattern?: RegExp) {
 }
 
 export function itemTakeaway(ledger: MeridianDatabase, item: FeedItem, locale: Locale) {
-  const revision = String(item.revision ?? 1);
+  const revision = 'v2:' + (item.revision ?? 1);
   const args = [item.id, locale, revision];
   const cached = ledger.db
     .prepare(
@@ -28,11 +29,12 @@ export function itemTakeaway(ledger: MeridianDatabase, item: FeedItem, locale: L
     )
     .get(...args);
   if (cached) return JSON.parse(String(cached.result_json)) as string;
-  const raw = item.summaryText || item.title;
+  const raw = skipGreeting(cleanText(item.summaryText)) || item.title;
   const focus =
     excerpt(raw, '', /improv|reduc|faster|break|change|result|impact|降低|提升|改变|影响/i) ||
     excerpt(raw, cleanText(item.title));
-  const value = locale === 'zh-CN' ? `看点 · ${focus}。` : `Why it matters — ${focus}.`;
+  const value =
+    (locale === 'zh-CN' ? '看点 · ' : 'Why it matters — ') + takeawaySentence(focus, locale);
   ledger.db
     .prepare(
       `INSERT OR IGNORE INTO syntheses(scope_kind,scope_id,kind,locale,input_hash,result_json)

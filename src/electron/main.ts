@@ -475,7 +475,7 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
         siteUrl: cleanSite,
         avatarUrl: cleanArt,
       };
-      return requireLedger().call('addSource', { source });
+      return requireLedger().call('confirmSpotifyCandidate', { source });
     }
   );
 

@@ -12,6 +12,7 @@ import type {
   AmbiguousPodcastCandidate,
 } from '../../shared/types.js';
 import type { InterestHub } from '../../shared/workbench.js';
+import { sourceDisplayLabels } from '../../shared/reading.js';
 import {
   useStrings,
   Language,
@@ -216,6 +217,7 @@ interface Props {
   packs: React.ReactNode;
 }
 export function SubscriptionWizard(p: Props) {
+  const labels = React.useMemo(() => sourceDisplayLabels(p.sources), [p.sources]);
   const api = getMeridianApi(),
     t = useStrings(),
     locale = React.useContext(Language);
@@ -460,7 +462,7 @@ export function SubscriptionWizard(p: Props) {
             </summary>
             {p.sources.map((s) => (
               <div key={s.id} className="source-row">
-                <strong>{displaySource(s.title, t)}</strong>
+                <strong>{displaySource(labels.get(s.id)!, t)}</strong>
                 <div className="row">
                   <label>
                     <input type="checkbox" checked={!!s.muteFromAll} onChange={() => p.onMute(s)} />
@@ -532,7 +534,13 @@ export function SubscriptionWizard(p: Props) {
                   {o.title} · {o.author}
                 </button>
               ))}
-              <button onClick={() => p.onDismissAmbiguous(c.candidateId)}>{t.skip}</button>
+              <button
+                data-testid="skip-podcast"
+                disabled={p.isBusy}
+                onClick={() => p.onDismissAmbiguous(c.candidateId)}
+              >
+                {t.skip}
+              </button>
             </section>
           ))}
           <div className="row">

@@ -10,7 +10,11 @@ import { MeridianDatabase, type UpsertItemInput } from '../src/core/database.js'
 import { SCHEMA_V1_SQL, initializeDatabaseSchema } from '../src/core/schema.js';
 import type { SafeFetchOptions } from '../src/core/ssrf-fetcher.js';
 import { actions } from '../src/core/pipelines/actions.js';
-import { syncSingleSource } from '../src/core/pipelines/seeds.js';
+import {
+  confirmSpotifyCandidate,
+  ensureSeedSourcesAndSync,
+  syncSingleSource,
+} from '../src/core/pipelines/seeds.js';
 import { listHubs, saveHub, reorderHubs, deleteHub } from '../src/core/pipelines/hubs.js';
 import { queryStream, markGroupRead } from '../src/core/pipelines/streams.js';
 import {
@@ -107,6 +111,95 @@ function network(responses: string[], statusCode = 200): SafeFetchOptions {
 }
 
 describe('Ledger upgrades and membership', () => {
+  it('links the first refresh to both starter Hubs across media and preserves later edits', async () => {
+    const registry = await import('../src/core/pipelines/registry.js');
+    db.saveDiscoverySettings({ topics: [] });
+    const fetch = vi.spyOn(registry, 'fetchSource').mockImplementation(async (s) => [
+      {
+        sourceId: s.id,
+        platform: s.platform,
+        canonicalExternalId: s.canonicalHandle,
+        partition: s.kind,
+        title: s.title,
+        publishedAt: at(0),
+        url: s.siteUrl,
+      },
+    ]);
+    try {
+      const result = await ensureSeedSourcesAndSync(db);
+      expect(result.errors).toEqual([]);
+      expect(result.syncedSources).toBe(result.seededSources);
+      const media = (hubId: string) =>
+        new Set(
+          queryStream(db, { scope: { kind: 'hub', hubId } }, now).groups.flatMap((g) =>
+            g.items.map((item) => item.medium)
+          )
+        );
+      expect(media('research')).toEqual(new Set(['article', 'paper', 'video']));
+      expect(media('frontier')).toEqual(new Set(['article', 'video']));
+      saveHub(db, { sourceIds: [] }, 'frontier');
+      await ensureSeedSourcesAndSync(db, { forceSync: true });
+      expect(media('frontier').size).toBe(0);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('P1-05 rolls back the subscription and all episodes if an episode write fails', async () => {
+    db.db.exec(`CREATE TRIGGER fail_episode BEFORE INSERT ON items WHEN NEW.title = 'Second'
+      BEGIN SELECT RAISE(ABORT, 'episode write failed'); END;`);
+    const feedUrl = 'https://example.org/podcast.xml';
+    const feed = `<rss><channel>
+      <item><title>First</title><guid>one</guid></item>
+      <item><title>Second</title><guid>two</guid></item>
+    </channel></rss>`;
+    await expect(
+      confirmSpotifyCandidate(
+        db,
+        {
+          kind: 'podcast',
+          platform: 'podcast',
+          canonicalHandle: 'rss:' + feedUrl,
+          title: 'Studio',
+          feedUrl,
+          siteUrl: 'https://example.org',
+        },
+        network([feed])
+      )
+    ).rejects.toThrow('episode write failed');
+    expect(db.listSources(true)).toEqual([]);
+    expect(db.db.prepare('SELECT id FROM items').all()).toEqual([]);
+  });
+
+  it.each([true, false])(
+    'P1-05 preserves an existing podcast on failed confirmation (subscribed=%s)',
+    async (subscribed) => {
+      const feedUrl = 'https://example.org/show.xml';
+      const input = {
+        kind: 'podcast' as const,
+        platform: 'podcast',
+        canonicalHandle: 'rss:' + feedUrl,
+        title: 'Independent subscription',
+        feedUrl,
+        siteUrl: 'https://example.org',
+      };
+      db.upsertSource({
+        ...input,
+        subscribed,
+        enabled: subscribed,
+        muteFromAll: true,
+        meta: { original: true },
+      });
+      const before = db.listSources(true);
+      const candidate = { ...input, title: 'Spotify match' };
+      await expect(
+        confirmSpotifyCandidate(db, candidate, network(['Unavailable'], 503))
+      ).rejects.toThrow('HTTP 503');
+      await expect(confirmSpotifyCandidate(db, candidate, network(['<rss/>']))).rejects.toThrow();
+      expect(db.listSources(true)).toEqual(before);
+    }
+  );
+
   it('upgrades populated v18 in place, preserves FTS, pages, messages, settings, threads and starter edits', () => {
     const raw = new DatabaseSync(path.join(dir, 'meridian.sqlite'));
     raw.exec(SCHEMA_V1_SQL);
@@ -643,6 +736,36 @@ describe('Bilingual evidence and actions', () => {
 });
 
 describe('Phase 3 reading integrity', () => {
+  it('skips opening greetings and localizes punctuation and shared topic leads', async () => {
+    const { dictionaries, takeaway } = await import('../src/renderer/i18n/index.js');
+    const first = add('one', source('Lab').id, {
+      title: 'research on scheduling',
+      summaryText: 'Hello! Kernel scheduling is changing。',
+    });
+    const second = add('two', source('Journal').id, {
+      title: 'research into scheduling',
+      summaryText: 'Hi!',
+    });
+    expect(itemTakeaway(db, first, 'en-US')).toBe(
+      'Why it matters — Kernel scheduling is changing.'
+    );
+    expect(itemTakeaway(db, second, 'zh-CN')).toBe('看点 · research into scheduling.');
+    expect(
+      takeaway(
+        { ...first, takeaway: '看点 · Kernel scheduling is changing。' },
+        dictionaries['en-US']
+      )
+    ).toBe('Why it matters: Kernel scheduling is changing.');
+    expect(takeaway({ ...first, takeaway: '看点 · Hello。' }, dictionaries['en-US'])).toBe(
+      'Why it matters: Kernel scheduling is changing.'
+    );
+    for (const locale of ['zh-CN', 'en-US'] as const) {
+      const result = await highlights(db, { scope: { kind: 'today' }, locale }, undefined, now);
+      expect(result.markdown).toContain('**Scheduling** ·');
+      expect(result.markdown).not.toContain('**research** ·');
+    }
+  });
+
   it('P1-01 / P1-09 separates identical publishers across pages, venues, mark-read and Highlights', async () => {
     const feeds = ['one', 'two', 'three'].map(
       (key) =>

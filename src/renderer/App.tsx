@@ -409,6 +409,14 @@ export const App: React.FC = () => {
   const [selectedMessageId, setSelectedMessageId] = React.useState<string | null>(null);
   const [sources, setSources] = React.useState<SourceRecord[]>([]);
   const [ambiguousPodcasts, setAmbiguousPodcasts] = React.useState<AmbiguousPodcastCandidate[]>([]);
+  function dismissCandidate(id: string) {
+    setAmbiguousPodcasts((prev) => prev.filter((c) => c.candidateId !== id));
+    setCandidateErrors((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }
   const [isDigestCollapsed, setIsDigestCollapsed] = React.useState(false);
 
   // Authoritative Stage Session & Embedded WebContentsView state (`P1-04`, `P1-05`, `P1-06`, `P1-23`)
@@ -587,23 +595,33 @@ export const App: React.FC = () => {
   // Preserve a global result when opening the reader from the messages workspace.
   const pendingCitation = React.useRef<FeedItem | null>(null);
   const catalogSeq = React.useRef(0);
+  const bridgeSeq = React.useRef(0);
+  const reloadBridges = React.useCallback(async () => {
+    if (!api.listBridgeSources) return;
+    const seq = ++bridgeSeq.current;
+    const next = await api.listBridgeSources();
+    if (seq === bridgeSeq.current) setBridges(next);
+  }, [api]);
+  React.useEffect(() => {
+    if (dialog === 'newHub' || dialog === 'edit')
+      void reloadBridges().catch(() => showToast(text.current.failed));
+  }, [dialog, reloadBridges, showToast]);
   const reloadCatalog = React.useCallback(async () => {
     const seq = ++catalogSeq.current;
     if (!api.listHubs) return;
-    const [h, p, th, b] = await Promise.all([
+    const [h, p, th] = await Promise.all([
       api.listHubs(),
       api.listPlugins(),
       api.listThemes(),
-      api.listBridgeSources(),
+      reloadBridges(),
     ]);
     if (seq === catalogSeq.current) {
       setHubs(h);
       setPlugins(p);
       setThemes(th);
-      setBridges(b);
       bump();
     }
-  }, [api]);
+  }, [api, reloadBridges]);
   React.useEffect(() => {
     if (!booting && !bootError) void reloadCatalog().catch(() => showToast(text.current.failed));
   }, [booting, bootError, sources, reloadCatalog, showToast]);
@@ -1076,6 +1094,7 @@ export const App: React.FC = () => {
     });
     const unsubHealth = api.onBridgeHealth((h) => setBridgeHealth(h));
     const unsubIncoming = api.onIncomingMessage((payload) => {
+      void reloadBridges().catch(() => showToast(text.current.failed));
       if (payload.unreadCounts) {
         setUnreadCounts(payload.unreadCounts);
       }
@@ -1098,7 +1117,7 @@ export const App: React.FC = () => {
       unsubIncoming();
       unsubStage();
     };
-  }, [api, runBootstrap]);
+  }, [api, runBootstrap, reloadBridges, showToast]);
 
   // Auto-load discovery candidates when visiting Discovery tab if empty (`P1-18` generation-guarded)
   const autoDiscoveryTriggeredRef = React.useRef(false);
@@ -2828,6 +2847,30 @@ export const App: React.FC = () => {
       {scopeLabel(pdfItems.length)}
     </button>
   );
+  const showPaperActions = selection.length > 0 || venue || activePartition === 'paper' || hub;
+  const domainActions = (
+    <div className="row domain-actions">
+      {showPaperActions && batchButton}
+      {showPaperActions && methodItems.length > 1 && (
+        <button
+          data-testid="methods"
+          onClick={() => domain('paper-methodology', t.methods, methodItems)}
+        >
+          {t.methods}
+          {scopeLabel(methodItems.length)}
+        </button>
+      )}
+      {!!devItems.length && (
+        <button
+          data-testid="releases"
+          onClick={() => domain('github-breaking-changes', t.releases, devItems)}
+        >
+          {t.releases}
+          {scopeLabel(devItems.length)}
+        </button>
+      )}
+    </div>
+  );
   const packs = (
     <Packs
       {...{ hubs, plugins, themes, settings, switchTheme }}
@@ -3225,19 +3268,7 @@ export const App: React.FC = () => {
                 >
                   {t.clear}
                 </button>
-                {batchButton}
-                {methodItems.length > 1 && (
-                  <button onClick={() => domain('paper-methodology', t.methods, methodItems)}>
-                    {t.methods}
-                    {scopeLabel(methodItems.length)}
-                  </button>
-                )}
-                {!!devItems.length && (
-                  <button onClick={() => domain('github-breaking-changes', t.releases, devItems)}>
-                    {t.releases}
-                    {scopeLabel(devItems.length)}
-                  </button>
-                )}
+                {domainActions}
               </aside>
             )}
             <div className="stream-list" key={queryKey + activePartition}>
@@ -3256,7 +3287,7 @@ export const App: React.FC = () => {
                 </div>
               )}
               {briefButtons}
-              {!selection.length && (venue || activePartition === 'paper' || hub) && batchButton}
+              {!selection.length && domainActions}
               {batchStatus && <p role="status">{batchStatus}</p>}
               {highlightScope && !!items.length && typeof api.getHighlights === 'function' && (
                 <HighlightsCard
@@ -3301,26 +3332,6 @@ export const App: React.FC = () => {
                     {m.threadName} · {m.isRedacted ? t.redacted : m.body}
                   </button>
                 ))}
-              {!selection.length &&
-                methodItems.length > 1 &&
-                (venue || activePartition === 'paper' || hub) && (
-                  <button
-                    data-testid="methods"
-                    onClick={() => domain('paper-methodology', t.methods, methodItems)}
-                  >
-                    {t.methods}
-                    {scopeLabel(methodItems.length)}
-                  </button>
-                )}
-              {!selection.length && !!devItems.length && (
-                <button
-                  data-testid="releases"
-                  onClick={() => domain('github-breaking-changes', t.releases, devItems)}
-                >
-                  {t.releases}
-                  {scopeLabel(devItems.length)}
-                </button>
-              )}
               {activePartition === 'discovery' && (
                 <DiscoveryTuner
                   hubs={hubs}
@@ -4322,14 +4333,8 @@ export const App: React.FC = () => {
                 artworkUrl: option.artworkUrl,
               })
               .then(async (res) => {
-                if (res.syncRes.error) {
-                  const reason = res.syncRes.error;
-                  setCandidateErrors((prev) => ({ ...prev, [candidateId]: reason }));
-                  showToast(text.current.retryShow);
-                  setSources(await api.listSources(false));
-                  return;
-                }
-                setAmbiguousPodcasts((prev) => prev.filter((c) => c.candidateId !== candidateId));
+                if (res.syncRes.error) throw new Error(res.syncRes.error);
+                dismissCandidate(candidateId);
                 setUnreadCounts(res.unreadCounts);
                 setSources(await api.listSources(false));
                 await reloadItems();
@@ -4342,9 +4347,7 @@ export const App: React.FC = () => {
               })
               .finally(() => endSyncActivity());
           }}
-          onDismissAmbiguous={(candidateId) =>
-            setAmbiguousPodcasts((prev) => prev.filter((c) => c.candidateId !== candidateId))
-          }
+          onDismissAmbiguous={dismissCandidate}
           onValidationError={(msg) => showToast(msg)}
           onClose={() => setIsSourcesModalOpen(false)}
         />

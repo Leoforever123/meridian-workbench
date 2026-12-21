@@ -1,4 +1,4 @@
-import type { FeedItem, Locale } from './types.js';
+import type { FeedItem, Locale, SourceRecord } from './types.js';
 
 export const mediumPartition = {
   article: 'newsletter',
@@ -14,6 +14,44 @@ export function isGitHubRelease(item: FeedItem) {
     item.partition === 'newsletter' &&
     (item.metrics.kind === 'releases' || item.metrics.kind === 'ReleaseEvent')
   );
+}
+
+export function skipGreeting(text: string) {
+  return text.trim().replace(
+    /^(?:(?:hi|hello|hey|howdy|greetings|welcome|hola|你好|您好)(?:[!！。?？]+|\.+(?=\s|$))\s*)+/i,
+    ''
+  );
+}
+
+export function takeawaySentence(text: string, locale: Locale) {
+  const body = text.trim().replace(/[.。!?！？]+$/, '').trimEnd();
+  if (!body) return '';
+  return body + (locale === 'zh-CN' && /\p{Script=Han}/u.test(body) ? '。' : '.');
+}
+
+export function sourceDisplayLabels(sources: SourceRecord[]) {
+  const titles = new Map<string, number>();
+  const labels = new Map<string, string>();
+  for (const source of sources) titles.set(source.title, (titles.get(source.title) ?? 0) + 1);
+  for (const source of sources) {
+    let name = source.title;
+    if (titles.get(name)! > 1) {
+      const url = source.feedUrl || source.siteUrl;
+      const host = URL.canParse(url) ? new URL(url).hostname : source.platform;
+      name += ' · ' + host;
+    }
+    labels.set(source.id, name);
+  }
+  const duplicates = new Set<string>();
+  const seen = new Set<string>();
+  for (const name of labels.values()) {
+    if (seen.has(name)) duplicates.add(name);
+    seen.add(name);
+  }
+  for (const [id, name] of labels) {
+    if (duplicates.has(name)) labels.set(id, name + ' · ' + id.slice(-8));
+  }
+  return labels;
 }
 
 export function sourceName(title: string, locale: Locale) {

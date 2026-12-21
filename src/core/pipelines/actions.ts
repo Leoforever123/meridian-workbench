@@ -2,8 +2,8 @@ import path from 'node:path';
 import { z } from 'zod';
 import { LocaleSchema, MediumSchema, type SourceRecord } from '../../shared/types.js';
 import { id, ids, highlightQuery, hubInput, streamQuery } from '../../shared/workbench.js';
-import type { MeridianDatabase, UpsertItemInput } from '../database.js';
-import { connectors, previewSource, fetchSource } from './registry.js';
+import type { MeridianDatabase, UpsertItemInput, UpsertSourceInput } from '../database.js';
+import { connectors, previewSource, fetchPreview } from './registry.js';
 import { previewOpml } from './universal-feed.js';
 import { mediumPartition } from '../../shared/reading.js';
 import { syncSingleSource } from './seeds.js';
@@ -52,6 +52,12 @@ function action<S extends z.ZodTypeAny, T>(
   };
 }
 
+function matchesSource(s: SourceRecord, input: UpsertSourceInput) {
+  if (s.platform === input.platform && s.canonicalHandle === input.canonicalHandle) return true;
+  // A Bilibili UID and a generic subscription to its RSSHub mirror have different playback behavior.
+  return input.platform !== 'bilibili' && !!input.feedUrl && s.feedUrl === input.feedUrl;
+}
+
 export const actions = {
   listConnectors: action(empty, () => Object.keys(connectors)),
   previewSource: action(source, async (db, p) => {
@@ -60,29 +66,10 @@ export const actions = {
     const input = await previewSource(p, {}, (items) => {
       entries = items;
     });
-    const temporary: SourceRecord = {
-      id: 'preview',
-      feedUrl: null,
-      avatarUrl: null,
-      meta: {},
-      createdAt: '',
-      lastSyncedAt: null,
-      lastError: null,
-      subscribed: false,
-      enabled: false,
-      ...input,
-    };
     const samples: UpsertItemInput[] =
-      entries ?? (await fetchSource(temporary, { timeoutMs: 8000 }).catch(() => []));
+      entries ?? (await fetchPreview(input, { timeoutMs: 8000 }).catch(() => []));
     const documents = !!samples.length && samples.every((item) => item.medium === 'document');
-    const old = db
-      .listSources(true)
-      .find(
-        (s) =>
-          !s.subscribed &&
-          ((input.feedUrl && input.feedUrl === s.feedUrl) ||
-            (s.platform === input.platform && s.canonicalHandle === input.canonicalHandle))
-      );
+    const old = db.listSources(true).find((s) => !s.subscribed && matchesSource(s, input));
     const previous = old && {
       medium:
         MediumSchema.safeParse(old.config?.medium).data ??
@@ -116,13 +103,7 @@ export const actions = {
         !p.githubMode &&
         db.listSources(true).find((s) => s.feedUrl === p.urlOrHandle && !s.subscribed);
       const input = stored ? { ...stored, title: p.title || stored.title } : await previewSource(p);
-      const old = db
-        .listSources(true)
-        .find(
-          (s) =>
-            (input.feedUrl && s.feedUrl === input.feedUrl) ||
-            (s.platform === input.platform && s.canonicalHandle === input.canonicalHandle)
-        );
+      const old = db.listSources(true).find((s) => matchesSource(s, input));
       const reactivating = old && !old.subscribed;
       const config = { ...old?.config, ...input.config };
       if (reactivating) delete config.medium;

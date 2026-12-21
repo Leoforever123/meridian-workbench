@@ -51,6 +51,24 @@ export function fetchSource(s: SourceRecord, opts: SafeFetchOptions) {
   return connectors[key](s, opts);
 }
 
+export function fetchPreview(input: UpsertSourceInput, opts: SafeFetchOptions) {
+  return fetchSource(
+    {
+      id: 'preview',
+      feedUrl: null,
+      avatarUrl: null,
+      meta: {},
+      createdAt: '',
+      lastSyncedAt: null,
+      lastError: null,
+      subscribed: false,
+      enabled: false,
+      ...input,
+    },
+    opts
+  );
+}
+
 export async function previewSource(
   input: { urlOrHandle: string; title?: string; githubMode?: GitHubMode },
   opts: SafeFetchOptions = {},

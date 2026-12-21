@@ -32,6 +32,17 @@ export { LINUX_RAMFS_MAGIC, LINUX_TMPFS_MAGIC, resolveVerifiedRamTmpfsRoot };
 
 const EPHEMERAL_PDF_DIR_PREFIX = 'meridian-pdf-ephemeral-';
 
+function pdfViewerUrl(url: string) {
+  if (!url.startsWith('meridian-pdf://')) return url;
+  const [file, fragment] = url.split('#');
+  const defaults = 'navpanes=0&view=FitH';
+  if (!fragment) return file + '#' + defaults;
+  // Keep explicit pane preferences, named destinations and the 64-character fragment limit.
+  if (!/^page=\d+$/i.test(fragment)) return url;
+  const withDefaults = url + '&' + defaults;
+  return isAllowedPdfUrlSyntax(withDefaults) ? withDefaults : url;
+}
+
 function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -1225,7 +1236,7 @@ export class MediaViewsManager {
       return this.getSnapshot();
     }
 
-    await this.pdfView.webContents.loadURL(rawUrl);
+    await this.pdfView.webContents.loadURL(pdfViewerUrl(rawUrl));
     await this.pdfSession.clearStorageData({ storages: ['cookies'] });
 
     // An obsolete load (`this.navigationSeq !== seq`) MUST NOT call `stop()` on the shared `pdfView`

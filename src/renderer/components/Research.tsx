@@ -9,6 +9,7 @@ import {
   type Strings,
 } from '../i18n/index.js';
 import type { SourceRecord, WorkbenchSettings } from '../../shared/types.js';
+import { sourceDisplayLabels } from '../../shared/reading.js';
 import type {
   InterestHub,
   Analysis,
@@ -169,6 +170,7 @@ export function HubForm({
     [error, setError] = React.useState(false),
     [busy, setBusy] = React.useState(false);
   const [order, arrange] = React.useState(hubs.map((h) => h.id));
+  const labels = React.useMemo(() => sourceDisplayLabels(sources), [sources]);
   const pos = order.indexOf(hub?.id ?? '');
   function move(delta: number) {
     const ids = [...order];
@@ -232,7 +234,7 @@ export function HubForm({
       <h3>{t.choose}</h3>
       {!sources.length && <small>{t.noSources}</small>}
       <Checks
-        options={sources.map((s) => ({ id: s.id, title: displaySource(s.title, t) }))}
+        options={sources.map((s) => ({ id: s.id, title: displaySource(labels.get(s.id)!, t) }))}
         values={sourceIds}
         set={setSources}
       />

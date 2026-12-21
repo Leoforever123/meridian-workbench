@@ -7,6 +7,8 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { actions } from '../src/core/pipelines/actions.js';
+import { confirmSpotifyCandidate, syncSingleSource } from '../src/core/pipelines/seeds.js';
+import * as network from '../src/core/ssrf-fetcher.js';
 import { archiveMarkdown,renderMarkdown } from '../src/core/pipelines/notes.js';
 import { dictionaries } from '../src/renderer/i18n/index.js';
 import { queryStream,markGroupRead } from '../src/core/pipelines/streams.js';
@@ -531,13 +533,13 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
 
-  async function phaseTwo(empty = false) {
+  async function phaseTwo(empty = false, filename = ':memory:') {
     const { win, document } = setupLinkedomGlobals(1440);
     const mock = createBaseMockBridge(),
       { api } = mock;
     const dir = makeTempDir('meridian-ui-');
     cleanupDirs.push(dir);
-    const db = new MeridianDatabase(dir, ':memory:');
+    const db = new MeridianDatabase(dir, filename);
     const today = new Date(2026, 10, 12, 12);
     function add(
       label: string,
@@ -726,6 +728,109 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       await key('j');
       expect(el('.monograph-title').textContent).toBe(third.item.title);
       expect(document.activeElement).toBe(id('item-' + fourth.item.id));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P2-R2-01 follows a Bilibili pack from another ledger with embedded playback', async () => {
+    const { db, click, id, change, key, el, api } = await phaseTwo();
+    const original = new MeridianDatabase(':memory:', ':memory:');
+    const url = 'https://www.bilibili.com/video/BV1xx411c7mD';
+    const fetch = vi.spyOn(network, 'safeFetchText').mockImplementation(async (feed) => ({
+      status: 200,
+      finalUrl: feed,
+      contentType: 'application/rss+xml',
+      text: `<rss><channel><item><title>Systems</title><link>${url}</link></item></channel></rss>`,
+    }));
+    try {
+      const { previewSource } = await import('../src/core/pipelines/registry.js');
+      const { record } = original.upsertSource(await previewSource({ urlOrHandle: 'uid:123456' }));
+      const hub = actions.createHub.run(original, { title: 'Video', sourceIds: [record.id] });
+      const pack = actions.exportInterestPack.run(original, { hubId: hub.id });
+      expect(pack.sources[0].url).toBe('https://space.bilibili.com/123456/video');
+      db.upsertSource({
+        title: 'Mirror',
+        kind: 'newsletter',
+        platform: 'rss',
+        siteUrl: 'https://rsshub.app',
+        canonicalHandle: 'rss:' + record.feedUrl,
+        feedUrl: record.feedUrl,
+      });
+      await click('open-packs');
+      await change(id('manifest'), JSON.stringify(pack));
+      await click('preview-pack');
+      await click('install-pack');
+      await click(el('[data-testid=pack-' + pack.id + '] button'));
+      const imported = db.listSources().find((s) => s.canonicalHandle === record.canonicalHandle);
+      expect(imported).toMatchObject({ platform: 'bilibili', connectorId: 'bilibili' });
+      const [video] = db.listItems({ partition: 'video' });
+      expect(video).toMatchObject({ platform: 'bilibili', sourceId: imported!.id, mediaUrl: url });
+      await key('Escape');
+      const load = vi.spyOn(api, 'loadEmbeddedStage');
+      await click('nav-video');
+      await click('item-' + video.id);
+      await click('embed');
+      expect(load).toHaveBeenCalledWith('media', url);
+    } finally {
+      fetch.mockRestore();
+      original.close();
+      db.close();
+    }
+  });
+
+  it('P2-R2-02 distinguishes same-name subscriptions in management and Hub choices', async () => {
+    const { db, feedListeners, click, id, key, el } = await phaseTwo();
+    try {
+      for (const host of ['one.org', 'two.org']) {
+        db.upsertSource({
+          title: 'News',
+          kind: 'newsletter',
+          platform: 'rss',
+          canonicalHandle: host,
+          siteUrl: 'https://' + host,
+          feedUrl: 'https://' + host + '/feed',
+        });
+      }
+      await act(async () => {
+        for (const listener of feedListeners) listener({ platform: 'feeds', phase: 'completed' });
+      });
+      await click('add');
+      for (const host of ['one.org', 'two.org'])
+        expect(id('wizard').textContent).toContain('News · ' + host);
+      await key('Escape');
+      await click('new-hub');
+      for (const host of ['one.org', 'two.org'])
+        expect(el('.checks').textContent).toContain('News · ' + host);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P2-R2-03 refreshes new and edit Hub thread choices, including arrivals while open', async () => {
+    const { db, mock, click, key, el, id, change } = await phaseTwo();
+    const receive = (threadName: string) =>
+      db.upsertMessage({
+        platform: 'telegram',
+        bridgeType: 'public',
+        threadName,
+        senderName: 'Ada',
+        body: 'Latest updates',
+        dedupeKey: threadName,
+      }).record;
+    try {
+      receive('Before opening');
+      await click('new-hub');
+      expect(el('.modal-body').textContent).toContain('Before opening');
+      await change(id('hub-name'), 'Draft');
+      await act(async () => mock.emitIncomingMessage(receive('Live thread')));
+      expect(el('.modal-body').textContent).toContain('Live thread');
+      expect(id('hub-name').getAttribute('value')).toBe('Draft');
+      await key('Escape');
+      receive('Before editing');
+      await click('hub-research');
+      await click('edit-hub');
+      expect(el('.modal-body').textContent).toContain('Before editing');
     } finally {
       db.close();
     }
@@ -1395,6 +1500,86 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       db.close();
     }
   });
+
+  it.each([
+    ['Skip', []],
+    ['choose B', ['B']],
+    ['Retry A', ['A']],
+  ] as const)(
+    'P1-05 persists only the confirmed Spotify feed after HTTP 503 → %s',
+    async (choice, expected) => {
+      const { db, api, click, id, el, document } = await phaseTwo(false, 'meridian.sqlite');
+      const options = ['A', 'B'].map((title) => ({
+        title,
+        author: 'Studio',
+        confidence: 0.75,
+        artworkUrl: null,
+        feedUrl: 'https://example.org/' + title,
+        siteUrl: 'https://example.org',
+      }));
+      const fetch = vi
+        .spyOn(network, 'safeFetchText')
+        .mockRejectedValueOnce(new Error('HTTP 503'))
+        .mockImplementation(async (url) => ({
+          finalUrl: url,
+          status: 200,
+          contentType: 'application/rss+xml',
+          text: `<rss><channel><item><title>Episode ${url.at(-1)}</title><guid>1</guid>
+          <enclosure url="${url}.mp3" type="audio/mpeg"/></item></channel></rss>`,
+        }));
+      let ledger = db;
+      try {
+        api.syncSessionSubscriptions = async (platform) => ({
+          platform,
+          authenticated: true,
+          imported: 0,
+          updated: 0,
+          skipped: 0,
+          warnings: [],
+          ambiguous: [
+            { candidateId: 'show', spotifyTitle: 'Show', spotifyPublisher: 'Studio', options },
+          ],
+        });
+        api.resolveAmbiguousPodcast = ({ title, feedUrl, siteUrl }) =>
+          confirmSpotifyCandidate(db, {
+            kind: 'podcast',
+            platform: 'podcast',
+            canonicalHandle: 'rss:' + feedUrl,
+            title,
+            feedUrl,
+            siteUrl,
+          });
+        await click('add');
+        await click('loginTab');
+        await click('sync-spotify');
+        await click('resolve-podcast');
+        expect(id('wizard').textContent).toContain('HTTP 503');
+        expect(db.listSources(true).filter((s) => s.kind === 'podcast')).toEqual([]);
+        if (choice === 'Skip') await click('skip-podcast');
+        else if (choice === 'choose B') await click(el('[data-testid=resolve-podcast] + button'));
+        else await click('resolve-podcast');
+        expect(document.querySelector('[data-testid=resolve-podcast]')).toBeNull();
+        expect(fetch).toHaveBeenCalledTimes(1 + expected.length);
+
+        db.close();
+        ledger = new MeridianDatabase(db.dataDir);
+        const feeds = ledger.listSources().filter((s) => s.kind === 'podcast');
+        expect(feeds.map((s) => s.title)).toEqual(expected);
+        for (const feed of feeds) {
+          expect(feed.enabled && feed.lastSyncedAt).toBeTruthy();
+          expect((await syncSingleSource(ledger, feed)).error).toBeNull();
+        }
+        const episodes = ledger.listItems({ partition: 'podcast' });
+        expect(episodes.map((item) => item.title)).toEqual(
+          expected.map((name) => 'Episode ' + name)
+        );
+        expect(episodes.map((item) => item.sourceId)).toEqual(feeds.map((s) => s.id));
+      } finally {
+        fetch.mockRestore();
+        ledger.close();
+      }
+    }
+  );
 
   it('guides all three login flows, shows sync counts and confirms uncertain Spotify feeds', async () => {
     const { db, api, click, id, key, document, first } = await phaseTwo();
