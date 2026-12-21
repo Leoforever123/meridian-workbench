@@ -5,6 +5,7 @@ import { id, ids, highlightQuery, hubInput, streamQuery } from '../../shared/wor
 import type { MeridianDatabase, UpsertItemInput } from '../database.js';
 import { connectors, previewSource, fetchSource } from './registry.js';
 import { previewOpml } from './universal-feed.js';
+import { mediumPartition } from '../../shared/reading.js';
 import { syncSingleSource } from './seeds.js';
 import { deleteHub, getHub, hubMessages, listHubs, reorderHubs, saveHub } from './hubs.js';
 import { markGroupRead, queryStream } from './streams.js';
@@ -53,7 +54,7 @@ function action<S extends z.ZodTypeAny, T>(
 
 export const actions = {
   listConnectors: action(empty, () => Object.keys(connectors)),
-  previewSource: action(source, async (_, p) => {
+  previewSource: action(source, async (db, p) => {
     // Website discovery has already parsed the feed. Only platform handles need a sample fetch.
     let entries: UpsertItemInput[] | undefined;
     const input = await previewSource(p, {}, (items) => {
@@ -74,7 +75,35 @@ export const actions = {
     const samples: UpsertItemInput[] =
       entries ?? (await fetchSource(temporary, { timeoutMs: 8000 }).catch(() => []));
     const documents = !!samples.length && samples.every((item) => item.medium === 'document');
-    return { ...input, documents, sampleItems: samples.slice(0, 3).map(({ title }) => title) };
+    const old = db
+      .listSources(true)
+      .find(
+        (s) =>
+          !s.subscribed &&
+          ((input.feedUrl && input.feedUrl === s.feedUrl) ||
+            (s.platform === input.platform && s.canonicalHandle === input.canonicalHandle))
+      );
+    const previous = old && {
+      medium:
+        MediumSchema.safeParse(old.config?.medium).data ??
+        (old.kind === 'newsletter'
+          ? 'article'
+          : old.kind === 'podcast'
+            ? 'audio'
+            : old.kind === 'discovery'
+              ? 'article'
+              : old.kind),
+      muteFromAll: !!old.muteFromAll,
+      hubIds: listHubs(db)
+        .filter((h) => h.sourceIds.includes(old.id))
+        .map((h) => h.id),
+    };
+    return {
+      ...input,
+      ...(previous ? { previous } : {}),
+      documents,
+      sampleItems: samples.slice(0, 3).map(({ title }) => title),
+    };
   }),
   subscribeSource: action(
     source.extend({
@@ -87,19 +116,39 @@ export const actions = {
         !p.githubMode &&
         db.listSources(true).find((s) => s.feedUrl === p.urlOrHandle && !s.subscribed);
       const input = stored ? { ...stored, title: p.title || stored.title } : await previewSource(p);
-      const old = input.feedUrl
-        ? db.listSources(true).find((s) => s.feedUrl === input.feedUrl)
-        : undefined;
+      const old = db
+        .listSources(true)
+        .find(
+          (s) =>
+            (input.feedUrl && s.feedUrl === input.feedUrl) ||
+            (s.platform === input.platform && s.canonicalHandle === input.canonicalHandle)
+        );
+      const reactivating = old && !old.subscribed;
+      const config = { ...old?.config, ...input.config };
+      if (reactivating) delete config.medium;
+      if (p.medium) config.medium = p.medium;
       const record = db.transaction(() => {
         const { record } = db.upsertSource({
           ...input,
-          ...(p.medium ? { config: { ...old?.config, ...input.config, medium: p.medium } } : {}),
-          muteFromAll: p.muteFromAll ?? input.muteFromAll,
+          config,
+          muteFromAll: p.muteFromAll ?? (reactivating ? false : input.muteFromAll),
           platform: old?.platform ?? input.platform,
           canonicalHandle: old?.canonicalHandle ?? input.canonicalHandle,
           subscribed: true,
           enabled: true,
         });
+        if (reactivating) {
+          db.db.prepare('DELETE FROM hub_sources WHERE source_id=?').run(record.id);
+          if (p.medium) {
+            const partition = mediumPartition[p.medium];
+            db.db
+              .prepare(
+                `UPDATE items SET medium=?, partition=? WHERE source_id=?
+              AND NOT EXISTS (SELECT 1 FROM item_sources WHERE item_id=items.id AND source_id!=?)`
+              )
+              .run(p.medium, partition, record.id, record.id);
+          }
+        }
         for (const hubId of p.hubIds ?? []) {
           db.db
             .prepare('INSERT OR IGNORE INTO hub_sources(hub_id,source_id) VALUES(?,?)')
@@ -148,7 +197,13 @@ export const actions = {
         )
         .all() as Array<{ id: string; platform: string; threadName: string }>
   ),
-  listHubMessages: action(hub, (db, p) => hubMessages(db, p.hubId)),
+  listHubMessages: action(
+    hub.extend({
+      searchQuery: streamQuery.shape.searchQuery,
+      unreadOnly: streamQuery.shape.unreadOnly,
+    }),
+    (db, p) => hubMessages(db, p.hubId, p)
+  ),
   listVenues: action(empty, listVenues),
   queryStream: action(streamQuery, (db, p) => queryStream(db, p)),
   markGroupRead: action(
@@ -185,7 +240,7 @@ export const actions = {
       try {
         if (db.dataDir === ':memory:') throw new Error('PDF extraction requires disk storage');
         const item = db.getItemById(itemId);
-        const url = item?.pdfUrl || (item?.url.endsWith('.pdf') ? item.url : null);
+        const url = item?.pdfUrl || (item && /\.pdf(?:[?#]|$)/i.test(item.url) ? item.url : null);
         if (!url) throw new Error('No PDF URL');
         const result = await downloadAndExtractPaperPdf(url, path.join(db.dataDir, 'pdfs'));
         db.savePaperExtraction(itemId, result.localPdfPath, result.pages);

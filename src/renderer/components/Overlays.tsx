@@ -534,6 +534,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [allowedChatId, setAllowedChatId] = React.useState('');
   const t = useStrings();
   React.useEffect(() => {
+    setConfirm('');
     if (!isOpen) return;
     setChannelsText(settings.telegramPublicChannels.join('\n'));
     setSidecarEnabled(settings.whatsappSidecarEnabled);
@@ -591,7 +592,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           } else setConfirm('purge');
         }}
       >
-        {confirm === 'purge' ? t.confirm : t.purge}
+        {confirm === 'purge' ? t.confirmPurge : t.purge}
       </button>
       <h3>{t.privacy}</h3>
       <label>
@@ -655,7 +656,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               } else setConfirm('vault');
             }}
           >
-            {confirm === 'vault' ? t.confirm : t.clearVault}
+            {confirm === 'vault' ? t.confirmVault : t.clearVault}
           </button>
         )}
       </div>

@@ -24,16 +24,14 @@ export function renderMarkdown(input: MarkdownInput) {
     const link = parseStrictPublicHttpsUrl(c.url);
     return `${i + 1}. ${link ? `[${title}](<${link.href}>)` : title}`;
   });
-  const body = input.markdown.trim().replace(/\[(\d+)\](?!\()/g, (match, index) => {
-    const target = citations[Number(index) - 1];
-    const url = target && parseStrictPublicHttpsUrl(target.url);
-    return url ? `[${index}](<${url.href}>)` : match;
-  });
+  const body = input.markdown;
   return (
     [
       `---\n${meta}---`,
       body,
-      refs.length ? `## ${input.locale === 'zh-CN' ? '来源' : 'References'}\n\n${refs.join('\n')}` : '',
+      refs.length
+        ? `## ${input.locale === 'zh-CN' ? '参考来源' : 'References'}\n\n${refs.join('\n')}`
+        : '',
     ]
       .filter(Boolean)
       .join('\n\n') + '\n'

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type BrowserWindow, app, nativeImage } from 'electron';
+import { type BrowserWindow, app, nativeImage, clipboard } from 'electron';
 import {
   removeDisposableVisualGateFixtureFileSync,
   writeDisposableVisualGateFixtureFileSync,
@@ -273,14 +273,15 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const durableUserDataRoots = [app.getPath('userData')];
   fs.mkdirSync(outDir, { recursive: true });
 
+  const graphical = process.env.MERIDIAN_GRAPHICAL_GATE === '1';
   // 1. Enable headless CDP focus emulation so `:focus` & `:focus-visible` outlines paint in OSR captures
   try {
-    if (!win.webContents.debugger.isAttached()) {
-      win.webContents.debugger.attach('1.3');
+    if (!graphical) {
+      if (!win.webContents.debugger.isAttached()) win.webContents.debugger.attach('1.3');
+      await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', {
+        enabled: true,
+      });
     }
-    await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', {
-      enabled: true,
-    });
   } catch {
     // ignore if debugger already attached
   }
@@ -372,6 +373,192 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   await sleep(280);
   await setTheme('dark');
 
+  const evaluate = (script: string) => win.webContents.executeJavaScript(script);
+  const waitFor = async (predicate: () => Promise<boolean> | boolean, name: string, ms = 5000) => {
+    const deadline = Date.now() + ms;
+    while (!(await predicate())) {
+      if (Date.now() >= deadline) throw Error('Timed out waiting for ' + name);
+      await sleep(100);
+    }
+  };
+  const key = async (keyCode: string, modifiers: Electron.InputEvent['modifiers'] = []) => {
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+    await sleep(220);
+  };
+  if (graphical && (!win.isVisible() || win.webContents.isOffscreen()))
+    throw Error('Missing desktop window');
+  const assets = await evaluate(`(async () => {
+    const fonts = await Promise.all(['Plus Jakarta Sans Variable','Newsreader Variable'].map(
+      family => document.fonts.load('16px "' + family + '"', 'Meridian')));
+    await document.fonts.ready;
+    return { fonts: fonts.map(f => f[0]?.status), resources: [...document.querySelectorAll('link[href],script[src]')]
+      .map(e => e.href || e.src).filter(u => u.startsWith('file:')) };
+  })()`);
+  if (
+    !assets.resources.length ||
+    assets.resources.some((u: string) => !fs.existsSync(new URL(u))) ||
+    assets.fonts.some((status: string) => status !== 'loaded')
+  )
+    throw Error('Missing fonts or assets');
+  await clickNavKey('all');
+  await clickNavKey('today');
+  await waitFor(() => evaluate("!!document.querySelector('.stream-card')"), 'first stream paint');
+  for (const locale of ['zh-CN', 'en-US']) {
+    if ((await evaluate('document.documentElement.lang')) !== locale) await testId('language');
+    for (const theme of ['dark', 'paper', 'matcha'] as const) {
+      await setTheme(theme);
+      await checkBar(locale + '-' + theme);
+      if ((await evaluate('document.documentElement.lang')) !== locale)
+        throw Error('Locale changed');
+      screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-${theme}.png`));
+    }
+    await testId('add');
+    await testId('loginTab');
+    for (const provider of ['bilibili', 'youtube', 'spotify']) {
+      if (
+        !(await evaluate(
+          `!!document.querySelector('[data-testid="login-${provider}"]') && !!document.querySelector('[data-testid="sync-${provider}"]')`
+        ))
+      )
+        throw Error('Missing account controls: ' + provider);
+    }
+    screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-connect.png`));
+    await key('Escape');
+    if (graphical) {
+      for (const [w, h, zoom] of [
+        [860, 620, 1],
+        [1440, 920, 1.5],
+      ]) {
+        win.setContentSize(w, h);
+        win.webContents.setZoomFactor(zoom);
+        await sleep(300);
+        await checkBar(locale + '-' + w);
+        if (await evaluate('document.documentElement.scrollWidth > innerWidth + 1'))
+          throw Error('Window overflow');
+        screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-${w}-${zoom}x.png`));
+      }
+      win.setContentSize(1440, 920);
+      win.webContents.setZoomFactor(1);
+      await sleep(300);
+    }
+  }
+  await testId('language');
+  await setTheme('dark');
+  if (graphical) {
+    // Use a dedicated test display. The clipboard round trip is opt-in on a desktop.
+    const exports = process.env.MERIDIAN_GATE_EXPORTS === '1';
+    if (exports) {
+      await ledgerClient.call('saveWorkbenchSettings', { settings: { notesDirectory: dataDir } });
+      const note = { title: 'Meridian v0.2.0', locale: 'en-US', markdown: '`values[1]`' };
+      await evaluate(`window.meridian.copyMarkdown(${JSON.stringify(note)})`);
+      const copied = clipboard.readText();
+      const file = await evaluate(`window.meridian.archiveMarkdown(${JSON.stringify(note)})`);
+      if (
+        !copied.includes(note.markdown) ||
+        path.dirname(file) !== dataDir ||
+        fs.readFileSync(file, 'utf8') !== copied
+      )
+        throw Error('Clipboard / archive mismatch');
+      await testId('open-packs');
+      const download = path.join(dataDir, 'meridian-plugin.json');
+      win.webContents.session.once('will-download', (_event, item) => item.setSavePath(download));
+      await testId('download-research');
+      await waitFor(() => fs.existsSync(download), 'pack file');
+      if (JSON.parse(fs.readFileSync(download, 'utf8')).id !== 'pack-research')
+        throw Error('Wrong pack');
+      await key('Escape');
+      if (process.env.MERIDIAN_GATE_DIALOGS === '1') {
+        console.log('[Desktop] Select an empty folder for the archive');
+        const folder = await evaluate('window.meridian.chooseNotesDirectory()');
+        if (!folder) throw Error('No notes directory');
+        console.log('[Desktop] Save Markdown');
+        const saved = await evaluate(`window.meridian.saveMarkdown(${JSON.stringify(note)})`);
+        if (!saved || fs.readFileSync(saved, 'utf8') !== copied) throw Error('Save As mismatch');
+      }
+    }
+    const stages: string[] = [];
+    const geometry: Record<string, Electron.Rectangle> = {};
+    const checkStage = async (name: string) => {
+      const target = name === 'pdf' ? 'pdf' : 'media';
+      const child = target === 'pdf' ? mediaViews.pdfView : mediaViews.mediaView;
+      await waitFor(
+        () => mediaViews.getSnapshot().activeTarget === target && child.getVisible(),
+        name
+      );
+      const bounds = child.getBounds();
+      const slot = await evaluate(
+        `document.getElementById('stage-embed-slot').getBoundingClientRect().toJSON()`
+      );
+      if (
+        bounds.width < 1 ||
+        bounds.height < 1 ||
+        (['x', 'y', 'width', 'height'] as const).some((k) => Math.abs(bounds[k] - slot[k]) > 1)
+      )
+        throw Error(name + ' stage placement mismatch ' + JSON.stringify({ bounds, slot }));
+      geometry[name] = bounds;
+      for (const overlay of [
+        '#rail-open-settings-btn',
+        '[data-testid="add"]',
+        'palette',
+        '[data-testid="theme"]',
+        '[data-testid="open-packs"]',
+        '[data-testid="new-hub"]',
+      ]) {
+        if (overlay === 'palette') await key('k', ['control']);
+        else await click(overlay);
+        if (child.getVisible() || !(await evaluate("!!document.querySelector('[role=dialog]')")))
+          throw Error(name + ' not occluded by ' + overlay);
+        await key('Escape');
+        await waitFor(() => child.getVisible(), name + ' restored');
+      }
+      stages.push(name);
+    };
+    await clickNavKey('paper');
+    await click('[data-external-id="vg-fixture:osdi26:meridian-ebpf"]');
+    await testId('embed');
+    await waitFor(
+      () =>
+        mediaViews.pdfView.webContents.mainFrame.framesInSubtree.some((f) =>
+          f.url.startsWith('chrome-extension://')
+        ),
+      'native PDFium'
+    );
+    await checkStage('pdf');
+    await testId('read');
+    await clickNavKey('video');
+    await click('[data-external-id="vg-fixture:bili:BV1MeridianVisual01"]');
+    await testId('embed');
+    await checkStage('video');
+    await testId('read');
+    for (const provider of ['bilibili', 'youtube', 'spotify']) {
+      console.log('[Desktop] Opening ' + provider);
+      await testId('add');
+      await testId('loginTab');
+      await testId('login-' + provider);
+      await waitFor(
+        () => evaluate("!!document.querySelector('[data-testid=login-back]')"),
+        provider + ' login',
+        28000
+      );
+      await checkStage(provider);
+      await testId('login-back');
+    }
+    const desktop = {
+      version: app.getVersion(),
+      electron: process.versions.electron,
+      assets,
+      stages,
+      geometry,
+      exports,
+      dialogs: process.env.MERIDIAN_GATE_DIALOGS === '1',
+      screenshots,
+    };
+    fs.writeFileSync(path.join(outDir, 'desktop-audit.json'), JSON.stringify(desktop, null, 2));
+    console.log('[Desktop] PASS', stages);
+    app.quit();
+    return;
+  }
   await checkBar('today');
   for (const locale of ['en-US', 'zh-CN']) {
     await testId('language');
@@ -1502,6 +1689,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
 
   const report = {
     generatedAt: new Date().toISOString(),
+    version: app.getVersion(),
+    fonts: assets.fonts,
     electronVersion: process.versions.electron,
     chromeVersion: process.versions.chrome,
     nodeVersion: process.versions.node,

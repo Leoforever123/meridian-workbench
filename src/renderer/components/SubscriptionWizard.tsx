@@ -12,7 +12,15 @@ import type {
   AmbiguousPodcastCandidate,
 } from '../../shared/types.js';
 import type { InterestHub } from '../../shared/workbench.js';
-import { useStrings, Language, hubTitle } from '../i18n/index.js';
+import {
+  useStrings,
+  Language,
+  hubTitle,
+  displaySource,
+  subscriptionError,
+  syncProblem,
+  syncTotals,
+} from '../i18n/index.js';
 import { getMeridianApi } from '../meridian-api.js';
 import { Dialog } from './Overlays.js';
 
@@ -49,7 +57,7 @@ export function SessionInfo({
   return (
     <div role="status" className="session-info">
       <strong>{providers[platform]}</strong> · {label}
-      {progress && (
+      {progress && !report && (
         <>
           {' '}
           · {progress.phase === 'failed' ? t.syncError : t[progress.phase]} {progress.count}
@@ -57,8 +65,22 @@ export function SessionInfo({
       )}
       {report && (
         <div>
-          {t.imported} {report.imported} · {t.updated} {report.updated} · {t.skipped}{' '}
-          {report.skipped} · {t.errors} {report.failed ?? (report.authenticated ? 0 : 1)}
+          {report.authenticated
+            ? syncTotals(t, report.imported, report.failed) +
+              ' · ' +
+              t.updated +
+              ' ' +
+              report.updated +
+              ' · ' +
+              t.skipped +
+              ' ' +
+              report.skipped
+            : report.failureKind === 'unauthenticated'
+              ? t.unauthenticated
+              : t.syncError}
+          {report.warnings.map((warning, i) => (
+            <p key={i}>{syncProblem(warning, t)}</p>
+          ))}
         </div>
       )}
     </div>
@@ -179,7 +201,11 @@ interface Props {
   progress: Partial<Record<Provider, SyncProgress>>;
   reports: Partial<Record<Provider, SessionSyncReport>>;
   ambiguousPodcasts: AmbiguousPodcastCandidate[];
-  onAddManualSource: (payload: SourceInput) => Promise<boolean>;
+  onAddManualSource: (
+    payload: SourceInput
+  ) => Promise<true | 'offline' | 'connectionError' | 'failed'>;
+  onRetrySession: (platform: Provider) => void;
+  candidateErrors: Record<string, string>;
   onUnsubscribeSource: (id: string) => void;
   onMute: (s: SourceRecord) => void;
   onSyncSession: (p: Provider, login?: boolean) => void;
@@ -202,13 +228,19 @@ export function SubscriptionWizard(p: Props) {
     [mute, setMute] = React.useState(false),
     [hubIds, setHubs] = React.useState<string[]>([]);
   const [pending, setPending] = React.useState(false),
-    [error, setError] = React.useState(false);
+    [error, setError] = React.useState<
+      false | 'invalid' | 'failed' | 'offline' | 'connectionError'
+    >(false);
   const [format, setFormat] = React.useState<'opml' | 'youtube_csv'>('opml'),
-    [content, setContent] = React.useState('');
+    [buffers, setBuffers] = React.useState({ opml: '', youtube_csv: '' });
+  const content = buffers[format];
   const [entries, setEntries] = React.useState<Outline[]>([]),
     [included, setIncluded] = React.useState<string[]>([]);
   const request = React.useRef(0);
   const urlOrHandle = normalizeAddress(address, youtube);
+  function mediumLabel(value: Medium) {
+    return t[value === 'article' ? 'newsletter' : value === 'audio' ? 'podcast' : value];
+  }
   function detectedMedium(source: Preview): Medium {
     if (source.kind === 'paper') return 'paper';
     if (source.documents) return 'document';
@@ -222,10 +254,10 @@ export function SubscriptionWizard(p: Props) {
     setPreview(undefined);
     setError(false);
   }
-  function bulk(value: string) {
+  function bulk(value: string, target = format) {
     request.current++;
     setPending(false);
-    setContent(value);
+    setBuffers((prev) => ({ ...prev, [target]: value }));
     setEntries([]);
     setError(false);
   }
@@ -238,9 +270,13 @@ export function SubscriptionWizard(p: Props) {
       if (seq !== request.current) return;
       setPreview(source);
       setTitle(source.title);
+      if (source.previous) {
+        setHubs([]);
+        setMute(false);
+      }
       setMedium(detectedMedium(source));
-    } catch {
-      if (seq === request.current) setError(true);
+    } catch (err) {
+      if (seq === request.current) setError(subscriptionError(String(err), 'invalid'));
     } finally {
       if (seq === request.current) setPending(false);
     }
@@ -259,9 +295,9 @@ export function SubscriptionWizard(p: Props) {
         if (request.current !== seq) return;
         setEntries(sources);
         setIncluded(sources.map((s) => s.canonicalHandle));
-        setError(!sources.length);
+        setError(sources.length ? false : 'invalid');
       } catch {
-        if (request.current === seq) setError(true);
+        if (request.current === seq) setError('invalid');
       } finally {
         if (request.current === seq) setPending(false);
       }
@@ -304,19 +340,19 @@ export function SubscriptionWizard(p: Props) {
                 await detect();
                 return;
               }
-              if (
-                await p.onAddManualSource({
-                  urlOrHandle,
-                  medium: medium === detectedMedium(preview) ? undefined : medium,
-                  hubIds,
-                  title: title.trim(),
-                  muteFromAll: mute,
-                })
-              ) {
+              setError(false);
+              const outcome = await p.onAddManualSource({
+                urlOrHandle,
+                medium: preview.previous || medium !== detectedMedium(preview) ? medium : undefined,
+                hubIds,
+                title: title.trim(),
+                muteFromAll: mute,
+              });
+              if (outcome === true) {
                 change('');
                 setHubs([]);
                 setMute(false);
-              } else setError(true);
+              } else setError(outcome);
             }}
           >
             <label htmlFor="add-src-url">{t.url}</label>
@@ -355,7 +391,7 @@ export function SubscriptionWizard(p: Props) {
                     {t.name}
                     <input
                       maxLength={256}
-                      value={title}
+                      value={title === preview.title ? displaySource(title, t) : title}
                       onChange={(e) => setTitle(e.target.value)}
                     />
                   </label>
@@ -368,12 +404,21 @@ export function SubscriptionWizard(p: Props) {
                     >
                       {(['article', 'video', 'audio', 'paper', 'document'] as const).map((m) => (
                         <option key={m} value={m}>
-                          {t[m === 'article' ? 'newsletter' : m === 'audio' ? 'podcast' : m]}
+                          {mediumLabel(m)}
                         </option>
                       ))}
                     </select>
                   </label>
                 </div>
+                {preview.previous && (
+                  <small>
+                    {t.previous} · {mediumLabel(preview.previous.medium)}
+                    {preview.previous.muteFromAll && ' · ' + t.mute}
+                    {p.hubs
+                      .filter((h) => preview.previous!.hubIds.includes(h.id))
+                      .map((h) => ' · ' + hubTitle(h, locale))}
+                  </small>
+                )}
                 <h3>{t.sample}</h3>
                 {preview.sampleItems?.length ? (
                   <ul>
@@ -398,6 +443,7 @@ export function SubscriptionWizard(p: Props) {
                   />
                   {t.mute}
                 </label>
+                <small>{t.muteHint}</small>
                 <button
                   className="primary"
                   data-testid="subscribe"
@@ -414,7 +460,7 @@ export function SubscriptionWizard(p: Props) {
             </summary>
             {p.sources.map((s) => (
               <div key={s.id} className="source-row">
-                <strong>{s.title}</strong>
+                <strong>{displaySource(s.title, t)}</strong>
                 <div className="row">
                   <label>
                     <input type="checkbox" checked={!!s.muteFromAll} onChange={() => p.onMute(s)} />
@@ -457,6 +503,11 @@ export function SubscriptionWizard(p: Props) {
                 >
                   {t.sync}
                 </button>
+                {(!!p.reports[platform]?.failed || !!p.reports[platform]?.warnings.length) && (
+                  <button disabled={p.isBusy} onClick={() => p.onRetrySession(platform)}>
+                    {t.retry}
+                  </button>
+                )}
               </div>
             </div>
           ))}
@@ -465,6 +516,11 @@ export function SubscriptionWizard(p: Props) {
               <h3>
                 {t.verifyShow} · {c.spotifyTitle}
               </h3>
+              {p.candidateErrors[c.candidateId] && (
+                <p role="alert">
+                  {t.retryShow} · {syncProblem(p.candidateErrors[c.candidateId], t)}
+                </p>
+              )}
               {c.options.map((o) => (
                 <button
                   data-testid="resolve-podcast"
@@ -472,6 +528,7 @@ export function SubscriptionWizard(p: Props) {
                   key={o.feedUrl}
                   onClick={() => p.onResolveAmbiguous(c.candidateId, o)}
                 >
+                  {p.candidateErrors[c.candidateId] && t.retry + ' · '}
                   {o.title} · {o.author}
                 </button>
               ))}
@@ -484,15 +541,18 @@ export function SubscriptionWizard(p: Props) {
               <button
                 key={label}
                 onClick={() => {
-                  if (label === 'OPML') setTab('bulkTab');
-                  else {
+                  if (label === 'OPML') {
+                    setTab('bulkTab');
+                    setFormat('opml');
+                    bulk(buffers.opml, 'opml');
+                  } else {
                     setTab('urlTab');
                     setYoutube(label === '@handle');
                     change(label === 'UID' ? 'uid:' : label === '@handle' ? '@' : '');
                   }
                 }}
               >
-                {label}
+                {label === 'UID' ? t.uid : label === '@handle' ? t.youtubeUser : label}
               </button>
             ))}
           </div>
@@ -506,8 +566,9 @@ export function SubscriptionWizard(p: Props) {
               id="import-format-select"
               value={format}
               onChange={(e) => {
-                setFormat(e.target.value as typeof format);
-                bulk(content);
+                const next = e.target.value as typeof format;
+                setFormat(next);
+                bulk(buffers[next], next);
               }}
             >
               <option value="opml">OPML</option>
@@ -516,8 +577,9 @@ export function SubscriptionWizard(p: Props) {
           </label>
           <FilePicker
             onRead={(value) => {
-              setFormat(/<opml\b/i.test(value) ? 'opml' : 'youtube_csv');
-              bulk(value);
+              const next = /<opml\b/i.test(value) ? 'opml' : 'youtube_csv';
+              setFormat(next);
+              bulk(value, next);
             }}
             accept=".opml,.xml,.csv"
           />
@@ -552,7 +614,7 @@ export function SubscriptionWizard(p: Props) {
           {p.packs}
         </>
       )}
-      {error && <p role="alert">{t.invalid}</p>}
+      {error && <p role="alert">{t[error]}</p>}
     </Dialog>
   );
 }

@@ -11,7 +11,8 @@ function streamPlan(ledger: MeridianDatabase, query: StreamQuery, now: Date, sin
   const { scope } = query;
   const groupBy = query.groupBy ?? ledger.getWorkbenchSettings().groupBy;
   const all = scope.kind === 'all' || scope.kind === 'today';
-  const where = ["i.partition!='discovery'"];
+  const saved = scope.kind === 'starred';
+  const where = saved ? ['i.is_starred=1'] : ["i.partition!='discovery'"];
   const params: string[] = [];
   let membership = '';
   if (all) membership = 'AND a.mute_from_all=0';
@@ -23,11 +24,12 @@ function streamPlan(ledger: MeridianDatabase, query: StreamQuery, now: Date, sin
     membership = 'AND a.source_id=?';
     params.push(scope.sourceId);
   }
-  where.push(
-    scope.kind === 'hub' || scope.kind === 'source'
-      ? 's.id IS NOT NULL'
-      : '(s.id IS NOT NULL OR i.source_id IS NULL)'
-  );
+  if (!saved)
+    where.push(
+      scope.kind === 'hub' || scope.kind === 'source'
+        ? 's.id IS NOT NULL'
+        : '(s.id IS NOT NULL OR i.source_id IS NULL)'
+    );
   if (scope.kind === 'medium') {
     where.push(scope.medium === 'paper' ? "i.medium IN (?, 'document')" : 'i.medium=?');
     params.push(scope.medium);
@@ -51,7 +53,7 @@ function streamPlan(ledger: MeridianDatabase, query: StreamQuery, now: Date, sin
     groupBy === 'timeline'
       ? "'timeline'"
       : groupBy === 'source'
-        ? "COALESCE(NULLIF(i.venue,''),s.title,NULLIF(i.author,''),i.platform)"
+        ? "COALESCE(s.id,'standalone:' || i.platform)"
         : `CASE WHEN i.published_at>='${midnight(now)}' THEN 'today'
         WHEN i.published_at>='${midnight(now, -1)}' THEN 'yesterday'
         WHEN i.published_at>='${midnight(now, -((now.getDay() + 6) % 7))}' THEN 'this_week' ELSE 'earlier' END`;
@@ -59,9 +61,13 @@ function streamPlan(ledger: MeridianDatabase, query: StreamQuery, now: Date, sin
     where.push(group + '=?');
     params.push(query.sourceGroup);
   }
-  const from = `FROM items i LEFT JOIN sources s ON s.id=(
+  const from = `FROM items i LEFT JOIN sources s ON s.id=${
+    saved
+      ? 'i.source_id'
+      : `(
     SELECT a.source_id FROM subscribed_items a WHERE a.item_id=i.id ${membership}
-    ORDER BY a.source_id LIMIT 1) WHERE ${where.join(' AND ')}`;
+    ORDER BY a.source_id LIMIT 1)`
+  } WHERE ${where.join(' AND ')}`;
   return { group, groupBy, from, params };
 }
 
@@ -105,11 +111,53 @@ export function queryStream(
     groups.get(key)!.items.push(item);
   }
   const last = rows[limit - 1];
+  const sourceLabels: Record<string, string> = {};
+  if (groupBy === 'source') {
+    const sources = ledger.listSources(query.scope.kind === 'starred');
+    const titles = new Map<string, number>();
+    const labels = new Map<string, string>();
+    for (const source of sources) titles.set(source.title, (titles.get(source.title) ?? 0) + 1);
+    for (const source of sources) {
+      let name = source.title;
+      if (titles.get(name)! > 1) {
+        const url = source.feedUrl || source.siteUrl;
+        const host = URL.canParse(url) ? new URL(url).hostname : source.platform;
+        name += ' · ' + host;
+      }
+      labels.set(source.id, name);
+    }
+    const duplicates = new Set<string>();
+    const seen = new Set<string>();
+    for (const name of labels.values()) {
+      if (seen.has(name)) duplicates.add(name);
+      seen.add(name);
+    }
+    for (const { key } of counts) {
+      const id = String(key);
+      const name = labels.get(id) ?? id.replace(/^standalone:/, '');
+      sourceLabels[id] = duplicates.has(name) ? name + ' · ' + id.slice(-8) : name;
+    }
+  }
   return {
-    ...(groupBy === 'source' ? { sourceGroups: counts.map((c) => String(c.key)) } : {}),
+    ...(groupBy === 'source'
+      ? { sourceLabels, sourceGroups: counts.map((c) => String(c.key)) }
+      : {}),
     groups: [...groups.values()],
     total: counts.reduce((s, c) => s + Number(c.total), 0),
     unread: counts.reduce((s, c) => s + Number(c.unread), 0),
+    ...(query.scope.kind === 'hub'
+      ? {
+          messageUnread: Number(
+            ledger.db
+              .prepare(
+                `SELECT COUNT(*) AS n FROM messages m
+        JOIN hub_bridge_sources b ON b.bridge_source_id=m.bridge_source_id
+        WHERE b.hub_id=? AND m.is_unread=1`
+              )
+              .get(query.scope.hubId)?.n ?? 0
+          ),
+        }
+      : {}),
     nextCursor:
       rows.length > limit
         ? Buffer.from(JSON.stringify([last.published_at, last.id])).toString('base64url')

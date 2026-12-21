@@ -1,3 +1,4 @@
+import { sourceName } from '../../shared/reading.js';
 import { createContext, useContext } from 'react';
 import type { FeedItem, Locale } from '../../shared/types.js';
 import type { InterestHub } from '../../shared/workbench.js';
@@ -49,7 +50,31 @@ const copy = {
   star: ['星标', 'Starred'],
   mark: ['标为已读', 'Mark read'],
   more: ['加载更多', 'Load more'],
-  mute: ['仅在兴趣点显示', 'Only show in Interests'],
+  mute: ['在“今天”和“全部”中隐藏', 'Hide from Today & All'],
+  muteHint: [
+    '仍可在分类、兴趣点和星标中查看。',
+    'Still visible in media streams, Interests and Starred.',
+  ],
+  previous: ['重新订阅会替换原设置。上次选择', 'Resubscribing replaces the previous settings'],
+  visibleScope: ['已加载的可见内容', 'Loaded visible items'],
+  extractBatch: ['批量提取 PDF', 'Extract PDFs'],
+  removeHub: ['删除兴趣点和历史简报', 'Delete interest and its briefings'],
+  deleteBrief: ['删除简报', 'Delete briefing'],
+  confirmPurge: ['确认清除助手历史', 'Delete assistant history'],
+  confirmVault: ['确认清除 Telegram 凭据', 'Delete Telegram credentials'],
+  retryAsk: ['重试', 'Retry'],
+  regenerate: ['用中文重新生成', 'Regenerate in English'],
+  uid: ['B站用户 UID', 'Bilibili user ID'],
+  providerFallback: [
+    '也可导入 OPML 或 YouTube Takeout CSV。',
+    'You can also import OPML or YouTube Takeout CSV.',
+  ],
+  syncTotals: ['已同步 {n} 个，{f} 个失败', '{n} synced, {f} failed'],
+  initialSync: ['正在同步首批订阅…', 'Syncing your first subscriptions…'],
+  rateLimit: ['请求过于频繁，请稍后重试。', 'Rate limited. Wait before retrying.'],
+  partial: ['已导入 {n} 个，{f} 个同步失败', '{n} imported, {f} failed'],
+  importedCount: ['已导入 {n} 个', '{n} imported'],
+  externalMedia: ['在外部播放', 'Play externally'],
   preferences: ['推荐偏好', 'Preferences'],
   anchor: ['基于此兴趣点破圈发现', 'Explore beyond this interest'],
   random: ['随机探索', 'Surprise me'],
@@ -99,7 +124,7 @@ const copy = {
   clear: ['清除', 'Clear'],
   max: ['最多选择 50 项', 'Choose up to 50 items'],
   daily: ['今日简报', 'Daily Briefing'],
-  weekly: ['本周简报', 'Weekly Briefing'],
+  weekly: ['最近 7 天简报', 'Last 7 Days Briefing'],
   history: ['历史简报', 'Briefing History'],
   noHistory: ['生成简报后会保存在这里。', 'Your saved briefings will appear here.'],
   export: ['导出 Markdown', 'Export'],
@@ -195,7 +220,7 @@ const copy = {
     'Could not detect a source. Check the URL or file format.',
   ],
   githubUser: ['GitHub 用户', 'GitHub user'],
-  youtubeUser: ['YouTube 频道', 'YouTube channel'],
+  youtubeUser: ['YouTube 频道账号', 'YouTube channel'],
   account: ['账号类型', 'Account type'],
   login: ['打开登录窗口', 'Open login window'],
   complete: ['完成账号登录', 'Sign in'],
@@ -221,6 +246,11 @@ const copy = {
   skipped: ['跳过', 'Skipped'],
   errors: ['失败', 'Failed'],
   verifyShow: ['确认播客订阅源', 'Confirm podcast feed'],
+  retryShow: ['播客同步失败，请选择订阅源重试。', 'Podcast sync failed. Choose a feed to retry.'],
+  spotifyFallback: [
+    '请检查 Spotify 登录状态后重试，或直接粘贴播客 RSS 链接。',
+    'Check your Spotify sign-in and retry, or add the podcast RSS URL directly.',
+  ],
   skip: ['跳过', 'Skip'],
   format: ['文件格式', 'File format'],
   import: ['执行批量导入', 'Import selected'],
@@ -302,8 +332,11 @@ export const useStrings = () => dictionaries[useContext(Language)];
 export const hubTitle = (h: InterestHub, locale: Locale) =>
   locale === 'en-US' && h.titleEn ? h.titleEn : h.title;
 export const clean = (s: string) => s.replace(/https?:\/\/\S+/gi, '').trim();
+export const displaySource = (title: string, t: Strings) =>
+  sourceName(title, t === dictionaries['zh-CN'] ? 'zh-CN' : 'en-US');
 export function byline(item: FeedItem, t: Strings) {
-  const name = clean(item.sourceTitle || '') || clean(item.author || '') || item.venue;
+  const name =
+    displaySource(clean(item.sourceTitle || ''), t) || clean(item.author || '') || item.venue;
   return (
     name ||
     (
@@ -346,4 +379,45 @@ export function timestamp(iso: string, locale: Locale) {
     Math.trunc(delta / factor),
     unit
   );
+}
+
+export function subscriptionError<T extends 'failed' | 'invalid'>(raw: string, fallback: T) {
+  if (/offline|ENETUNREACH|ENOTFOUND|ERR_INTERNET_DISCONNECTED|离线/i.test(raw)) return 'offline';
+  if (/HTTP\s*\d{3}|network|timeout|fetch|ECONN|ETIMEDOUT|网络|超时/i.test(raw))
+    return 'connectionError';
+  return fallback;
+}
+
+export function syncProblem(raw: string, t: Strings) {
+  const issue = subscriptionError(raw, 'failed');
+  if (issue === 'offline') return t.offline + ' · ' + t.connectionError;
+  const status = raw.match(/HTTP\s*\d{3}/i)?.[0];
+  const provider = raw.match(/YouTube|Spotify|Bilibili|GitHub/i)?.[0];
+  const prefix = [provider, status].filter(Boolean).join(' ');
+  if (/429|rate limit|限流/i.test(raw))
+    return [prefix, t.rateLimit, /YouTube|Takeout/i.test(raw) && t.providerFallback]
+      .filter(Boolean)
+      .join(' · ');
+  if (/401|403|not signed in|未登录|未.{1,12}登录|未授权|请先登录/i.test(raw))
+    return [prefix, t.unauthenticated, /YouTube|Takeout/i.test(raw) && t.providerFallback]
+      .filter(Boolean)
+      .join(' · ');
+  if (t === dictionaries['en-US'] && /未找到高置信度公开 RSS/.test(raw))
+    return (
+      'No matching public podcast feed. Try adding the RSS URL manually. ' + raw.split('：').at(-1)
+    );
+  if (t === dictionaries['en-US'] && /Spotify.*(收藏|导航|登录|RSS)/i.test(raw))
+    return [status, t.spotifyFallback].filter(Boolean).join(' · ');
+  if (t === dictionaries['zh-CN'] && /\p{Script=Han}/u.test(raw)) return raw;
+  if (status || /ECONN|ETIMEDOUT|网络|超时|\p{Script=Han}/iu.test(raw))
+    return [prefix, t.connectionError, /YouTube|Takeout/i.test(raw) && t.providerFallback]
+      .filter(Boolean)
+      .join(' · ');
+  return raw;
+}
+
+export function syncTotals(t: Strings, count: number, failed = 0, imported = true) {
+  return (imported ? (failed ? t.partial : t.importedCount) : t.syncTotals)
+    .replace('{n}', String(count))
+    .replace('{f}', String(failed));
 }

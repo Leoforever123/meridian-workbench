@@ -32,7 +32,7 @@ export interface CopilotPaneProps {
   isAsking: boolean;
   onChangeContextMode: (mode: QuestionInput['contextKind']) => void;
   onChangeModel: (model: WorkbenchSettings['dshModel']) => void;
-  onAskQuestion: (question: string) => void;
+  onAskQuestion: (question: string) => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -60,6 +60,7 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
 }) => {
   const t = useStrings();
   const [drafts, setDrafts] = React.useState<Record<string, string>>({});
+  const [failed, setFailed] = React.useState<Record<string, string>>({});
   const draft = drafts[contextKey] ?? '';
   const setDraft = (value: string) => setDrafts((d) => ({ ...d, [contextKey]: value }));
 
@@ -78,8 +79,11 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
 
   const submit = () => {
     if (draft.trim() && !isAsking) {
-      onAskQuestion(draft.trim());
-      setDraft('');
+      void onAskQuestion(draft.trim()).then((ok) => {
+        setFailed((prev) => ({ ...prev, [contextKey]: ok ? '' : draft }));
+        if (ok)
+          setDrafts((prev) => (prev[contextKey] === draft ? { ...prev, [contextKey]: '' } : prev));
+      });
     }
   };
   const pane = (
@@ -89,6 +93,7 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
       data-testid="assistant"
       role={isDrawerMode ? 'dialog' : 'complementary'}
       aria-modal={isDrawerMode || undefined}
+      aria-hidden={(isDrawerMode && !isTopmostOverlay) || undefined}
       aria-label={t.assistant}
     >
       <header className="row">
@@ -128,7 +133,8 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
           ))}
         </div>
         {!thread.length && !isAsking && <p className="muted">{t.assistantHint}</p>}
-        {thread.map((m) => {
+        {thread.map((m, index) => {
+          const prompt = thread[index - 1];
           const pdf =
             contextMode === 'item' &&
             selectedItem?.localPdfPath &&
@@ -140,6 +146,15 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
               ) : (
                 <>
                   <small>{m.provenance === 'dsh_live' ? t.live : t.local}</small>
+                  {prompt?.role === 'user' && m.locale !== settings.locale && (
+                    <button
+                      disabled={isAsking}
+                      data-testid={'regenerate-' + m.id}
+                      onClick={() => void onAskQuestion(prompt.content)}
+                    >
+                      {t.regenerate}
+                    </button>
+                  )}
                   <MarkdownArticle
                     markdown={m.content}
                     citations={m.citations}
@@ -199,7 +214,7 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
             <option value="deepseek-v4-pro">V4-Pro</option>
           </select>
           <button disabled={isAsking || !draft.trim()} className="push primary">
-            {t.send}
+            {draft && failed[contextKey] === draft ? t.retryAsk : t.send}
           </button>
         </div>
       </form>

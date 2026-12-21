@@ -34,6 +34,8 @@ export interface StageStateSnapshotPayload {
   visible: boolean;
   embeddedFocused: boolean;
   committed?: boolean;
+  stageResetToReader?: boolean;
+  superseded?: boolean;
 }
 
 export interface DshUiProgressPayload {
@@ -122,6 +124,7 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
     artworkUrl?: string | null;
   }): Promise<{
     source: SourceRecord;
+    syncRes: { sourceId: string; count: number; error: string | null };
     unreadCounts: Record<PartitionId, number>;
   }>;
   listItems(filter: {

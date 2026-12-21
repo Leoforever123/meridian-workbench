@@ -26,6 +26,7 @@ export const streamScope = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('hub'), hubId: id }).strict(),
   z.object({ kind: z.literal('source'), sourceId: id }).strict(),
   z.object({ kind: z.literal('venue'), venue: id }).strict(),
+  z.object({ kind: z.literal('starred') }).strict(),
 ]);
 export const streamQuery = z
   .object({
@@ -43,15 +44,18 @@ export const streamQuery = z
 export type StreamQuery = z.infer<typeof streamQuery>;
 export type StreamScope = StreamQuery['scope'];
 export interface StreamPage {
+  messageUnread?: number;
   sourceGroups?: string[];
+  sourceLabels?: Record<string, string>;
   groups: Array<{ key: string; total: number; unread: number; items: FeedItem[] }>;
   total: number;
   unread: number;
   nextCursor: string | null;
 }
 
-export const highlightQuery = z
-  .object({
+export const highlightQuery = streamQuery
+  .pick({ sourceGroup: true, searchQuery: true, unreadOnly: true, starredOnly: true })
+  .extend({
     scope: z.union([streamScope.options[1], streamScope.options[3], streamScope.options[5]]),
     locale: LocaleSchema.optional(),
   })
@@ -82,6 +86,7 @@ export interface Briefing extends Analysis {
   hubId: string;
   period: 'daily' | 'weekly';
   createdAt: string;
+  dateRange?: string;
 }
 export const markdownInput = z
   .object({

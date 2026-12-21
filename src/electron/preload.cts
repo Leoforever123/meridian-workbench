@@ -210,6 +210,7 @@ const meridianApi = Object.freeze<WorkbenchApi>({
     artworkUrl?: string | null;
   }): Promise<{
     source: SourceRecord;
+    syncRes: { sourceId: string; count: number; error: string | null };
     unreadCounts: Record<PartitionId, number>;
   }> {
     return ipcRenderer.invoke('meridian:sources:resolveAmbiguousPodcast', payload);

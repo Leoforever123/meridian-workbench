@@ -4,7 +4,7 @@ import type { MeridianDatabase } from '../database.js';
 import { getHub } from './hubs.js';
 
 const key = z.string().regex(/^[a-z][a-z0-9.-]{0,79}$/);
-const title = z.string().trim().min(1).max(150);
+const title = z.string().trim().min(1).max(256);
 const tokens = z.enum([
   '--bg-canvas',
   '--bg-surface-1',
@@ -42,10 +42,30 @@ export const manifestSchema = z
   .object({
     id: key,
     name: title,
+    titleEn: z.string().trim().min(1).max(256).nullable().optional(),
     version: z.string().regex(/^\d+\.\d+\.\d+$/),
     description: z.string().max(1500).optional(),
     sources: z
-      .array(z.object({ title, url: publicUrl }).strict())
+      .array(
+        z
+          .object({
+            title,
+            url: publicUrl,
+            connectorId: z.enum(['github']).optional(),
+            githubMode: z.enum(['releases', 'commits', 'activity', 'organization']).optional(),
+            canonicalInput: z
+              .string()
+              .max(256)
+              .regex(/^@?[\w.-]+(?:\/[\w.-]+(?:\/commits\/[\w.-]+)?)?$/)
+              .optional(),
+          })
+          .strict()
+          .refine((s) =>
+            s.connectorId === 'github'
+              ? !!(s.githubMode && s.canonicalInput)
+              : !s.canonicalInput && !s.githubMode
+          )
+      )
       .max(200)
       .default([]),
     actions: z
@@ -116,7 +136,9 @@ export function previewPlugin(input: unknown) {
   return manifestSchema.parse(typeof input === 'string' ? JSON.parse(input) : input);
 }
 export function seedPlugins(db: MeridianDatabase) {
-  const insert = db.db.prepare('INSERT OR IGNORE INTO plugins(id,manifest_json,builtin) VALUES(?,?,1)');
+  const insert = db.db.prepare(
+    'INSERT OR IGNORE INTO plugins(id,manifest_json,builtin) VALUES(?,?,1)'
+  );
   for (const pack of builtins) insert.run(pack.id, JSON.stringify(previewPlugin(pack)));
 }
 export function listPlugins(db: MeridianDatabase) {
@@ -187,10 +209,22 @@ export function exportInterestPack(
   const sources = db
     .listSources()
     .filter((s) => hub.sourceIds.includes(s.id))
-    .map((s) => ({ title: s.title, url: s.feedUrl || s.siteUrl }));
+    .map((s) => {
+      if (s.platform !== 'github') return { title: s.title, url: s.feedUrl || s.siteUrl };
+      const [, name, githubMode, ref] = s.canonicalHandle.split(':');
+      const input = String(s.config?.name || name);
+      return {
+        title: s.title,
+        url: s.siteUrl,
+        connectorId: 'github',
+        githubMode,
+        canonicalInput: input.includes('/') ? input + (ref ? '/commits/' + ref : '') : '@' + input,
+      };
+    });
   return previewPlugin({
     id: 'pack-' + hub.id,
     name: hub.title,
+    titleEn: hub.titleEn,
     description: hub.description,
     version: '0.2.0',
     sources,

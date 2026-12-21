@@ -1,3 +1,4 @@
+import { mediumPartition } from '../../shared/reading.js';
 import { MediumSchema } from '../../shared/types.js';
 import type { SeedSyncReport, SourceRecord } from '../../shared/types.js';
 import type { MeridianDatabase, UpsertSourceInput } from '../database.js';
@@ -12,7 +13,7 @@ export const DEFAULT_SEED_SOURCES: UpsertSourceInput[] = [
     kind: 'video',
     platform: 'bilibili',
     canonicalHandle: 'uid:946974',
-    title: '影视飓风 · MediaStorm (B站大会员原画测试源)',
+    title: '影视飓风 · MediaStorm',
     feedUrl: 'https://rsshub.app/bilibili/user/video/946974',
     siteUrl: 'https://space.bilibili.com/946974/video',
     meta: { vipPlayback: true },
@@ -131,15 +132,7 @@ export async function syncSingleSource(
       for (const item of items) {
         if (override.success) {
           item.medium = override.data;
-          item.partition = (
-            {
-              article: 'newsletter',
-              audio: 'podcast',
-              video: 'video',
-              paper: 'paper',
-              document: 'paper',
-            } as const
-          )[override.data];
+          item.partition = mediumPartition[override.data];
         }
         db.upsertItem(item, false);
       }

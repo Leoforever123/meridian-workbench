@@ -299,12 +299,21 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
   );
   registerVerifiedIpcHandler('meridian:session:login', IpcSchemas.syncSession, async ({ platform }) => {
     if (!mediaViews) throw new Error('Media stage manager unavailable');
-    const snap = await mediaViews.safeLoadMediaURL(providerLoginUrls[platform], {
-      allowGoogleAuth: platform === 'youtube',
-      timeoutMs: 25000,
-    });
-    await publishStatus(platform, 'unknown');
-    return snap;
+    try {
+      const snap = await mediaViews.safeLoadMediaURL(providerLoginUrls[platform], {
+        allowGoogleAuth: platform === 'youtube',
+        timeoutMs: 25000,
+      });
+      if (snap.committed) await publishStatus(platform, 'unknown').catch(() => {});
+      return { ...snap, superseded: !snap.committed };
+    } catch (error) {
+      // Error properties are discarded by Electron's rejected invoke serialization.
+      return {
+        ...mediaViews.getSnapshot(),
+        committed: false,
+        stageResetToReader: !!(error as { stageResetToReader?: boolean })?.stageResetToReader,
+      };
+    }
   });
   const progress = (event: SyncProgress) => sendToMainWindow('meridian:event:syncProgress', event);
   let startupSync: Promise<void> | undefined;
@@ -437,7 +446,7 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
         );
         progress({
           platform,
-          phase: report.authenticated ? 'completed' : 'failed',
+          phase: report.authenticated && !report.failed ? 'completed' : 'failed',
           count: report.imported + report.updated,
           unreadCounts: report.unreadCounts,
         });
@@ -1156,7 +1165,8 @@ export async function bootMeridianApp(): Promise<void> {
   );
 
   registerAllIpcHandlers(activeVisualGateOutDir !== null);
-  const win = await createWorkbenchWindow(pdfCacheDir, activeVisualGateOutDir !== null);
+  const offscreen = activeVisualGateOutDir !== null && process.env.MERIDIAN_GRAPHICAL_GATE !== '1';
+  const win = await createWorkbenchWindow(pdfCacheDir, offscreen);
   await bridgeManager.start().catch((err) => {
     console.warn('[Meridian BridgeManager startup warning]', err);
   });

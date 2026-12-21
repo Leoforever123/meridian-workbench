@@ -1,38 +1,61 @@
-# Meridian Workbench · 子午线个人工作台
+# Meridian Workbench v0.2.0 · 子午线个人工作台
 
-**Meridian Workbench (`meridian-workbench`)** is a local-first, sovereign ("Web2 → Web3") desktop research, media, and messaging workbench designed for **Arch / CachyOS Linux** (Wayland / Hyprland). Built on **Electron 40+** (`node:sqlite` WAL + FTS5), **React 19**, and an embedded **0-Tool DeepSeek Harness (`@deepseek-ai/dsh`)** engine, it unifies video subscriptions, podcasts, engineering newsletters, frontier systems/AI papers, passive desktop messaging triage, and autonomous discovery in one local SQLite ledger.
+Meridian is a local-first desktop reader for feeds, papers, video, podcasts and messages. Electron 40 runs the React interface and a SQLite ledger with WAL and FTS5. Summaries and research actions work offline with locally available text. DeepSeek Harness (DSH) is optional.
 
----
+## Find your way around
 
-## Core Architecture & Three Pillars
+- **Today / 今天** opens with items published since local midnight. **All / 全部信息流** shows subscriptions across dates. **Starred / 已星标** keeps saved items from Discover and from muted or unsubscribed sources.
+- **Video, Articles, Audio, Papers & Docs, Messages, Discover** are separate streams. Papers & Docs includes OSDI, NSDI and arXiv venue filters. Discover lets you explore topics or request a broader mix.
+- Switch between **By Date**, **By Source** and **Timeline**. Group counts show unread / total. **Mark read** applies to the entire filtered group, including later pages. Compact cards retain the publisher and time. Comfortable cards add a one-line takeaway.
+- Choose **Dark**, **Paper** or **Matcha** in the top bar. Use **中文 / EN** or `Alt+L` to switch language, including inside a dialog. Generated text retains its original language until you regenerate it. Source text stays in its original language.
+- Use `J` and `K` to move between rows, `Ctrl+K` to search or run commands, `Ctrl+J` for the Assistant and `Esc` to close the top dialog.
 
-### 1. Curated Subscription Stream (Pillar 1)
-- **Videos (`Bilibili` & `YouTube`)**:
-  - **Dual-path media pipeline**: RSS/Atom metadata ingestion feeds AI summarization while native high-bitrate / VIP / 4K video playback runs inside a cookie-persistent Chromium `WebContentsView` (`partition: "persist:meridian-media"`).
-  - **Post-login 1-click subscription sync**: Sign into Bilibili or YouTube once inside the embedded media stage (`persist:meridian-media`) and click **已完成登录，立即同步订阅** (or trigger sync anytime via **同步已登录订阅** in the Videos toolbar or **同步 B 站已登录关注** / **同步 YouTube 订阅频道** in **订阅接入与同步**) to import up to **500 Bilibili UP 主** and up to **500 YouTube channels** (`FEchannels` InnerTube continuations with linear `O(N)` W3C AccName 1.2 DOM fallback and explicit truncation/shortfall diagnostics).
-  - **Portable imports**: Supports OPML, YouTube Takeout CSV, and manual `@handle`, channel URL, or RSS/Atom feed imports.
-- **Podcasts (`WSJ` Seeds + `Spotify` Sync)**:
-  - Pre-seeded with *The Journal.* and *WSJ What's News*, alongside a persistent `56px` bottom HTML5 audio bar that survives partition switches.
-  - **Spotify Saved Podcasts Sync**: Reads your signed-in Spotify `/collection/podcasts` library (up to **250** saved shows across virtualized multi-column grids) and resolves open RSS feeds via the iTunes Search API (`>= 0.85` confidence auto-imported; `0.50–0.84` or multi-candidate matches queued for interactive disambiguation).
-  - **Three-tier transcript experience**: Timed WebVTT/SRT/JSON/Podcasting-2.0 transcripts with click-to-seek timestamps (`timed`), untimed show-notes reading guides (`untimed_guide`), or an explicit `No Transcript` badge (`none`).
-- **Newsletters & Engineering Blogs**:
-  - Purifies RSS/Atom/Substack HTML into clean Markdown via `linkedom` + `@mozilla/readability` + `turndown` (`turndown-plugin-gfm`) and renders with `react-markdown`, `remark-gfm`, `remark-math`, and `rehype-katex` (`skipHtml: true`, strict public-HTTPS URL policy, click-to-load external images).
-- **Frontier Academic Papers (`arXiv` + `USENIX OSDI / NSDI`)**:
-  - Aggregates **arXiv** (`cs.OS`, `cs.NI`, `cs.DC`, `cs.AI`), **USENIX OSDI**, **USENIX NSDI**, and custom paper RSS/Atom feeds.
-  - **1-click page-grounded PDF breakdown (`提取 PDF 并生成全文拆解`)**: Downloads the PDF locally via public-IP-pinned HTTPS, extracts 1-based page text via `/usr/bin/pdftotext -layout`, generates `[p. N]` page-grounded digests with AST-verified page citations and immutable grounding metadata (`aiProvenance`, `aiModelId`, `aiGrounding`), and renders the original PDF inside an isolated, **zero-cookie** `WebContentsView` (`meridian-pdf://` backed by RAM-verified `/dev/shm` or an in-memory ephemeral OTR partition).
+## Add & Connect / 添加订阅与账号
 
-### 2. Arch / CachyOS Linux Messaging Bridge (Pillar 2)
+Choose **Add** in the top bar or **Add & Connect** at the bottom of the sidebar.
+
+### Add URL or Feed
+
+Paste a website, RSS, Atom, JSON Feed or RSSHub URL. GitHub accepts `owner/repo` for releases and `@user` for public activity. For YouTube select **YouTube channel** when entering a handle. Bilibili accepts a user ID. Choose **Detect & Preview**, check the sample, select a medium and Interest Hubs, then choose **Subscribe**.
+
+**Hide from Today & All** keeps a subscription in its medium stream and Interest Hubs. Resubscribing replaces the old medium, visibility and Hub choices while preserving stars and reading history.
+
+### Connect Account
+
+1. Select Bilibili, YouTube or Spotify and choose **Open login window**.
+2. Sign in with the provider in the embedded view. **Back** returns to the reader. A detected session still needs verification.
+3. Choose **Signed in — Sync Subscriptions** (我已登录，立即同步订阅). Check imported, updated, skipped and failed counts. Use **Retry sync** for failed feeds. For HTTP 429, wait before retrying.
+
+You can sync a previously connected account directly. Spotify matches saved shows to public RSS feeds. Review uncertain matches and retry a failed first fetch from the same card. Some exclusive shows have no public feed. **Import OPML & Packs** accepts OPML and YouTube Takeout CSV as alternatives to account sync. Preview OPML entries and select the sources to add.
+
+### Interest Hubs and research tools
+
+Create an Interest with the **+** beside Interests. Give it a name and an optional English name. Combine feeds across media and select message threads. Hub unread counts include those threads. Private message text stays local in Hub answers.
+
+**A+B reading** pairs **Highlights** for Today, a Hub or a venue with a **one-line takeaway** per Comfortable card. Click a numbered citation to read its source. Use the search field or a source pill to narrow the evidence.
+
+| Action suite | How to use it |
+| --- | --- |
+| Compare | Check two or more cards, or Shift-select a range, then choose **Compare Selected**. |
+| Ask | Open the Assistant for the current item, selection, Hub, venue or global collection. A failed question remains available for retry. |
+| Briefings | Generate a daily or **Last 7 Days Briefing**. The rolling window includes today and the preceding six local dates. History shows the date range and language. Deleting a Hub removes its saved briefings. |
+| Domain actions | Compare paper methods and limitations, use **Extract PDFs** on linked papers, or analyze release changes on GitHub releases. Actions show their scope and count. Select up to 50 items to control the batch. |
+
+Copy Markdown, save a `.md` file or archive it to the notes folder set in Settings. References are appended after the unchanged body. **Packs & Themes** lets you export an Interest, install a JSON pack, subscribe to its sources or apply a theme.
+
+## Reading and playback
+
+- Bilibili and YouTube use the embedded player. Direct video enclosures open externally over public HTTPS. Audio enclosures use the persistent player. Timed transcripts support seeking.
+- Articles render Markdown, tables, code and math. External images load on demand.
+- Linked papers support PDF text extraction with Poppler, page-grounded summaries and a separate cookie-free PDF viewer. Papers without a PDF link open the conference page.
+
+## Messaging on Linux
+
 - **Unified local SQLite `messages` inbox (streaming event-driven bridge)**:
   - **WeChat / Desktop IM Passive D-Bus Monitor**: Strictly **OS-only passive session D-Bus notification capture** (`dbus-monitor --session --binary` on `org.freedesktop.Notifications.Notify`) — **never** reads WeChat local SQLite databases, **never** inspects process memory, and **never** injects hooks. Includes 1-click reply draft copy (`wl-copy` / Electron clipboard), Hyprland window focus (`hyprctl dispatch focuswindow`), and an in-app live D-Bus self-test.
   - **Telegram**: Public channel web/RSS feed ingestion plus an optional Bot API connector whose token is encrypted at rest via Chromium `safeStorage`.
   - **WhatsApp**: Covered immediately by passive D-Bus notification capture, with an optional `127.0.0.1`-only loopback `whatsmeow` sidecar receiver.
   - **Privacy Gate**: `imCloudAiConsent` defaults to **`false`** — IM notifications stay local unless explicitly enabled in Settings, automatically using deterministic local extractive triage while off.
-
-### 3. Autonomous Discovery Engine (Pillar 3)
-- Explicit mode toggle between **Topic-Guided (`topic_guided`)** and **Zero-Topic Serendipity (`zero_topic_serendipity`)** outside your existing subscriptions.
-- Interactive **Depth**, **Recency**, and **Novelty** sliders normalized onto the exact unit simplex (`w_depth + w_recency + w_novelty = 1.00`), displaying transparent per-item score breakdowns and `dsh` filter rationales.
-
----
 
 ## Runtime & Isolation Design
 
@@ -69,15 +92,6 @@ npm install
 ./start.sh
 ```
 
-### Post-Login 1-Click Subscription Sync
-1. Trigger subscription sync from either:
-   - **Left rail footer**: Click **订阅接入与同步**, then choose **同步 B 站已登录关注**, **同步 YouTube 订阅频道**, or **同步 Spotify 播客 → RSS**; or
-   - **Partition toolbar**: In **视频平台** (Videos), click **同步已登录订阅** (syncs the active video item's platform); in **播客电台** (Podcasts), click **同步 Spotify 播客**.
-2. If your persistent media session (`persist:meridian-media`) is not signed in yet, Meridian opens the embedded login stage automatically — sign in once, then click **已完成登录，立即同步订阅** in the stage toolbar (or click **返回阅读器** to cancel).
-3. Once signed in, Meridian extracts your subscribed channels / saved podcast shows directly from the authenticated session and populates local RSS feeds automatically.
-
----
-
 ## Verification & Development Commands
 
 ```bash
@@ -90,10 +104,12 @@ npm run build
 # Verify Electron 40 native node:sqlite WAL + FTS5 on main thread & worker_threads
 MERIDIAN_TMP_DIR=/dev/shm npm run test:electron-sqlite
 
-# Full 57-test Vitest verification suite
+# Full Vitest regression suite
 MERIDIAN_TMP_DIR=/dev/shm npm test
 
-# Full Electron 40 real-window visual & WCAG 2.1 AA contrast audit (23 screenshots + runtime-audit.json)
+node scripts/verify-production-bundles.mjs
+
+# Offscreen Electron screenshots and contrast checks in a disposable profile
 MERIDIAN_TMP_DIR=/dev/shm npm run test:visual-gate
 
 # Package multi-distro Linux release bundles (.pkg.tar.zst, .deb, portable .tar.gz + SHA256SUMS.txt)
@@ -102,7 +118,11 @@ npm run package:release
 
 ---
 
-## Multi-Platform Release Packaging (v0 Preview)
+For the graphical X11 smoke test, set `MERIDIAN_GRAPHICAL_GATE=1` and `MERIDIAN_VISUAL_GATE_OUT_DIR` to a temporary capture directory, then run `node scripts/run-visual-gate.mjs`. Set `MERIDIAN_GATE_APP` to the extracted `resources/app` directory to test a staged build. Use a dedicated display for `MERIDIAN_GATE_EXPORTS=1`, which writes to its clipboard. `MERIDIAN_GATE_DIALOGS=1` also opens the folder and Save As dialogs for interaction. The test opens provider login pages without entering credentials.
+
+## Release packages for v0.2.0
+
+The Linux x64 build produces `meridian-workbench-v0.2.0-linux-x64.tar.gz`, `meridian-workbench_0.2.0_amd64.deb` and `meridian-workbench-0.2.0-1-x86_64.pkg.tar.zst`. Other targets include `meridian-workbench-v0.2.0-darwin-arm64.dmg` and `meridian-workbench-v0.2.0-win32-x64.zip`.
 
 Meridian Workbench ships zero native C++ Node addons (using Electron 40's built-in `node:sqlite`), enabling deterministic packaging across **Linux**, **macOS**, and **Windows**:
 

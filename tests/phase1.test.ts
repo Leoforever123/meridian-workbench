@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
-import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { MeridianDatabase, type UpsertItemInput } from '../src/core/database.js';
 import { SCHEMA_V1_SQL, initializeDatabaseSchema } from '../src/core/schema.js';
 import type { SafeFetchOptions } from '../src/core/ssrf-fetcher.js';
@@ -110,7 +110,8 @@ describe('Ledger upgrades and membership', () => {
   it('upgrades populated v18 in place, preserves FTS, pages, messages, settings, threads and starter edits', () => {
     const raw = new DatabaseSync(path.join(dir, 'meridian.sqlite'));
     raw.exec(SCHEMA_V1_SQL);
-    for (let v = 1; v <= 18; v++) raw.prepare('INSERT INTO schema_migrations(version) VALUES(?)').run(v);
+    for (let v = 1; v <= 18; v++)
+      raw.prepare('INSERT INTO schema_migrations(version) VALUES(?)').run(v);
     raw.exec(`INSERT INTO sources(id,kind,platform,canonical_handle,title,site_url) VALUES('s','paper','arxiv','arxiv','Lab','https://arxiv.org');
       INSERT INTO items(id,source_id,platform,canonical_external_id,partition,title,url,published_at,is_read,is_starred,pages_json,transcript_json)
       VALUES('i','s','arxiv','x','paper','Kernel','https://arxiv.org','2026-10-02',1,1,'[{"page":1,"text":"Preserved"}]','[{"startSec":0,"text":"Intro"}]');
@@ -129,7 +130,7 @@ describe('Ledger upgrades and membership', () => {
     raw.close();
     const upgraded = new MeridianDatabase(dir);
     try {
-      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(21);
+      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(22);
       expect(upgraded.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(upgraded.getItemPages('i')[0].text).toBe('Preserved');
       expect(upgraded.getItemById('i')?.transcript[0].text).toBe('Intro');
@@ -249,17 +250,21 @@ describe('Ledger upgrades and membership', () => {
       'earlier',
     ]);
     const page = queryStream(db, { ...query, limit: 1 }, now);
-    expect(page).toMatchObject({ total: 6, unread: 6, groups: [{ key: 'today', total: 3, unread: 3 }] });
+    expect(page).toMatchObject({
+      total: 6,
+      unread: 6,
+      groups: [{ key: 'today', total: 3, unread: 3 }],
+    });
     const next = queryStream(db, { ...query, limit: 2, cursor: page.nextCursor }, now);
     expect(next.groups[0].items.map((i) => i.id)).not.toContain(page.groups[0].items[0].id);
     expect(markGroupRead(db, { ...query, limit: 1 }, 'today', now).changed).toBe(3);
     expect(
-      queryStream(db, { ...query, groupBy: 'source' }, now).groups.find((g) => g.key === 'Alpha')
+      queryStream(db, { ...query, groupBy: 'source' }, now).groups.find((g) => g.key === a.id)
     ).toMatchObject({ total: 5, unread: 3 });
     expect(
       queryStream(db, { ...query, groupBy: 'timeline', searchQuery: 'Kernel' }, now).groups
     ).toHaveLength(1);
-    expect(markGroupRead(db, { ...query, groupBy: 'source' }, 'Alpha', now).changed).toBe(3);
+    expect(markGroupRead(db, { ...query, groupBy: 'source' }, a.id, now).changed).toBe(3);
     expect(db.getUnreadCounts().all).toBe(0);
   });
 });
@@ -381,13 +386,19 @@ describe('Bilingual evidence and actions', () => {
     async (locale) => {
       const first = source('Alpha'),
         second = source('Beta');
-      const hub = saveHub(db, { title: '实验室', titleEn: 'Lab', sourceIds: [first.id, second.id] });
+      const hub = saveHub(db, {
+        title: '实验室',
+        titleEn: 'Lab',
+        sourceIds: [first.id, second.id],
+      });
       const a = add('Paper', first.id, {
         partition: 'paper',
         venue: 'OSDI',
         pages: [{ page: 1, text: 'We propose sampling. Limitations include drift.' }],
       });
       const b = add('release', second.id, {
+        platform: 'github',
+        metrics: { kind: 'releases' },
         venue: 'OSDI',
         contentMd: 'Breaking change removes v1 support.',
       });
@@ -424,9 +435,9 @@ describe('Bilingual evidence and actions', () => {
       expect(methods.markdown).toContain('propose sampling');
       expect(methods.markdown).toContain('drift');
       expect(methods.markdown).toContain(locale === 'zh-CN' ? '局限性' : 'Limitations');
-      expect((await runDomainAction(db, 'github-breaking-changes', [b.id], locale)).markdown).toContain(
-        'removes v1'
-      );
+      expect(
+        (await runDomainAction(db, 'github-breaking-changes', [b.id], locale)).markdown
+      ).toContain('removes v1');
       for (const period of ['daily', 'weekly'] as const) {
         const briefing = await generateBriefing(db, hub.id, period, locale, undefined, now);
         expect(getBriefing(db, briefing.id)).toEqual(briefing);
@@ -441,12 +452,16 @@ describe('Bilingual evidence and actions', () => {
       expect(actions.deleteBriefing.run(db, { id: history[0].id })).toBe(true);
       expect(getBriefing(db, history[0].id)).toBeNull();
       const note = { ...compare, title: '../work: notes' };
-      const [path1, path2] = await Promise.all([archiveMarkdown(dir, note), archiveMarkdown(dir, note)]);
+      const [path1, path2] = await Promise.all([
+        archiveMarkdown(dir, note),
+        archiveMarkdown(dir, note),
+      ]);
       expect(path.dirname(path1)).toBe(dir);
       expect(path1).not.toBe(path2);
       expect(fs.readFileSync(path2, 'utf8')).toEqual(renderMarkdown(note));
       expect(renderMarkdown(note)).toMatch(/^---\ntitle:/);
-      expect(renderMarkdown(note)).toContain('[1](<https://example.org/Paper>)');
+      expect(renderMarkdown(note)).toContain(compare.markdown);
+      expect(renderMarkdown(note)).toContain('](<https://example.org/Paper>)');
     }
   );
 
@@ -482,9 +497,9 @@ describe('Bilingual evidence and actions', () => {
     expect(upgraded.provenance).toBe('dsh_live');
     expect(await highlights(db, input, undefined, now)).toEqual(upgraded);
     db.unsubscribeSource(a.id);
-    expect((await highlights(db, input, undefined, now)).citations.map((c) => c.itemId)).not.toContain(
-      old.id
-    );
+    expect(
+      (await highlights(db, input, undefined, now)).citations.map((c) => c.itemId)
+    ).not.toContain(old.id);
     let sent = '';
     const response = await answerQuestion(
       db,
@@ -583,12 +598,17 @@ describe('Bilingual evidence and actions', () => {
         seedReport: { syncedSources: 0, totalItems: 1 },
         settings: { locale: 'zh-CN' },
       });
-      const xml = '<opml><body><outline text="News" xmlUrl="https://example.org/news"/></body></opml>';
+      const xml =
+        '<opml><body><outline text="News" xmlUrl="https://example.org/news"/></body></opml>';
       expect(await worker.call('previewOpml', { content: xml })).toMatchObject({
         sources: [{ title: 'News' }],
       });
       expect(
-        await worker.call('importOpmlOrCsv', { content: xml, format: 'opml', skipInitialSync: true })
+        await worker.call('importOpmlOrCsv', {
+          content: xml,
+          format: 'opml',
+          skipInitialSync: true,
+        })
       ).toMatchObject({ imported: 1 });
       const cards = await worker.call<FeedItem[]>('listItems');
       expect(cards[0].takeaway).toContain('看点');
@@ -599,7 +619,10 @@ describe('Bilingual evidence and actions', () => {
         locale: 'en-US',
         question: 'Compare',
       });
-      expect(result).toMatchObject({ citations: [{ itemId: item.id }], provenance: 'local_extractive' });
+      expect(result).toMatchObject({
+        citations: [{ itemId: item.id }],
+        provenance: 'local_extractive',
+      });
       expect(await worker.call('getCopilotThread', context)).toMatchObject([
         { role: 'user' },
         { role: 'assistant', citations: [{ itemId: item.id }] },
@@ -616,5 +639,193 @@ describe('Bilingual evidence and actions', () => {
     } finally {
       await worker.shutdown();
     }
+  });
+});
+
+describe('Phase 3 reading integrity', () => {
+  it('P1-01 / P1-09 separates identical publishers across pages, venues, mark-read and Highlights', async () => {
+    const feeds = ['one', 'two', 'three'].map(
+      (key) =>
+        db.upsertSource({
+          kind: 'paper',
+          platform: 'rss',
+          title: 'News',
+          canonicalHandle: key,
+          feedUrl: 'https://' + key + '.org/feed',
+          siteUrl: 'https://' + key + '.org',
+        }).record
+    );
+    const items = feeds.map((s, i) => add(String(i), s.id, { partition: 'paper', venue: 'OSDI' }));
+    add('four', feeds[0].id, { partition: 'paper', venue: 'NSDI' });
+    const q = { scope: { kind: 'today' }, groupBy: 'source', limit: 1 } as const;
+    const page = queryStream(db, q, now);
+    expect(new Set(Object.values(page.sourceLabels!)).size).toBe(3);
+    expect(page.sourceLabels![feeds[1].id]).toContain('two.org');
+    const sourceGroup = feeds[0].id;
+    const single = queryStream(db, { ...q, sourceGroup }, now);
+    expect(single.total).toBe(2);
+    expect(
+      queryStream(db, { ...q, sourceGroup, cursor: single.nextCursor }, now).groups[0].key
+    ).toBe(sourceGroup);
+    expect(
+      queryStream(db, { ...q, sourceGroup, scope: { kind: 'venue', venue: 'OSDI' } }, now).total
+    ).toBe(1);
+    expect(
+      (await highlights(db, { scope: q.scope, sourceGroup }, undefined, now)).citations
+    ).toHaveLength(2);
+    expect(
+      (await highlights(db, { scope: q.scope, sourceGroup: feeds[1].id }, undefined, now))
+        .citations[0].itemId
+    ).toBe(items[1].id);
+    expect(markGroupRead(db, q, 'News', now).changed).toBe(0);
+    expect(markGroupRead(db, q, sourceGroup, now).changed).toBe(2);
+    expect(db.getItemById(items[1].id)?.isRead).toBe(false);
+  });
+
+  it('P1-02 saves Discover and muted or unsubscribed items independently of Today and All', () => {
+    const a = source('A'),
+      b = source('B');
+    const rows = [
+      add('one', a.id),
+      add('two', b.id),
+      add('disc', a.id, { sourceId: null, partition: 'discovery' }),
+    ];
+    for (const item of rows) db.toggleItemStar(item.id);
+    db.unsubscribeSource(a.id);
+    actions.setSourceMuted.run(db, { sourceId: b.id, muteFromAll: true });
+    expect(queryStream(db, { scope: { kind: 'starred' } }, now).total).toBe(3);
+    expect(queryStream(db, { scope: { kind: 'all' } }, now).total).toBe(0);
+    expect(queryStream(db, { scope: { kind: 'medium', medium: 'article' } }, now).total).toBe(1);
+  });
+
+  it('P1-03 replaces stale subscription preferences without changing read or starred history', async () => {
+    const { connectors } = await import('../src/core/pipelines/registry.js');
+    const fetch = vi.spyOn(connectors, 'github').mockResolvedValue([]);
+    try {
+      const urlOrHandle = 'owner/project';
+      const a = await actions.subscribeSource.run(db, {
+        urlOrHandle,
+        medium: 'document',
+        hubIds: ['research'],
+        muteFromAll: true,
+      });
+      const item = add('past', a.source.id, { partition: 'paper', medium: 'document' });
+      db.markItemRead(item.id);
+      db.toggleItemStar(item.id);
+      db.unsubscribeSource(a.source.id);
+      expect((await actions.previewSource.run(db, { urlOrHandle })).previous).toMatchObject({
+        medium: 'document',
+        hubIds: ['research'],
+      });
+      const b = await actions.subscribeSource.run(db, {
+        urlOrHandle,
+        medium: 'article',
+        hubIds: ['frontier'],
+        muteFromAll: false,
+      });
+      expect(b.source).toMatchObject({
+        id: a.source.id,
+        config: { medium: 'article' },
+        muteFromAll: false,
+      });
+      expect(
+        listHubs(db)
+          .filter((h) => h.sourceIds.includes(b.source.id))
+          .map((h) => h.id)
+      ).toEqual(['frontier']);
+      expect(db.getItemById(item.id)).toMatchObject({
+        isRead: true,
+        isStarred: true,
+        medium: 'article',
+      });
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('P1-06 keeps technical Markdown byte-for-byte and appends localized references', () => {
+    const markdown =
+      '  values[1]\n```js\narr[1]\n```\n`values[1]` $x[1]$ [1](https://example.org) [1]\n';
+    const citations = [{ itemId: '1', title: 'Paper', url: 'https://example.org/1' }];
+    for (const locale of ['zh-CN', 'en-US'] as const) {
+      const note = renderMarkdown({ title: 'Code', markdown, locale, citations });
+      expect(note).toContain(
+        markdown + '\n\n## ' + (locale === 'zh-CN' ? '参考来源' : 'References')
+      );
+      expect(note).toContain('1. [Paper](<https://example.org/1>)');
+    }
+  });
+
+  it('P1-07 localizes offline digests, message drafts and saved generation languages', async () => {
+    const {
+      generateLocalExtractiveItemDigest: digest,
+      generateLocalExtractiveMessageTriage: triage,
+    } = await import('../src/core/local-extractive.js');
+    const item = add('study', source('A').id);
+    for (const partition of ['video', 'podcast', 'paper', 'newsletter'] as const) {
+      expect(digest({ ...item, partition }, [], 'en-US')).not.toMatch(/\p{Script=Han}/u);
+      expect(digest({ ...item, partition }, [], 'zh-CN')).toMatch(/\p{Script=Han}/u);
+    }
+    const msg = db.upsertMessage({
+      platform: 'telegram',
+      bridgeType: 'public',
+      threadName: 'Lab',
+      senderName: 'Ada',
+      body: 'Is it ready?',
+      dedupeKey: 'm',
+    }).record;
+    const en = triage(msg, 'en-US');
+    expect(en.draftReply).toContain('check');
+    expect(triage(msg, 'zh-CN').draftReply).toBe(en.draftReply);
+    expect(triage({ ...msg, body: '准备好了吗？' }, 'en-US').draftReply).toContain('收到');
+    db.saveMessageTriage(msg.id, en.summary, en.draftReply, 'local_extractive', null, 'en-US');
+    expect(db.getMessageById(msg.id)?.aiLocale).toBe('en-US');
+    expect((await runDomainAction(db, 'academic:evaluate', [item.id], 'zh-CN')).markdown).toContain(
+      '评估研究证据'
+    );
+    expect((await runDomainAction(db, 'developer:upgrade', [item.id], 'en-US')).markdown).toContain(
+      'Upgrade checklist'
+    );
+  });
+
+  it('P1-10 excludes unrelated activity and articles at the worker boundary', async () => {
+    const s = source('GitHub');
+    const mixed = ['ReleaseEvent', 'PushEvent', 'releases'].map(
+      (kind, n) =>
+        add('item' + n, s.id, { platform: n === 2 ? 'rss' : 'github', metrics: { kind } }).id
+    );
+    const result = await runDomainAction(db, 'github-breaking-changes', mixed, 'en-US');
+    expect(result.citations.map((c) => c.itemId)).toEqual(mixed.slice(0, 1));
+    expect(() => runDomainAction(db, 'github-breaking-changes', mixed.slice(1), 'en-US')).toThrow();
+  });
+
+  it('P2-06 round trips GitHub connector inputs, modes, and bilingual hub names', async () => {
+    const records = ['@alice', 'owner/project', 'owner/project/commits/main'].map(
+      (s) => db.upsertSource(githubSource(s)).record
+    );
+    const hub = saveHub(db, {
+      title: '科研',
+      titleEn: 'Research',
+      sourceIds: records.map((r) => r.id),
+    });
+    const pack = previewPlugin(JSON.stringify(exportInterestPack(db, { hubId: hub.id })));
+    expect(pack.titleEn).toBe('Research');
+    const { previewSource } = await import('../src/core/pipelines/registry.js');
+    for (const s of pack.sources) {
+      const preview = await previewSource({
+        urlOrHandle: s.canonicalInput!,
+        githubMode: s.githubMode,
+      });
+      expect(records.map((r) => r.feedUrl)).toContain(preview.feedUrl);
+    }
+  });
+
+  it('P2-07 / P2-08 records the rolling seven local dates and removes history with its hub', async () => {
+    const hub = saveHub(db, { title: 'Lab' });
+    const b = await generateBriefing(db, hub.id, 'weekly', 'en-US', undefined, now);
+    expect(b.dateRange).toBe('2026-11-06 – 2026-11-12');
+    expect(b.markdown).toContain('Last 7 Days Briefing');
+    deleteHub(db, hub.id);
+    expect(getBriefing(db, b.id)).toBeNull();
   });
 });

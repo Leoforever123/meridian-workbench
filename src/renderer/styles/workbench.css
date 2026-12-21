@@ -820,6 +820,14 @@ button.warning,
 .group-head button {
   font-size: 12px;
 }
+.group-head button:first-child {
+  min-width: 0;
+  white-space: nowrap;
+}
+.group-head button:first-child span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .group-head .push {
   flex: none;
   color: var(--accent-signal-text);
@@ -908,8 +916,17 @@ button.warning,
   font-size: 13px;
   -webkit-line-clamp: 1;
 }
+.compact .stream-card-meta {
+  flex-direction: column;
+  gap: 1px;
+  align-items: end;
+  max-width: 32%;
+}
 .compact .stream-card-meta span {
-  display: none;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .primary-stage {
   background: var(--bg-surface-2);
@@ -1033,7 +1050,7 @@ summary {
   margin: 18px 0;
 }
 .quick-prompt-grid button,
-.source-row button,
+.source-row button:not(.primary),
 .modal-body > button:not(.primary) {
   background: var(--bg-inset);
   text-align: left;

@@ -107,7 +107,7 @@ export const MessagingInboxStage: React.FC<MessagingInboxStageProps> = ({
             <h2>{m.senderName}</h2>
             <div className="message-text">{m.isRedacted ? t.redacted : m.body}</div>
             <button disabled={isBusy || m.isRedacted} onClick={() => onTriageMessage(m.id)}>
-              {t.digest}
+              {m.aiSummary && m.aiLocale !== settings.locale ? t.regenerate : t.digest}
             </button>
             {m.aiSummary && (
               <section>

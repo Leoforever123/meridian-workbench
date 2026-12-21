@@ -307,6 +307,8 @@ async function dispatch(
       const ambiguous = [];
       const warnings: string[] = [];
       const toSync = [];
+      const failedSourceIds: string[] = [];
+      const feedErrors: string[] = [];
 
       if (platform === 'bilibili') {
         for (const e of entries) {
@@ -382,9 +384,9 @@ async function dispatch(
       if (params.skipInitialSync !== true) {
         const batchRes = await syncSourcesBatched(toSync);
         failed += batchRes.syncErrors.length;
-        for (const err of batchRes.syncErrors) {
-          warnings.push(err);
-        }
+        failedSourceIds.push(...batchRes.failedSourceIds);
+        feedErrors.push(...batchRes.syncErrors);
+        warnings.push(...feedErrors);
       }
       return {
         platform,
@@ -393,6 +395,8 @@ async function dispatch(
         updated,
         skipped,
         failed,
+        failedSourceIds,
+        feedErrors,
         ambiguous,
         warnings,
         unreadCounts: db.getUnreadCounts(),
@@ -449,6 +453,7 @@ async function dispatch(
       const modelId =
         result.provenance === 'dsh_live' ? settings.dshModel : 'local-extractive';
       const updated = db.saveItemDigest(itemId, result.digestMd, result.provenance, modelId, {
+        locale: settings.locale,
         fulltextStatus: effectiveStatus,
         pagesCount: effectiveStatus === 'pdf_extracted' ? pages.length : 0,
         nonBlankPagesCount: effectiveStatus === 'pdf_extracted' ? result.nonBlankPagesCount : 0,
@@ -613,7 +618,8 @@ async function dispatch(
           triaged.summary,
           triaged.draftReply,
           triaged.provenance,
-          modelId
+          modelId,
+          snapshotSettings.locale
         );
         return { message: updated, unreadCounts: db.getUnreadCounts() };
       } finally {
@@ -668,10 +674,7 @@ async function dispatch(
                 }),
             })
           : undefined;
-        const res =
-          grounded && (grounded.provenance === 'dsh_live' || (query.locale ?? db.locale) === 'zh-CN')
-            ? grounded
-            : { answer: result.markdown, provenance: result.provenance };
+        const res = grounded ?? { answer: result.markdown, provenance: result.provenance };
 
         // Never recreate purged Copilot threads if `purgeCopilotHistory` ran while analysis was in flight!
         if (aborter.signal.aborted || copilotPurgeGeneration !== startPurgeGen) {
@@ -686,6 +689,7 @@ async function dispatch(
           id: `a_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
           role: 'assistant',
           content: res.answer,
+          locale: query.locale ?? settings.locale,
           pdfPath: item?.localPdfPath,
           suppliedPages: grounded?.suppliedPages,
           citations: result.citations,

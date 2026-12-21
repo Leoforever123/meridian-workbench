@@ -21,11 +21,14 @@ fs.writeFileSync(
   { mode: 0o600 }
 );
 
+const profile = fs.mkdtempSync(path.join(baseTmp, 'meridian-visual-profile-'));
+const graphical = process.env.MERIDIAN_GRAPHICAL_GATE === '1';
+const appRoot = path.resolve(process.env.MERIDIAN_GATE_APP || rootDir);
 const env = {
   ...process.env,
   MERIDIAN_DATA_DIR: tempDataDir,
   MERIDIAN_VISUAL_GATE_OUT_DIR: outDir,
-  MERIDIAN_OZONE_HEADLESS: '1',
+  MERIDIAN_OZONE_HEADLESS: graphical ? '0' : '1',
 };
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.NODE_OPTIONS;
@@ -35,17 +38,17 @@ const electronBin = fs.existsSync('/usr/lib/electron40/electron')
   : path.join(rootDir, 'node_modules/.bin/electron');
 
 const args = [
-  '--ozone-platform=headless',
-  '--ozone-override-screen-size=1920,1200',
-  rootDir,
+  ...(graphical ? ['--ozone-platform=x11'] : ['--ozone-platform=headless', '--ozone-override-screen-size=1920,1200']),
+  '--user-data-dir=' + profile,
+  appRoot,
 ];
 
 try {
   const res = spawnSync(electronBin, args, {
-    cwd: rootDir,
+    cwd: appRoot,
     env,
     encoding: 'utf8',
-    timeout: 90_000,
+    timeout: graphical ? 210_000 : 150_000,
   });
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.stderr) process.stderr.write(res.stderr);
@@ -56,5 +59,6 @@ try {
     console.log(`[Visual Gate OK] Evidence written to ${outDir}`);
   }
 } finally {
+  fs.rmSync(profile, { recursive: true, force: true });
   fs.rmSync(tempDataDir, { recursive: true, force: true });
 }

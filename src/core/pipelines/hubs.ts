@@ -66,15 +66,29 @@ export function reorderHubs(ledger: MeridianDatabase, ids: string[]) {
 }
 
 export function deleteHub(ledger: MeridianDatabase, id: string) {
-  return Boolean(ledger.db.prepare('DELETE FROM interest_hubs WHERE id=?').run(id).changes);
+  return ledger.transaction(() => {
+    ledger.db.prepare('DELETE FROM briefings WHERE hub_id=?').run(id);
+    return Boolean(ledger.db.prepare('DELETE FROM interest_hubs WHERE id=?').run(id).changes);
+  });
 }
 
-export function hubMessages(ledger: MeridianDatabase, hubId: string) {
+export function hubMessages(
+  ledger: MeridianDatabase,
+  hubId: string,
+  filters: {
+    searchQuery?: string;
+    unreadOnly?: boolean;
+  } = {}
+) {
   const rows = ledger.db
     .prepare(
       `SELECT m.id FROM messages m JOIN hub_bridge_sources b
-    ON b.bridge_source_id=m.bridge_source_id WHERE b.hub_id=? ORDER BY m.received_at DESC LIMIT 200`
+    ON b.bridge_source_id=m.bridge_source_id WHERE b.hub_id=?
+    AND (?=0 OR m.is_unread=1)
+    AND instr(lower(m.thread_name || ' ' || m.sender_name || ' ' ||
+      CASE WHEN m.is_redacted THEN '' ELSE m.body END), lower(?)) > 0
+    ORDER BY m.received_at DESC LIMIT 200`
     )
-    .all(hubId);
+    .all(hubId, Number(!!filters.unreadOnly), filters.searchQuery?.trim() ?? '');
   return rows.map((r) => ledger.getMessageById(String(r.id))!);
 }

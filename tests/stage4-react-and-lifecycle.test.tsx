@@ -280,6 +280,7 @@ function createBaseMockBridge() {
       warnings: [`请先登录 ${platform}`],
     }),
     resolveAmbiguousPodcast: async () => ({
+      syncRes: { sourceId: 'podcast', count: 1, error: null },
       source: {} as never,
       unreadCounts: { all: 0, video: 0, podcast: 0, newsletter: 0, paper: 0, discovery: 0, messages: 0 },
     }),
@@ -530,7 +531,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
 
-  async function phaseTwo() {
+  async function phaseTwo(empty = false) {
     const { win, document } = setupLinkedomGlobals(1440);
     const mock = createBaseMockBridge(),
       { api } = mock;
@@ -556,6 +557,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         sourceId: source.id,
         canonicalExternalId: String(index),
         platform: source.platform,
+        metrics: label === 'Alpha' ? { kind: 'releases' } : {},
         title: 'Kernel ' + index,
         url: 'https://example.org/' + index,
         summaryText: 'We propose kernel scheduling improvements. Breaking changes apply.',
@@ -571,6 +573,14 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     add('Alpha', -1, 4);
     add('Gamma', -2, 5, 'paper');
     add('Gamma', -8, 6, 'paper');
+    if (empty) db.db.exec('DELETE FROM items');
+    const feedListeners = new Set<
+      (e: import('../src/shared/ipc-contract.js').SyncProgress) => void
+    >();
+    api.onSyncProgress = (listener) => {
+      feedListeners.add(listener);
+      return () => feedListeners.delete(listener);
+    };
     for (const [name, action] of Object.entries(actions)) {
       Object.assign(api, { [name]: async (p: unknown = {}) => action.run(db, p) });
     }
@@ -655,9 +665,358 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       key,
       change,
       exports,
+      feedListeners,
       add,
     };
   }
+
+  it('P2-01 shows a single first-sync action and distinguishes loading, failure and empty', async () => {
+    const { db, document, feedListeners, el } = await phaseTwo(true);
+    try {
+      const send = async (phase: 'starting' | 'failed' | 'completed') =>
+        act(async () => {
+          for (const listener of feedListeners) listener({ platform: 'feeds', phase });
+        });
+      await send('starting');
+      expect(el('.stream-list').textContent).toContain('正在同步首批订阅');
+      expect(document.body.textContent).not.toContain('今天还没有新内容');
+      await send('failed');
+      expect(el('.stream-list').textContent).toContain('同步失败');
+      expect(document.querySelectorAll('.empty button')).toHaveLength(1);
+      await send('completed');
+      expect(el('.stream-list').textContent).toContain('今天还没有新内容');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P2-02 / P2-03 keeps persisted counts, scroll, loaded rows and folds across language changes', async () => {
+    const { db, click, document, el, id, add } = await phaseTwo();
+    try {
+      const more = Array.from({ length: 73 }, (_, i) => add('Alpha', 0, i + 7));
+      db.db.exec('UPDATE items SET is_read=1');
+      await click('nav-all');
+      expect(el('.group-head').textContent).toContain('0 / 76');
+      expect(id('mark-group').hasAttribute('disabled')).toBe(true);
+      await click('more');
+      const target = more.at(-1)!.item;
+      await click('item-' + target.id);
+      await click(el('[data-testid=group-earlier] button'));
+      const list = el('.stream-list');
+      list.scrollTop = 700;
+      await click('language');
+      expect(el('.stream-list')).toBe(list);
+      expect(list.scrollTop).toBe(700);
+      expect(document.querySelectorAll('.stream-card')).toHaveLength(78);
+      expect(id('item-' + target.id).getAttribute('aria-pressed')).toBe('true');
+      expect(id('group-earlier').querySelector('.stream-card')).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P2-04 advances through surviving unread cards and restores focus', async () => {
+    const { db, document, click, key, id, el, second, third, add } = await phaseTwo();
+    try {
+      const fourth = add('Alpha', 0, 7);
+      await click('filter-unread');
+      await key('j');
+      expect(el('.monograph-title').textContent).toBe(second.item.title);
+      expect(document.activeElement).toBe(id('item-' + third.item.id));
+      await key('j');
+      expect(el('.monograph-title').textContent).toBe(third.item.title);
+      expect(document.activeElement).toBe(id('item-' + fourth.item.id));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P1-08 filters message-only hubs and preserves the active hub on reselection', async () => {
+    const { db, document, click, change, el, id, api } = await phaseTwo();
+    try {
+      const msg = db.upsertMessage({
+        platform: 'telegram',
+        bridgeType: 'public',
+        threadName: 'Lab',
+        senderName: 'Ada',
+        body: 'Helium experiment',
+        dedupeKey: 'abc',
+      }).record;
+      await api.updateHub!({ hubId: 'research', bridgeSourceIds: [msg.bridgeSourceId!] });
+      await click('add');
+      await click('loginTab');
+      api.syncSessionSubscriptions = async (platform) => ({
+        platform,
+        authenticated: true,
+        imported: 0,
+        updated: 0,
+        skipped: 0,
+        ambiguous: [],
+        warnings: [],
+      });
+      await click('sync-youtube');
+      await act(async () => {
+        dispatchDomKeyDown(window, { key: 'Escape' });
+      });
+      await click('hub-research');
+      expect(id('hub-research').textContent).toContain('1');
+      expect(el('.stream-list').textContent).toContain('Helium');
+      expect(document.querySelector('.stream-list .empty')).toBeNull();
+      await click('hub-research');
+      expect(el('.stream-list').textContent).toContain('Helium');
+      await change(el('.search-input'), 'missing');
+      expect(el('.stream-list').textContent).not.toContain('Helium');
+      await change(el('.search-input'), 'helium');
+      expect(el('.stream-list').textContent).toContain('Helium');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P1-09 reapplies current search, unread and starred filters after Discover refresh', async () => {
+    const { db, mock, first, api, click, el, change, document } = await phaseTwo();
+    try {
+      mock.itemsByPartition.discovery = [{ ...first.item, partition: 'discovery' }];
+      const load = vi
+        .spyOn(api, 'listItems')
+        .mockImplementation(async (q) =>
+          q.searchQuery || q.starredOnly || q.unreadOnly ? [] : [first.item]
+        );
+      await click('nav-discovery');
+      await change(el('.search-input'), 'missing');
+      for (const f of ['unread', 'star']) {
+        await click('filter-' + f);
+        await click(el('.tuner-panel button.primary'));
+        expect(load.mock.calls.at(-1)?.[0]).toMatchObject({
+          searchQuery: 'missing',
+          unreadOnly: f === 'unread',
+          starredOnly: f === 'star',
+        });
+        expect(document.querySelector('.stream-card')).toBeNull();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P1-04 / P2-05 opens direct enclosures externally and restores media or preserves PDF on login failure', async () => {
+    const { db, api, click, id, document, key, first } = await phaseTwo();
+    try {
+      const open = vi.spyOn(api, 'openExternalSafe');
+      db.upsertItem({
+        ...first.item,
+        sourceId: null,
+        platform: 'rss',
+        canonicalExternalId: 'movie',
+        medium: 'video',
+        partition: 'video',
+        mediaUrl: 'https://example.org/sample.mp4',
+      });
+      await click('nav-video');
+      await click('embed');
+      expect(open).toHaveBeenCalledWith('https://example.org/sample.mp4');
+      db.upsertItem({
+        ...first.item,
+        sourceId: null,
+        platform: 'youtube',
+        canonicalExternalId: 'clip',
+        publishedAt: new Date(2026, 10, 12, 11).toISOString(),
+        medium: 'video',
+        partition: 'video',
+      });
+      db.upsertItem({
+        ...first.item,
+        sourceId: null,
+        platform: 'rss',
+        canonicalExternalId: 'paper',
+        medium: 'paper',
+        partition: 'paper',
+        pdfUrl: 'https://example.org/p.pdf',
+      });
+      api.openProviderLogin = async () => {
+        throw Error('offline');
+      };
+      for (const kind of ['video', 'paper']) {
+        await click('nav-all');
+        await click('nav-' + kind);
+        await click('embed');
+        expect(document.getElementById('stage-embed-slot')).toBeTruthy();
+        await click('add');
+        await click('loginTab');
+        await click('login-youtube');
+        await key('Escape');
+        expect(id('read').getAttribute('aria-selected')).toBe(String(kind === 'video'));
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P1-05 shows provider guidance and retries only failed subscriptions inline', async () => {
+    const { db, api, click, id, el } = await phaseTwo();
+    try {
+      await click('language');
+      api.syncSessionSubscriptions = async (platform) => ({
+        platform,
+        authenticated: true,
+        imported: 2,
+        updated: 0,
+        skipped: 0,
+        failed: 2,
+        failedSourceIds: ['one', 'two'],
+        ambiguous: [],
+        warnings: ['YouTube 请求失败 HTTP 429，请稍后重试'],
+      });
+      api.syncSources = vi.fn(async () => ({
+        syncedOk: 2,
+        syncFailed: 0,
+        syncErrors: [],
+        failedSourceIds: [],
+        unreadCounts: db.getUnreadCounts(),
+      }));
+      await click('add');
+      await click('loginTab');
+      await click('sync-youtube');
+      expect(id('wizard').textContent).toContain('2 imported, 2 failed');
+      expect(id('wizard').textContent).toContain('HTTP 429');
+      expect(id('wizard').textContent).toContain('Takeout');
+      await click(el('[data-testid=sync-youtube] + button'));
+      expect(api.syncSources).toHaveBeenCalledWith(['one', 'two']);
+      expect(id('wizard').textContent).not.toContain('2 failed');
+      api.syncSessionSubscriptions = async (platform) => ({
+        platform,
+        authenticated: true,
+        imported: 1,
+        updated: 0,
+        skipped: 0,
+        failed: 2,
+        ambiguous: [],
+        failedSourceIds: ['show'],
+        feedErrors: ['Show A HTTP 503'],
+        warnings: ['Show B match failed', 'Show A HTTP 503'],
+      });
+      await click('sync-spotify');
+      await click(el('[data-testid=sync-spotify] + button'));
+      expect(api.syncSources).toHaveBeenLastCalledWith(['show']);
+      expect(id('wizard').textContent).toContain('1 imported, 1 failed');
+      expect(id('wizard').textContent).toContain('Show B match failed');
+      expect(id('wizard').textContent).not.toContain('HTTP 503');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P1-07 / P1-10 regenerates result language and scopes batch extraction to PDF links', async () => {
+    const { db, click, id, key, first, win, api } = await phaseTwo();
+    try {
+      await click('action-academic:evaluate');
+      expect(id('result').textContent).toContain('评估研究证据');
+      await act(async () => {
+        dispatchDomKeyDown(win, { key: 'l', altKey: true });
+      });
+      await click(
+        Array.from(id('result').querySelectorAll('button')).find(
+          (b) => b.textContent === 'Regenerate in English'
+        )!
+      );
+      expect(id('result').textContent).toContain('Research evidence');
+      await key('Escape');
+      const pdf = db.upsertItem({
+        ...first.item,
+        sourceId: null,
+        platform: 'rss',
+        canonicalExternalId: 'download',
+        medium: 'paper',
+        partition: 'paper',
+        pdfUrl: 'https://example.org/p.pdf',
+      });
+      api.extractPaperBatch = vi.fn(async () => [{ itemId: pdf.id, pagesCount: 2 }]);
+      await click('nav-paper');
+      expect(id('extract-batch').textContent).toContain('1');
+      await click('extract-batch');
+      expect(api.extractPaperBatch).toHaveBeenCalledWith({ itemIds: [pdf.id] });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P2-09 / P2-10 / P2-12 resets confirmations, stacks Settings → palette → Add and switches import formats', async () => {
+    const { db, click, el, key, id, win, document, change } = await phaseTwo();
+    try {
+      const settings = () => click(el('#rail-open-settings-btn'));
+      await settings();
+      await click(
+        Array.from(id('settings').querySelectorAll('button')).find(
+          (b) => b.textContent === dictionaries['zh-CN'].purge
+        )!
+      );
+      expect(id('settings').textContent).toContain('确认清除助手历史');
+      await key('Escape');
+      await settings();
+      expect(id('settings').textContent).not.toContain('确认清除助手历史');
+      await act(async () => {
+        dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
+      });
+      await click('cmd-add');
+      expect(id('settings').getAttribute('aria-hidden')).toBe('true');
+      expect(id('wizard').getAttribute('aria-hidden')).toBeNull();
+      expect(id('wizard').contains(document.activeElement)).toBe(true);
+      await change(el('#add-src-url'), 'example.org');
+      await act(async () => {
+        dispatchDomKeyDown(win, { key: 'l', altKey: true });
+      });
+      expect((el('#add-src-url') as HTMLInputElement).value).toBe('example.org');
+      await click('bulkTab');
+      await change(el('#import-format-select'), 'youtube_csv');
+      await click('loginTab');
+      await click(
+        Array.from(id('wizard').querySelectorAll('button')).find((b) => b.textContent === 'OPML')!
+      );
+      expect((el('#import-format-select') as HTMLSelectElement).value).toBe('opml');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P2-11 preserves a failed question and clears only after successful retry', async () => {
+    const { db, api, click, el, change } = await phaseTwo();
+    try {
+      const ask = vi.spyOn(api, 'askCopilot').mockRejectedValueOnce(Error('offline'));
+      await click('assistant-toggle');
+      const input = el('#copilot-prompt-textarea') as HTMLTextAreaElement;
+      await change(input, 'How is it measured?');
+      const submit = () =>
+        act(async () => {
+          el('.copilot-pane form').dispatchEvent(
+            new Event('submit', { bubbles: true, cancelable: true })
+          );
+        });
+      await submit();
+      expect(input.value).toBe('How is it measured?');
+      expect(el('.copilot-pane form button').textContent).toBe('重试');
+      const createdAt = new Date().toISOString();
+      ask.mockResolvedValueOnce({
+        provenance: 'local_extractive',
+        thread: [
+          { role: 'user', id: 'q', content: input.value, createdAt },
+          { role: 'assistant', id: 'a', content: '本地回答', locale: 'zh-CN', createdAt },
+        ],
+      });
+      await submit();
+      expect(ask).toHaveBeenCalledTimes(2);
+      expect(input.value).toBe('');
+      await click('language');
+      await click('regenerate-a');
+      expect(ask).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          locale: 'en-US',
+          question: 'How is it measured?',
+        })
+      );
+    } finally {
+      db.close();
+    }
+  });
 
   it('switches locale live, keeps English chrome clean, and uses SQLite groups, filters, pagination and density', async () => {
     const { document, db, click, el, id, change, add, first } = await phaseTwo();
@@ -683,6 +1042,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       await click('filter-any');
       await change(id('density'), 'compact');
       expect(document.querySelector('.stream-card-excerpt')).toBeNull();
+      expect(el('.compact .stream-card-meta span').textContent).toBeTruthy();
       await change(id('density'), 'comfortable');
       for (let i = 7; i < 68; i++) add('Alpha', -3, i);
       await change(id('group'), 'timeline');
@@ -880,13 +1240,21 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         await key('Escape');
       }
       await click('history');
-      expect(el('.modal-card.history').querySelectorAll('.modal-body button')).toHaveLength(2);
+      expect(el('.modal-card.history').querySelectorAll('.modal-body button:first-child')).toHaveLength(2);
+      const remove = el('.history [data-testid^="delete-"]:last-child');
+      const other = Array.from(document.querySelectorAll<HTMLElement>('.history [data-testid^="delete-"]'))[1];
+      expect(remove).not.toBe(other);
+      expect(el('.modal-card.history').textContent).toMatch(/zh-CN · \d{4}-\d{2}-\d{2}/);
+      await click(other);
+      expect(actions.listBriefings.run(db, { hubId: hub.id })).toHaveLength(2);
+      await click(other);
+      expect(actions.listBriefings.run(db, { hubId: hub.id })).toHaveLength(1);
       await click(el('.history .modal-body button'));
       await click('export-result');
       await click('export-archive');
       expect(db.getWorkbenchSettings().notesDirectory).toBeTruthy();
       await act(async () => {
-        await vi.waitFor(() => expect(exports[2]).toContain('周报'));
+        await vi.waitFor(() => expect(exports[2]).toContain('最近 7 天简报'));
       });
       await key('Escape');
       await click('export-item');
@@ -1084,15 +1452,24 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         await click('login-' + p);
         expect(document.getElementById('stage-embed-slot')).toBeTruthy();
         await click('sync-login');
-        expect(id('wizard').textContent).toContain('导入 3 · 更新 2 · 跳过 1 · 失败 0');
+        expect(id('wizard').textContent).toContain('已导入 3 个 · 更新 2 · 跳过 1');
       }
       expect(logins).toEqual(['bilibili', 'youtube', 'spotify']);
       expect(id('wizard').textContent).toContain('确认播客订阅源');
       const feeds: string[] = [];
       api.resolveAmbiguousPodcast = async ({ feedUrl }) => {
         feeds.push(feedUrl);
-        return { source: first.source, unreadCounts: db.getUnreadCounts() };
+        return { source: first.source, unreadCounts: db.getUnreadCounts(), syncRes: { sourceId: first.source.id, count: 1, error: null } };
       };
+      const saved = api.resolveAmbiguousPodcast;
+      api.resolveAmbiguousPodcast = async (payload) => ({
+        ...await saved(payload), syncRes: {sourceId:first.source.id,count:0,error:'HTTP 503'},
+      });
+      await click('resolve-podcast');
+      expect(id('wizard').textContent).toContain('HTTP 503');
+      expect(id('resolve-podcast').textContent).toContain('重试');
+      api.resolveAmbiguousPodcast = saved;
+      feeds.length = 0;
       await click('resolve-podcast');
       expect(feeds).toEqual(['https://example.org/feed']);
       expect(id('wizard').textContent).not.toContain('确认播客订阅源');
@@ -1148,6 +1525,14 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       await change(address, 'owner/project');
       await submit();
       expect(id('wizard').textContent).toContain('Example release');
+      const subscribe = api.subscribeSource;
+      api.subscribeSource = async () => {
+        throw Error('offline');
+      };
+      await submit();
+      expect(el('[role=alert]').textContent).toBe(dictionaries['zh-CN'].offline);
+      expect(address.value).toBe('owner/project');
+      api.subscribeSource = subscribe;
       await change(el('#add-src-kind'), 'document');
       await change(el('.checks input'), true);
       await change(el('.sources-add-form > label input[type=checkbox]'), true);

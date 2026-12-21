@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { FeedItem, Locale } from '../../shared/types.js';
 import type { Analysis, Briefing, HighlightQuery, QuestionInput } from '../../shared/workbench.js';
 import type { MeridianDatabase } from '../database.js';
+import { briefingRange, isGitHubRelease, sourceName } from '../../shared/reading.js';
 import { getHub, hubMessages } from './hubs.js';
 import { midnight, streamEvidence } from './streams.js';
 import { cleanText, excerpt, itemTakeaway } from './takeaways.js';
@@ -12,14 +13,22 @@ export type Upgrade = (
   content: string,
   signal?: AbortSignal
 ) => Promise<string | null>;
-const label = (item: FeedItem) =>
-  cleanText([item.venue, item.sourceTitle || item.author || item.platform].filter(Boolean).join(' · '));
+const label = (item: FeedItem, locale: Locale) =>
+  cleanText(
+    [item.venue, sourceName(item.sourceTitle || item.author || item.platform, locale)]
+      .filter(Boolean)
+      .join(' · ')
+  );
 const references = (items: FeedItem[]) =>
   items.map(({ id, title, url }) => ({ itemId: id, title, url }));
 const empty = (locale: Locale) =>
   locale === 'zh-CN' ? '当前范围没有可引用的内容。' : 'No evidence in this scope yet.';
 
-export function selectItems(db: MeridianDatabase, ids: string[], projection: 'full' | 'card' = 'full') {
+export function selectItems(
+  db: MeridianDatabase,
+  ids: string[],
+  projection: 'full' | 'card' = 'full'
+) {
   return [...new Set(ids)].map((id) => {
     const item = db.getItemById(id, projection);
     if (!item) throw new Error(`Unknown item ${id}`);
@@ -56,7 +65,10 @@ async function analyze(
   const budget = Math.floor(18000 / items.length);
   const content = items
     .map((item, i) =>
-      `[${i + 1}] ${label(item)} · ${item.title}\n${item.contentMd || item.summaryText}`.slice(0, budget)
+      `[${i + 1}] ${label(item, locale)} · ${item.title}\n${item.contentMd || item.summaryText}`.slice(
+        0,
+        budget
+      )
     )
     .join('\n');
   const text = await upgrade(
@@ -93,15 +105,19 @@ function localHighlights(items: FeedItem[], locale: Locale) {
     .map((item, i) => {
       const summary = excerpt(item.summaryText || item.title);
       const other = items.findIndex(
-        (b, j) => j !== i && label(b) !== label(item) && sharedTopic(item, b)
+        (b, j) => j !== i && label(b, locale) !== label(item, locale) && sharedTopic(item, b)
       );
-      const partner = other >= 0 ? other : items.findIndex((b, j) => j > i && label(b) !== label(item));
-      const first = `${label(item)} · ${summary}`;
-      if (partner < 0) return `- ${zh ? '关注' : 'Watch'} **${label(item)}** · ${summary} [${i + 1}]`;
+      const partner =
+        other >= 0
+          ? other
+          : items.findIndex((b, j) => j > i && label(b, locale) !== label(item, locale));
+      const first = `${label(item, locale)} · ${summary}`;
+      if (partner < 0)
+        return `- ${zh ? '关注' : 'Watch'} **${label(item, locale)}** · ${summary} [${i + 1}]`;
       const paired = items[partner];
       const topic = sharedTopic(item, paired);
       const lead = topic ? `**${topic}** · ` : '';
-      return `- ${lead}${first}${zh ? '。对照' : ' — compare with '}${label(paired)} · ${excerpt(paired.title)} [${i + 1}][${partner + 1}]`;
+      return `- ${lead}${first}${zh ? '。对照' : ' — compare with '}${label(paired, locale)} · ${excerpt(paired.title)} [${i + 1}][${partner + 1}]`;
     })
     .join('\n');
 }
@@ -116,9 +132,9 @@ export async function highlights(
   const locale = query.locale ?? db.locale;
   const scopeId =
     scope.kind === 'today' ? midnight(now) : scope.kind === 'hub' ? scope.hubId : scope.venue;
-  const items = streamEvidence(db, { scope }, now, undefined, 10);
+  const items = streamEvidence(db, { ...query, groupBy: 'source' }, now, undefined, 10);
   const hash = createHash('sha256')
-    .update(JSON.stringify(items.map((i) => [i.id, i.revision, label(i)])))
+    .update(JSON.stringify([query, items.map((i) => [i.id, i.revision, label(i, locale)])]))
     .digest('hex');
   const args = [scope.kind, scopeId, locale, hash];
   const cached = db.db
@@ -143,7 +159,8 @@ export async function highlights(
       );
     }
   );
-  if (cached && result.provenance === 'local_extractive') return JSON.parse(String(cached.result_json));
+  if (cached && result.provenance === 'local_extractive')
+    return JSON.parse(String(cached.result_json));
   db.db
     .prepare(
       `INSERT OR REPLACE INTO syntheses(scope_kind,scope_id,kind,locale,input_hash,result_json)
@@ -153,14 +170,19 @@ export async function highlights(
   return result;
 }
 
-export function compareItems(db: MeridianDatabase, ids: string[], locale: Locale, upgrade?: Upgrade) {
+export function compareItems(
+  db: MeridianDatabase,
+  ids: string[],
+  locale: Locale,
+  upgrade?: Upgrade
+) {
   const items = selectItems(db, ids);
   if (items.length < 2) throw new Error('Select at least two distinct items');
   const zh = locale === 'zh-CN';
   const header = zh ? '| 来源 | 条目 | 看点 |' : '| Source | Item | Key finding |';
   const rows = items.map(
     (item, i) =>
-      `| ${label(item)} | ${cleanText(item.title)} [${i + 1}] | ${excerpt(item.summaryText || item.contentMd, cleanText(item.title))} |`
+      `| ${label(item, locale)} | ${cleanText(item.title)} [${i + 1}] | ${excerpt(item.summaryText || item.contentMd, cleanText(item.title))} |`
   );
   const topic = sharedTopic(items[0], items[1]);
   const analysis = topic
@@ -172,7 +194,7 @@ export function compareItems(db: MeridianDatabase, ids: string[], locale: Locale
       : 'Check whether these findings apply under the same conditions.';
   const detail = items.map(
     (item, i) =>
-      `${label(item)} · ${item.fulltextStatus === 'abstract_only' ? (zh ? '摘要' : 'summary') : zh ? '全文' : 'full text'} [${i + 1}]`
+      `${label(item, locale)} · ${item.fulltextStatus === 'abstract_only' ? (zh ? '摘要' : 'summary') : zh ? '全文' : 'full text'} [${i + 1}]`
   );
   const markdown = [
     header,
@@ -211,8 +233,15 @@ export async function generateBriefing(
     midnight(now, period === 'weekly' ? -6 : 0),
     15
   );
+  const dateRange = briefingRange(now, period);
   const heading =
-    period === 'daily' ? (zh ? '日报' : 'Daily briefing') : zh ? '周报' : 'Weekly briefing';
+    period === 'daily'
+      ? zh
+        ? '日报'
+        : 'Daily briefing'
+      : zh
+        ? '最近 7 天简报'
+        : 'Last 7 Days Briefing';
   const markdown = [
     `# ${cleanText(title)} · ${heading}`,
     '',
@@ -222,26 +251,32 @@ export async function generateBriefing(
     zh ? '## 按来源追踪' : '## Source notes',
     ...items.map(
       (item, i) =>
-        `- **${label(item)}** · ${cleanText(item.title)} — ${itemTakeaway(db, item, locale)} [${i + 1}]`
+        `- **${label(item, locale)}** · ${cleanText(item.title)} — ${itemTakeaway(db, item, locale)} [${i + 1}]`
     ),
   ].join('\n');
   const result = await analyze(
     items,
     locale,
     markdown,
-    `Write a structured ${period} briefing in Markdown with highlights and source notes.`,
+    `Write a structured ${heading} covering ${dateRange} in Markdown with highlights and source notes.`,
     upgrade,
     (t) => /^# /m.test(t) && /^## /m.test(t)
   );
+  // The hub may have been removed while waiting for a model response.
+  getHub(db, hubId);
   const briefing: Briefing = {
     ...result,
+    dateRange,
+    markdown: dateRange + '\n\n' + result.markdown,
     id: randomUUID(),
     createdAt: now.toISOString(),
     hubId,
     period,
   };
   db.db
-    .prepare('INSERT INTO briefings(id,hub_id,period,locale,created_at,result_json) VALUES(?,?,?,?,?,?)')
+    .prepare(
+      'INSERT INTO briefings(id,hub_id,period,locale,created_at,result_json) VALUES(?,?,?,?,?,?)'
+    )
     .run(briefing.id, hubId, period, locale, briefing.createdAt, JSON.stringify(briefing));
   return briefing;
 }
@@ -265,7 +300,10 @@ export function runDomainAction(
   locale: Locale,
   upgrade?: Upgrade
 ) {
-  const items = selectItems(db, ids);
+  const release = action === 'github-breaking-changes';
+  const requested = selectItems(db, ids);
+  const items = release ? requested.filter(isGitHubRelease) : requested;
+  if (!items.length) throw new Error('Select a GitHub release');
   const zh = locale === 'zh-CN';
   const absent = zh ? '所给材料未说明' : 'Not specified in the evidence';
   if (action === 'paper-methodology') {
@@ -305,15 +343,31 @@ export function runDomainAction(
       (t) => /\|\s*-{3}/.test(t) && items.every((_, i) => t.includes(`[${i + 1}]`))
     );
   }
-  const release = action === 'github-breaking-changes';
   const plugin = release ? null : getPluginAction(db, action);
-  const heading = plugin?.title ?? (zh ? 'GitHub 版本的不兼容变更' : 'GitHub release breaking changes');
+  const builtIn =
+    action === 'academic:evaluate'
+      ? zh
+        ? '评估研究证据'
+        : 'Research evidence'
+      : action === 'developer:upgrade'
+        ? zh
+          ? '升级检查清单'
+          : 'Upgrade checklist'
+        : null;
+  const heading =
+    builtIn ??
+    plugin?.title ??
+    (zh ? 'GitHub 版本的不兼容变更' : 'GitHub release breaking changes');
   const terms = plugin?.prompt.match(/[\p{L}]{3,}/gu) ?? [];
   const pattern = release
     ? /break(?:ing)?|incompatible|remov|deprecat|migration|不兼容|移除|废弃|迁移/i
-    : terms.length
-      ? new RegExp(terms.join('|'), 'i')
-      : undefined;
+    : action === 'academic:evaluate'
+      ? /method|metric|evaluat|limitation|方法|评估|指标|限制/i
+      : action === 'developer:upgrade'
+        ? /breaking|migration|deprecated|upgrade|不兼容|迁移|废弃|升级/i
+        : terms.length
+          ? new RegExp(terms.join('|'), 'i')
+          : undefined;
   const rows = items.map((item, i) => {
     const evidence = excerpt(
       item.contentMd || item.summaryText,
@@ -352,7 +406,11 @@ export async function answerQuestion(
     items = selectItems(db, kind === 'item' ? [id] : (q.itemIds ?? []));
   } else {
     const scope: import('../../shared/workbench.js').StreamScope =
-      kind === 'hub' ? { kind, hubId: id } : kind === 'venue' ? { kind, venue: id } : { kind: 'all' };
+      kind === 'hub'
+        ? { kind, hubId: id }
+        : kind === 'venue'
+          ? { kind, venue: id }
+          : { kind: 'all' };
     // Search the entire membership before applying the prompt budget. Include older
     // matches even when a single channel has hundreds of more recent posts.
     const matches = terms.length ? streamEvidence(db, { scope, searchQuery: terms.join(' ') }) : [];

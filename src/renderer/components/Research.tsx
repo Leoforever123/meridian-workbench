@@ -1,6 +1,13 @@
 import React from 'react';
 import { ChevronDown, RefreshCw, Download, ArrowUp, ArrowDown } from 'lucide-react';
-import { Language, useStrings, hubTitle, type Strings } from '../i18n/index.js';
+import {
+  Language,
+  useStrings,
+  hubTitle,
+  displaySource,
+  syncProblem,
+  type Strings,
+} from '../i18n/index.js';
 import type { SourceRecord, WorkbenchSettings } from '../../shared/types.js';
 import type {
   InterestHub,
@@ -224,7 +231,11 @@ export function HubForm({
       )}
       <h3>{t.choose}</h3>
       {!sources.length && <small>{t.noSources}</small>}
-      <Checks options={sources} values={sourceIds} set={setSources} />
+      <Checks
+        options={sources.map((s) => ({ id: s.id, title: displaySource(s.title, t) }))}
+        values={sourceIds}
+        set={setSources}
+      />
       {!!bridges.length && (
         <>
           <h3>{t.messages}</h3>
@@ -243,7 +254,7 @@ export function HubForm({
             disabled={busy}
             onClick={() => (confirm ? void save(true) : setConfirm(true))}
           >
-            {confirm ? t.confirm : t.remove}
+            {confirm ? t.removeHub : t.remove}
           </button>
         )}
         <button
@@ -332,22 +343,44 @@ export function Packs({
   }
   async function follow(manifest: Plugins[number]['manifest']) {
     const ids: string[] = [];
-    let errors = 0;
+    const errors: string[] = [];
     for (const s of manifest.sources) {
       try {
         const { source, syncRes } = await api.subscribeSource({
           title: s.title,
-          urlOrHandle: s.url,
+          urlOrHandle: s.canonicalInput ?? s.url,
+          githubMode: s.githubMode,
         });
         ids.push(source.id);
-        if (syncRes.error) errors++;
-      } catch {
-        errors++;
+        if (syncRes.error)
+          errors.push(displaySource(s.title, t) + ' · ' + syncProblem(syncRes.error, t));
+      } catch (err) {
+        errors.push(
+          displaySource(s.title, t) +
+            ' · ' +
+            syncProblem(err instanceof Error ? err.message : t.failed, t)
+        );
       }
     }
-    if (ids.length) await api.createHub({ title: manifest.name, sourceIds: ids });
+    if (ids.length)
+      await api.createHub({
+        title: manifest.name,
+        titleEn: manifest.titleEn,
+        description: manifest.description,
+        sourceIds: ids,
+      });
     await reload();
-    notify(t.added + ' ' + ids.length + ' · ' + t.errors + ' ' + errors);
+    notify(
+      t.added +
+        ' ' +
+        ids.length +
+        ' · ' +
+        t.errors +
+        ' ' +
+        errors.length +
+        ' · ' +
+        errors.join(' · ')
+    );
   }
   return (
     <>
@@ -380,7 +413,7 @@ export function Packs({
           {preview.description}
           {preview.sources.map((s, i) => (
             <small key={i}>
-              {s.title} · {new URL(s.url).host}
+              {displaySource(s.title, t)} · {new URL(s.url).host}
             </small>
           ))}
           {preview.actions.map((a) => (
@@ -428,7 +461,9 @@ export function Packs({
               ? t.academic
               : builtin && m.id === 'developer'
                 ? t.developer
-                : m.name}{' '}
+                : locale === 'en-US' && m.titleEn
+                  ? m.titleEn
+                  : m.name}{' '}
             · {m.version}
           </strong>
           <div className="row">
@@ -469,7 +504,11 @@ export function Packs({
       <h3>{t.packExport}</h3>
       <div className="row">
         {hubs.map((h) => (
-          <button key={h.id} onClick={() => void run(() => exportHub(h.id), false)}>
+          <button
+            data-testid={'download-' + h.id}
+            key={h.id}
+            onClick={() => void run(() => exportHub(h.id), false)}
+          >
             <Download />
             {hubTitle(h, locale)}
           </button>

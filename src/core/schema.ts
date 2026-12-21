@@ -1506,4 +1506,15 @@ const phaseOneMigrations: Array<[number, (db: DatabaseSync) => void]> = [
       id TEXT PRIMARY KEY, manifest_json TEXT NOT NULL, plugin_id TEXT REFERENCES plugins(id) ON DELETE CASCADE);
   `),
   ],
+  [
+    22,
+    (db) => {
+      ensureColumnExists(db, 'messages', 'ai_locale', 'TEXT');
+      db.exec(`
+        UPDATE sources SET title='影视飓风 · MediaStorm'
+          WHERE platform='bilibili' AND title='影视飓风 · MediaStorm (B站大会员原画测试源)';
+        DELETE FROM briefings WHERE hub_id NOT IN (SELECT id FROM interest_hubs);
+      `);
+    },
+  ],
 ];

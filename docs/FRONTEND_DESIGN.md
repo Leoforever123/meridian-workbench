@@ -27,35 +27,14 @@
 
 ## 3. Spatial Architecture, Responsive Breakpoints & Native-View Geometry
 
-```
-┌─────────────┬───────────────────────┬─────────────────────────────────────────┬───────────────────────┐
-│  Left Rail  │     Stream Column     │            Primary Reading /            │   DSH Agent Copilot   │
-│   (204px)   │        (324px)        │         Media Stage (min 480px)         │  (340px, collapsible) │
-├─────────────┼───────────────────────┼─────────────────────────────────────────┼───────────────────────┤
-│ • Meridian  │ • Partition Header    │ [ Reader | Native Browser/PDF ]  [Ctrl+K]│ • Context Pin Chip    │
-│   DSH Status│ • Filter Pills        │ [ Sync Session RSS ]  [ ⚡ DSH Digest ] │ • Provenance Pill     │
-│             │   (Unread / Starred / │ ─────────────────────────────────────── │ • Quick Prompt Chips  │
-│ PARTITIONS  │    OSDI · NSDI · arXiv│                                         │   - 核心观点提炼      │
-│ [1] All     │ ───────────────────── │  MODE A: Editorial Monograph / Reader   │   - 论文页级机制拆解  │
-│ [2] Videos  │ ▌ Item Card (Selected)│    • Source / Venue Kicker + Status Pill│   - 播客结构化导读    │
-│     B站·YT  │ ▌ 2px accent left bar │    • Bundled Newsreader Display Title   │   - 待办与回复草稿    │
-│ [3] Podcast │   Source · 12m · Badge│    • Grounded DSH Digest Callout        │ ───────────────────── │
-│     WSJ·RSS │ ───────────────────── │    • Purified GFM + KaTeX Prose OR      │ • Step-Streamed DSH   │
-│ [4] Letters │   Item Card           │      Timed / Untimed Podcast Guide      │   Conversation        │
-│ [5] Papers  │   ...                 │                                         │   (V4.1-Flash / V4-Pro│
-│     OSDI    │                       │  MODE B: Docked Electron WebContentsView│    model selector)    │
-│ [6] Discover│                       │    • Media: persist:meridian-media      │                       │
-│     自主推荐│                       │    • PDF:   meridian-pdf-ephemeral      │ • Inset Prompt Input  │
-│ [7] Messages│                       ├─────────────────────────────────────────┤   (Enter to send)     │
-│ ─────────── │                       │  Persistent Podcast Audio Bar (56px)    │                       │
-│ • Sync / ⚙  │                       │  ▶ 14:22 / 28:40 ───●─── [1.25x] [Seek] │                       │
-└─────────────┴───────────────────────┴─────────────────────────────────────────┴───────────────────────┘
-```
+In v0.2.0 the sidebar starts with Today, All and Starred, followed by Interest Hubs and medium streams. Add & Connect, Packs & Themes and Settings stay in the footer. The stream column holds the active filters, Highlights, sticky unread / total headers and cards. The reader and optional Assistant share the remaining width. Dark, Paper and Matcha use the same layout.
+
+Dialogs open in the order requested. Only the top layer accepts focus. Native views remain hidden until the final overlay closes. `Alt+L` changes locale without closing a form or resetting pagination.
 
 ### Responsive Collapse Breakpoints
-- **`>= 1360px` (Full 4-Pane Desktop, including `1440px` displays)**: `204px` Rail + `324px` Stream + `minmax(480px, 1fr)` Stage + `340px` docked Copilot (`1348px` minimum total).
-- **`1040px – 1359px` (Compact Laptop / Tiled Hyprland Split)**: Copilot automatically switches to a focus-trapped slide-over drawer (`Ctrl+J`), leaving `204px + 324px + 1fr` (`1008px` minimum).
-- **`< 1040px` (Half-Screen Tile)**: Left Rail collapses to a `56px` icon rail with instant tooltips (`56px + 300px + 1fr` = `836px` minimum).
+- At 1360 CSS pixels and above, the Assistant can dock beside the reader.
+- Below 1360 pixels the Assistant opens in a focus-trapped drawer.
+- Below 980 pixels the sidebar opens on demand. Below 760 pixels the list and reader take turns using the available width.
 
 ### Native `WebContentsView` Geometry & Occlusion Sync
 - `#stage-embed-slot` reports CSS viewport coordinates on `ResizeObserver`, `window.resize`, capture-phase `scroll`, and drawer transition completion.
@@ -124,11 +103,11 @@ AI outputs and synced feeds never masquerade as one another; every digest, trans
 ### Keyboard Routing Contract (IME & Embedded-View Safe)
 - **Global Shortcuts** (handled in Main `before-input-event` + Renderer):
   - `Ctrl+K`: Toggle Command Palette (focus-trapped, `aria-modal="true"`).
-  - `Ctrl+J`: Toggle DSH Copilot pane / drawer (`aria-expanded`).
+  - `Ctrl+J`: Toggle the Assistant pane / drawer (`aria-expanded`).
   - `Ctrl+Shift+Escape`: Escape focus from embedded `WebContentsView` back to the active Workbench stream card.
 - **Workbench-Scoped Single-Key Shortcuts** (suppressed whenever `e.isComposing || e.keyCode === 229` for CJK IME, whenever `document.activeElement` is `<input>`, `<textarea>`, `<select>`, or `[contenteditable="true"]`, when an overlay modal is open, or when focus resides inside `WebContentsView`):
   - `j` / `k`: Step next / previous item in stream (`0ms` instant selection, scrolls into view).
-  - `1`–`7`: Switch among the 7 partitions (`All`, `Videos`, `Podcasts`, `Letters`, `Papers`, `Discover`, `Messages`).
+  - `1`–`7`: Switch among the 7 partitions (`All`, `Video`, `Audio`, `Articles`, `Papers & Docs`, `Discover`, `Messages`).
   - `a`: Trigger AI Digest on selected item.
   - `b`: Toggle Stage between `Editorial Reader` and `Native Browser / PDF`.
   - `Space` (when focus is not on a `<button>` or link): Play / pause persistent podcast player.

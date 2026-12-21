@@ -819,6 +819,7 @@ export class MeridianDatabase {
                     : 'local_extractive_3p'
                   : 'none',
               localPdfPath: current.localPdfPath,
+              locale: this.locale,
               generatedAt: new Date().toISOString(),
             }
           : null;
@@ -989,7 +990,8 @@ export class MeridianDatabase {
     aiSummary: string,
     aiDraftReply: string,
     provenance: AiProvenance,
-    modelId?: string | null
+    modelId?: string | null,
+    locale = this.locale
   ): MessageRecord | null {
     const resolvedModelId =
       modelId !== undefined
@@ -1002,10 +1004,10 @@ export class MeridianDatabase {
     this.db
       .prepare(
         `UPDATE messages
-         SET ai_summary = ?, ai_draft_reply = ?, ai_provenance = ?, ai_model_id = ?, is_unread = 0
+         SET ai_summary = ?, ai_draft_reply = ?, ai_provenance = ?, ai_model_id = ?, ai_locale = ?, is_unread = 0
          WHERE id = ?`
       )
-      .run(aiSummary, aiDraftReply, provenance, resolvedModelId, messageId);
+      .run(aiSummary, aiDraftReply, provenance, resolvedModelId, locale, messageId);
     const row = this.db
       .prepare('SELECT * FROM messages WHERE id = ?')
       .get(messageId) as Record<string, unknown> | undefined;
@@ -1330,6 +1332,7 @@ export class MeridianDatabase {
       receivedAt: String(row.received_at),
       isUnread: Number(row.is_unread) === 1,
       priority: (row.priority as 'normal' | 'high' | 'low') ?? 'normal',
+      aiLocale: row.ai_locale === 'en-US' || row.ai_locale === 'zh-CN' ? row.ai_locale : undefined,
       aiSummary: row.ai_summary ? String(row.ai_summary) : null,
       aiDraftReply: row.ai_draft_reply ? String(row.ai_draft_reply) : null,
       aiProvenance: (row.ai_provenance as AiProvenance) ?? 'none',

@@ -28,6 +28,10 @@ import {
 } from 'lucide-react';
 import {
   Language,
+  displaySource,
+  subscriptionError,
+  syncProblem,
+  syncTotals,
   dictionaries,
   hubTitle,
   timestamp,
@@ -67,6 +71,7 @@ import type {
   MarkdownInput,
   QuestionInput,
 } from '../shared/workbench.js';
+import { briefingRange, isGitHubRelease } from '../shared/reading.js';
 import React from 'react';
 import type {
   DshUiProgressPayload,
@@ -234,6 +239,8 @@ export const App: React.FC = () => {
 
   const initialCompact = typeof window !== 'undefined' ? window.innerWidth < 1360 : false;
 
+  const [feedState, setFeedState] = React.useState<'idle' | 'loading' | 'failed'>('idle');
+  const [candidateErrors, setCandidateErrors] = React.useState<Record<string, string>>({});
   const [booting, setBooting] = React.useState(true);
   const [bootError, setBootError] = React.useState<string | null>(null);
   const [activePartition, setActivePartition] = React.useState<PartitionId>('all');
@@ -507,7 +514,14 @@ export const App: React.FC = () => {
   >(null);
   const [note, share] = React.useState<MarkdownInput | null>(null);
   const [history, setHistory] = React.useState<Briefing[]>([]);
-  const [analysis, setAnalysis] = React.useState<{ title: string; result: Analysis }>();
+  const [analysis, setAnalysis] = React.useState<{
+    title: string;
+    result: Analysis;
+    regenerate?: (locale: 'zh-CN' | 'en-US') => Promise<Analysis>;
+  }>();
+  const [deleteId, setDeleteId] = React.useState('');
+  const [extracting, setExtracting] = React.useState(false);
+  const [batchStatus, setBatchStatus] = React.useState('');
   const [pending, setPending] = React.useState(false);
   const job = React.useRef(0);
   const [sessions, setSessions] = React.useState<Partial<Record<Provider, SessionStatus>>>({});
@@ -518,9 +532,10 @@ export const App: React.FC = () => {
   const drafts = React.useRef(new Map<string, string>());
   const [folded, fold] = React.useState<string[]>([]);
   const [sourceGroup, pickSource] = React.useState<string>();
+  const [sourceLabels, setSourceLabels] = React.useState<Record<string, string>>({});
   const [sourceGroups, setSourceGroups] = React.useState<string[]>([]);
   const [page, setPage] = React.useState<StreamPage>();
-  const [loadingPage, setLoadingPage] = React.useState(false);
+  const [loadingPage, setLoadingPage] = React.useState(true);
 
   const [linked, link] = React.useState<FeedItem | null>(null);
   const hub = hubs.find((h) => h.id === hubId);
@@ -530,7 +545,7 @@ export const App: React.FC = () => {
     : venue
       ? { kind: 'venue', venue }
       : activePartition === 'all'
-        ? { kind: view === 'today' ? 'today' : 'all' }
+        ? { kind: view === 'today' ? 'today' : view === 'starred' ? 'starred' : 'all' }
         : {
             kind: 'medium',
             medium:
@@ -566,7 +581,9 @@ export const App: React.FC = () => {
         : t[activePartition]));
   const [hubMessages, setHubMessages] = React.useState<MessageRecord[]>([]);
   const isStream = activePartition !== 'discovery' && activePartition !== 'messages';
-  const queryKey = JSON.stringify(query);
+  // Locale only changes presentation. Keep the current cursor, folds and scroll container.
+  const queryKey = JSON.stringify({ ...query, locale: undefined });
+  const [hubPending, setHubPending] = React.useState(false);
   // Preserve a global result when opening the reader from the messages workspace.
   const pendingCitation = React.useRef<FeedItem | null>(null);
   const catalogSeq = React.useRef(0);
@@ -594,29 +611,40 @@ export const App: React.FC = () => {
     let current = true;
     if (api.queryStream)
       void Promise.all(
-        hubs.map(
-          async (h) =>
-            [
-              h.id,
-              (await api.queryStream({ scope: { kind: 'hub', hubId: h.id }, limit: 1 })).unread,
-            ] as const
-        )
+        hubs.map(async (h) => {
+          const counts = await api.queryStream({ scope: { kind: 'hub', hubId: h.id }, limit: 1 });
+          return [h.id, counts.unread + (counts.messageUnread ?? 0)] as const;
+        })
       )
         .then((values) => {
           if (current) setCounts(Object.fromEntries(values));
         })
         .catch(() => {});
-    if (hubId && api.listHubMessages)
-      void api
-        .listHubMessages({ hubId })
-        .then((list) => {
-          if (current) setHubMessages(list);
-        })
-        .catch(() => {});
     return () => {
       current = false;
     };
-  }, [api, hubs, hubId, unreadCounts]);
+  }, [api, hubs, unreadCounts]);
+  React.useEffect(() => {
+    let current = true;
+    const load = !!hubId && !!api.listHubMessages && !starredOnly && !sourceGroup;
+    setHubPending(load);
+    setHubMessages([]);
+    if (load)
+      void api
+        .listHubMessages({ hubId, searchQuery: query.searchQuery, unreadOnly })
+        .then((list) => {
+          if (current) setHubMessages(list);
+        })
+        .catch(() => {
+          if (current) showToast(text.current.failed);
+        })
+        .finally(() => {
+          if (current) setHubPending(false);
+        });
+    return () => {
+      current = false;
+    };
+  }, [api, hubs, hubId, unreadCounts, query.searchQuery, unreadOnly, starredOnly, sourceGroup]);
   React.useEffect(() => {
     const off = api.onSessionStatus?.((v) => setSessions((s) => ({ ...s, [v.platform]: v })));
     const stop = api.onSyncProgress?.((p) => {
@@ -652,6 +680,7 @@ export const App: React.FC = () => {
     )
       setSelectedItemId(null);
     if (part !== activePartition) setDiscoveryEmpty(false);
+    if (part !== activePartition || id !== hubId) setHubMessages([]);
     setView(next);
     setHubId(id);
     setActivePartition(part);
@@ -665,7 +694,6 @@ export const App: React.FC = () => {
     read(false);
     showSide(false);
     link(null);
-    setHubMessages([]);
     setCopilotContextMode('item');
   }
   const [assistantReady, ready] = React.useState(false);
@@ -676,14 +704,19 @@ export const App: React.FC = () => {
   const copilotIsDrawer = isCopilotOpen && isCompactViewport;
   // Keep lower layers mounted during nested navigation. A new layer only enters the
   // DOM after Main confirms the hide, including drawer transitions caused by resize.
-  const requested: OverlayLayerId[] = [];
-  if (copilotIsDrawer) requested.push('copilot-drawer');
-  if (sideOpen && mobile) requested.push('side');
-  if (isSourcesModalOpen) requested.push('sources');
-  if (isSettingsModalOpen) requested.push('settings');
-  if (dialog) requested.push('dialog');
-  if (note) requested.push('export');
-  if (isCommandPaletteOpen) requested.push('palette');
+  const activeLayers: OverlayLayerId[] = [];
+  if (copilotIsDrawer) activeLayers.push('copilot-drawer');
+  if (sideOpen && mobile) activeLayers.push('side');
+  if (isSourcesModalOpen) activeLayers.push('sources');
+  if (isSettingsModalOpen) activeLayers.push('settings');
+  if (dialog) activeLayers.push('dialog');
+  if (note) activeLayers.push('export');
+  if (isCommandPaletteOpen) activeLayers.push('palette');
+  // Keep surviving layers in opening order even if a command replaces the palette.
+  const requested = [
+    ...overlayOrder.filter((id) => activeLayers.includes(id)),
+    ...activeLayers.filter((id) => !overlayOrder.includes(id)),
+  ];
   const layers = requested.join(',');
   const occlusionCount = requested.length;
   React.useLayoutEffect(() => {
@@ -860,7 +893,10 @@ export const App: React.FC = () => {
       const { activePartition: part, query: q } = snap;
       const current = () =>
         seq === listLoadSeqRef.current &&
-        JSON.stringify(liveFiltersRef.current) === JSON.stringify(snap);
+        liveFiltersRef.current.activePartition === part &&
+        liveFiltersRef.current.includeFilteredDiscovery === snap.includeFilteredDiscovery &&
+        JSON.stringify({ ...liveFiltersRef.current.query, locale: undefined }) ===
+          JSON.stringify({ ...q, locale: undefined });
       setLoadingPage(true);
       try {
         if (part === 'messages') {
@@ -887,12 +923,17 @@ export const App: React.FC = () => {
           if (!current()) return;
           // A prior empty stream or an empty search is not an empty discovery ledger.
           setDiscoveryEmpty(
-            part === 'discovery' && !q.searchQuery && !q.starredOnly && !q.unreadOnly && !list.length
+            part === 'discovery' &&
+              !q.searchQuery &&
+              !q.starredOnly &&
+              !q.unreadOnly &&
+              !list.length
           );
           setPage(undefined);
         } else {
           const next = await api.queryStream({ ...q, cursor });
           if (!current()) return;
+          if (!q.sourceGroup) setSourceLabels(next.sourceLabels ?? {});
           if (!q.sourceGroup) setSourceGroups(next.sourceGroups ?? next.groups.map((g) => g.key));
           setPage((prev) => {
             if (!cursor || !prev) return next;
@@ -938,6 +979,8 @@ export const App: React.FC = () => {
   const visibleCards = groups.flatMap((g) => (folded.includes(g.key) ? [] : g.items));
   React.useEffect(() => {
     if (!booting && !bootError) {
+      navigationAnchor.current = null;
+      setBatchStatus('');
       link(pendingCitation.current);
       pendingCitation.current = null;
       fold([]);
@@ -966,7 +1009,10 @@ export const App: React.FC = () => {
         const srcList = await api.listSources(false);
         setSources(srcList);
         setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
-        updateSyncDiagnosticGroup('syncAll', boot.seedReport.errors, { kind: 'syncAll' });
+        if (boot.seedReport.errors.length) {
+          setFeedState('failed');
+          updateSyncDiagnosticGroup('syncAll', boot.seedReport.errors, { kind: 'syncAll' });
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setBootError(msg);
@@ -984,7 +1030,15 @@ export const App: React.FC = () => {
 
     const unsubDsh = api.onDshStatus?.(setDshStatus);
     const unsubFeeds = api.onSyncProgress?.((event) => {
-      if (event.platform !== 'feeds' || event.phase !== 'completed') return;
+      if (event.platform !== 'feeds') return;
+      setFeedState(
+        event.phase === 'failed' || event.report?.errors.length
+          ? 'failed'
+          : event.phase === 'completed'
+            ? 'idle'
+            : 'loading'
+      );
+      if (event.phase !== 'completed') return;
       if (event.unreadCounts) setUnreadCounts(event.unreadCounts);
       if (event.report)
         updateSyncDiagnosticGroup('syncAll', event.report.errors, { kind: 'syncAll' });
@@ -1067,8 +1121,7 @@ export const App: React.FC = () => {
           setUnreadCounts(res.unreadCounts);
           setDiscoverySettings(res.settings);
           if (reqSeq === discoveryReqSeqRef.current && activePartitionRef.current === 'discovery') {
-            setItems(res.items);
-            setSelectedItemId(res.items[0]?.id ?? null);
+            void reloadItems();
           }
         })
         .catch((err) => {
@@ -1239,20 +1292,111 @@ export const App: React.FC = () => {
   }, [api, selectedItem, showToast]);
 
   // Actions
+  // After reading removes the current row, J and K resume on opposite sides of its gap.
+  const navigationAnchor = React.useRef<{
+    id: string;
+    direction: number;
+    previous?: string;
+    next?: string;
+    focus?: boolean;
+  } | null>(null);
+  const visibleRef = React.useRef(visibleCards);
+  visibleRef.current = visibleCards;
+  React.useLayoutEffect(() => {
+    const anchor = navigationAnchor.current;
+    if (!anchor?.focus || loadingPage) return;
+    anchor.focus = false;
+    const el = streamCardRefs.current.get(anchor.id);
+    if (el && !topmostOverlay) {
+      el.focus({ preventScroll: true });
+      el.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [items, loadingPage]);
   const updateItem = React.useCallback(
     (item: FeedItem) => {
+      // The same work can have different attribution in a hub and in getItem().
       const merge = (prev: FeedItem) =>
-        prev.id === item.id ? { ...prev, ...item, takeaway: prev.takeaway } : prev;
+        prev.id === item.id
+          ? {
+              ...prev,
+              ...item,
+              sourceId: prev.sourceId,
+              sourceTitle: prev.sourceTitle,
+              takeaway: prev.takeaway,
+            }
+          : prev;
       link((prev) => (prev ? merge(prev) : null));
+      const before = visibleRef.current;
+      const old = before.find((c) => c.id === item.id);
+      if (old && old.isRead !== item.isRead) {
+        const delta = item.isRead ? -1 : 1;
+        setPage(
+          (p) =>
+            p && {
+              ...p,
+              unread: p.unread + delta,
+              groups: p.groups.map((g) =>
+                g.items.some((i) => i.id === item.id)
+                  ? { ...g, unread: Math.max(0, g.unread + delta) }
+                  : g
+              ),
+            }
+        );
+      }
       setItems((prev) => prev.map(merge));
       const { query } = liveFiltersRef.current;
       if ((query.starredOnly && !item.isStarred) || (query.unreadOnly && item.isRead)) {
         // Keep the detail open while the filtered list and its counts are refreshed.
-        if (selectedItemIdLiveRef.current === item.id) link((prev) => (prev ? merge(prev) : item));
-        void reloadItems();
+        if (selectedItemIdLiveRef.current === item.id) {
+          link((prev) => (prev ? merge(prev) : item));
+          const index = before.findIndex((i) => i.id === item.id);
+          const dir = navigationAnchor.current?.direction ?? 1;
+          const target = before[index + dir] ?? before[index - dir];
+          if (
+            target &&
+            (navigationAnchor.current ||
+              document.activeElement === streamCardRefs.current.get(item.id))
+          ) {
+            navigationAnchor.current = {
+              id: target.id,
+              direction: dir,
+              previous: before[index - 1]?.id,
+              next: before[index + 1]?.id,
+              focus: true,
+            };
+            setSelectedItemId(target.id);
+          }
+        }
+        bump();
+        if (
+          before.length > 1 &&
+          old &&
+          typeof api.queryStream === 'function' &&
+          liveFiltersRef.current.activePartition !== 'discovery'
+        ) {
+          // Retain the existing cursor, including later pages that have already been loaded.
+          setItems((list) => list.filter((i) => i.id !== item.id));
+          setPage((p) => {
+            if (!p) return p;
+            const unread = Number(!item.isRead);
+            const groups = p.groups
+              .map((g) =>
+                !g.items.some((i) => i.id === item.id)
+                  ? g
+                  : {
+                      ...g,
+                      total: g.total - 1,
+                      unread: g.unread - unread,
+                      items: g.items.filter((i) => i.id !== item.id),
+                    }
+              )
+              .filter((g) => g.total > 0);
+            return { ...p, groups, total: p.total - 1, unread: p.unread - unread };
+          });
+        } else void reloadItems();
       }
     },
-    [reloadItems]
+    [api, reloadItems]
   );
   const handleSelectFeedItem = React.useCallback(
     async (item: FeedItem) => {
@@ -1493,6 +1637,11 @@ export const App: React.FC = () => {
         }
 
         if (item.partition === 'video') {
+          if (!['bilibili', 'youtube'].includes(item.platform)) {
+            const media = item.mediaUrl && parseStrictPublicHttpsUrl(item.mediaUrl);
+            await api.openExternalSafe(media ? media.href : item.url);
+            return;
+          }
           if (
             activePartitionRef.current !== expectedPartition ||
             selectedItemIdLiveRef.current !== item.id
@@ -1570,6 +1719,7 @@ export const App: React.FC = () => {
       }
       const opGen = beginDiagnosticGroupOp('syncAll');
       beginSyncActivity();
+      setFeedState('loading');
       showToast(text.current.busy);
       try {
         const res = await api.syncAllSources();
@@ -1590,6 +1740,7 @@ export const App: React.FC = () => {
         if (clearableKeys.size > 0) {
           setSyncDiagnosticGroups((prev) => prev.filter((g) => !clearableKeys.has(g.key)));
         }
+        setFeedState(res.report.errors.length ? 'failed' : 'idle');
         updateSyncDiagnosticGroup('syncAll', res.report.errors, { kind: 'syncAll' }, opGen);
         try {
           const srcList = await api.listSources(false);
@@ -1605,8 +1756,11 @@ export const App: React.FC = () => {
         if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
           return;
         }
-        showToast(text.current.done);
+        showToast(
+          syncTotals(text.current, res.report.syncedSources, res.report.errors.length, false)
+        );
       } catch (err) {
+        setFeedState('failed');
         if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
           return;
         }
@@ -1717,16 +1871,34 @@ export const App: React.FC = () => {
         }
         // Commit the narrowed `unresolvedIds` set IMMEDIATELY after processing chunks, guarded by `opGen` (`P1-17-B`)
         const unresolvedIds = [...new Set(remainingFailedIds)];
-        updateSyncDiagnosticGroup(
-          groupKey,
-          allSyncErrors,
-          {
-            kind: 'syncSources',
-            groupKey,
-            sourceIds: unresolvedIds,
-          },
-          opGen
+        const platform = groupKey.startsWith('session:') ? (groupKey.slice(8) as Provider) : null;
+        const report = platform && reports[platform];
+        // A retry of known feed IDs cannot resolve a separate provider lookup failure.
+        const providerWarnings = report?.feedErrors
+          ? report.warnings.filter((warning) => !report.feedErrors!.includes(warning))
+          : [];
+        const providerFailures = Math.max(
+          0,
+          (report?.failed ?? 0) - (report?.failedSourceIds?.length ?? 0)
         );
+        const warnings = [...providerWarnings, ...allSyncErrors];
+        const target: SyncRetryTarget =
+          platform && !unresolvedIds.length
+            ? { kind: 'sessionSync', platform }
+            : { kind: 'syncSources', groupKey, sourceIds: unresolvedIds };
+        updateSyncDiagnosticGroup(groupKey, warnings, target, opGen);
+        if (platform && report) {
+          setReports((prev) => ({
+            ...prev,
+            [platform]: {
+              ...report,
+              failed: providerFailures + totalSyncFailed,
+              failedSourceIds: unresolvedIds,
+              feedErrors: allSyncErrors,
+              warnings,
+            },
+          }));
+        }
 
         try {
           const srcList = await api.listSources(false);
@@ -1742,16 +1914,7 @@ export const App: React.FC = () => {
           }
           const refreshMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
           if (unresolvedIds.length > 0) {
-            updateSyncDiagnosticGroup(
-              groupKey,
-              [...allSyncErrors, refreshMsg],
-              {
-                kind: 'syncSources',
-                groupKey,
-                sourceIds: unresolvedIds,
-              },
-              opGen
-            );
+            updateSyncDiagnosticGroup(groupKey, [...warnings, refreshMsg], target, opGen);
           }
           showToast(text.current.failed);
           return;
@@ -1760,7 +1923,9 @@ export const App: React.FC = () => {
         if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
           return;
         }
-        showToast(text.current.done);
+        showToast(
+          syncTotals(text.current, totalSyncedOk, totalSyncFailed + providerFailures, false)
+        );
       } catch (err) {
         if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
           return;
@@ -1790,6 +1955,7 @@ export const App: React.FC = () => {
       endSyncActivity,
       handleSyncAllSources,
       isDiagnosticGroupCurrent,
+      reports,
       reloadItems,
       showToast,
       updateSyncDiagnosticGroup,
@@ -1829,7 +1995,13 @@ export const App: React.FC = () => {
         if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
           return;
         }
-        showToast(text.current.done);
+        showToast(
+          syncTotals(
+            text.current,
+            res.imported + res.updated,
+            res.syncFailed ?? res.syncErrors?.length
+          )
+        );
       } catch (err) {
         if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
           return;
@@ -1877,23 +2049,37 @@ export const App: React.FC = () => {
       const opGen = beginDiagnosticGroupOp(diagKey);
       beginSyncActivity();
       try {
+        const openLogin = async () => {
+          const result = await api.openProviderLogin(platform).catch(() => ({
+            committed: false,
+            stageResetToReader: true,
+            superseded: false,
+          }));
+          if (
+            stageNavSeqRef.current !== syncStartNavSeq ||
+            !isDiagnosticGroupCurrent(diagKey, opGen)
+          )
+            return { loginStageOpened: false, superseded: true };
+          return {
+            loginStageOpened: result.committed === true,
+            superseded: result.superseded,
+            stageResetToReader: result.stageResetToReader,
+          };
+        };
+        if (!loginOnly) setReports((prev) => ({ ...prev, [platform]: undefined }));
         const report: SessionSyncReport = loginOnly
           ? {
               platform,
               authenticated: false,
-              loginStageOpened: (await api.openProviderLogin(platform)).committed === true,
+              ...(await openLogin()),
               imported: 0,
               updated: 0,
               skipped: 0,
               ambiguous: [],
-              warnings: [],
+              warnings: [text.current.connectionError],
             }
           : await api.syncSessionSubscriptions(platform);
         if (!isDiagnosticGroupCurrent(diagKey, opGen)) {
-          return;
-        }
-        if (loginOnly && report.loginStageOpened === false) {
-          if (stageNavSeqRef.current === syncStartNavSeq) showToast(text.current.connectionError);
           return;
         }
         if (!loginOnly) setReports((prev) => ({ ...prev, [platform]: report }));
@@ -1902,12 +2088,13 @@ export const App: React.FC = () => {
             report.failureKind === 'unauthenticated' &&
             !report.loginStageOpened &&
             !report.superseded &&
-            api.openProviderLogin &&
             stageNavSeqRef.current === syncStartNavSeq
           ) {
-            const login = await api.openProviderLogin(platform);
+            const login = await openLogin();
             if (!isDiagnosticGroupCurrent(diagKey, opGen)) return;
-            report.loginStageOpened = login.committed === true;
+            Object.assign(report, login);
+            if (!login.loginStageOpened && !login.superseded)
+              report.warnings = [text.current.connectionError];
           }
           const shouldOpenLoginStage =
             report.loginStageOpened === true ||
@@ -1934,8 +2121,10 @@ export const App: React.FC = () => {
               },
               opGen
             );
+            if (loginOnly && report.warnings.length)
+              setReports((prev) => ({ ...prev, [platform]: report }));
             if (report.warnings[0]) {
-              showToast(text.current.syncError);
+              showToast(syncProblem(report.warnings[0], text.current));
             }
             return;
           }
@@ -2016,11 +2205,14 @@ export const App: React.FC = () => {
         }
         updateSyncDiagnosticGroup(
           diagKey,
-          report.warnings,
-          {
-            kind: 'sessionSync',
-            platform,
-          },
+          report.warnings.length
+            ? report.warnings
+            : report.failed
+              ? [syncTotals(text.current, report.imported, report.failed)]
+              : [],
+          report.failedSourceIds?.length
+            ? { kind: 'syncSources', groupKey: diagKey, sourceIds: report.failedSourceIds }
+            : { kind: 'sessionSync', platform },
           opGen
         );
         try {
@@ -2038,7 +2230,11 @@ export const App: React.FC = () => {
           return;
         }
 
-        showToast(text.current.done);
+        showToast(
+          report.warnings.length && !report.failed
+            ? syncProblem(report.warnings[0], text.current)
+            : syncTotals(text.current, report.imported, report.failed)
+        );
       } catch (err) {
         if (!isDiagnosticGroupCurrent(diagKey, opGen)) {
           return;
@@ -2053,7 +2249,20 @@ export const App: React.FC = () => {
           },
           opGen
         );
-        showToast(text.current.failed);
+        setReports((prev) => ({
+          ...prev,
+          [platform]: {
+            platform,
+            authenticated: false,
+            imported: 0,
+            skipped: 0,
+            updated: 0,
+            failed: 1,
+            warnings: [msg],
+            ambiguous: [],
+          },
+        }));
+        showToast(syncProblem(msg, text.current));
       } finally {
         endDiagnosticGroupOp(diagKey);
         endSyncActivity();
@@ -2148,6 +2357,12 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        if (!e.repeat)
+          void handleSaveWorkbenchSettings({ locale: locale === 'zh-CN' ? 'en-US' : 'zh-CN' });
+        return;
+      }
       const ctrlOrMeta = e.ctrlKey || e.metaKey;
       if (ctrlOrMeta && !e.altKey && !e.shiftKey) {
         const lower = e.key.toLowerCase();
@@ -2216,8 +2431,14 @@ export const App: React.FC = () => {
         } else {
           if (visibleCards.length === 0) return;
           const curIdx = visibleCards.findIndex((it) => it.id === selectedItem?.id);
-          const next = visibleCards[Math.max(0, Math.min(visibleCards.length - 1, curIdx + delta))];
+          const anchor = navigationAnchor.current;
+          const resume = delta > 0 ? anchor?.next : anchor?.previous;
+          const next =
+            curIdx < 0 && anchor
+              ? visibleCards.find((i) => i.id === resume)
+              : visibleCards[Math.max(0, Math.min(visibleCards.length - 1, curIdx + delta))];
           if (next) {
+            navigationAnchor.current = { id: next.id, direction: delta };
             void handleSelectFeedItem(next);
             streamCardRefs.current.get(next.id)?.focus({ preventScroll: true });
             streamCardRefs.current.get(next.id)?.scrollIntoView?.({ block: 'nearest' });
@@ -2266,6 +2487,8 @@ export const App: React.FC = () => {
     api,
     closeOverlayById,
     handleRunItemDigest,
+    handleSaveWorkbenchSettings,
+    locale,
     handleSelectFeedItem,
     handleSelectMessage,
     handleToggleStageMode,
@@ -2444,14 +2667,17 @@ export const App: React.FC = () => {
       fail();
     }
   }
-  async function openResult(title: string, fetch: () => Promise<Analysis>) {
+  async function openResult(
+    title: string,
+    fetch: (locale: 'zh-CN' | 'en-US') => Promise<Analysis>
+  ) {
     const token = ++job.current;
     setPending(true);
     setAnalysis(undefined);
     openDialog('result');
     try {
-      const result = await fetch();
-      if (token === job.current) setAnalysis({ title, result });
+      const result = await fetch(locale);
+      if (token === job.current) setAnalysis({ title, result, regenerate: fetch });
     } catch {
       if (token === job.current) fail();
     } finally {
@@ -2461,6 +2687,7 @@ export const App: React.FC = () => {
   function brief(period: 'daily' | 'weekly' | 'history') {
     if (period === 'history') {
       const token = ++job.current;
+      setDeleteId('');
       setHistory([]);
       openDialog('history');
       void api
@@ -2469,7 +2696,7 @@ export const App: React.FC = () => {
           if (token === job.current) setHistory(list);
         })
         .catch(fail);
-    } else void openResult(t[period], () => api.generateBriefing({ hubId, locale, period }));
+    } else void openResult(t[period], (locale) => api.generateBriefing({ hubId, locale, period }));
   }
   const briefButtons = hubId ? (
     <div className="row brief-actions">
@@ -2487,6 +2714,7 @@ export const App: React.FC = () => {
     }
   };
   async function cite(id: string) {
+    navigationAnchor.current = null;
     const token = ++stageNavSeqRef.current;
     try {
       const found = activePartition === 'messages' ? undefined : itemMap.get(id),
@@ -2534,10 +2762,31 @@ export const App: React.FC = () => {
     select([...next.values()]);
     lastChecked.current = item.id;
   }
-  const domain = (action: string, title: string, list: FeedItem[]) =>
-    void openResult(title, () =>
-      api.runDomainAction({ action, itemIds: list.slice(0, 50).map((i) => i.id), locale })
+  const localizedResultTitle = (title: string) => {
+    const keys = [
+      'evaluate',
+      'upgrade',
+      'methods',
+      'releases',
+      'compare',
+      'daily',
+      'weekly',
+    ] as const;
+    const key = keys.find(
+      (k) => dictionaries['zh-CN'][k] === title || dictionaries['en-US'][k] === title
     );
+    return key ? t[key] : title;
+  };
+  const domain = (action: string, title: string, list: FeedItem[]) => {
+    const itemIds = list.slice(0, 50).map((i) => i.id);
+    void openResult(title, (locale) => api.runDomainAction({ action, itemIds, locale }));
+  };
+  const scopeLabel = (n: number) =>
+    ' · ' +
+    (selection.length ? t.selection : t.visibleScope) +
+    ' ' +
+    Math.min(n, 50) +
+    (n > 50 ? ' / ' + n : '');
   const actions = plugins
     .filter((p) => p.enabled)
     .flatMap(({ manifest: m }) =>
@@ -2547,8 +2796,37 @@ export const App: React.FC = () => {
       }))
     );
   const methodItems = (selection.length ? selection : visibleCards).filter(isPaper);
-  const devItems = (selection.length ? selection : visibleCards).filter(
-    (i) => i.platform === 'github' || hubId === 'frontier' || /github/i.test(i.sourceTitle ?? '')
+  const devItems = (selection.length ? selection : visibleCards).filter(isGitHubRelease);
+  const pdfItems = methodItems.filter((i) => i.pdfUrl || /\.pdf(?:[?#]|$)/i.test(i.url));
+  const batchButton = !!pdfItems.length && (
+    <button
+      disabled={extracting}
+      data-testid="extract-batch"
+      onClick={async () => {
+        setExtracting(true);
+        setBatchStatus('');
+        try {
+          const results = await api.extractPaperBatch({
+            itemIds: pdfItems.slice(0, 50).map((i) => i.id),
+          });
+          const failed = results.filter((r) => r.error);
+          setBatchStatus(
+            `${t.extractBatch} · ${results.length - failed.length}/${results.length}` +
+              failed
+                .map((r) => ' · ' + pdfItems.find((i) => i.id === r.itemId)?.title + ' ' + r.error)
+                .join('')
+          );
+          await reloadItems();
+        } catch {
+          fail();
+        } finally {
+          setExtracting(false);
+        }
+      }}
+    >
+      {extracting ? t.busy : t.extractBatch}
+      {scopeLabel(pdfItems.length)}
+    </button>
   );
   const packs = (
     <Packs
@@ -2908,7 +3186,7 @@ export const App: React.FC = () => {
                   </button>
                   {sourceGroups.map((s) => (
                     <button key={s} aria-pressed={s === sourceGroup} onClick={() => pickSource(s)}>
-                      {s}
+                      {displaySource(sourceLabels[s] ?? s, t)}
                     </button>
                   ))}
                 </div>
@@ -2932,7 +3210,7 @@ export const App: React.FC = () => {
                   disabled={selection.length < 2}
                   onClick={() => {
                     setCopilotContextMode('selection');
-                    void openResult(t.compare, () =>
+                    void openResult(t.compare, (locale) =>
                       api.compareItems({ itemIds: selection.map((i) => i.id), locale })
                     );
                   }}
@@ -2947,14 +3225,17 @@ export const App: React.FC = () => {
                 >
                   {t.clear}
                 </button>
+                {batchButton}
                 {methodItems.length > 1 && (
                   <button onClick={() => domain('paper-methodology', t.methods, methodItems)}>
                     {t.methods}
+                    {scopeLabel(methodItems.length)}
                   </button>
                 )}
                 {!!devItems.length && (
                   <button onClick={() => domain('github-breaking-changes', t.releases, devItems)}>
                     {t.releases}
+                    {scopeLabel(devItems.length)}
                   </button>
                 )}
               </aside>
@@ -2963,9 +3244,7 @@ export const App: React.FC = () => {
               {showIssuesDetail && !!syncIssues.length && (
                 <div className="issues">
                   {syncIssues.slice(0, 8).map((issue, i) => (
-                    <p key={i}>
-                      {locale === 'en-US' && /\p{Script=Han}/u.test(issue) ? t.syncError : issue}
-                    </p>
+                    <p key={i}>{syncProblem(issue, t)}</p>
                   ))}
                   <button
                     className="btn"
@@ -2977,14 +3256,37 @@ export const App: React.FC = () => {
                 </div>
               )}
               {briefButtons}
-              {highlightScope && typeof api.getHighlights === 'function' && (
+              {!selection.length && (venue || activePartition === 'paper' || hub) && batchButton}
+              {batchStatus && <p role="status">{batchStatus}</p>}
+              {highlightScope && !!items.length && typeof api.getHighlights === 'function' && (
                 <HighlightsCard
-                  key={JSON.stringify(highlightScope) + locale}
-                  query={{ scope: highlightScope, locale }}
+                  key={queryKey + locale}
+                  query={{
+                    scope: highlightScope,
+                    locale,
+                    sourceGroup,
+                    searchQuery: query.searchQuery,
+                    unreadOnly,
+                    starredOnly,
+                  }}
                   revision={revision}
                   cite={cite}
                   share={share}
                 />
+              )}
+              {linked && !itemMap.has(linked.id) && !unreadOnly && !starredOnly && isStream && (
+                <button
+                  className="stream-card active"
+                  aria-pressed="true"
+                  data-testid={'item-' + linked.id}
+                  ref={cardRef(linked.id)}
+                  onClick={() => void handleSelectFeedItem(linked)}
+                >
+                  <span className="stream-card-meta">
+                    {t.item} · {byline(linked, t)}
+                  </span>
+                  <span className="stream-card-title">{linked.title}</span>
+                </button>
               )}
               {hub &&
                 hubMessages.map((m) => (
@@ -3007,14 +3309,16 @@ export const App: React.FC = () => {
                     onClick={() => domain('paper-methodology', t.methods, methodItems)}
                   >
                     {t.methods}
+                    {scopeLabel(methodItems.length)}
                   </button>
                 )}
-              {!selection.length && !!devItems.length && hub && (
+              {!selection.length && !!devItems.length && (
                 <button
                   data-testid="releases"
                   onClick={() => domain('github-breaking-changes', t.releases, devItems)}
                 >
                   {t.releases}
+                  {scopeLabel(devItems.length)}
                 </button>
               )}
               {activePartition === 'discovery' && (
@@ -3040,8 +3344,7 @@ export const App: React.FC = () => {
                           reqSeq === discoveryReqSeqRef.current &&
                           activePartitionRef.current === 'discovery'
                         ) {
-                          setItems(res.items);
-                          setSelectedItemId(res.items[0]?.id ?? null);
+                          void reloadItems();
                         }
                         showToast(text.current.done);
                       })
@@ -3086,13 +3389,14 @@ export const App: React.FC = () => {
                     groupBy === 'date' &&
                     ['today', 'yesterday', 'this_week', 'earlier'].includes(g.key)
                       ? t[g.key as 'today']
-                      : g.key;
+                      : displaySource(sourceLabels[g.key] ?? g.key, t);
                   return (
                     <section key={g.key} data-testid={'group-' + g.key}>
                       {g.key !== 'timeline' && (
                         <header className="group-head">
                           <button
                             aria-expanded={!closed}
+                            title={name}
                             onClick={() =>
                               fold((prev) =>
                                 closed ? prev.filter((k) => k !== g.key) : [...prev, g.key]
@@ -3100,17 +3404,18 @@ export const App: React.FC = () => {
                             }
                           >
                             <ChevronDown className={closed ? 'closed' : ''} />
-                            <span>{name}</span> {g.total}
+                            <span>{name}</span> {g.unread} / {g.total}
                           </button>
                           <button
                             className="push"
                             data-testid="mark-group"
-                            disabled={!g.items.some((i) => !i.isRead) && g.total === g.items.length}
+                            disabled={g.unread === 0}
                             onClick={() =>
                               void api
                                 .markGroupRead({ query, groupKey: g.key })
                                 .then((res) => {
                                   setUnreadCounts(res.unreadCounts);
+                                  bump();
                                   return reloadItems();
                                 })
                                 .catch(fail)
@@ -3122,7 +3427,11 @@ export const App: React.FC = () => {
                       )}
                       {!closed &&
                         g.items.map((i) => {
-                          const active = i.id === selectedItem?.id;
+                          const active =
+                            i.id === selectedItem?.id ||
+                            (!!linked &&
+                              !itemMap.has(linked.id) &&
+                              navigationAnchor.current?.id === i.id);
                           return (
                             <div
                               className={
@@ -3151,11 +3460,14 @@ export const App: React.FC = () => {
                                 aria-pressed={active}
                                 ref={cardRef(i.id)}
                                 onClick={(e) =>
-                                  e.shiftKey ? toggle(i, true) : void handleSelectFeedItem(i)
+                                  e.shiftKey
+                                    ? toggle(i, true)
+                                    : ((navigationAnchor.current = null),
+                                      void handleSelectFeedItem(i))
                                 }
                               >
                                 <span className="stream-card-meta">
-                                  <span>{byline(i, t)}</span>
+                                  <span title={byline(i, t)}>{byline(i, t)}</span>
                                   <time dateTime={i.publishedAt}>
                                     {timestamp(i.publishedAt, locale)}
                                   </time>
@@ -3178,12 +3490,39 @@ export const App: React.FC = () => {
               {!bootError &&
                 !booting &&
                 !loadingPage &&
+                !hubPending &&
+                !hubMessages.length &&
                 (activePartition === 'messages' ? !visibleMessages.length : !items.length) && (
                   <div className="empty">
-                    <strong>{t.noItems}</strong>
-                    <p>{view === 'today' ? t.emptyToday : t.empty}</p>
-                    <button onClick={() => navigate('all')}>{t.all}</button>
-                    <button onClick={openAdd}>{t.add}</button>
+                    {searchQuery || starredOnly || unreadOnly || sourceGroup ? (
+                      <strong>{t.nothing}</strong>
+                    ) : !isOnline || (isStream && feedState === 'failed') ? (
+                      <>
+                        <strong>{!isOnline ? t.offline : t.syncError}</strong>
+                        <button
+                          className="primary"
+                          disabled={isSyncing}
+                          onClick={() => void handleSyncAllSources()}
+                        >
+                          {t.retry}
+                        </button>
+                      </>
+                    ) : isStream && feedState === 'loading' ? (
+                      <strong role="status">{t.initialSync}</strong>
+                    ) : (
+                      <>
+                        <p>{view === 'today' ? t.emptyToday : t.noItems}</p>
+                        {view === 'today' ? (
+                          <button className="primary" onClick={() => navigate('all')}>
+                            {t.all}
+                          </button>
+                        ) : (
+                          <button className="primary" onClick={openAdd}>
+                            {t.add}
+                          </button>
+                        )}
+                      </>
+                    )}
                   </div>
                 )}
               {isStream && page?.nextCursor && (
@@ -3310,7 +3649,11 @@ export const App: React.FC = () => {
                               onClick={() => void handleOpenEmbeddedStage(selectedItem)}
                             >
                               <Play />
-                              {isPaper(selectedItem) ? t.pdf : t.play}
+                              {isPaper(selectedItem)
+                                ? t.pdf
+                                : ['youtube', 'bilibili'].includes(selectedItem.platform)
+                                  ? t.play
+                                  : t.externalMedia}
                             </button>
                           </>
                         )}
@@ -3439,14 +3782,14 @@ export const App: React.FC = () => {
                               {t.conference}
                             </button>
                           ))}
-                        {(selectedItem.platform === 'github' || hubId === 'frontier') && (
+                        {isGitHubRelease(selectedItem) && (
                           <button
                             data-testid="release-item"
                             onClick={() =>
                               domain('github-breaking-changes', t.releases, [selectedItem])
                             }
                           >
-                            {t.releases}
+                            {t.releases} · {t.item} 1
                           </button>
                         )}
                         {actions.length > 0 && (
@@ -3465,7 +3808,10 @@ export const App: React.FC = () => {
                                     )
                                   }
                                 >
-                                  {a.title}
+                                  {a.title} ·{' '}
+                                  {selection.length
+                                    ? t.selection + ' ' + selection.length
+                                    : t.item + ' 1'}
                                 </button>
                               ))}
                             </div>
@@ -3492,6 +3838,14 @@ export const App: React.FC = () => {
                                     ? 'V4.1-Flash'
                                     : 'V4-Pro')}
                             </strong>
+                            {selectedItem.aiGrounding?.locale !== locale && (
+                              <button
+                                disabled={isSelectedItemSummarizing}
+                                onClick={() => void handleRunItemDigest(selectedItem)}
+                              >
+                                {t.regenerate}
+                              </button>
+                            )}
                             <button
                               className="push"
                               aria-expanded={!isDigestCollapsed}
@@ -3570,7 +3924,7 @@ export const App: React.FC = () => {
                               checked={!!s.muteFromAll}
                               onChange={() => muteSource(s)}
                             />
-                            {s.title} · {t.mute}
+                            {displaySource(s.title, t)} · {t.mute}
                           </label>
                         ))}
                     </article>
@@ -3579,12 +3933,6 @@ export const App: React.FC = () => {
                   <div className="empty">
                     <Orbit />
                     <h2>{heading}</h2>
-                    <p>{view === 'today' ? t.emptyToday : t.empty}</p>
-                    <button onClick={() => navigate('all')}>{t.all}</button>
-                    <button className="primary" onClick={openAdd}>
-                      <Plus />
-                      {t.add}
-                    </button>
                   </div>
                 )}
               </>
@@ -3633,7 +3981,7 @@ export const App: React.FC = () => {
                   targetId: expectedKey,
                 },
               }));
-              void api
+              return api
                 .askCopilot({
                   contextKind,
                   contextId,
@@ -3652,11 +4000,13 @@ export const App: React.FC = () => {
                   if (res.fallbackReason && expectedPurgeGen === copilotPurgeGenRef.current) {
                     showToast(text.current.local);
                   }
+                  return true;
                 })
                 .catch((err) => {
                   if (expectedPurgeGen === copilotPurgeGenRef.current) {
                     showToast(text.current.failed);
                   }
+                  return false;
                 })
                 .finally(() => {
                   if (activeCopilotReqKeyRef.current === expectedKey) {
@@ -3688,7 +4038,13 @@ export const App: React.FC = () => {
             {...layer('dialog')}
             id={dialog === 'theme' ? 'theme-menu' : dialog}
             title={
-              dialog === 'result' ? (analysis?.title ?? (pending ? t.busy : t.failed)) : t[dialog]
+              dialog === 'result'
+                ? analysis
+                  ? localizedResultTitle(analysis.title)
+                  : pending
+                    ? t.busy
+                    : t.failed
+                : t[dialog]
             }
           >
             {dialog === 'packs' && packs}
@@ -3723,21 +4079,56 @@ export const App: React.FC = () => {
             {dialog === 'history' &&
               (history.length
                 ? history.map((b) => (
-                    <button
-                      key={b.id}
-                      onClick={() => {
-                        setAnalysis({ title: t[b.period], result: b });
-                        openDialog('result');
-                      }}
-                    >
-                      {t[b.period]} · {new Date(b.createdAt).toLocaleString(locale)}
-                    </button>
+                    <div className="row" key={b.id}>
+                      <button
+                        onClick={() => {
+                          setAnalysis({
+                            title: t[b.period],
+                            result: b,
+                            regenerate: (locale) =>
+                              api.generateBriefing({ hubId: b.hubId, period: b.period, locale }),
+                          });
+                          openDialog('result');
+                        }}
+                      >
+                        {t[b.period]} · {b.locale} ·{' '}
+                        {b.dateRange ?? briefingRange(new Date(b.createdAt), b.period)}
+                        <small> · {new Date(b.createdAt).toLocaleTimeString(locale)}</small>
+                      </button>
+                      <button
+                        data-testid={'delete-' + b.id}
+                        onClick={async () => {
+                          if (deleteId !== b.id) return setDeleteId(b.id);
+                          try {
+                            if (!(await api.deleteBriefing({ id: b.id }))) return fail();
+                            setHistory((list) => list.filter((entry) => entry.id !== b.id));
+                            setDeleteId('');
+                          } catch {
+                            fail();
+                          }
+                        }}
+                      >
+                        {deleteId === b.id ? t.confirm : t.deleteBrief}
+                      </button>
+                    </div>
                   ))
                 : t.noHistory)}
             {dialog === 'result' && analysis && (
               <>
                 <div className="row">
-                  <small>{analysis.result.provenance === 'dsh_live' ? t.live : t.local}</small>
+                  {analysis.result.locale !== locale && analysis.regenerate && (
+                    <button
+                      onClick={() =>
+                        void openResult(localizedResultTitle(analysis.title), analysis.regenerate!)
+                      }
+                    >
+                      {t.regenerate}
+                    </button>
+                  )}
+                  <small>
+                    {analysis.result.locale} · {analysis.result.citations.length} {t.sources} ·{' '}
+                    {analysis.result.provenance === 'dsh_live' ? t.live : t.local}
+                  </small>
                   <button
                     className="push"
                     data-testid="export-result"
@@ -3822,8 +4213,7 @@ export const App: React.FC = () => {
               }
               return true;
             } catch (err) {
-              showToast(text.current.failed);
-              return false;
+              return subscriptionError(String(err), 'failed');
             } finally {
               endSyncActivity();
             }
@@ -3838,6 +4228,12 @@ export const App: React.FC = () => {
                 showToast(text.current.done);
               })
               .catch((err) => showToast(text.current.failed));
+          }}
+          candidateErrors={candidateErrors}
+          onRetrySession={(platform) => {
+            const failed = reports[platform]?.failedSourceIds;
+            if (failed?.length) void handleSyncSpecificSources('session:' + platform, failed);
+            else void handleSessionSync(platform);
           }}
           onSyncSession={(plat, login) => void handleSessionSync(plat, login)}
           onImportOpmlOrCsv={async (format, content) => {
@@ -3892,7 +4288,9 @@ export const App: React.FC = () => {
                 showToast(text.current.notImported);
                 return false;
               }
-              showToast(text.current.done);
+              showToast(
+                syncTotals(text.current, admitted, res.syncFailed ?? res.syncErrors?.length)
+              );
               return true;
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
@@ -3924,13 +4322,24 @@ export const App: React.FC = () => {
                 artworkUrl: option.artworkUrl,
               })
               .then(async (res) => {
+                if (res.syncRes.error) {
+                  const reason = res.syncRes.error;
+                  setCandidateErrors((prev) => ({ ...prev, [candidateId]: reason }));
+                  showToast(text.current.retryShow);
+                  setSources(await api.listSources(false));
+                  return;
+                }
                 setAmbiguousPodcasts((prev) => prev.filter((c) => c.candidateId !== candidateId));
                 setUnreadCounts(res.unreadCounts);
                 setSources(await api.listSources(false));
                 await reloadItems();
-                showToast(text.current.done);
+                showToast(text.current.added);
               })
-              .catch((err) => showToast(text.current.failed))
+              .catch((err) => {
+                const message = err instanceof Error ? err.message : String(err);
+                setCandidateErrors((prev) => ({ ...prev, [candidateId]: message }));
+                showToast(syncProblem(message, text.current));
+              })
               .finally(() => endSyncActivity());
           }}
           onDismissAmbiguous={(candidateId) =>

@@ -153,6 +153,8 @@ Operates strictly against verified provider origins inside `persist:meridian-med
 
 ## 8. Versioned SQLite Schema (`src/core/schema.ts`)
 
+The SQL below shows the base tables. Migrations 19–22 in `src/core/schema.ts` add item memberships, Interest Hubs, localized syntheses, immutable briefings, packs, themes and message generation locale. The source ID is the grouping and update key. Display names and venues never identify a subscription. Starred reads saved rows directly, including Discover and inactive sources. A reactivation replaces Hub membership in the same transaction as the source update. Deleting a Hub also removes its briefing snapshots.
+
 Managed via `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` with `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`:
 
 ```sql

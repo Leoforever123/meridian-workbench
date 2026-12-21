@@ -81,6 +81,7 @@ export interface DiscoveryMeta {
 }
 
 export interface ItemDigestGrounding {
+  locale?: Locale;
   fulltextStatus: FulltextStatus;
   pagesCount: number;
   nonBlankPagesCount?: number;
@@ -161,6 +162,7 @@ export interface MessageRecord {
   receivedAt: string;
   isUnread: boolean;
   priority: 'normal' | 'high' | 'low';
+  aiLocale?: Locale;
   aiSummary: string | null;
   aiDraftReply: string | null;
   aiProvenance: AiProvenance;
@@ -222,6 +224,9 @@ export interface SessionSyncReport {
   superseded?: boolean;
   stageResetToReader?: boolean;
   failed?: number;
+  failedSourceIds?: string[];
+  /** Subset of warnings resolved by retrying feeds, independent of provider discovery. */
+  feedErrors?: string[];
   failureKind?: 'unauthenticated' | 'invalid_surface' | 'blocked';
   imported: number;
   updated: number;
@@ -240,6 +245,7 @@ export interface SeedSyncReport {
 }
 
 export interface CopilotMessage {
+  locale?: Locale;
   pdfPath?: string | null;
   suppliedPages?: number[];
   id: string;
