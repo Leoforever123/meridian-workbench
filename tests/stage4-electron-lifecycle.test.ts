@@ -297,6 +297,149 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     }
   });
 
+  it('0.2.1 follows native fullscreen, peeks, zoom, occlusion and every exit without losing ownership', async () => {
+    const { MediaViewsManager } = await import('../src/electron/media-views.js');
+    let fullscreen = false;
+    let zoom = 1;
+    const win = Object.assign(new EventEmitter(), {
+      webContents: Object.assign(new MockWebContents(), { getZoomFactor: () => zoom }),
+      contentView: { addChildView() {}, removeChildView() {} },
+      isDestroyed: () => false,
+      isFullScreen: () => fullscreen,
+      setFullScreen: vi.fn((value: boolean) => {
+        fullscreen = value;
+      }),
+      getContentBounds: () => ({ width: 1440, height: 900 }),
+    });
+    const manager = new MediaViewsManager(win as never, os.tmpdir(), vi.fn(), vi.fn());
+    const [media, pdf] = createdViews;
+    const exit = vi.fn(async () => undefined);
+    Object.assign(media.webContents, { executeJavaScript: exit });
+    const slot = { x: 528, y: 100, width: 912, height: 800, visible: true };
+    const geometry = {
+      rect: slot,
+      stageMode: 'embed' as const,
+      activeTarget: 'media' as const,
+      occlusionCount: 0,
+    };
+    const enter = () => media.webContents.emit('enter-html-full-screen');
+    manager.syncGeometry(geometry);
+    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    pdf.webContents.emit('enter-html-full-screen');
+    expect(fullscreen).toBe(false);
+    enter();
+    enter();
+    expect(media.bounds).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
+    expect(manager.getSnapshot().htmlFullscreen).toBe(true);
+    // A compositor can deliver the fullscreen grid before it applies the final window size.
+    manager.syncGeometry({
+      ...geometry,
+      rect: { x: 12, y: 0, width: 1404, height: 888, visible: true },
+    });
+    expect(media.bounds).toEqual({ x: 12, y: 0, width: 1404, height: 900 });
+    for (const [x, width, expected] of [
+      [332, 1096, 1096],
+      [12, 1096, 1096],
+      [332, 1200, 1108],
+    ]) {
+      manager.syncGeometry({ ...geometry, rect: { ...slot, x, y: 0, width, height: 888 } });
+      expect(media.bounds).toEqual({ x, y: 0, width: expected, height: 900 });
+    }
+    zoom = 1.25;
+    manager.syncGeometry({ ...geometry, rect: { ...slot, x: 332, y: 0, width: 808, height: 720 } });
+    expect(media.bounds).toEqual({ x: 415, y: 0, width: 1010, height: 900 });
+    pdf.webContents.emit('leave-html-full-screen');
+    expect(fullscreen).toBe(true);
+    manager.setStageOcclusion(1);
+    expect(fullscreen).toBe(false);
+    expect(media.visible).toBe(false);
+    expect(exit).toHaveBeenCalledWith(expect.stringContaining('document.exitFullscreen'));
+    enter();
+    expect(fullscreen).toBe(false);
+    zoom = 1;
+    manager.syncGeometry(geometry);
+    manager.setStageOcclusion(0);
+    expect(media.visible).toBe(true);
+    expect(media.bounds.width).toBe(slot.width);
+    fullscreen = true;
+    enter();
+    media.webContents.emit('leave-html-full-screen');
+    expect(fullscreen).toBe(true);
+    enter();
+    fullscreen = false;
+    win.emit('leave-full-screen');
+    expect(manager.getSnapshot().htmlFullscreen).toBe(false);
+    enter();
+    media.webContents.emit(
+      'before-input-event',
+      { preventDefault() {} },
+      { type: 'keyDown', key: 'Escape' }
+    );
+    expect(fullscreen).toBe(false);
+    expect(manager.getSnapshot().activeTarget).toBe('media');
+    enter();
+    manager.closeEmbeddedStage();
+    expect(fullscreen).toBe(false);
+    for (const destroy of [false, true]) {
+      manager.syncGeometry(geometry);
+      await manager.safeLoadMediaURL('https://www.bilibili.com/video/BV1xx411c7mD');
+      enter();
+      expect(fullscreen).toBe(true);
+      if (destroy) manager.destroy();
+      else manager.syncGeometry({ ...geometry, stageMode: 'reader', activeTarget: null });
+      expect(fullscreen).toBe(false);
+    }
+    expect(win.listenerCount('leave-full-screen')).toBe(0);
+  });
+
+  it.each(['escape', 'overlay', 'switch', 'dom'])(
+    'restores a late native fullscreen enter after %s without cancelling later user fullscreen',
+    async (cause) => {
+      const { MediaViewsManager } = await import('../src/electron/media-views.js');
+      let fullscreen = false;
+      const win = Object.assign(new EventEmitter(), {
+        webContents: Object.assign(new MockWebContents(), { getZoomFactor: () => 1 }),
+        contentView: { addChildView() {}, removeChildView() {} },
+        isDestroyed: () => false,
+        isFullScreen: () => fullscreen,
+        setFullScreen: vi.fn((value: boolean) => {
+          if (!value) fullscreen = false;
+        }),
+        getContentBounds: () => ({ width: 1440, height: 900 }),
+      });
+      const manager = new MediaViewsManager(win as never, os.tmpdir(), vi.fn(), vi.fn());
+      const wc = createdViews[0].webContents;
+      Object.assign(wc, { executeJavaScript: async () => undefined });
+      manager.syncGeometry({
+        rect: { x: 528, y: 100, width: 912, height: 800, visible: true },
+        stageMode: 'embed',
+        activeTarget: 'media',
+        occlusionCount: 0,
+      });
+      await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+      wc.emit('enter-html-full-screen');
+      expect(win.setFullScreen).toHaveBeenCalledExactlyOnceWith(true);
+      expect(fullscreen).toBe(false);
+      if (cause === 'escape')
+        wc.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'Escape' });
+      if (cause === 'overlay') manager.setStageOcclusion(1);
+      if (cause === 'switch')
+        await manager.safeLoadMediaURL('https://www.bilibili.com/video/BV1xx411c7mD');
+      if (cause === 'dom') wc.emit('leave-html-full-screen');
+      expect(manager.getSnapshot().htmlFullscreen).toBe(false);
+      fullscreen = true;
+      win.emit('enter-full-screen');
+      expect(fullscreen).toBe(false);
+      expect(win.setFullScreen.mock.calls).toEqual([[true], [false]]);
+      win.emit('leave-full-screen');
+      fullscreen = true;
+      win.emit('enter-full-screen');
+      expect(fullscreen).toBe(true);
+      manager.destroy();
+      expect(win.listenerCount('enter-full-screen')).toBe(0);
+    }
+  );
+
   it('blocks hidden-view popups from stealing stage ownership (P1-03), cancels pending PDF loads on close (P1-04), enforces remote PDF MIME (P1-07), and tracks true focus + IME shortcuts (P1-23, P1-25)', async () => {
     const { MediaViewsManager, MEDIA_PARTITION, PDF_EPHEMERAL_PARTITION } = await import(
       '../src/electron/media-views.js'

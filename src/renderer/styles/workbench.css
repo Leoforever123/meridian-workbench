@@ -1274,3 +1274,126 @@ summary {
     padding: 5px;
   }
 }
+
+.workbench-shell {
+  position: relative;
+}
+.pane-resizer {
+  position: absolute;
+  inset-block: 0;
+  width: 6px;
+  z-index: 5;
+  cursor: col-resize;
+  touch-action: none;
+  outline-offset: -2px;
+}
+.pane-resizer:is(:hover, :focus-visible, [data-resizing='true'])::before {
+  content: '';
+  position: absolute;
+  inset: 0 2px;
+  background: var(--accent, var(--accent-signal));
+}
+body.is-resizing,
+body.is-resizing * {
+  cursor: col-resize;
+  user-select: none;
+}
+.stage-mode-tabs {
+  display: inline-flex;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.stage-embed-slot {
+  display: grid;
+  place-items: center;
+}
+.stage-status {
+  color: var(--ink-tertiary);
+  font-size: 13px;
+}
+.original-title {
+  font-size: 14px;
+  color: var(--ink-tertiary);
+  margin: -6px 0 12px;
+}
+.stream-head .warning {
+  align-self: flex-start;
+}
+.issues {
+  overflow-y: auto;
+  max-height: 35%;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.issues .row {
+  position: sticky;
+  top: 0;
+  background: var(--bg-inset);
+}
+.issues p,
+.sync-warning {
+  color: var(--semantic-caution);
+  margin-block: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.workbench-root.html-fullscreen {
+  background: #000;
+  grid-template-rows: 100vh;
+}
+.html-fullscreen :is(.topbar, .left-rail, .stage-toolbar, .podcast-audio-bar, .stream-column) {
+  display: none;
+}
+.html-fullscreen .workbench-shell {
+  --peek-left: 0px;
+  --peek-right: 0px;
+  grid-template-columns: var(--peek-left) 12px minmax(0, 1fr) 12px var(--peek-right);
+  grid-template-rows: 100%;
+}
+.html-fullscreen [data-peek='left'] {
+  --peek-left: min(clamp(300px, 26vw, 420px), 80vw);
+}
+.html-fullscreen [data-peek='right'] {
+  --peek-right: min(clamp(320px, 28vw, 440px), 80vw);
+}
+.html-fullscreen [data-peek='left'] .stream-column {
+  display: flex;
+  grid-column: 1;
+}
+.html-fullscreen .primary-stage {
+  grid-column: 3;
+  background: #000;
+}
+.html-fullscreen .stage-embed-slot {
+  background: #000;
+}
+.html-fullscreen .copilot-pane {
+  grid-column: 5;
+}
+.html-fullscreen button.fullscreen-edge {
+  grid-column: 2;
+  padding: 0;
+  width: 12px;
+  border-radius: 0;
+  background: #000;
+  transform: none;
+  outline-offset: -2px;
+}
+.html-fullscreen button.fullscreen-edge.right {
+  grid-column: 4;
+}
+.fullscreen-edge::before {
+  content: '';
+  width: 3px;
+  height: 44px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.2);
+}
+.fullscreen-edge:is(:hover, :focus-visible)::before {
+  background: rgba(255, 255, 255, 0.5);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .fullscreen-edge::before {
+    transition: background 140ms ease-out;
+  }
+}

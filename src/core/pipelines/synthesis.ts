@@ -2,10 +2,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { FeedItem, Locale } from '../../shared/types.js';
 import type { Analysis, Briefing, HighlightQuery, QuestionInput } from '../../shared/workbench.js';
 import type { MeridianDatabase } from '../database.js';
-import { briefingRange, isGitHubRelease, skipGreeting, sourceName } from '../../shared/reading.js';
+import {
+  briefingRange,
+  isGitHubRelease,
+  needsChineseTranslation,
+  sourceName,
+} from '../../shared/reading.js';
 import { getHub, hubMessages } from './hubs.js';
 import { midnight, streamEvidence } from './streams.js';
-import { cleanText, excerpt, itemTakeaway } from './takeaways.js';
+import { ledgerTranslator, translationEnabled, translateVisibleItems } from './translate.js';
+import { cleanText, coverExcerpt, excerpt, itemTakeaway } from './takeaways.js';
 import { getPluginAction } from './plugins.js';
 
 export type Upgrade = (
@@ -86,14 +92,20 @@ async function analyze(
   return result;
 }
 
+const stopwords = new Set(
+  `this that from with into have were they their more than using about which research
+   less just check free trial video today news says over after first years could would should
+   there where while lambda coderabbit your what when will been some only also make time
+   here sign credit card sponsored https http`.split(/\s+/)
+);
+
 function sharedTopic(a: FeedItem, b: FeedItem) {
   const tokens = (i: FeedItem) =>
-    cleanText(i.title + ' ' + i.summaryText).match(/[A-Za-z][\w-]{3,}|[\u4e00-\u9fff]{2,6}/g) ?? [];
+    cleanText(i.title + ' ' + coverExcerpt(i)).match(/[A-Za-z][\w-]{3,}|[\u4e00-\u9fff]{2,6}/g) ??
+    [];
   const words = new Set(tokens(b).map((t) => t.toLowerCase()));
   return tokens(a).find(
-    (token) =>
-      words.has(token.toLowerCase()) &&
-      !/^(this|that|from|with|into|have|were|they|their|more|than|using|about|which|research)$/i.test(token)
+    (token) => words.has(token.toLowerCase()) && !stopwords.has(token.toLowerCase())
   );
 }
 
@@ -103,7 +115,10 @@ function localHighlights(items: FeedItem[], locale: Locale) {
   return items
     .slice(0, 5)
     .map((item, i) => {
-      const summary = excerpt(skipGreeting(item.summaryText), cleanText(item.title));
+      const summary = cleanText(item.translatedTakeaway || coverExcerpt(item)).replace(
+        /[.。!?！？]+$/,
+        ''
+      );
       const other = items.findIndex(
         (b, j) => j !== i && label(b, locale) !== label(item, locale) && sharedTopic(item, b)
       );
@@ -119,7 +134,7 @@ function localHighlights(items: FeedItem[], locale: Locale) {
       const heading =
         topic && /^[a-z-]+$/.test(topic) ? topic[0].toUpperCase() + topic.slice(1) : topic;
       const lead = heading ? `**${heading}** · ` : '';
-      return `- ${lead}${first}${zh ? '。对照' : ' — compare with '}${label(paired, locale)} · ${excerpt(paired.title)} [${i + 1}][${partner + 1}]`;
+      return `- ${lead}${first}${zh ? '。对照' : ' — compare with '}${label(paired, locale)} · ${cleanText(paired.translatedTitle || paired.title)} [${i + 1}][${partner + 1}]`;
     })
     .join('\n');
 }
@@ -128,16 +143,21 @@ export async function highlights(
   db: MeridianDatabase,
   query: HighlightQuery,
   upgrade?: Upgrade,
-  now = new Date()
+  now = new Date(),
+  translate = ledgerTranslator(db)
 ): Promise<Analysis> {
-  const { scope } = query;
+  // Connectivity controls fetching, never the identity of the evidence or cached analysis.
+  const { allowTranslate, ...evidence } = query;
+  const { scope } = evidence;
   const locale = query.locale ?? db.locale;
   const scopeId =
     scope.kind === 'today' ? midnight(now) : scope.kind === 'hub' ? scope.hubId : scope.venue;
-  const items = streamEvidence(db, { ...query, groupBy: 'source' }, now, undefined, 10);
+  const items = streamEvidence(db, { ...evidence, groupBy: 'source' }, now, undefined, 10);
+  const auto = locale === 'zh-CN' && translationEnabled(db);
   const hash = createHash('sha256')
-    .update('highlights:v2')
-    .update(JSON.stringify([query, items.map((i) => [i.id, i.revision, label(i, locale)])]))
+    .update('highlights:v3')
+    .update(String(auto))
+    .update(JSON.stringify([evidence, items.map((i) => [i.id, i.revision, label(i, locale)])]))
     .digest('hex');
   const args = [scope.kind, scopeId, locale, hash];
   const cached = db.db
@@ -146,13 +166,34 @@ export async function highlights(
     AND kind='highlights' AND locale=? AND input_hash=?`
     )
     .get(...args);
-  if (cached && !upgrade) return JSON.parse(String(cached.result_json));
+  const onlineUpgrade = allowTranslate === false ? undefined : upgrade;
+  if (cached && !onlineUpgrade) return JSON.parse(String(cached.result_json));
+  let complete = true;
+  if (auto) {
+    // Translate prose before assembling Markdown so topic markers and references never
+    // leave the ledger. Reuse the exact same revision-keyed covers as the cards.
+    const covers = await translateVisibleItems(
+      db,
+      { itemIds: items.map((i) => i.id), locale },
+      translate,
+      allowTranslate
+    );
+    for (const item of items) {
+      item.translatedTitle = covers[item.id]?.title;
+      item.translatedTakeaway = covers[item.id]?.takeaway;
+      if (
+        (!item.translatedTitle && needsChineseTranslation(item.title)) ||
+        (!item.translatedTakeaway && needsChineseTranslation(coverExcerpt(item)))
+      )
+        complete = false;
+    }
+  }
   const result = await analyze(
     items,
     locale,
     localHighlights(items, locale),
     'Produce 3-5 concise cross-source takeaways, each on one Markdown bullet line with citations.',
-    upgrade,
+    onlineUpgrade,
     (text) => {
       const lines = text.trim().split('\n').filter(Boolean);
       return (
@@ -164,6 +205,7 @@ export async function highlights(
   );
   if (cached && result.provenance === 'local_extractive')
     return JSON.parse(String(cached.result_json));
+  if (!complete && result.provenance === 'local_extractive') return result;
   db.db
     .prepare(
       `INSERT OR REPLACE INTO syntheses(scope_kind,scope_id,kind,locale,input_hash,result_json)

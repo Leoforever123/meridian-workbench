@@ -23,7 +23,7 @@ function parseArgs(argv) {
     electronZip: null,
     electronDir: '/usr/lib/electron40',
     outDir: path.join(rootDir, 'release'),
-    releaseTag: process.env.MERIDIAN_RELEASE_TAG || `v${pkgJson.version || "0.2.0"}`,
+    releaseTag: process.env.MERIDIAN_RELEASE_TAG || `v${pkgJson.version || "0.2.1"}`,
     stageArchPkgdir: null,
     withArchPkg: false,
   };
@@ -53,7 +53,7 @@ function parseArgs(argv) {
   --arch <x64|arm64>                    Target CPU architecture
   --electron-zip <path>                 Path to official prebuilt electron-v40.*-<platform>-<arch>.zip
   --electron-dir <path>                 Local system Electron 40 directory (default: /usr/lib/electron40)
-  --release-tag <tag>                   Release version tag (default: v0.2.0)
+  --release-tag <tag>                   Release version tag (default: v0.2.1)
   --out-dir <dir>                       Output directory for release artifacts (default: ./release)
   --stage-arch-pkgdir <dir>             Stage Arch Linux PKGBUILD pkgdir layout
   --with-arch-pkg                       Also build native Arch .pkg.tar.zst alongside --electron-zip`);
@@ -884,7 +884,7 @@ await new Promise((resolve, reject) => {
       if (prop === 'whenReady') return () => new Promise(() => {});
       if (prop === 'getPath') return () => os.tmpdir();
       if (prop === 'getAppPath') return () => appDir;
-      if (prop === 'getVersion') return () => '0.2.0';
+      if (prop === 'getVersion') return () => '0.2.1';
       if (prop === 'getName') return () => 'meridian-workbench';
       if (prop === 'then') return undefined;
       return makeProxy();
@@ -1351,6 +1351,17 @@ async function stageProductionAppPayload(destAppDir, { platform, arch }, preferr
   }
 }
 
+const linuxDisplayFlags = [
+  'if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then',
+  '  display_flags=(--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3)',
+  'else',
+  '  display_flags=(--ozone-platform-hint=auto)',
+  'fi',
+  'for arg in "$@"; do',
+  '  if [[ "$arg" == --ozone-platform* ]]; then display_flags=(); break; fi',
+  'done',
+];
+
 async function stageArchPkgDir(pkgDir, epochSec, arch, preferredElectronBin = null) {
   const appLibDir = path.join(pkgDir, 'usr/lib/meridian-workbench');
   const binDir = path.join(pkgDir, 'usr/bin');
@@ -1371,12 +1382,14 @@ async function stageArchPkgDir(pkgDir, epochSec, arch, preferredElectronBin = nu
       'unset ELECTRON_RUN_AS_NODE',
       'unset NODE_OPTIONS',
       'ELECTRON_BIN="${MERIDIAN_ELECTRON_BIN:-/usr/lib/electron40/electron}"',
-      'exec "$ELECTRON_BIN" --ozone-platform-hint=auto /usr/lib/meridian-workbench "$@"',
+      ...linuxDisplayFlags,
+      'exec "$ELECTRON_BIN" ${display_flags[@]+"${display_flags[@]}"} /usr/lib/meridian-workbench "$@"',
       '',
     ].join('\n'),
     { mode: 0o755 }
   );
 
+  fs.symlinkSync('meridian-workbench', path.join(binDir, 'meridian'));
   fs.copyFileSync(
     path.join(rootDir, 'packaging/linux/meridian-workbench.desktop'),
     path.join(desktopDir, 'meridian-workbench.desktop')
@@ -1641,7 +1654,8 @@ async function buildStandaloneLinuxTarball(runtimeSourceDir, arch, releaseTag, o
       'HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
       'unset ELECTRON_RUN_AS_NODE',
       'unset NODE_OPTIONS',
-      'exec "$HERE/electron" --ozone-platform-hint=auto "$HERE/resources/app" "$@"',
+      ...linuxDisplayFlags,
+      'exec "$HERE/electron" ${display_flags[@]+"${display_flags[@]}"} "$HERE/resources/app" "$@"',
       '',
     ].join('\n'),
     { mode: 0o755 }
@@ -1655,6 +1669,7 @@ async function buildStandaloneLinuxTarball(runtimeSourceDir, arch, releaseTag, o
     path.join(stageRoot, 'meridian-workbench.svg')
   );
 
+  fs.symlinkSync('meridian-workbench', path.join(stageRoot, 'meridian'));
   normalizeTreeTimestamps(stageRoot, epochSec);
   const outTarGz = path.join(outDir, `${bundleName}.tar.gz`);
   writeDeterministicTarGz(tmpBase, [bundleName], outTarGz, epochSec, tmpBase);
@@ -1699,6 +1714,7 @@ function buildDebianPackage(populatedLinuxBundleDir, arch, releaseTag, outDir, t
     ].join('\n'),
     { mode: 0o755 }
   );
+  fs.symlinkSync('meridian-workbench', path.join(dataRoot, 'usr/bin', 'meridian'));
   fs.copyFileSync(
     path.join(rootDir, 'packaging/linux/meridian-workbench.desktop'),
     path.join(dataRoot, 'usr/share/applications/meridian-workbench.desktop')

@@ -497,6 +497,9 @@ export class MediaViewsManager {
   readonly pdfView: WebContentsView;
 
   private activeTarget: 'media' | 'pdf' | null = null;
+  private htmlFullscreenTarget: 'media' | 'pdf' | null = null;
+  private preHtmlFullscreenWindowFullScreen = false;
+  private pendingWindowFullScreenEnter = false;
   private desiredGeometryTarget: 'media' | 'pdf' | null = null;
   private stageMode: 'reader' | 'embed' = 'reader';
   private occlusionCount = 0;
@@ -572,6 +575,7 @@ export class MediaViewsManager {
         sandbox: true,
         webSecurity: true,
         allowRunningInsecureContent: false,
+        disableHtmlFullscreenWindowResize: true,
         navigateOnDragDrop: false,
         offscreen: this.isOffscreenGate,
       },
@@ -584,6 +588,7 @@ export class MediaViewsManager {
         sandbox: true,
         webSecurity: true,
         allowRunningInsecureContent: false,
+        disableHtmlFullscreenWindowResize: true,
         navigateOnDragDrop: false,
         plugins: true,
         offscreen: this.isOffscreenGate,
@@ -605,11 +610,92 @@ export class MediaViewsManager {
     this.attachShortcutForwarding(this.mediaView.webContents, true);
     this.attachShortcutForwarding(this.pdfView.webContents, true);
 
-    this.mainWindow.on('resize', () => {
-      this.recomputeAndApplyBounds();
-      this.emitSnapshot();
-    });
+    this.attachFullscreen(this.mediaView, 'media');
+    this.attachFullscreen(this.pdfView, 'pdf');
+    this.mainWindow.on('resize', this.onDisplayMetricsChanged);
+    this.mainWindow.on('enter-full-screen', this.onWindowEnterFullscreen);
+    this.mainWindow.on('leave-full-screen', this.onWindowLeaveFullscreen);
     screen.on('display-metrics-changed', this.onDisplayMetricsChanged);
+  }
+
+  private attachFullscreen(view: WebContentsView, target: 'media' | 'pdf') {
+    view.webContents.on('enter-html-full-screen', () => {
+      if (
+        this.destroyed ||
+        this.mainWindow.isDestroyed() ||
+        this.activeTarget !== target ||
+        this.stageMode !== 'embed' ||
+        this.occlusionCount ||
+        this.htmlFullscreenTarget
+      )
+        return;
+      this.preHtmlFullscreenWindowFullScreen =
+        !this.pendingWindowFullScreenEnter && this.mainWindow.isFullScreen();
+      this.htmlFullscreenTarget = target;
+      if (!this.preHtmlFullscreenWindowFullScreen && !this.pendingWindowFullScreenEnter) {
+        this.pendingWindowFullScreenEnter = true;
+        this.mainWindow.setFullScreen(true);
+      }
+      this.onDisplayMetricsChanged();
+    });
+    view.webContents.on('leave-html-full-screen', () => {
+      if (this.htmlFullscreenTarget !== target) return;
+      this.clearHtmlFullscreen(false);
+      this.onDisplayMetricsChanged();
+    });
+  }
+
+  private readonly onWindowEnterFullscreen = () => {
+    const owned = this.pendingWindowFullScreenEnter;
+    this.pendingWindowFullScreenEnter = false;
+    // The OS can finish entering after Escape, navigation or an overlay ended HTML fullscreen.
+    if (
+      owned &&
+      !this.htmlFullscreenTarget &&
+      !this.preHtmlFullscreenWindowFullScreen &&
+      !this.mainWindow.isDestroyed()
+    ) {
+      this.mainWindow.setFullScreen(false);
+    }
+    this.onDisplayMetricsChanged();
+  };
+
+  private readonly onWindowLeaveFullscreen = () => {
+    this.pendingWindowFullScreenEnter = false;
+    if (this.htmlFullscreenTarget) {
+      this.clearHtmlFullscreen(true, false);
+      this.onDisplayMetricsChanged();
+    }
+  };
+
+  private clearHtmlFullscreen(exitDOM = true, restoreWindow = true) {
+    const target = this.htmlFullscreenTarget;
+    if (!target) return;
+    // Clear first: both native and DOM exit can dispatch another leave event.
+    this.htmlFullscreenTarget = null;
+    const wc = (target === 'pdf' ? this.pdfView : this.mediaView).webContents;
+    if (exitDOM && !wc.isDestroyed()) {
+      void wc
+        .executeJavaScript(
+          'if (document.fullscreenElement) document.exitFullscreen().catch(() => {})'
+        )
+        .catch(() => undefined);
+    }
+    if (
+      restoreWindow &&
+      !this.preHtmlFullscreenWindowFullScreen &&
+      !this.mainWindow.isDestroyed() &&
+      this.mainWindow.isFullScreen()
+    ) {
+      this.pendingWindowFullScreenEnter = false;
+      this.mainWindow.setFullScreen(false);
+    }
+  }
+
+  exitEmbeddedFullscreen(): StageStateSnapshot {
+    this.clearHtmlFullscreen();
+    this.onDisplayMetricsChanged();
+    return this.getSnapshot();
   }
 
   private configureMediaSessionSecurity(): void {
@@ -965,6 +1051,12 @@ export class MediaViewsManager {
     isEmbeddedChildView: boolean
   ): void {
     wc.on('before-input-event', (event, input) => {
+      if (this.htmlFullscreenTarget && input.type === 'keyDown' && input.key === 'Escape' &&
+          !input.isComposing && !input.control && !input.meta && !input.shift && !input.alt) {
+        event.preventDefault();
+        this.exitEmbeddedFullscreen();
+        return;
+      }
       const action = matchGlobalWorkbenchShortcut(
         input as {
           type?: string;
@@ -1024,6 +1116,7 @@ export class MediaViewsManager {
       this.recordBlockedNavigation(rawUrl);
       throw new Error(`Blocked media navigation outside allowlist: ${rawUrl.slice(0, 140)}`);
     }
+    if (this.htmlFullscreenTarget) this.exitEmbeddedFullscreen();
     this.foregroundTargetEpoch += 1;
     const seq = ++this.navigationSeq;
     this.cancelInFlightMediaLoadWait();
@@ -1194,6 +1287,7 @@ export class MediaViewsManager {
   }
 
   async safeLoadPdfURL(rawUrl: string): Promise<StageStateSnapshot> {
+    if (this.htmlFullscreenTarget) this.exitEmbeddedFullscreen();
     this.foregroundTargetEpoch += 1;
     const seq = ++this.navigationSeq;
     this.cancelInFlightMediaLoadWait();
@@ -1363,6 +1457,7 @@ export class MediaViewsManager {
     if (revision !== undefined) this.geometryRevision = revision;
     this.overlayCount = occlusionCount;
     this.occlusionCount = occlusionCount;
+    if (occlusionCount > 0) this.clearHtmlFullscreen();
     this.recomputeAndApplyBounds();
     if (occlusionCount && !this.mainWindow.isDestroyed()) this.mainWindow.webContents.focus();
     this.emitSnapshot();
@@ -1381,6 +1476,7 @@ export class MediaViewsManager {
       return this.getSnapshot();
     if (payload.revision !== undefined) this.geometryRevision = payload.revision;
     const wasOccludedOrReader = this.occlusionCount > 0 || this.stageMode !== 'embed';
+    if (payload.stageMode === 'reader' || payload.occlusionCount > 0) this.clearHtmlFullscreen();
     this.lastRect = payload.rect;
     if (typeof payload.navigationSeq === 'number') {
       if (this.lastRendererNavSeq !== null && payload.navigationSeq !== this.lastRendererNavSeq) {
@@ -1432,6 +1528,7 @@ export class MediaViewsManager {
   }
 
   closeEmbeddedStage(): StageStateSnapshot {
+    this.clearHtmlFullscreen();
     const closingPdf = this.activeTarget === 'pdf';
     this.foregroundTargetEpoch += 1;
     this.navigationSeq += 1;
@@ -1468,12 +1565,29 @@ export class MediaViewsManager {
     }
     const zoomFactor = this.mainWindow.webContents.getZoomFactor();
     const contentBounds = this.mainWindow.getContentBounds();
+    const fullscreen =
+      this.htmlFullscreenTarget !== null &&
+      this.htmlFullscreenTarget === this.activeTarget &&
+      this.occlusionCount === 0 &&
+      this.stageMode === 'embed';
+    // A top-aligned slot is already in the fullscreen grid. Native resize can lag
+    // the renderer in either direction, but the horizontal drawer insets are authoritative.
+    const layoutReady = this.lastRect.visible && this.lastRect.y <= 4;
+    const rect = fullscreen
+      ? {
+          visible: true,
+          x: layoutReady ? this.lastRect.x : 0,
+          width: layoutReady ? this.lastRect.width : contentBounds.width / zoomFactor,
+          y: 0,
+          height: contentBounds.height / zoomFactor,
+        }
+      : this.lastRect;
     const dip = computeDipViewBounds(
-      this.lastRect,
+      rect,
       zoomFactor,
       this.occlusionCount,
       this.stageMode,
-      { width: contentBounds.width, height: contentBounds.height }
+      contentBounds
     );
 
     const targetMatchesDesired =
@@ -1521,6 +1635,7 @@ export class MediaViewsManager {
         (this.activeTarget === 'pdf' && this.pdfFocused));
     return {
       activeTarget: this.activeTarget,
+      htmlFullscreen: this.htmlFullscreenTarget !== null,
       currentUrl: rawUrl && rawUrl !== 'about:blank' ? rawUrl : null,
       isLoading: Boolean(activeWc && !activeWc.isDestroyed() && activeWc.isLoading()),
       lastBlockedUrl: this.lastBlockedUrl,
@@ -1540,7 +1655,11 @@ export class MediaViewsManager {
     if (this.destroyed) {
       return;
     }
+    this.clearHtmlFullscreen();
     this.destroyed = true;
+    this.mainWindow.off('resize', this.onDisplayMetricsChanged);
+    this.mainWindow.off('enter-full-screen', this.onWindowEnterFullscreen);
+    this.mainWindow.off('leave-full-screen', this.onWindowLeaveFullscreen);
     this.navigationSeq += 1;
     this.cancelInFlightMediaLoadWait();
     this.pendingMediaMainFrameUrl = null;

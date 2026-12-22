@@ -1,4 +1,4 @@
-import { skipGreeting, sourceName, takeawaySentence } from '../../shared/reading.js';
+import { skipGreeting, sourceName, takeawayBody, takeawaySentence } from '../../shared/reading.js';
 import { createContext, useContext } from 'react';
 import type { FeedItem, Locale } from '../../shared/types.js';
 import type { InterestHub } from '../../shared/workbench.js';
@@ -26,6 +26,17 @@ const copy = {
   packs: ['扩展与主题', 'Packs & Themes'],
   settings: ['设置', 'Settings'],
   sidebar: ['切换侧栏', 'Toggle sidebar'],
+  autoTranslate: ['自动翻译外文标题与看点', 'Auto-translate non-Chinese titles & takeaways'],
+  translateHint: ['中文模式下，外文标题和看点会发送至 Google 翻译。', 'In Chinese mode, foreign titles and takeaways are sent to Google Translate.'],
+  expandStream: ['展开列表', 'Expand stream'],
+  expandAI: ['展开 AI 助手', 'Expand AI'],
+  collapseStream: ['收起列表', 'Collapse stream'],
+  collapseAI: ['收起 AI 助手', 'Collapse AI'],
+  resizing: ['调整宽度中…', 'Resizing…'],
+  resizeRail: ['调整侧栏宽度', 'Resize sidebar'],
+  resizeList: ['调整信息流宽度', 'Resize stream'],
+  resizeAside: ['调整助手宽度', 'Resize assistant'],
+  stageMode: ['阅读或播放', 'Reading or playback'],
   language: ['切换语言', 'Switch language'],
   languageName: ['中文', 'EN'],
   theme: ['主题', 'Theme'],
@@ -102,6 +113,7 @@ const copy = {
   refresh: ['刷新', 'Refresh'],
   syncAll: ['刷新全部订阅', 'Refresh all sources'],
   retry: ['重试同步', 'Retry sync'],
+  retryFeeds: ['重试失败源', 'Retry failed feeds'],
   issues: ['条同步提示', 'sync issues'],
   offline: ['当前离线', 'Offline'],
   busy: ['处理中…', 'Working…'],
@@ -349,8 +361,7 @@ export function byline(item: FeedItem, t: Strings) {
   );
 }
 export function takeaway(item: FeedItem, t: Strings) {
-  // Loaded cards retain the previous locale's text when the language switches.
-  const cached = item.takeaway?.replace(/^(?:看点|Why it matters)\s*[·—:：]\s*/i, '');
+  const cached = takeawayBody(item.takeaway ?? '');
   const body = skipGreeting(cached || '') || skipGreeting(item.summaryText) || item.title;
   return t.why + takeawaySentence(clean(body), t === dictionaries['en-US'] ? 'en-US' : 'zh-CN');
 }

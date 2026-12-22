@@ -53,6 +53,7 @@ export async function fetchSessionBoundedText(
   options: {
     method?: 'GET' | 'POST';
     headers?: Record<string, string>;
+    referrerPolicy?: RequestInit['referrerPolicy'];
     body?: string;
     redirect?: 'error' | 'follow' | 'manual';
     timeoutMs?: number;
@@ -68,12 +69,21 @@ export async function fetchSessionBoundedText(
   let readerRef: ReadableStreamDefaultReader<Uint8Array> | null = null;
 
   try {
+    const headers = options.headers && { ...options.headers };
+    if (headers && options.referrerPolicy !== 'unsafe-url') {
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() !== 'referer') continue;
+        const ref = new URL(headers[key]);
+        if (ref.origin !== new URL(targetUrl).origin) headers[key] = ref.origin + '/';
+      }
+    }
     const res = await withBoundedDeadline(
       mediaSession.fetch(targetUrl, {
         method: options.method ?? 'GET',
         credentials: 'include',
         redirect: options.redirect ?? 'error',
-        headers: options.headers,
+        headers,
+        referrerPolicy: options.referrerPolicy,
         body: options.body,
         signal: aborter.signal,
       }),
@@ -161,25 +171,22 @@ const BiliNavDataSchema = z
     isLogin: z.boolean().nullable().optional(),
     mid: z.union([z.number(), z.string()]).nullable().optional(),
     uname: z.string().nullable().optional(),
+    wbi_img: z.object({
+      img_url: z.string().optional(),
+      sub_url: z.string().optional(),
+    }).nullable().optional(),
   })
   .nullable()
   .optional();
 
-const BiliFollowingsDataSchema = z
-  .object({
-    total: z.number().nullable().optional(),
-    list: z
-      .array(
-        z.object({
-          mid: z.union([z.number(), z.string()]),
-          uname: z.string(),
-        })
-      )
-      .nullable()
-      .optional(),
-  })
-  .nullable()
-  .optional();
+const BiliFollowingsDataSchema = z.object({
+  total: z.number().nullable().optional(),
+  list: z.array(z.unknown()),
+});
+const BiliFollowingSchema = z.object({
+  mid: z.union([z.number().int().positive().safe(), z.string().trim().regex(/^[1-9]\d*$/)]),
+  uname: z.string().trim(),
+});
 
 const ExtractedYouTubeEntrySchema = z
   .array(
@@ -5041,9 +5048,57 @@ async function tryOpenForegroundLoginStage(
   }
 }
 
+const WBI_MIXIN = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+  27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+  37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+  22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+];
+
+export function signBilibiliWbiParams(
+  params: Record<string, string | number>,
+  imgUrl: string,
+  subUrl: string,
+  wts = Math.floor(Date.now() / 1000)
+) {
+  const key = (url: string) => new URL(url).pathname.split('/').pop()!.split('.')[0];
+  const source = key(imgUrl) + key(subUrl);
+  const mixin = WBI_MIXIN.map((index) => source[index]).join('').slice(0, 32);
+  const query = Object.entries({ ...params, wts })
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(String(v).replace(/[!'()*]/g, '')))
+    .join('&');
+  return { wts, w_rid: crypto.createHash('md5').update(query + mixin).digest('hex') };
+}
+
+// Serialized into the hidden document. Do not capture Node bindings or return unbounded page data.
+async function readBiliPage(url: string, limit: number, timeout: number) {
+  const res = await fetch(url, {
+    credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(timeout),
+  });
+  let text = '';
+  if (res.ok && res.body) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > limit) {
+        void reader.cancel().catch(() => undefined);
+        throw Error('Bilibili response too large');
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  }
+  return { status: res.status, ok: res.ok, text };
+}
+
 export async function syncBilibiliFollowings(
   mediaViews: Pick<MediaViewsManager, 'mediaSession' | 'safeLoadMediaURL'> &
-    Partial<Pick<MediaViewsManager, 'getNavigationEpoch'>>,
+    Partial<Pick<MediaViewsManager, 'getNavigationEpoch' | 'withBackgroundMediaDocument'>>,
   ledger: Pick<LedgerWorkerClient, 'call'>,
   autoLogin = true,
   onImport?: (count: number) => void
@@ -5124,113 +5179,151 @@ export async function syncBilibiliFollowings(
   const seenUids = new Set<string>();
   const overflowBiliUids = new Set<string>();
   const rejectedBiliUids = new Set<string>();
-  let rejectedInvalidUidCount = 0;
+  let malformedBiliCount = 0;
   let maxReportedBiliTotal = 0;
   let sawPositiveReportedBiliTotal = false;
   let reachedNaturalEndOfBiliList = false;
   let terminatedByBiliPageError = false;
 
-  for (let pn = 1; pn <= 10; pn++) {
-    if (pn > 1) {
-      await sleepMs(250);
-    }
-    try {
-      const followUrl = `https://api.bilibili.com/x/relation/followings?vmid=${encodeURIComponent(
-        midStr
-      )}&pn=${pn}&ps=50`;
-      const pageRes = await fetchSessionBoundedText(mediaViews.mediaSession, followUrl, {
-        method: 'GET',
-        redirect: 'error',
-        maxBytes: MAX_SESSION_JSON_BYTES,
-        headers: {
-          Accept: 'application/json',
-          Referer: `https://space.bilibili.com/${midStr}/fans/follow`,
-        },
-      });
+  const blocked = (code: number) => code === -352 || code === -412;
+  const space = 'https://space.bilibili.com/';
+  const readPage = async (url: string, wc?: Electron.WebContents) => {
+    if (!wc) return fetchSessionBoundedText(mediaViews.mediaSession, url, {
+      headers: { Accept: 'application/json', Referer: space },
+    });
+    const script = `location.origin === "https://space.bilibili.com" &&
+      (${readBiliPage.toString()})(${JSON.stringify(url)}, ${MAX_SESSION_JSON_BYTES}, ${SESSION_FETCH_TIMEOUT_MS})`;
+    const response = await withBoundedDeadline(
+      wc.executeJavaScript(script), SESSION_DOM_TIMEOUT_MS, 'Bilibili 关注列表'
+    );
+    return z.object({
+      status: z.number().int(), ok: z.boolean(), text: z.string().max(MAX_SESSION_JSON_BYTES),
+    }).parse(response);
+  };
 
-      if (pageRes.status === 412 || pageRes.status === 429) {
-        terminatedByBiliPageError = true;
-        warnings.push(
-          `B 站关注列表在第 ${pn} 页触发频控 (HTTP ${pageRes.status})，已保留前 ${entries.length} 位 UP 主；其余可通过手动 UID 补充。`
-        );
-        break;
-      }
-      if (!pageRes.ok) {
-        terminatedByBiliPageError = true;
-        warnings.push(`B 站关注接口第 ${pn} 页返回 HTTP ${pageRes.status}，已保留前 ${entries.length} 位关注。`);
-        break;
-      }
-
-      const pageEnv = BiliEnvelopeSchema.parse(JSON.parse(pageRes.text));
-      // Handle provider error codes BEFORE validating `data` payload (`P1-12`)
-      if (pageEnv.code === -352 || pageEnv.code === -412) {
-        terminatedByBiliPageError = true;
-        warnings.push(
-          `B 站风控校验拦截了第 ${pn} 页分页请求 (code=${pageEnv.code})，已导入前 ${entries.length} 位关注 UP 主。`
-        );
-        break;
-      }
-      if (pageEnv.code !== 0) {
-        terminatedByBiliPageError = true;
-        warnings.push(
-          `B 站关注列表返回 code=${pageEnv.code} (${pageEnv.message ?? '权限或隐私限制'})。`
-        );
-        break;
-      }
-
-      const pageData = BiliFollowingsDataSchema.parse(pageEnv.data);
-      if (
-        typeof pageData?.total === 'number' &&
-        Number.isFinite(pageData.total) &&
-        pageData.total > 0
-      ) {
-        sawPositiveReportedBiliTotal = true;
-        maxReportedBiliTotal = Math.max(
-          maxReportedBiliTotal,
-          Math.min(Math.floor(pageData.total), 1_000_000)
-        );
-      }
-      const list = pageData?.list ?? [];
-      if (list.length === 0) {
-        reachedNaturalEndOfBiliList = true;
-        break;
-      }
-      for (const item of list) {
-        const uid = String(item.mid).trim();
-        const title = item.uname.trim();
-        if (!/^\d+$/.test(uid)) {
-          rejectedInvalidUidCount += 1;
-          continue;
+  // Only switch transports before accepting any page. Both share validation and accounting.
+  const collect = async (wc?: Electron.WebContents) => {
+    for (let pn = 1; pn <= 10; pn++) {
+      if (pn > 1) await sleepMs(250);
+      try {
+        const params = { vmid: midStr, pn, ps: 50 };
+        const followUrl = `https://api.bilibili.com/x/relation/followings?vmid=${midStr}&pn=${pn}&ps=50`;
+        let pageRes = await readPage(followUrl, wc);
+        let envelope = pageRes.ok ? BiliEnvelopeSchema.parse(JSON.parse(pageRes.text)) : null;
+        const keys = navData.wbi_img;
+        if (!wc && envelope && blocked(envelope.code) && keys?.img_url && keys.sub_url &&
+            URL.canParse(keys.img_url) && URL.canParse(keys.sub_url)) {
+          const { wts, w_rid } = signBilibiliWbiParams(params, keys.img_url, keys.sub_url);
+          pageRes = await readPage(followUrl + `&wts=${wts}&w_rid=${w_rid}`);
+          envelope = pageRes.ok ? BiliEnvelopeSchema.parse(JSON.parse(pageRes.text)) : null;
         }
-        if (!title) {
+        if (pageRes.status === 412 || pageRes.status === 429) {
+          terminatedByBiliPageError = true;
+          warnings.push(
+            `B 站关注列表在第 ${pn} 页触发频控 (HTTP ${pageRes.status})，已保留前 ${entries.length} 位 UP 主；其余可通过手动 UID 补充。`
+          );
+          break;
+        }
+        if (!pageRes.ok) {
+          terminatedByBiliPageError = true;
+          warnings.push(`B 站关注接口第 ${pn} 页返回 HTTP ${pageRes.status}，已保留前 ${entries.length} 位关注。`);
+          break;
+        }
+
+        const pageEnv = envelope!;
+        // Handle provider error codes BEFORE validating `data` payload (`P1-12`)
+        if (blocked(pageEnv.code)) {
+          if (pn === 1 && !wc && mediaViews.withBackgroundMediaDocument) return true;
+          terminatedByBiliPageError = true;
+          warnings.push(
+            `B 站风控校验拦截了第 ${pn} 页分页请求 (code=${pageEnv.code})，已导入前 ${entries.length} 位关注 UP 主。`
+          );
+          break;
+        }
+        if (pageEnv.code !== 0) {
+          terminatedByBiliPageError = true;
+          warnings.push(
+            `B 站关注列表返回 code=${pageEnv.code} (${pageEnv.message ?? '权限或隐私限制'})。`
+          );
+          break;
+        }
+
+        const parsed = BiliFollowingsDataSchema.safeParse(pageEnv.data);
+        if (!parsed.success) {
+          terminatedByBiliPageError = true;
+          warnings.push(
+            `B 站关注列表第 ${pn} 页数据缺失或格式异常，已保留前 ${entries.length} 位 UP 主，请稍后重试。`
+          );
+          break;
+        }
+        const pageData = parsed.data;
+        if (
+          typeof pageData.total === 'number' &&
+          Number.isFinite(pageData.total) &&
+          pageData.total > 0
+        ) {
+          sawPositiveReportedBiliTotal = true;
+          maxReportedBiliTotal = Math.max(
+            maxReportedBiliTotal,
+            Math.min(Math.floor(pageData.total), 1_000_000)
+          );
+        }
+        const list = pageData.list;
+        if (list.length === 0) {
+          reachedNaturalEndOfBiliList = true;
+          break;
+        }
+        for (const record of list) {
+          const entry = BiliFollowingSchema.safeParse(record);
+          if (!entry.success) {
+            malformedBiliCount++;
+            continue;
+          }
+          const uid = String(entry.data.mid);
+          const title = entry.data.uname;
+          if (!title) {
+            if (!seenUids.has(uid)) {
+              rejectedBiliUids.add(uid);
+            }
+            continue;
+          }
+          rejectedBiliUids.delete(uid);
           if (!seenUids.has(uid)) {
-            rejectedBiliUids.add(uid);
-          }
-          continue;
-        }
-        rejectedBiliUids.delete(uid);
-        if (!seenUids.has(uid)) {
-          seenUids.add(uid);
-          if (entries.length < 500) {
-            entries.push({ uid, title });
-          } else {
-            overflowBiliUids.add(uid);
+            seenUids.add(uid);
+            if (entries.length < 500) {
+              entries.push({ uid, title });
+            } else {
+              overflowBiliUids.add(uid);
+            }
           }
         }
-      }
-      if (entries.length >= 500) {
+        if (entries.length >= 500) {
+          break;
+        }
+        if (list.length < 50) {
+          reachedNaturalEndOfBiliList = true;
+          break;
+        }
+      } catch (pageErr) {
+        if (pn === 1 && !wc && mediaViews.withBackgroundMediaDocument &&
+            /ERR_BLOCKED_BY_CLIENT/.test(String(pageErr))) return true;
+        terminatedByBiliPageError = true;
+        warnings.push(
+          `B 站第 ${pn} 页解析中断 (${pageErr instanceof Error ? pageErr.message : String(pageErr)})，已保留前 ${entries.length} 位 UP 主。`
+        );
         break;
       }
-      if (list.length < 50) {
-        reachedNaturalEndOfBiliList = true;
-        break;
-      }
-    } catch (pageErr) {
+    }
+
+    return false;
+  };
+
+  if (await collect()) {
+    try {
+      await mediaViews.withBackgroundMediaDocument!(space + midStr + '/relation/follow', collect, 35_000);
+    } catch (err) {
       terminatedByBiliPageError = true;
-      warnings.push(
-        `B 站第 ${pn} 页解析中断 (${pageErr instanceof Error ? pageErr.message : String(pageErr)})，已保留前 ${entries.length} 位 UP 主。`
-      );
-      break;
+      warnings.push('B 站后台关注列表读取失败：' + String(err));
     }
   }
 
@@ -5238,7 +5331,7 @@ export async function syncBilibiliFollowings(
   // - Preserves known shortfall (`maxReportedBiliTotal - entries.length`) even when pagination stops early on an HTTP/provider error;
   // - Suppresses truncation warnings ONLY when a positive reported `total` confirms 100% clean coverage (`total === 500`, 0 rejected, 0 overflow);
   // - Accounts for rejected blank-title/invalid-UID records and unconfirmed 10-page cap termination even when `entries.length === 0`.
-  const rejectedBiliCount = rejectedBiliUids.size + rejectedInvalidUidCount;
+  const rejectedBiliCount = rejectedBiliUids.size + malformedBiliCount;
   const inspectedDistinctBiliTotal = entries.length + overflowBiliUids.size + rejectedBiliCount;
   const inferredShortfallCount =
     maxReportedBiliTotal > inspectedDistinctBiliTotal

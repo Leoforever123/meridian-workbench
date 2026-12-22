@@ -26,11 +26,13 @@ export type Themes = Result<'listThemes'>;
 export function HighlightsCard({
   query,
   revision,
+  coverRevision,
   cite,
   share,
 }: {
   query: HighlightQuery;
   revision: number;
+  coverRevision: number;
   cite: (id: string) => void;
   share: (v: MarkdownInput) => void;
 }) {
@@ -42,8 +44,13 @@ export function HighlightsCard({
     [error, setError] = React.useState(false);
   const [expanded, expand] = React.useState(false);
   const sequence = React.useRef(0);
+  const lastRefreshRef = React.useRef(false);
+  const manualPending = React.useRef(false);
+  const lastEvidence = React.useRef<number>(undefined);
   function load(refresh = false) {
     const id = ++sequence.current;
+    lastRefreshRef.current = refresh;
+    manualPending.current = refresh;
     setLoading(true);
     setError(false);
     void (refresh ? api.refreshHighlights(query) : api.getHighlights(query))
@@ -54,15 +61,28 @@ export function HighlightsCard({
         if (id === sequence.current) setError(true);
       })
       .finally(() => {
-        if (id === sequence.current) setLoading(false);
+        if (id === sequence.current) {
+          manualPending.current = false;
+          setLoading(false);
+        }
       });
   }
   React.useEffect(() => {
+    // New evidence supersedes a request. Display-only updates must let a manual refresh finish.
+    if (
+      lastEvidence.current === revision &&
+      (manualPending.current || (error && lastRefreshRef.current))
+    )
+      return;
+    lastEvidence.current = revision;
     load();
-    return () => {
+  }, [revision, coverRevision, query.allowTranslate]);
+  React.useEffect(
+    () => () => {
       sequence.current++;
-    };
-  }, [revision]);
+    },
+    []
+  );
   // Keep citations visible alongside long local excerpts. Expand to see the full Markdown.
   const bullets =
     data?.provenance === 'local_extractive'
@@ -104,10 +124,13 @@ export function HighlightsCard({
           <Download />
         </button>
       </header>
+      {open && error && (
+        <div role="alert">
+          {t.failed} <button onClick={() => load(lastRefreshRef.current)}>{t.refresh}</button>
+        </div>
+      )}
       {open &&
-        (error ? (
-          <div role="alert">{t.failed}</div>
-        ) : loading ? (
+        (loading && !data ? (
           <small>{t.loading}</small>
         ) : (
           data && (

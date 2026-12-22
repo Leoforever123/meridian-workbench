@@ -6,14 +6,15 @@ import { parseHTML } from 'linkedom';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { actions } from '../src/core/pipelines/actions.js';
+import { actions, type LedgerApi } from '../src/core/pipelines/actions.js';
 import { confirmSpotifyCandidate, syncSingleSource } from '../src/core/pipelines/seeds.js';
 import * as network from '../src/core/ssrf-fetcher.js';
 import { archiveMarkdown,renderMarkdown } from '../src/core/pipelines/notes.js';
 import { dictionaries } from '../src/renderer/i18n/index.js';
 import { queryStream,markGroupRead } from '../src/core/pipelines/streams.js';
 import { TelegramCredentialVault } from '../src/bridges/telegram-adapter.js';
-import { MeridianDatabase } from '../src/core/database.js';
+import { usePaneResizers } from '../src/renderer/components/PaneResizers.js';
+import { DEFAULT_WORKBENCH_SETTINGS, MeridianDatabase } from '../src/core/database.js';
 import { LedgerWorkerClient } from '../src/core/ledger-client.js';
 import { extractPdfPagesFromFile } from '../src/core/pipelines/pdf-grounding.js';
 import { IpcSchemas } from '../src/electron/security-policy.js';
@@ -38,6 +39,14 @@ function makeTempDir(prefix: string): string {
   const base =
     process.env.MERIDIAN_TMP_DIR ?? (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
   return fs.mkdtempSync(path.join(base, prefix));
+}
+
+function pauseRequest() {
+  let resume!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  return { resume, pending };
 }
 
 function setupLinkedomGlobals(viewportWidth = 1440) {
@@ -393,7 +402,10 @@ function createBaseMockBridge() {
       return currentStage;
     },
     setStageOcclusion: (count) => {
-      if (count) currentStage = { ...currentStage, visible: false, embeddedFocused: false };
+      if (count) {
+        currentStage = { ...currentStage, visible: false, htmlFullscreen: false, embeddedFocused: false };
+        for (const listener of stageListeners) listener(currentStage);
+      }
       return currentStage;
     },
     syncStageGeometry: async (payload) => {
@@ -413,6 +425,11 @@ function createBaseMockBridge() {
             ? currentStage.embeddedFocused
             : false,
       };
+      return currentStage;
+    },
+    exitEmbeddedFullscreen: async () => {
+      currentStage = { ...currentStage, htmlFullscreen: false };
+      for (const l of stageListeners) l(currentStage);
       return currentStage;
     },
     closeEmbeddedStage: async () => {
@@ -586,6 +603,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     for (const [name, action] of Object.entries(actions)) {
       Object.assign(api, { [name]: async (p: unknown = {}) => action.run(db, p) });
     }
+    api.translateVisibleItems = async () => ({});
     api.queryStream = async (q) => queryStream(db, q, today);
     api.markGroupRead = async (p) => markGroupRead(db, p.query, p.groupKey, today);
     api.getHighlights = api.refreshHighlights = async (q) => ({
@@ -656,7 +674,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       win,
       document,
       mock,
-      api,
+      api: api as MeridianBridgeApi & LedgerApi,
       db,
       first,
       second,
@@ -671,6 +689,373 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       add,
     };
   }
+
+  it('0.2.1 keeps video switches embedded, resets peeks on Escape and shields resizes and dialogs', async () => {
+    const { win, document } = setupLinkedomGlobals(1440);
+    const h = createBaseMockBridge();
+    const one = makeSampleFeedItem({ id: 'one' });
+    const two = makeSampleFeedItem({
+      id: 'two',
+      platform: 'bilibili',
+      url: 'https://www.bilibili.com/video/BV1xx411c7mD',
+    });
+    h.itemsByPartition.all = [
+      one,
+      two,
+      makeSampleFeedItem({ id: 'text', partition: 'newsletter' }),
+    ];
+    const load = vi.spyOn(h.api, 'loadEmbeddedStage');
+    const close = vi.spyOn(h.api, 'closeEmbeddedStage');
+    const save = vi.spyOn(h.api, 'saveWorkbenchSettings');
+    win.meridian = h.api;
+    const { App } = await import('../src/renderer/App.js');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<App />));
+    const el = (selector: string) => document.querySelector<HTMLElement>(selector)!;
+    const click = (selector: string) => act(async () => el(selector).click());
+    const full = () => act(async () => h.emitStageState({ htmlFullscreen: true }));
+    const key = (key: string, ctrlKey = false) =>
+      act(async () => {
+        dispatchDomKeyDown(win, { key, ctrlKey });
+      });
+    expect(el('.stage-mode-tabs').getAttribute('role')).toBe('tablist');
+    await click('[data-testid=reader-play]');
+    const navigateInsidePlayer = (currentUrl: string) =>
+      act(async () => h.emitStageState({ currentUrl }));
+    await navigateInsidePlayer('https://youtu.be/dQw4w9WgXcQ?t=60');
+    await click('[data-testid=item-one]');
+    expect(load).toHaveBeenCalledTimes(1);
+    await navigateInsidePlayer('https://www.youtube.com/watch?v=another1234');
+    await click('[data-testid=item-one]');
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(load).toHaveBeenLastCalledWith('media', one.url);
+    await click('[data-testid=item-two]');
+    await navigateInsidePlayer(two.url + '/?p=3');
+    await click('[data-testid=embed]');
+    expect(load).toHaveBeenCalledTimes(3);
+    await navigateInsidePlayer('https://www.bilibili.com/video/av23456');
+    await click('[data-testid=embed]');
+    expect(load).toHaveBeenCalledTimes(4);
+    expect(load).toHaveBeenLastCalledWith('media', two.url);
+    expect(close).not.toHaveBeenCalled();
+    expect(el('#stage-embed-slot')).toBeTruthy();
+    await full();
+    expect(el('.pane-resizer')).toBeNull();
+    await click('.fullscreen-edge.left');
+    expect(el('.workbench-shell').dataset.peek).toBe('left');
+    await click('.fullscreen-edge.right');
+    expect(el('.workbench-shell').dataset.peek).toBe('right');
+    expect(el('.copilot-pane')).toBeTruthy();
+    await key('Escape');
+    expect(el('.html-fullscreen')).toBeNull();
+    await full();
+    expect(el('.workbench-shell').hasAttribute('data-peek')).toBe(false);
+    await key('k', true);
+    expect(el('.html-fullscreen')).toBeNull();
+    expect(h.geometryCalls.at(-1)?.occlusionCount).toBeGreaterThan(0);
+    await key('Escape');
+    expect(h.geometryCalls.at(-1)?.occlusionCount).toBe(0);
+    for (const trigger of [
+      '[data-testid=add]',
+      '#rail-open-settings-btn',
+      '[data-testid=new-hub]',
+    ]) {
+      await full();
+      await click(trigger);
+      expect(el('.html-fullscreen')).toBeNull();
+      expect(h.geometryCalls.at(-1)?.occlusionCount).toBeGreaterThan(0);
+      await key('Escape');
+      expect(h.geometryCalls.at(-1)?.occlusionCount).toBe(0);
+    }
+    const splitter = el('[data-testid=resizer-list]');
+    const pointer = (type: string, clientX: number) =>
+      act(async () => {
+        splitter.dispatchEvent(
+          Object.assign(new Event(type, { bubbles: true }), { button: 0, pointerId: 2, clientX })
+        );
+      });
+    splitter.setPointerCapture = vi.fn();
+    save.mockClear();
+    await pointer('pointerdown', 450);
+    await pointer('pointermove', 530);
+    expect(h.geometryCalls.at(-1)?.occlusionCount).toBe(1);
+    expect(document.body.classList.contains('is-resizing')).toBe(true);
+    expect(save).not.toHaveBeenCalled();
+    await pointer('pointerup', 530);
+    expect(save).toHaveBeenCalledExactlyOnceWith({ streamWidth: 440 });
+    expect(h.geometryCalls.at(-1)?.occlusionCount).toBe(0);
+    expect(load).toHaveBeenCalledTimes(4);
+    await act(async () => {
+      dispatchDomKeyDown(splitter, { key: 'ArrowLeft', shiftKey: true });
+    });
+    expect(save).toHaveBeenLastCalledWith({ streamWidth: 392 });
+    await act(async () => {
+      dispatchDomKeyDown(splitter, { key: 'Home' });
+    });
+    expect(save).toHaveBeenLastCalledWith({ streamWidth: null });
+    save.mockClear();
+    splitter.hasPointerCapture = () => true;
+    splitter.releasePointerCapture = vi.fn();
+    for (const reason of ['blur', 'hidden', 'pointercancel', 'lostpointercapture']) {
+      await pointer('pointerdown', 450);
+      await pointer('pointermove', 530);
+      expect(h.geometryCalls.at(-1)?.occlusionCount).toBe(1);
+      await act(async () => {
+        if (reason === 'blur') win.dispatchEvent(new Event('blur'));
+        else if (reason === 'hidden') {
+          Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+          document.dispatchEvent(new Event('visibilitychange'));
+          Object.defineProperty(document, 'hidden', { value: false });
+        } else {
+          splitter.dispatchEvent(
+            Object.assign(new Event(reason, { bubbles: true }), { pointerId: 2 })
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      await pointer('pointerup', 530);
+      expect(splitter.getAttribute('aria-valuenow')).toBe('360');
+      expect(document.body.classList.contains('is-resizing')).toBe(false);
+      expect(h.geometryCalls.at(-1)?.occlusionCount).toBe(0);
+      expect(save).not.toHaveBeenCalled();
+    }
+    expect(splitter.releasePointerCapture).toHaveBeenCalledTimes(4);
+    await act(async () => {
+      dispatchDomKeyDown(el('[data-testid=resizer-aside]'), { key: 'ArrowLeft' });
+    });
+    expect(save).toHaveBeenLastCalledWith({ assistantWidth: 333 });
+    await act(async () => {
+      el('[data-testid=resizer-rail]').dispatchEvent(new Event('dblclick', { bubbles: true }));
+    });
+    expect(save).toHaveBeenLastCalledWith({ sidebarWidth: null });
+    await click('[data-testid=item-text]');
+    expect(el('#stage-embed-slot')).toBeNull();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('0.2.1 returns to the original constrained pane width and releases capture on unmount', async () => {
+    const { document } = setupLinkedomGlobals(1440);
+    const settings = {
+      ...DEFAULT_WORKBENCH_SETTINGS,
+      sidebarWidth: 340,
+      streamWidth: 620,
+      assistantWidth: 540,
+    };
+    const save = vi.fn(async () => true);
+    function Splitters() {
+      const panes = usePaneResizers(settings, true, true, dictionaries['en-US']);
+      return (
+        <>
+          {panes.splitter('rail', save)}
+          {panes.splitter('list', save)}
+        </>
+      );
+    }
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<Splitters />));
+    const [rail, list] = Array.from(document.querySelectorAll<HTMLElement>('[role=separator]'));
+    rail.setPointerCapture = vi.fn();
+    rail.hasPointerCapture = () => true;
+    rail.releasePointerCapture = vi.fn();
+    const pointer = (type: string, clientX: number) =>
+      act(async () => {
+        rail.dispatchEvent(
+          Object.assign(new Event(type, { bubbles: true }), { button: 0, pointerId: 7, clientX })
+        );
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+    await pointer('pointerdown', 340);
+    await pointer('pointermove', 240);
+    expect(rail.getAttribute('aria-valuenow')).toBe('240');
+    expect(list.getAttribute('aria-valuenow')).toBe('260');
+    await pointer('pointermove', 340);
+    expect(rail.getAttribute('aria-valuenow')).toBe('340');
+    await pointer('pointerup', 340);
+    expect(save).not.toHaveBeenCalled();
+    await pointer('pointerdown', 340);
+    await pointer('pointermove', 240);
+    await pointer('pointerup', 300);
+    expect(save).toHaveBeenCalledExactlyOnceWith({ sidebarWidth: 300 });
+    await pointer('pointerdown', 340);
+    await act(async () => mountedRoot!.unmount());
+    mountedRoot = null;
+    expect(rail.releasePointerCapture).toHaveBeenCalledTimes(3);
+    expect(document.body.classList.contains('is-resizing')).toBe(false);
+  });
+
+  it.each(['nav-paper', 'filter-unread'])(
+    '0.2.1 replaces stale membership when locale changes during %s',
+    async (action) => {
+      const { api, db, click, el, id, first, document } = await phaseTwo();
+      try {
+        db.markItemRead(first.item.id);
+        const gate = pauseRequest();
+        const original = api.queryStream;
+        const query = vi.spyOn(api, 'queryStream').mockImplementationOnce(async (q) => {
+          const page = await original(q);
+          await gate.pending;
+          return page;
+        });
+        expect(id('resizer-rail').getAttribute('aria-label')).toBe('调整侧栏宽度');
+        await click(action);
+        expect(query).toHaveBeenCalledTimes(1);
+        expect(document.querySelector('.stream-card')).toBeNull();
+        await click('language');
+        expect(id('resizer-rail').getAttribute('aria-label')).toBe('Resize sidebar');
+        expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ locale: 'en-US' }));
+        const check = () => {
+          expect(document.querySelectorAll('.stream-card')).toHaveLength(2);
+          expect(el('.monograph-title').textContent).toBe(
+            action === 'nav-paper' ? 'Kernel 5' : 'Kernel 2'
+          );
+          expect(document.querySelector('[data-testid="item-' + first.item.id + '"]')).toBeNull();
+        };
+        check();
+        await act(async () => gate.resume());
+        check();
+        await click('language');
+        expect(id('resizer-rail').getAttribute('aria-label')).toBe('调整侧栏宽度');
+      } finally {
+        db.close();
+      }
+    }
+  );
+
+  it('0.2.1 accepts an in-flight Messages response after a language switch', async () => {
+    const { api, db, click, id } = await phaseTwo();
+    try {
+      const msg = db.upsertMessage({
+        platform: 'telegram',
+        bridgeType: 'public',
+        threadName: 'Lab',
+        senderName: 'Ada',
+        body: 'Still in my inbox',
+        dedupeKey: 'language',
+      }).record;
+      const gate = pauseRequest();
+      const list = vi.spyOn(api, 'listMessages').mockImplementation(async () => {
+        await gate.pending;
+        return [msg];
+      });
+      await click('nav-messages');
+      await click('language');
+      await act(async () => gate.resume());
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(id('message-' + msg.id).textContent).toContain(msg.body);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.1 rejects a cover for a different source revision in the reader and the stream', async () => {
+    const { api, db, first, el } = await phaseTwo();
+    try {
+      const translate = vi.spyOn(api, 'translateVisibleItems').mockResolvedValue({
+        [first.item.id]: {
+          revision: (first.item.revision ?? 1) + 1,
+          title: '过期标题',
+          takeaway: '过期摘要',
+        },
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 240));
+      });
+      expect(translate).toHaveBeenCalledTimes(1);
+      expect(el('.monograph-title').textContent).toBe(first.item.title);
+      expect(el('.stream-card-title').textContent?.trim()).toBe(first.item.title);
+      expect(el('.takeaway').textContent).not.toContain('过期摘要');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.1 preserves a pending manual Highlights refresh through cover hydration', async () => {
+    const { api, db, first, id, click } = await phaseTwo();
+    try {
+      const gate = pauseRequest();
+      const get = vi.spyOn(api, 'getHighlights');
+      vi.spyOn(api, 'refreshHighlights').mockImplementation(async () => {
+        await gate.pending;
+        return {
+          locale: 'zh-CN',
+          provenance: 'dsh_live',
+          markdown: 'Manual result',
+          citations: [],
+        };
+      });
+      api.translateVisibleItems = async () => ({
+        [first.item.id]: { revision: first.item.revision ?? 1, title: '已翻译' },
+      });
+      await click('refresh-highlights');
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 240));
+      });
+      expect(id('item-' + first.item.id).textContent).toContain('已翻译');
+      expect(get).not.toHaveBeenCalled();
+      expect(id('refresh-highlights').hasAttribute('disabled')).toBe(true);
+      await act(async () => gate.resume());
+      expect(id('highlights').textContent).toContain('Manual result');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.1 forwards offline status and retries the failed manual Highlights operation', async () => {
+    const { api, db, win, el, click } = await phaseTwo();
+    try {
+      const get = vi.spyOn(api, 'getHighlights');
+      const refresh = vi.spyOn(api, 'refreshHighlights').mockRejectedValueOnce(Error('offline'));
+      await act(async () => {
+        win.dispatchEvent(new Event('offline'));
+      });
+      expect(get).toHaveBeenLastCalledWith(expect.objectContaining({ allowTranslate: false }));
+      await click('refresh-highlights');
+      await click(el('.highlights [role=alert] button'));
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(refresh).toHaveBeenLastCalledWith(expect.objectContaining({ allowTranslate: false }));
+      expect(get).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        win.dispatchEvent(new Event('online'));
+      });
+      expect(get).toHaveBeenLastCalledWith(expect.objectContaining({ allowTranslate: true }));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.1 translates visible rows once, restores originals on opt-out and refreshes localized details', async () => {
+    const { db, api, el, click, change, first, id, key } = await phaseTwo();
+    try {
+      const detail = vi.spyOn(api, 'getItem');
+      const translate = vi.fn(async () => ({
+        [first.item.id]: {
+          revision: first.item.revision ?? 1,
+          title: '内核更新',
+          takeaway: '新调度器降低了延迟。',
+        },
+      }));
+      api.translateVisibleItems = translate;
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 240));
+      });
+      expect(translate).toHaveBeenCalledTimes(1);
+      expect(el('.monograph-title').textContent).toBe('内核更新');
+      expect(el('.original-title').textContent).toBe(first.item.title);
+      expect(el('.stream-card-title').title).toBe(first.item.title);
+      expect(el('.takeaway').textContent).toContain('新调度器降低了延迟');
+      await click(el('#rail-open-settings-btn'));
+      await change(id('auto-translate'), false);
+      await key('Escape');
+      expect(el('.monograph-title').textContent).toBe(first.item.title);
+      expect(db.getWorkbenchSettings().autoTranslateCover).toBe(false);
+      detail.mockClear();
+      await click('language');
+      expect(detail).toHaveBeenCalledWith(first.item.id);
+      expect(el('.takeaway').textContent).toContain('Why it matters');
+    } finally {
+      db.close();
+    }
+  });
 
   it('P2-01 shows a single first-sync action and distinguishes loading, failure and empty', async () => {
     const { db, document, feedListeners, el } = await phaseTwo(true);
@@ -957,7 +1342,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
 
-  it('P1-05 shows provider guidance and retries only failed subscriptions inline', async () => {
+  it('P1-05 keeps provider sync accessible beside targeted retries and shows one provider retry', async () => {
     const { db, api, click, id, el } = await phaseTwo();
     try {
       await click('language');
@@ -985,7 +1370,13 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       expect(id('wizard').textContent).toContain('2 imported, 2 failed');
       expect(id('wizard').textContent).toContain('HTTP 429');
       expect(id('wizard').textContent).toContain('Takeout');
-      await click(el('[data-testid=sync-youtube] + button'));
+      expect(id('sync-youtube').textContent).toBe('Sync subscriptions');
+      expect(id('retry-feeds-youtube').textContent).toBe('Retry failed feeds');
+      const fullSync = vi.spyOn(api, 'syncSessionSubscriptions');
+      await click('sync-youtube');
+      expect(fullSync).toHaveBeenCalledTimes(1);
+      expect(api.syncSources).not.toHaveBeenCalled();
+      await click('retry-feeds-youtube');
       expect(api.syncSources).toHaveBeenCalledWith(['one', 'two']);
       expect(id('wizard').textContent).not.toContain('2 failed');
       api.syncSessionSubscriptions = async (platform) => ({
@@ -1001,11 +1392,30 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         warnings: ['Show B match failed', 'Show A HTTP 503'],
       });
       await click('sync-spotify');
-      await click(el('[data-testid=sync-spotify] + button'));
+      expect(id('sync-spotify').textContent).toBe('Sync subscriptions');
+      await click('retry-feeds-spotify');
       expect(api.syncSources).toHaveBeenLastCalledWith(['show']);
+      expect(id('sync-spotify').textContent).toBe('Retry sync');
+      expect(id('sync-spotify').parentElement!.querySelectorAll('button')).toHaveLength(2);
       expect(id('wizard').textContent).toContain('1 imported, 1 failed');
       expect(id('wizard').textContent).toContain('Show B match failed');
       expect(id('wizard').textContent).not.toContain('HTTP 503');
+      const retry = vi.spyOn(api, 'syncSessionSubscriptions');
+      await click('sync-spotify');
+      expect(retry).toHaveBeenCalledTimes(1);
+      api.syncSessionSubscriptions = async (platform) => ({
+        platform,
+        authenticated: false,
+        loginStageOpened: false,
+        imported: 0,
+        updated: 0,
+        skipped: 0,
+        warnings: [],
+        ambiguous: [],
+      });
+      await click('sync-bilibili');
+      expect(id('sync-bilibili').textContent).toBe('Retry sync');
+      expect(id('sync-bilibili').parentElement!.querySelectorAll('button')).toHaveLength(2);
     } finally {
       db.close();
     }

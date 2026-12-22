@@ -27,6 +27,7 @@ export interface CssSlotRectPayload {
 }
 
 export interface StageStateSnapshotPayload {
+  htmlFullscreen?: boolean;
   activeTarget: 'media' | 'pdf' | null;
   currentUrl: string | null;
   isLoading: boolean;
@@ -234,6 +235,7 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
     navigationSeq?: number;
     revision?: number;
   }): Promise<StageStateSnapshotPayload>;
+  exitEmbeddedFullscreen(): Promise<StageStateSnapshotPayload>;
   closeEmbeddedStage(): Promise<StageStateSnapshotPayload>;
   openExternalSafe(url: string): Promise<{ opened: boolean }>;
   onDshProgress(listener: (payload: DshUiProgressPayload) => void): () => void;

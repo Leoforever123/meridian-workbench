@@ -223,6 +223,86 @@ describe('Production graph', () => {
     expect(await check('win32', 'x64')).toEqual(['unknown.mjs', 'win.mjs']);
   });
 
+  it('ships the portable Linux alias and Bash-safe launchers for portable, Arch and Debian', () => {
+    const tmp = temp();
+    const runtime = path.join(tmp, 'runtime');
+    const out = path.join(tmp, 'out');
+    const arch = process.arch === 'arm64' ? 'x64' : 'arm64';
+    const run = (command: string, args: string[]) => {
+      const result = capture(tmp, command, args, { cwd: tmp });
+      expect(result.status, result.stderr).toBe(0);
+    };
+    // Cross-package a minimal ELF64 fixture with a single executable segment.
+    fs.mkdirSync(path.join(runtime, 'resources'), { recursive: true });
+    const elf = Buffer.alloc(256);
+    elf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+    elf.writeUInt16LE(2, 16);
+    elf.writeUInt16LE(arch === 'arm64' ? 183 : 62, 18);
+    elf.writeUInt32LE(1, 20);
+    elf.writeBigUInt64LE(128n, 24);
+    elf.writeBigUInt64LE(64n, 32);
+    elf.writeUInt16LE(64, 52);
+    elf.writeUInt16LE(56, 54);
+    elf.writeUInt16LE(1, 56);
+    elf.writeUInt32LE(1, 64);
+    elf.writeUInt32LE(5, 68);
+    elf.writeBigUInt64LE(256n, 96);
+    elf.writeBigUInt64LE(256n, 104);
+    fs.writeFileSync(path.join(runtime, 'electron'), elf);
+    for (const name of [
+      'libffmpeg.so',
+      'libEGL.so',
+      'libGLESv2.so',
+      'resources.pak',
+      'chrome_100_percent.pak',
+      'v8_context_snapshot.bin',
+    ]) {
+      fs.writeFileSync(path.join(runtime, name), name);
+    }
+    run(process.execPath, [
+      path.join(REPO_ROOT, 'scripts/package-release.mjs'),
+      '--target',
+      'linux-local',
+      '--arch',
+      arch,
+      '--electron-dir',
+      runtime,
+      '--out-dir',
+      out,
+      '--release-tag',
+      'v0.2.1',
+    ]);
+    const artifact = (suffix: string) =>
+      path.join(
+        out,
+        fs.readdirSync(out).find((name) => name.endsWith(suffix))!
+      );
+    const bundle = 'meridian-workbench-v0.2.1-linux-' + arch;
+    run('bsdtar', [
+      '-xf',
+      artifact('.tar.gz'),
+      bundle + '/meridian',
+      bundle + '/meridian-workbench',
+    ]);
+    expect(fs.readlinkSync(path.join(tmp, bundle, 'meridian'))).toBe('meridian-workbench');
+    run('bsdtar', ['-xf', artifact('.pkg.tar.zst'), 'usr/bin/meridian-workbench']);
+    const archLauncher = path.join(tmp, 'usr/bin/meridian-workbench');
+    const portableLauncher = path.join(tmp, bundle, 'meridian-workbench');
+    const start = path.join(REPO_ROOT, 'start.sh');
+    for (const launcher of [start, archLauncher, portableLauncher]) {
+      run('bash', ['-n', launcher]);
+      expect(fs.readFileSync(launcher, 'utf8')).toContain(
+        '${display_flags[@]+"${display_flags[@]}"}'
+      );
+    }
+    expect(fs.readFileSync(start, 'utf8').match(/\$\{EXTRA_ARGS\[@\]\+/g)).toHaveLength(2);
+    run('ar', ['x', artifact('.deb'), 'data.tar.gz']);
+    const deb = path.join(tmp, 'deb');
+    fs.mkdirSync(deb);
+    run('bsdtar', ['-xf', 'data.tar.gz', '-C', deb, '*/bin/meridian-workbench']);
+    run('bash', ['-n', path.join(deb, 'usr/bin/meridian-workbench')]);
+  }, 30000);
+
   it('packages Windows x64 PE and macOS arm64 Mach-O fixtures through the release script', () => {
     const tmp = temp();
     const makeSyntheticWinZip = (zipPath: string) => {
@@ -329,7 +409,7 @@ describe('Production graph', () => {
           '--electron-zip',
           eZip,
           '--release-tag',
-          'v0.2.0',
+          'v0.2.1',
           '--out-dir',
           outDir,
         ],

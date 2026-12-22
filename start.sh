@@ -172,4 +172,12 @@ unset ELECTRON_RUN_AS_NODE
 unset NODE_OPTIONS
 export MERIDIAN_ELECTRON_BIN="$ELECTRON_BIN"
 
-exec node "$ROOT_DIR/scripts/run-electron.mjs" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+  display_flags=(--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3)
+else
+  display_flags=(--ozone-platform-hint=auto)
+fi
+for arg in ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; do
+  if [[ "$arg" == --ozone-platform* ]]; then display_flags=(); break; fi
+done
+exec "$ELECTRON_BIN" ${display_flags[@]+"${display_flags[@]}"} "$ROOT_DIR" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

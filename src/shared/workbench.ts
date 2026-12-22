@@ -56,6 +56,7 @@ export interface StreamPage {
 export const highlightQuery = streamQuery
   .pick({ sourceGroup: true, searchQuery: true, unreadOnly: true, starredOnly: true })
   .extend({
+    allowTranslate: z.boolean().optional(),
     scope: z.union([streamScope.options[1], streamScope.options[3], streamScope.options[5]]),
     locale: LocaleSchema.optional(),
   })

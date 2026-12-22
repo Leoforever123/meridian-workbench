@@ -97,6 +97,8 @@ export interface FeedItem {
   revision?: number;
   detailLoaded?: boolean;
   takeaway?: string;
+  translatedTitle?: string | null;
+  translatedTakeaway?: string | null;
   id: string;
   sourceId: string | null;
   sourceTitle?: string;
@@ -191,6 +193,10 @@ export const WorkbenchSettingsSchema = z.object({
   notesDirectory: z.string().min(1).max(4096).nullable().default(null),
   sidebarCollapsed: z.boolean().default(false),
   assistantOpen: z.boolean().default(false),
+  autoTranslateCover: z.boolean().default(true),
+  sidebarWidth: z.number().int().min(176).max(340).nullable().default(null),
+  streamWidth: z.number().int().min(260).max(620).nullable().default(null),
+  assistantWidth: z.number().int().min(280).max(540).nullable().default(null),
   dshProvider: z.enum(['deepseek-account', 'deepseek-official']),
   dshModel: z.enum(['deepseek-flash', 'deepseek-v4-pro']),
   imCloudAiConsent: z.boolean(),

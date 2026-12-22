@@ -20,6 +20,7 @@ import {
   selectItems,
   type Upgrade,
 } from './synthesis.js';
+import { translateVisibleItems } from './translate.js';
 import { itemTakeaway } from './takeaways.js';
 import { downloadAndExtractPaperPdf } from './pdf-grounding.js';
 import * as plugins from './plugins.js';
@@ -186,6 +187,10 @@ export const actions = {
     (db, p) => hubMessages(db, p.hubId, p)
   ),
   listVenues: action(empty, listVenues),
+  translateVisibleItems: action(
+    z.object({ itemIds: z.array(id).max(40), locale: LocaleSchema }).strict(),
+    (db, p) => translateVisibleItems(db, p)
+  ),
   queryStream: action(streamQuery, (db, p) => queryStream(db, p)),
   markGroupRead: action(
     z.object({ query: streamQuery, groupKey: z.string().max(4096) }).strict(),

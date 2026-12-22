@@ -53,6 +53,10 @@ export const DEFAULT_WORKBENCH_SETTINGS: ResolvedSettings = {
   notesDirectory: null,
   sidebarCollapsed: false,
   assistantOpen: false,
+  autoTranslateCover: true,
+  sidebarWidth: null,
+  streamWidth: null,
+  assistantWidth: null,
   theme: 'dark',
   dshProvider: 'deepseek-account',
   dshModel: 'deepseek-flash',
@@ -242,6 +246,11 @@ export class MeridianDatabase {
   readonly dbPath: string;
   readonly dataDir: string;
   private lastAutoPruneAtMs = 0;
+  private coverTranslations = new AbortController();
+
+  get translationSignal() {
+    return this.coverTranslations.signal;
+  }
 
   constructor(dataDir: string, filename = 'meridian.sqlite') {
     const isMemory = filename === ':memory:';
@@ -290,6 +299,7 @@ export class MeridianDatabase {
   }
 
   close(): void {
+    this.coverTranslations.abort();
     this.db.close();
   }
 
@@ -1103,6 +1113,12 @@ export class MeridianDatabase {
            updated_at = excluded.updated_at`
       )
       .run(JSON.stringify(next));
+    // Invalidate even a cached batch across a rapid disable/re-enable cycle.
+    if (next.locale !== 'zh-CN' || !next.autoTranslateCover) {
+      const previous = this.coverTranslations;
+      this.coverTranslations = new AbortController();
+      previous.abort();
+    }
     return next;
   }
 

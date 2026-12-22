@@ -1,4 +1,4 @@
-# Meridian Workbench v0.2.0 · 子午线个人工作台
+# Meridian Workbench v0.2.1 · 子午线个人工作台
 
 Meridian is a local-first desktop reader for feeds, papers, video, podcasts and messages. Electron 40 runs the React interface and a SQLite ledger with WAL and FTS5. Summaries and research actions work offline with locally available text. DeepSeek Harness (DSH) is optional.
 
@@ -8,6 +8,8 @@ Meridian is a local-first desktop reader for feeds, papers, video, podcasts and 
 - **Video, Articles, Audio, Papers & Docs, Messages, Discover** are separate streams. Papers & Docs includes OSDI, NSDI and arXiv venue filters. Discover lets you explore topics or request a broader mix.
 - Switch between **By Date**, **By Source** and **Timeline**. Group counts show unread / total. **Mark read** applies to the entire filtered group, including later pages. Compact cards retain the publisher and time. Comfortable cards add a one-line takeaway.
 - Choose **Dark**, **Paper** or **Matcha** in the top bar. Use **中文 / EN** or `Alt+L` to switch language, including inside a dialog. Generated text retains its original language until you regenerate it. Source text stays in its original language.
+- In Chinese mode, **Auto-translate non-Chinese titles & takeaways** is on by default. Meridian sends eligible titles and one-line takeaways to Google Translate, including those used in Highlights. It caches translations in SQLite and keeps the original text available offline. Turn this off in Settings to stop sending text for translation.
+- Drag a pane divider to adjust the width. Focus it and use the arrow keys for 16-pixel steps or hold Shift for 48-pixel steps. Double-click, Home or Enter restores the responsive width.
 - Use `J` and `K` to move between rows, `Ctrl+K` to search or run commands, `Ctrl+J` for the Assistant and `Esc` to close the top dialog.
 
 ## Add & Connect / 添加订阅与账号
@@ -45,7 +47,7 @@ Copy Markdown, save a `.md` file or archive it to the notes folder set in Settin
 
 ## Reading and playback
 
-- Bilibili and YouTube use the embedded player. Direct video enclosures open externally over public HTTPS. Audio enclosures use the persistent player. Timed transcripts support seeking.
+- Bilibili and YouTube use the embedded player. In fullscreen, use the left edge to show the stream and the right edge to show the Assistant. Press `Esc` to return to the embedded view. Direct video enclosures open externally over public HTTPS. Audio enclosures use the persistent player. Timed transcripts support seeking.
 - Articles render Markdown, tables, code and math. External images load on demand.
 - Linked papers support PDF text extraction with Poppler, page-grounded summaries and a separate cookie-free PDF viewer. Papers without a PDF link open the conference page.
 
@@ -120,9 +122,11 @@ npm run package:release
 
 For the graphical X11 smoke test, set `MERIDIAN_GRAPHICAL_GATE=1` and `MERIDIAN_VISUAL_GATE_OUT_DIR` to a temporary capture directory, then run `node scripts/run-visual-gate.mjs`. Set `MERIDIAN_GATE_APP` to the extracted `resources/app` directory to test a staged build. Use a dedicated display for `MERIDIAN_GATE_EXPORTS=1`, which writes to its clipboard. `MERIDIAN_GATE_DIALOGS=1` also opens the folder and Save As dialogs for interaction. The test opens provider login pages without entering credentials.
 
-## Release packages for v0.2.0
+## Release packages for v0.2.1
 
-The Linux x64 build produces `meridian-workbench-v0.2.0-linux-x64.tar.gz`, `meridian-workbench_0.2.0_amd64.deb` and `meridian-workbench-0.2.0-1-x86_64.pkg.tar.zst`. Other targets include `meridian-workbench-v0.2.0-darwin-arm64.dmg` and `meridian-workbench-v0.2.0-win32-x64.zip`.
+Arch and Debian packages install both `meridian` and `meridian-workbench`. On Wayland, the launchers select native Wayland and text input v3 unless you pass an explicit `--ozone-platform` option.
+
+The Linux x64 build produces `meridian-workbench-v0.2.1-linux-x64.tar.gz`, `meridian-workbench_0.2.1_amd64.deb` and `meridian-workbench-0.2.1-1-x86_64.pkg.tar.zst`. Other targets include `meridian-workbench-v0.2.1-darwin-arm64.dmg` and `meridian-workbench-v0.2.1-win32-x64.zip`.
 
 Meridian Workbench ships zero native C++ Node addons (using Electron 40's built-in `node:sqlite`), enabling deterministic packaging across **Linux**, **macOS**, and **Windows**:
 

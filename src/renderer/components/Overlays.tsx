@@ -545,6 +545,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [confirm, setConfirm] = React.useState('');
   return (
     <Dialog {...{ isOpen, isTopmost, stackZIndex, onClose }} title={t.settings} id="settings">
+      <div>
+        <label>
+          <input
+            type="checkbox"
+            data-testid="auto-translate"
+            checked={settings.autoTranslateCover !== false}
+            onChange={(e) => void onSaveSettings({ autoTranslateCover: e.target.checked })}
+          />
+          {t.autoTranslate}
+        </label>
+        <small>{t.translateHint}</small>
+      </div>
       <h3>{t.folder}</h3>
       <div className="row">
         {settings.notesDirectory}

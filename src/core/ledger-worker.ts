@@ -2,7 +2,7 @@ import { actions } from './pipelines/actions.js';
 import { type Upgrade, answerQuestion } from './pipelines/synthesis.js';
 import { questionInput } from '../shared/workbench.js';
 import { previewOpml } from './pipelines/universal-feed.js';
-import { itemTakeaway } from './pipelines/takeaways.js';
+import { hydrateCover } from './pipelines/translate.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -412,7 +412,7 @@ async function dispatch(
     }
 
     case 'listItems': {
-      const locale = db.locale;
+      const { autoTranslateCover = true, locale = 'zh-CN' } = db.getWorkbenchSettings();
       return db
         .listItems({
           partition: params.partition as PartitionId | undefined,
@@ -423,13 +423,13 @@ async function dispatch(
           searchQuery: params.searchQuery as string | undefined,
           limit: params.limit as number | undefined,
         })
-        .map((item) => ({ ...item, takeaway: itemTakeaway(db, item, locale) }));
+        .map((item) => hydrateCover(db, item, locale, autoTranslateCover));
     }
 
     case 'getItem': {
       const item = db.getItemById(String(params.itemId));
-      if (item) item.takeaway = itemTakeaway(db, item, db.locale);
-      return item;
+      const { locale = 'zh-CN', autoTranslateCover = true } = db.getWorkbenchSettings();
+      return item && hydrateCover(db, item, locale, autoTranslateCover);
     }
 
     case 'markItemRead': {

@@ -80,7 +80,9 @@ export function SessionInfo({
               ? t.unauthenticated
               : t.syncError}
           {report.warnings.map((warning, i) => (
-            <p key={i}>{syncProblem(warning, t)}</p>
+            <p className="sync-warning" key={i}>
+              {syncProblem(warning, t)}
+            </p>
           ))}
         </div>
       )}
@@ -481,38 +483,55 @@ export function SubscriptionWizard(p: Props) {
             ① {t.login} → ② {t.complete} → ③ {t.sync}
           </strong>
           <small>{t.stayHint}</small>
-          {platforms.map((platform) => (
-            <div className="source-row" key={platform}>
-              <SessionInfo
-                platform={platform}
-                status={p.sessions[platform]}
-                progress={p.progress[platform]}
-                report={p.reports[platform]}
-              />
-              <div className="row">
-                <button
-                  disabled={p.isBusy}
-                  className="primary"
-                  data-testid={'login-' + platform}
-                  onClick={() => p.onSyncSession(platform, true)}
-                >
-                  {t.login}
-                </button>
-                <button
-                  data-testid={'sync-' + platform}
-                  disabled={p.isBusy}
-                  onClick={() => p.onSyncSession(platform)}
-                >
-                  {t.sync}
-                </button>
-                {(!!p.reports[platform]?.failed || !!p.reports[platform]?.warnings.length) && (
-                  <button disabled={p.isBusy} onClick={() => p.onRetrySession(platform)}>
-                    {t.retry}
+          {platforms.map((platform) => {
+            const report = p.reports[platform];
+            const retryFeeds = report?.authenticated && !!report.failedSourceIds?.length;
+            const retryProvider =
+              report &&
+              !retryFeeds &&
+              (!report.authenticated ||
+                report.warnings.length ||
+                report.failed ||
+                report.feedErrors?.length ||
+                report.failureKind === 'blocked' ||
+                report.failureKind === 'invalid_surface');
+            return (
+              <div className="source-row" key={platform}>
+                <SessionInfo
+                  platform={platform}
+                  status={p.sessions[platform]}
+                  progress={p.progress[platform]}
+                  report={p.reports[platform]}
+                />
+                <div className="row">
+                  <button
+                    disabled={p.isBusy}
+                    className="primary"
+                    data-testid={'login-' + platform}
+                    onClick={() => p.onSyncSession(platform, true)}
+                  >
+                    {t.login}
                   </button>
-                )}
+                  <button
+                    data-testid={'sync-' + platform}
+                    disabled={p.isBusy}
+                    onClick={() => p.onSyncSession(platform)}
+                  >
+                    {retryProvider ? t.retry : t.sync}
+                  </button>
+                  {retryFeeds && (
+                    <button
+                      data-testid={'retry-feeds-' + platform}
+                      disabled={p.isBusy}
+                      onClick={() => p.onRetrySession(platform)}
+                    >
+                      {t.retryFeeds}
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
           {p.ambiguousPodcasts.map((c) => (
             <section key={c.candidateId}>
               <h3>

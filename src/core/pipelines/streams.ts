@@ -2,7 +2,7 @@ import { sourceDisplayLabels } from '../../shared/reading.js';
 import { z } from 'zod';
 import { buildSafeFts5Query, CARD_COLUMNS, type MeridianDatabase } from '../database.js';
 import type { StreamPage, StreamQuery } from '../../shared/workbench.js';
-import { itemTakeaway } from './takeaways.js';
+import { hydrateCover } from './translate.js';
 
 export function midnight(now: Date, offset = 0) {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).toISOString();
@@ -100,7 +100,8 @@ export function queryStream(
     )
     .all(...params, limit + 1);
   const groups = new Map<string, StreamPage['groups'][number]>();
-  const locale = query.locale ?? ledger.locale;
+  const settings = ledger.getWorkbenchSettings();
+  const locale = query.locale ?? settings.locale ?? 'zh-CN';
   for (const row of rows.slice(0, limit)) {
     const key = String(row.group_key);
     if (!groups.has(key)) {
@@ -108,7 +109,12 @@ export function queryStream(
       groups.set(key, { key, total: Number(count.total), unread: Number(count.unread), items: [] });
     }
     const item = ledger.mapItemRow(row);
-    item.takeaway = itemTakeaway(ledger, item, locale);
+    hydrateCover(
+      ledger,
+      item,
+      locale,
+      settings.locale === 'zh-CN' && settings.autoTranslateCover !== false
+    );
     groups.get(key)!.items.push(item);
   }
   const last = rows[limit - 1];

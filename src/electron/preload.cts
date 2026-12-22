@@ -111,6 +111,7 @@ const meridianApi = Object.freeze<WorkbenchApi>({
   listBridgeSources: () => ipcRenderer.invoke('meridian:v2:listBridgeSources', {}),
   listHubMessages: (payload) => ipcRenderer.invoke('meridian:v2:listHubMessages', payload),
   listVenues: () => ipcRenderer.invoke('meridian:v2:listVenues', {}),
+  translateVisibleItems: (payload) => ipcRenderer.invoke('meridian:v2:translateVisibleItems', payload),
   queryStream: (payload) => ipcRenderer.invoke('meridian:v2:queryStream', payload),
   markGroupRead: (payload) => ipcRenderer.invoke('meridian:v2:markGroupRead', payload),
   getHighlights: (payload) => ipcRenderer.invoke('meridian:v2:getHighlights', payload),
@@ -403,6 +404,10 @@ const meridianApi = Object.freeze<WorkbenchApi>({
       ...payload,
       revision: nextRevision(payload.revision),
     });
+  },
+
+  exitEmbeddedFullscreen(): Promise<StageStateSnapshotPayload> {
+    return ipcRenderer.invoke('meridian:stage:exitFullscreen', {});
   },
 
   closeEmbeddedStage(): Promise<StageStateSnapshotPayload> {

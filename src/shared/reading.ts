@@ -23,6 +23,39 @@ export function skipGreeting(text: string) {
   );
 }
 
+const terms = [
+  'Claude Code',
+  'Claude AI',
+  'Google DeepMind',
+  'Arch Linux',
+  'Visual Studio Code',
+  ...`Claude Anthropic OpenAI DeepMind Gemini DeepSeek ChatGPT GPT Opus Sonnet Haiku
+      Rust eBPF Linux GitHub YouTube Bilibili Spotify arXiv OSDI NSDI SOSP USENIX SIGCOMM
+      NeurIPS ICML GPU CPU LLM AI API GPUs CPUs LLMs APIs SQLite Electron Wayland Hyprland
+      NVIDIA Meta Google Apple Microsoft Kubernetes Docker PyTorch CUDA MCP TypeScript JavaScript
+      Python Node.js PostgreSQL Redis TensorFlow AWS macOS Android iOS AMD Intel OpenSSL Codex
+      Qwen Llama RAG BERT JSON SQL HTTP HTTPS TCP DNS`.split(/\s+/),
+]
+  .sort((a, b) => b.length - a.length)
+  .map((s) => s.replaceAll('.', '\\.'));
+export const protectedTerm = new RegExp(
+  '\\b(?:(?:' +
+    terms.join('|') +
+    ')(?:[- ]?v?\\d+(?:\\.\\d+)*[a-z]*)?|v\\d+(?:\\.\\d+)*|\\d+(?:\\.\\d+)+|Q\\d{4,})\\b',
+  'gi'
+);
+
+export function needsChineseTranslation(text: string): boolean {
+  const han = text.match(/\p{Script=Han}/gu)?.length ?? 0;
+  const prose = han ? text.replace(protectedTerm, ' ').replace(/\b[A-Z]{2,}s?\b/g, ' ') : text;
+  const latin = prose.match(/[A-Za-z]{2,}/g)?.length ?? 0;
+  return latin >= 2 && han < 4 && (han < 2 || han / (han + latin) < 0.25);
+}
+
+export function takeawayBody(text: string) {
+  return text.replace(/^(?:看点|Why it matters)\s*[·—:：]\s*/i, '').trim();
+}
+
 export function takeawaySentence(text: string, locale: Locale) {
   const body = text.trim().replace(/[.。!?！？]+$/, '').trimEnd();
   if (!body) return '';

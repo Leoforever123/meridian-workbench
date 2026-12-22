@@ -33,6 +33,7 @@ import {
   runDomainAction,
   validReferences,
 } from '../src/core/pipelines/synthesis.js';
+import { createTranslator, translateVisibleItems } from '../src/core/pipelines/translate.js';
 import { itemTakeaway } from '../src/core/pipelines/takeaways.js';
 import { archiveMarkdown, renderMarkdown } from '../src/core/pipelines/notes.js';
 import {
@@ -54,8 +55,10 @@ let dir: string;
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-phase1-'));
   db = new MeridianDatabase(dir, ':memory:');
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
 });
 afterEach(() => {
+  vi.unstubAllGlobals();
   db.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -680,9 +683,14 @@ describe('Bilingual evidence and actions', () => {
       canonicalExternalId: 'local',
       partition: 'paper',
       publishedAt: at(0),
-      title: 'Paper',
+      title: 'Research paper',
       url: 'https://example.org',
     });
+    await translateVisibleItems(
+      ledger,
+      { itemIds: [item.id], locale: 'zh-CN' },
+      createTranslator(async () => Response.json([[['研究论文']]]))
+    );
     ledger.close();
     const worker = new LedgerWorkerClient(path.resolve('dist-electron/core/ledger-worker.js'), dir);
     try {
@@ -705,6 +713,12 @@ describe('Bilingual evidence and actions', () => {
       ).toMatchObject({ imported: 1 });
       const cards = await worker.call<FeedItem[]>('listItems');
       expect(cards[0].takeaway).toContain('看点');
+      expect(cards[0].translatedTitle).toBe('研究论文');
+      expect(await worker.call('getItem', { itemId: item.id })).toMatchObject({
+        translatedTitle: '研究论文', translatedTakeaway: '研究论文',
+      });
+      expect(await worker.call('translateVisibleItems', { itemIds: [item.id], locale: 'zh-CN' }))
+        .toMatchObject({ [item.id]: { title: '研究论文' } });
       const context = { contextKind: 'selection', contextId: 'selected' };
       const result = await worker.call('askCopilot', {
         ...context,

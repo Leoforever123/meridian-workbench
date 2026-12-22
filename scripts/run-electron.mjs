@@ -27,7 +27,12 @@ delete cleanEnv.NODE_OPTIONS;
 
 const electronBin = resolveElectronBinary();
 const extraArgs = process.argv.slice(2);
-const args = ['--ozone-platform-hint=auto', rootDir, ...extraArgs];
+const displayFlags = extraArgs.some((arg) => arg.startsWith('--ozone-platform'))
+  ? []
+  : process.env.WAYLAND_DISPLAY
+    ? ['--ozone-platform=wayland', '--enable-wayland-ime', '--wayland-text-input-version=3']
+    : ['--ozone-platform-hint=auto'];
+const args = [...displayFlags, rootDir, ...extraArgs];
 
 const child = spawn(electronBin, args, {
   cwd: rootDir,

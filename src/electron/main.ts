@@ -854,6 +854,11 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
     }
   );
 
+  registerVerifiedIpcHandler('meridian:stage:exitFullscreen', IpcSchemas.empty, async () => {
+    if (!mediaViews || isShuttingDown) throw new Error('Stage unavailable');
+    return mediaViews.exitEmbeddedFullscreen();
+  });
+
   registerVerifiedIpcHandler('meridian:stage:closeEmbedded', IpcSchemas.empty, async () => {
     if (isShuttingDown || !mediaViews) {
       return {

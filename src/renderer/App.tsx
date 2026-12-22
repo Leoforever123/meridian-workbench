@@ -71,7 +71,12 @@ import type {
   MarkdownInput,
   QuestionInput,
 } from '../shared/workbench.js';
-import { briefingRange, isGitHubRelease } from '../shared/reading.js';
+import {
+  briefingRange,
+  isGitHubRelease,
+  needsChineseTranslation,
+  takeawayBody,
+} from '../shared/reading.js';
 import React from 'react';
 import type {
   DshUiProgressPayload,
@@ -91,6 +96,7 @@ import type {
   SourceRecord,
   WorkbenchSettings,
 } from '../shared/types.js';
+import { usePaneResizers } from './components/PaneResizers.js';
 import { AssistantPane } from './components/CopilotPane.js';
 import { DiscoveryTuner } from './components/DiscoveryTuner.js';
 import { MarkdownArticle } from './components/MarkdownArticle.js';
@@ -108,6 +114,10 @@ import { formatClockSeconds, getMeridianApi } from './meridian-api.js';
 
 const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   theme: 'dark',
+  autoTranslateCover: true,
+  sidebarWidth: null,
+  streamWidth: null,
+  assistantWidth: null,
   dshProvider: 'deepseek-account',
   dshModel: 'deepseek-flash',
   imCloudAiConsent: false,
@@ -206,6 +216,33 @@ type StageSession =
       authProvider: 'bilibili' | 'youtube' | 'spotify' | null;
       authSessionId: number | null;
     };
+
+function playableVideo(item: FeedItem) {
+  return item.partition === 'video' && ['youtube', 'bilibili'].includes(item.platform);
+}
+
+function videoIdentity(rawUrl: string) {
+  if (!URL.canParse(rawUrl)) return rawUrl;
+  const { hostname, pathname, searchParams } = new URL(rawUrl);
+  if (hostname === 'youtu.be') return 'youtube:' + pathname.split('/')[1];
+  if (/(^|\.)youtube\.com$/.test(hostname)) {
+    const id = searchParams.get('v') ?? pathname.match(/^\/(?:embed|shorts|live)\/([^/]+)/)?.[1];
+    if (id) return 'youtube:' + id;
+  }
+  if (/(^|\.)bilibili\.com$/.test(hostname)) {
+    const id = pathname.match(/\/video\/(BV[a-zA-Z0-9]+|av\d+)(?:\/|$)/i)?.[1];
+    if (id) return 'bilibili:' + id;
+  }
+  return rawUrl;
+}
+
+function needsVideoLoad(item: FeedItem, stage: StageSession, currentUrl: string | null) {
+  return (
+    stage.mode !== 'embed' ||
+    stage.ownerItemId !== item.id ||
+    videoIdentity(currentUrl || stage.url) !== videoIdentity(item.url)
+  );
+}
 
 function isPaper(item: FeedItem) {
   return item.partition === 'paper' || item.medium === 'document' || item.medium === 'paper';
@@ -434,6 +471,11 @@ export const App: React.FC = () => {
   });
   const stageSnapshotRef = React.useRef<StageStateSnapshotPayload>(stageSnapshot);
   stageSnapshotRef.current = stageSnapshot;
+  const isHtmlFullscreen = Boolean(stageSnapshot.htmlFullscreen && stageSession.mode === 'embed');
+  const [fullscreenPeek, setFullscreenPeek] = React.useState<'left' | 'right' | null>(null);
+  React.useLayoutEffect(() => {
+    if (!isHtmlFullscreen) setFullscreenPeek(null);
+  }, [isHtmlFullscreen]);
   const [embedSlotEl, setEmbedSlotEl] = React.useState<HTMLDivElement | null>(null);
   const streamCardRefs = React.useRef<Map<string, HTMLButtonElement>>(new Map());
 
@@ -502,6 +544,15 @@ export const App: React.FC = () => {
 
   const locale = settings.locale ?? 'zh-CN',
     t = dictionaries[locale];
+  const autoTranslate = locale === 'zh-CN' && settings.autoTranslateCover !== false;
+  const coverTitle = (item: FeedItem) => (autoTranslate && item.translatedTitle) || item.title;
+  const coverTakeaway = (item: FeedItem) =>
+    takeaway(
+      autoTranslate && item.translatedTakeaway
+        ? { ...item, takeaway: item.translatedTakeaway }
+        : item,
+      t
+    );
   const text = React.useRef(t);
   text.current = t;
   const [view, setView] = React.useState<'today' | 'all' | 'starred' | 'hub'>('today');
@@ -514,6 +565,7 @@ export const App: React.FC = () => {
   const [plugins, setPlugins] = React.useState<Plugins>([]),
     [themes, setThemes] = React.useState<Themes>([]);
   const [revision, bump] = React.useReducer((n) => n + 1, 0);
+  const [coverRevision, bumpCovers] = React.useReducer((n) => n + 1, 0);
   const [mobile, setMobile] = React.useState(window.innerWidth < 980),
     [sideOpen, showSide] = React.useState(false),
     [reading, read] = React.useState(false);
@@ -590,7 +642,14 @@ export const App: React.FC = () => {
   const [hubMessages, setHubMessages] = React.useState<MessageRecord[]>([]);
   const isStream = activePartition !== 'discovery' && activePartition !== 'messages';
   // Locale only changes presentation. Keep the current cursor, folds and scroll container.
-  const queryKey = JSON.stringify({ ...query, locale: undefined });
+  const queryKey = JSON.stringify({
+    activePartition,
+    includeFilteredDiscovery,
+    ...query,
+    locale: undefined,
+  });
+  const [loadedQueryKey, setLoadedQueryKey] = React.useState<string>();
+  const sameStream = loadedQueryKey === queryKey;
   const [hubPending, setHubPending] = React.useState(false);
   // Preserve a global result when opening the reader from the messages workspace.
   const pendingCitation = React.useRef<FeedItem | null>(null);
@@ -719,7 +778,10 @@ export const App: React.FC = () => {
     if (assistantReady && settings.assistantOpen !== isCopilotOpen)
       void handleSaveWorkbenchSettings({ assistantOpen: isCopilotOpen });
   }, [isCopilotOpen, assistantReady]);
-  const copilotIsDrawer = isCopilotOpen && isCompactViewport;
+  const copilotIsDrawer = !isHtmlFullscreen && isCopilotOpen && isCompactViewport;
+  const docked = !isHtmlFullscreen && isCopilotOpen && !isCompactViewport;
+  const panes = usePaneResizers(settings, docked, !mobile && !isHtmlFullscreen, t);
+  const shielding = !!panes.dragging && stageSession.mode === 'embed';
   // Keep lower layers mounted during nested navigation. A new layer only enters the
   // DOM after Main confirms the hide, including drawer transitions caused by resize.
   const activeLayers: OverlayLayerId[] = [];
@@ -736,7 +798,7 @@ export const App: React.FC = () => {
     ...activeLayers.filter((id) => !overlayOrder.includes(id)),
   ];
   const layers = requested.join(',');
-  const occlusionCount = requested.length;
+  const occlusionCount = requested.length + Number(shielding);
   React.useLayoutEffect(() => {
     let current = true;
     async function sync() {
@@ -756,7 +818,7 @@ export const App: React.FC = () => {
     return () => {
       current = false;
     };
-  }, [api, layers]);
+  }, [api, layers, occlusionCount]);
   const visible = (id: OverlayLayerId) => requested.includes(id) && overlayOrder.includes(id);
   const topmostOverlay = requested.at(-1);
   const getLayerZIndex = (id: OverlayLayerId) => 50 + requested.indexOf(id) * 10;
@@ -810,12 +872,15 @@ export const App: React.FC = () => {
     void api
       .getItem(selectedItem.id)
       .then((detail) => {
-        if (!detail || cancelled) return;
+        if (!detail || cancelled || detail.revision !== selectedItem.revision) return;
         setItems((prev) =>
           prev.map((card) =>
             card === selectedItem
               ? {
                   ...card,
+                  takeaway: detail.takeaway ?? card.takeaway,
+                  translatedTitle: detail.translatedTitle ?? card.translatedTitle,
+                  translatedTakeaway: detail.translatedTakeaway ?? card.translatedTakeaway,
                   contentMd: detail.contentMd,
                   transcript: detail.transcript,
                   detailLoaded: true,
@@ -902,19 +967,18 @@ export const App: React.FC = () => {
     [activeCopilotKey, copilotThreadState]
   );
 
-  const liveFiltersRef = React.useRef({ activePartition, includeFilteredDiscovery, query });
-  liveFiltersRef.current = { activePartition, includeFilteredDiscovery, query };
+  const filters = { activePartition, includeFilteredDiscovery, query, queryKey };
+  const liveFiltersRef = React.useRef(filters);
+  liveFiltersRef.current = filters;
   const reloadItems = React.useCallback(
-    async (cursor?: string) => {
+    async (cursor?: string, refreshCount = 0) => {
       const seq = ++listLoadSeqRef.current;
       const snap = liveFiltersRef.current;
       const { activePartition: part, query: q } = snap;
       const current = () =>
         seq === listLoadSeqRef.current &&
-        liveFiltersRef.current.activePartition === part &&
-        liveFiltersRef.current.includeFilteredDiscovery === snap.includeFilteredDiscovery &&
-        JSON.stringify({ ...liveFiltersRef.current.query, locale: undefined }) ===
-          JSON.stringify({ ...q, locale: undefined });
+        liveFiltersRef.current.queryKey === snap.queryKey &&
+        (part === 'messages' || liveFiltersRef.current.query.locale === q.locale);
       setLoadingPage(true);
       try {
         if (part === 'messages') {
@@ -949,11 +1013,16 @@ export const App: React.FC = () => {
           );
           setPage(undefined);
         } else {
-          const next = await api.queryStream({ ...q, cursor });
+          const next = await api.queryStream({
+            ...q,
+            cursor,
+            limit: Math.min(300, Math.max(q.limit ?? 60, refreshCount)),
+          });
           if (!current()) return;
           if (!q.sourceGroup) setSourceLabels(next.sourceLabels ?? {});
           if (!q.sourceGroup) setSourceGroups(next.sourceGroups ?? next.groups.map((g) => g.key));
           setPage((prev) => {
+            if (refreshCount && prev) return prev;
             if (!cursor || !prev) return next;
             const merged = new Map(prev.groups.map((g) => [g.key, g]));
             for (const g of next.groups)
@@ -963,16 +1032,33 @@ export const App: React.FC = () => {
           list = next.groups.flatMap((g) => g.items);
         }
         if (!current()) return;
+        setLoadedQueryKey(snap.queryKey);
         if (cursor)
           setItems((before) => [
             ...before,
             ...list.filter((i) => !before.some((x) => x.id === i.id)),
           ]);
         else {
-          setItems(list);
-          setSelectedItemId((prev) =>
-            list.some((i) => i.id === prev) ? prev : (list[0]?.id ?? null)
-          );
+          setItems((prev) => {
+            if (!refreshCount) return list;
+            const fresh = new Map(list.map((item) => [item.id, item]));
+            return prev.map((item) => {
+              const updated = fresh.get(item.id);
+              if (!updated) return item;
+              return item.detailLoaded && updated.revision === item.revision
+                ? {
+                    ...updated,
+                    detailLoaded: true,
+                    contentMd: item.contentMd,
+                    transcript: item.transcript,
+                  }
+                : updated;
+            });
+          });
+          if (!refreshCount)
+            setSelectedItemId((prev) =>
+              list.some((i) => i.id === prev) ? prev : (list[0]?.id ?? null)
+            );
         }
       } catch {
         if (current()) showToast(text.current.failed);
@@ -982,9 +1068,42 @@ export const App: React.FC = () => {
     },
     [api, showToast]
   );
+  // Presentation changes keep the loaded cursor, folds, scroll position and active stage.
+  const presentation = locale + ':' + autoTranslate;
+  const previousPresentation = React.useRef(presentation);
+  React.useEffect(() => {
+    const changed = previousPresentation.current !== presentation;
+    previousPresentation.current = presentation;
+    if (!changed || booting || activePartition === 'messages') return;
+    void reloadItems(undefined, sameStream ? items.length : 0);
+    if (!sameStream || !selectedItem) return;
+    let live = true;
+    void api
+      .getItem(selectedItem.id)
+      .then((detail) => {
+        if (!live || !detail || selectedItemIdLiveRef.current !== detail.id) return;
+        const refresh = (item: FeedItem) =>
+          item.id === detail.id && item.revision === detail.revision
+            ? {
+                ...item,
+                takeaway: detail.takeaway ?? item.takeaway,
+                translatedTitle: detail.translatedTitle,
+                translatedTakeaway: detail.translatedTakeaway,
+              }
+            : item;
+        setItems((list) => list.map(refresh));
+        link((item) => item && refresh(item));
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [presentation, api, reloadItems]);
+
   const itemMap = new Map(items.map((i) => [i.id, i]));
-  const groups =
-    page && isStream
+  const groups = !sameStream
+    ? []
+    : page && isStream
       ? page.groups.map((g) => ({ ...g, items: g.items.flatMap((i) => itemMap.get(i.id) ?? []) }))
       : [
           {
@@ -995,6 +1114,100 @@ export const App: React.FC = () => {
           },
         ];
   const visibleCards = groups.flatMap((g) => (folded.includes(g.key) ? [] : g.items));
+  const translating = React.useRef(new Set<string>());
+  const attempted = React.useRef(new Map<string, number>());
+  React.useEffect(() => {
+    attempted.current.clear();
+  }, [queryKey, autoTranslate, isOnline]);
+  React.useEffect(() => {
+    if (
+      !sameStream ||
+      !autoTranslate ||
+      !isOnline ||
+      !api.translateVisibleItems ||
+      activePartition === 'messages'
+    )
+      return;
+    const candidates = new Map<string, FeedItem>();
+    for (const item of selectedItem ? [selectedItem, ...visibleCards] : visibleCards) {
+      if (
+        (!item.translatedTitle && needsChineseTranslation(item.title)) ||
+        (!item.translatedTakeaway &&
+          needsChineseTranslation(takeawayBody(item.takeaway ?? item.summaryText)))
+      ) {
+        candidates.set(item.id, item);
+      }
+    }
+    if (!candidates.size) return;
+    let timer: number;
+    const visible = new Set<Element>();
+    const schedule = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const records = new Map<string, number>();
+        const keys: string[] = [];
+        for (const item of candidates.values()) {
+          const el = streamCardRefs.current.get(item.id);
+          if (item.id !== selectedItem?.id && observer && (!el || !visible.has(el))) continue;
+          const key = item.id + ':' + (item.revision ?? 1);
+          if (translating.current.has(key) || (attempted.current.get(key) ?? 0) > Date.now())
+            continue;
+          attempted.current.set(key, Date.now() + 30_000);
+          translating.current.add(key);
+          keys.push(key);
+          records.set(item.id, item.revision ?? 1);
+          if (records.size === 40) break;
+        }
+        if (!records.size) return;
+        void api
+          .translateVisibleItems({ itemIds: [...records.keys()], locale: 'zh-CN' })
+          .then((result) => {
+            if (!Object.entries(result).some(([id, cover]) => records.get(id) === cover.revision))
+              return;
+            const apply = (item: FeedItem) => {
+              const value = result[item.id];
+              if (
+                !value ||
+                value.revision !== (item.revision ?? 1) ||
+                value.revision !== records.get(item.id)
+              )
+                return item;
+              return {
+                ...item,
+                translatedTitle: value.title ?? item.translatedTitle,
+                translatedTakeaway: value.takeaway ?? item.translatedTakeaway,
+              };
+            };
+            setItems((list) => list.map(apply));
+            link((item) => item && apply(item));
+            bumpCovers();
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            for (const key of keys) translating.current.delete(key);
+          });
+      }, 180);
+    };
+    const observer =
+      typeof IntersectionObserver === 'undefined'
+        ? null
+        : new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+              if (entry.isIntersecting) visible.add(entry.target);
+              else visible.delete(entry.target);
+            }
+            schedule();
+          });
+    for (const id of candidates.keys()) {
+      const el = streamCardRefs.current.get(id);
+      if (el) observer?.observe(el);
+    }
+    schedule();
+    return () => {
+      window.clearTimeout(timer);
+      observer?.disconnect();
+    };
+  }, [api, items, selectedItem, folded, autoTranslate, isOnline, activePartition, sameStream]);
   React.useEffect(() => {
     if (!booting && !bootError) {
       navigationAnchor.current = null;
@@ -1289,7 +1502,14 @@ export const App: React.FC = () => {
       window.removeEventListener('resize', pushStageGeometry);
       window.removeEventListener('scroll', pushStageGeometry, true);
     };
-  }, [embedSlotEl, isCopilotOpen, pushStageGeometry]);
+  }, [
+    embedSlotEl,
+    isCopilotOpen,
+    isHtmlFullscreen,
+    fullscreenPeek,
+    panes.preview,
+    pushStageGeometry,
+  ]);
 
   // Global shortcut events forwarded from embedded `WebContentsView`
   React.useEffect(() => {
@@ -1297,7 +1517,8 @@ export const App: React.FC = () => {
       if (action === 'toggle-command-palette') {
         setIsCommandPaletteOpen((v) => !v);
       } else if (action === 'toggle-copilot') {
-        setIsCopilotOpen((v) => !v);
+        if (isHtmlFullscreen) setFullscreenPeek((v) => (v === 'right' ? null : 'right'));
+        else setIsCopilotOpen((v) => !v);
       } else if (action === 'escape-embedded-focus') {
         stageNavSeqRef.current += 1;
         setStageSession({ mode: 'reader' });
@@ -1308,7 +1529,7 @@ export const App: React.FC = () => {
         showToast(text.current.back);
       }
     });
-  }, [api, selectedItem, showToast]);
+  }, [api, selectedItem, showToast, isHtmlFullscreen]);
 
   // Actions
   // After reading removes the current row, J and K resume on opposite sides of its gap.
@@ -1341,7 +1562,13 @@ export const App: React.FC = () => {
               ...item,
               sourceId: prev.sourceId,
               sourceTitle: prev.sourceTitle,
-              takeaway: prev.takeaway,
+              takeaway: item.takeaway ?? prev.takeaway,
+              translatedTitle:
+                item.translatedTitle ??
+                (item.revision === prev.revision ? prev.translatedTitle : undefined),
+              translatedTakeaway:
+                item.translatedTakeaway ??
+                (item.revision === prev.revision ? prev.translatedTakeaway : undefined),
             }
           : prev;
       link((prev) => (prev ? merge(prev) : null));
@@ -1417,51 +1644,6 @@ export const App: React.FC = () => {
     },
     [api, reloadItems]
   );
-  const handleSelectFeedItem = React.useCallback(
-    async (item: FeedItem) => {
-      // Unconditionally invalidate any pending async stage preparation (including reader-mode PDF extraction `P1-04`)
-      const nextNavSeq = ++stageNavSeqRef.current;
-      selectedItemIdLiveRef.current = item.id;
-      setSelectedItemId(item.id);
-      link((prev) => (prev?.id === item.id ? prev : null));
-      read(true);
-      if (stageSessionRef.current.mode === 'embed') {
-        setStageSession({ mode: 'reader' });
-        void api.closeEmbeddedStage().then((snap) => {
-          stageSnapshotRef.current = snap;
-          setStageSnapshot(snap);
-        });
-      } else {
-        // Propagate reader-to-reader item click immediately across IPC even when re-selecting the same item (`P1-04`)
-        void api
-          .syncStageGeometry({
-            rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
-            stageMode: 'reader',
-            activeTarget: null,
-            occlusionCount,
-            navigationSeq: nextNavSeq,
-          })
-          .then((snap) => {
-            stageSnapshotRef.current = snap;
-            setStageSnapshot(snap);
-          })
-          .catch(() => undefined);
-      }
-      if (!item.isRead) {
-        try {
-          const res = await api.markItemRead(item.id, true);
-          setUnreadCounts(res.unreadCounts);
-          if (res.item) {
-            updateItem(res.item);
-          }
-        } catch {
-          // ignore transient read-state error
-        }
-      }
-    },
-    [api, occlusionCount, updateItem]
-  );
-
   const handleSelectMessage = React.useCallback(
     async (msg: MessageRecord) => {
       read(true);
@@ -1602,6 +1784,7 @@ export const App: React.FC = () => {
 
   const handleOpenEmbeddedStage = React.useCallback(
     async (item: FeedItem, pdfPage?: number) => {
+      let mediaSession: StageSession | undefined;
       const navSeq = ++stageNavSeqRef.current;
       const expectedPartition = activePartitionRef.current;
       try {
@@ -1667,7 +1850,7 @@ export const App: React.FC = () => {
           ) {
             return;
           }
-          setStageSession({
+          mediaSession = {
             mode: 'embed',
             target: 'media',
             url: item.url,
@@ -1675,7 +1858,8 @@ export const App: React.FC = () => {
             ownerPartition: expectedPartition,
             authProvider: null,
             authSessionId: null,
-          });
+          };
+          setStageSession(mediaSession);
           const snap = await api.loadEmbeddedStage('media', item.url);
           if (navSeq !== stageNavSeqRef.current) {
             return;
@@ -1687,14 +1871,69 @@ export const App: React.FC = () => {
 
         await api.openExternalSafe(item.url);
       } catch (err) {
-        if (navSeq !== stageNavSeqRef.current) {
-          return;
-        }
+        // Selecting another video advances the reader epoch on the next render.
+        // A rejection still belongs to us if that exact session remains mounted.
+        if (navSeq !== stageNavSeqRef.current && stageSessionRef.current !== mediaSession) return;
         setStageSession({ mode: 'reader' });
         showToast(text.current.failed);
       }
     },
     [api, handleFetchAndExtractPdf, showToast]
+  );
+
+  const handleSelectFeedItem = React.useCallback(
+    async (item: FeedItem) => {
+      // Unconditionally invalidate any pending async stage preparation (including reader-mode PDF extraction `P1-04`)
+      const nextNavSeq = ++stageNavSeqRef.current;
+      selectedItemIdLiveRef.current = item.id;
+      setSelectedItemId(item.id);
+      link((prev) => (prev?.id === item.id ? prev : null));
+      read(true);
+      const stage = stageSessionRef.current;
+      if (
+        stage.mode === 'embed' &&
+        stage.target === 'media' &&
+        !stage.authProvider &&
+        stage.ownerPartition === activePartitionRef.current &&
+        playableVideo(item)
+      ) {
+        if (needsVideoLoad(item, stage, stageSnapshotRef.current.currentUrl))
+          void handleOpenEmbeddedStage(item);
+      } else if (stage.mode === 'embed') {
+        setStageSession({ mode: 'reader' });
+        void api.closeEmbeddedStage().then((snap) => {
+          stageSnapshotRef.current = snap;
+          setStageSnapshot(snap);
+        });
+      } else {
+        // Propagate reader-to-reader item click immediately across IPC even when re-selecting the same item (`P1-04`)
+        void api
+          .syncStageGeometry({
+            rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
+            stageMode: 'reader',
+            activeTarget: null,
+            occlusionCount,
+            navigationSeq: nextNavSeq,
+          })
+          .then((snap) => {
+            stageSnapshotRef.current = snap;
+            setStageSnapshot(snap);
+          })
+          .catch(() => undefined);
+      }
+      if (!item.isRead) {
+        try {
+          const res = await api.markItemRead(item.id, true);
+          setUnreadCounts(res.unreadCounts);
+          if (res.item) {
+            updateItem(res.item);
+          }
+        } catch {
+          // ignore transient read-state error
+        }
+      }
+    },
+    [api, handleOpenEmbeddedStage, occlusionCount, updateItem]
   );
 
   const handleCloseEmbeddedStage = React.useCallback(() => {
@@ -2392,11 +2631,20 @@ export const App: React.FC = () => {
         }
         if (lower === 'j') {
           e.preventDefault();
-          setIsCopilotOpen((v) => !v);
+          if (isHtmlFullscreen) setFullscreenPeek((v) => (v === 'right' ? null : 'right'));
+          else setIsCopilotOpen((v) => !v);
           return;
         }
       }
 
+      if (e.key === 'Escape' && isHtmlFullscreen && !topmostOverlay) {
+        e.preventDefault();
+        void api
+          .exitEmbeddedFullscreen()
+          .then(setStageSnapshot)
+          .catch(() => undefined);
+        return;
+      }
       if (e.key === 'Escape' && topmostOverlay) {
         e.preventDefault();
         closeOverlayById(topmostOverlay);
@@ -2518,6 +2766,7 @@ export const App: React.FC = () => {
     selectedMessage,
     showToast,
     stageSnapshot.embeddedFocused,
+    isHtmlFullscreen,
     topmostOverlay,
     visibleMessages,
   ]);
@@ -2987,6 +3236,27 @@ export const App: React.FC = () => {
   const auth = stageSession.mode === 'embed' ? stageSession.authProvider : null;
   const highlightScope =
     scope.kind === 'today' || scope.kind === 'venue' || scope.kind === 'hub' ? scope : null;
+  const edge = (side: 'left' | 'right') => {
+    if (!isHtmlFullscreen) return null;
+    const open = fullscreenPeek === side;
+    const label =
+      side === 'left'
+        ? open
+          ? t.collapseStream
+          : t.expandStream
+        : open
+          ? t.collapseAI
+          : t.expandAI;
+    return (
+      <button
+        className={'fullscreen-edge ' + side}
+        aria-label={label}
+        title={label}
+        aria-expanded={open}
+        onClick={() => setFullscreenPeek(open ? null : side)}
+      />
+    );
+  };
   const seeStage = reading || stageSession.mode === 'embed';
   const mobileBack = () => {
     if (stageSession.mode === 'embed') handleCloseEmbeddedStage();
@@ -2994,7 +3264,7 @@ export const App: React.FC = () => {
   };
   return (
     <Language.Provider value={locale}>
-      <div className="app">
+      <div className={'app workbench-root' + (isHtmlFullscreen ? ' html-fullscreen' : '')}>
         <header className="topbar" data-testid="topbar">
           <div className="identity">
             <button
@@ -3087,11 +3357,15 @@ export const App: React.FC = () => {
           className={
             'workbench-shell' +
             (seeStage ? ' reading-active' : '') +
-            (isCopilotOpen && !isCompactViewport ? ' docked' : '') +
+            (docked ? ' docked' : '') +
             (settings.sidebarCollapsed || mobile ? ' no-sidebar' : '')
           }
+          style={panes.style}
+          data-resizing={!!panes.dragging}
+          data-peek={isHtmlFullscreen ? fullscreenPeek : undefined}
         >
           {!mobile && !settings.sidebarCollapsed && rail}
+          {panes.splitter('rail', handleSaveWorkbenchSettings)}
           <section className="stream-column" aria-label={t.streams}>
             <header className="stream-head">
               <div className="row">
@@ -3237,6 +3511,7 @@ export const App: React.FC = () => {
               {syncIssues.length > 0 && (
                 <button
                   className="filter-pill warning"
+                  aria-controls={showIssuesDetail ? 'sync-issues' : undefined}
                   aria-expanded={showIssuesDetail}
                   onClick={() => setShowIssuesDetail((v) => !v)}
                 >
@@ -3244,6 +3519,25 @@ export const App: React.FC = () => {
                 </button>
               )}
             </header>
+            {showIssuesDetail && !!syncIssues.length && (
+              <div className="issues" id="sync-issues">
+                <div className="row">
+                  <button
+                    className="btn"
+                    disabled={isSyncing}
+                    onClick={handleRetryActiveDiagnostics}
+                  >
+                    {t.retry}
+                  </button>
+                  <button className="push" onClick={() => setShowIssuesDetail(false)}>
+                    {t.close}
+                  </button>
+                </div>
+                {syncIssues.map((issue, i) => (
+                  <p key={i}>{syncProblem(issue, t)}</p>
+                ))}
+              </div>
+            )}
             {selection.length > 0 && (
               <aside className="selection row" data-testid="selection">
                 <strong>{t.selected.replace('{n}', String(selection.length))}</strong>
@@ -3271,40 +3565,31 @@ export const App: React.FC = () => {
                 {domainActions}
               </aside>
             )}
-            <div className="stream-list" key={queryKey + activePartition}>
-              {showIssuesDetail && !!syncIssues.length && (
-                <div className="issues">
-                  {syncIssues.slice(0, 8).map((issue, i) => (
-                    <p key={i}>{syncProblem(issue, t)}</p>
-                  ))}
-                  <button
-                    className="btn"
-                    disabled={isSyncing}
-                    onClick={handleRetryActiveDiagnostics}
-                  >
-                    {t.retry}
-                  </button>
-                </div>
-              )}
+            <div className="stream-list" key={queryKey}>
               {briefButtons}
               {!selection.length && domainActions}
               {batchStatus && <p role="status">{batchStatus}</p>}
-              {highlightScope && !!items.length && typeof api.getHighlights === 'function' && (
-                <HighlightsCard
-                  key={queryKey + locale}
-                  query={{
-                    scope: highlightScope,
-                    locale,
-                    sourceGroup,
-                    searchQuery: query.searchQuery,
-                    unreadOnly,
-                    starredOnly,
-                  }}
-                  revision={revision}
-                  cite={cite}
-                  share={share}
-                />
-              )}
+              {sameStream &&
+                highlightScope &&
+                !!items.length &&
+                typeof api.getHighlights === 'function' && (
+                  <HighlightsCard
+                    key={queryKey + presentation}
+                    query={{
+                      scope: highlightScope,
+                      allowTranslate: isOnline,
+                      locale,
+                      sourceGroup,
+                      searchQuery: query.searchQuery,
+                      unreadOnly,
+                      starredOnly,
+                    }}
+                    revision={revision}
+                    coverRevision={coverRevision}
+                    cite={cite}
+                    share={share}
+                  />
+                )}
               {linked && !itemMap.has(linked.id) && !unreadOnly && !starredOnly && isStream && (
                 <button
                   className="stream-card active"
@@ -3316,7 +3601,12 @@ export const App: React.FC = () => {
                   <span className="stream-card-meta">
                     {t.item} · {byline(linked, t)}
                   </span>
-                  <span className="stream-card-title">{linked.title}</span>
+                  <span
+                    className="stream-card-title"
+                    title={coverTitle(linked) !== linked.title ? linked.title : undefined}
+                  >
+                    {coverTitle(linked)}
+                  </span>
                 </button>
               )}
               {hub &&
@@ -3371,7 +3661,7 @@ export const App: React.FC = () => {
 
               {bootError ? (
                 <button onClick={() => void runBootstrap()}>{t.retryLoad}</button>
-              ) : booting || (loadingPage && !items.length) ? (
+              ) : booting || (loadingPage && (!sameStream || !items.length)) ? (
                 <p className="empty">{t.loading}</p>
               ) : activePartition === 'messages' ? (
                 visibleMessages.map((m) => (
@@ -3483,12 +3773,15 @@ export const App: React.FC = () => {
                                     {timestamp(i.publishedAt, locale)}
                                   </time>
                                 </span>
-                                <span className="stream-card-title">
+                                <span
+                                  className="stream-card-title"
+                                  title={coverTitle(i) !== i.title ? i.title : undefined}
+                                >
                                   {i.isStarred && <Star size={12} />}{' '}
-                                  {clean(i.title) || byline(i, t)}
+                                  {clean(coverTitle(i)) || byline(i, t)}
                                 </span>
                                 {density === 'comfortable' && (
-                                  <span className="stream-card-excerpt">{takeaway(i, t)}</span>
+                                  <span className="stream-card-excerpt">{coverTakeaway(i)}</span>
                                 )}
                               </button>
                             </div>
@@ -3536,7 +3829,7 @@ export const App: React.FC = () => {
                     )}
                   </div>
                 )}
-              {isStream && page?.nextCursor && (
+              {sameStream && isStream && page?.nextCursor && (
                 <button
                   data-testid="more"
                   disabled={loadingPage}
@@ -3547,6 +3840,8 @@ export const App: React.FC = () => {
               )}
             </div>
           </section>
+          {panes.splitter('list', handleSaveWorkbenchSettings)}
+          {edge('left')}
           <main className="primary-stage">
             {activePartition === 'messages' && (
               <button className="back" onClick={mobileBack}>
@@ -3644,10 +3939,29 @@ export const App: React.FC = () => {
                       <>
                         {(selectedItem.partition === 'video' ||
                           (isPaper(selectedItem) && hasPdf(selectedItem))) && (
-                          <>
+                          <div
+                            role="tablist"
+                            className="stage-mode-tabs"
+                            aria-label={t.stageMode}
+                            onKeyDown={(e) => {
+                              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
+                                return;
+                              e.preventDefault();
+                              const buttons = e.currentTarget.querySelectorAll('button');
+                              const next =
+                                e.key === 'Home'
+                                  ? 0
+                                  : e.key === 'End'
+                                    ? 1
+                                    : Number(e.target === buttons[0]);
+                              buttons[next].focus();
+                              buttons[next].click();
+                            }}
+                          >
                             <button
                               role="tab"
                               aria-selected={stageSession.mode === 'reader'}
+                              tabIndex={stageSession.mode === 'reader' ? 0 : -1}
                               data-testid="read"
                               onClick={handleCloseEmbeddedStage}
                             >
@@ -3656,8 +3970,20 @@ export const App: React.FC = () => {
                             <button
                               role="tab"
                               aria-selected={stageSession.mode === 'embed'}
+                              tabIndex={stageSession.mode === 'embed' ? 0 : -1}
                               data-testid="embed"
-                              onClick={() => void handleOpenEmbeddedStage(selectedItem)}
+                              onClick={() => {
+                                if (
+                                  stageSession.mode !== 'embed' ||
+                                  (playableVideo(selectedItem) &&
+                                    needsVideoLoad(
+                                      selectedItem,
+                                      stageSession,
+                                      stageSnapshotRef.current.currentUrl
+                                    ))
+                                )
+                                  void handleOpenEmbeddedStage(selectedItem);
+                              }}
                             >
                               <Play />
                               {isPaper(selectedItem)
@@ -3666,7 +3992,7 @@ export const App: React.FC = () => {
                                   ? t.play
                                   : t.externalMedia}
                             </button>
-                          </>
+                          </div>
                         )}
                         {selectedItem.partition === 'podcast' && hasPlayablePodcastAudio && (
                           <button
@@ -3741,7 +4067,11 @@ export const App: React.FC = () => {
                     data-target={stageSession.target}
                     ref={setEmbedSlotEl}
                   >
-                    {stageSnapshot.isLoading && t.loading}
+                    {(shielding || stageSnapshot.isLoading) && (
+                      <span role="status" className="stage-status">
+                        {shielding ? t.resizing : t.loading}
+                      </span>
+                    )}
                   </div>
                 ) : selectedItem ? (
                   <div className="reader-scroll" key={selectedItem.id}>
@@ -3749,7 +4079,10 @@ export const App: React.FC = () => {
                       <div className="byline">
                         {byline(selectedItem, t)} · {timestamp(selectedItem.publishedAt, locale)}
                       </div>
-                      <h2 className="monograph-title">{selectedItem.title}</h2>
+                      <h2 className="monograph-title">{coverTitle(selectedItem)}</h2>
+                      {coverTitle(selectedItem) !== selectedItem.title && (
+                        <p className="original-title">{selectedItem.title}</p>
+                      )}
                       <div className="provenance">
                         {selectedItem.author &&
                           selectedItem.author !== byline(selectedItem, t) &&
@@ -3760,12 +4093,22 @@ export const App: React.FC = () => {
                         · {new Date(selectedItem.publishedAt).toLocaleString(locale)}
                       </div>
                       <div className="takeaway">
-                        {takeaway(selectedItem, t)}
+                        {coverTakeaway(selectedItem)}
                         <small>
                           {t.local} · {byline(selectedItem, t)}
                         </small>
                       </div>
                       <div className="row actions">
+                        {playableVideo(selectedItem) && (
+                          <button
+                            className="primary"
+                            data-testid="reader-play"
+                            onClick={() => void handleOpenEmbeddedStage(selectedItem)}
+                          >
+                            <Play />
+                            {t.play}
+                          </button>
+                        )}
                         {isPaper(selectedItem) &&
                           (hasPdf(selectedItem) ? (
                             <>
@@ -3955,14 +4298,18 @@ export const App: React.FC = () => {
               onClose={() => setActivePodcastEpisode(null)}
             />
           </main>
+          {edge('right')}
+          {panes.splitter('aside', handleSaveWorkbenchSettings)}
           <AssistantPane
             contextKey={activeCopilotKey}
             contexts={contexts}
             onCite={cite}
             jump={jump}
             children={briefButtons}
-            isOpen={isCopilotOpen && (!isCompactViewport || visible('copilot-drawer'))}
-            isDrawerMode={isCompactViewport}
+            isOpen={
+              isHtmlFullscreen ? fullscreenPeek === 'right' : docked || visible('copilot-drawer')
+            }
+            isDrawerMode={!isHtmlFullscreen && isCompactViewport}
             isTopmostOverlay={!isCompactViewport || topmostOverlay === 'copilot-drawer'}
             stackZIndex={getLayerZIndex('copilot-drawer')}
             selectedItem={effectiveCopilotItem}
@@ -4036,7 +4383,7 @@ export const App: React.FC = () => {
                   });
                 });
             }}
-            onClose={() => setIsCopilotOpen(false)}
+            onClose={() => (isHtmlFullscreen ? setFullscreenPeek(null) : setIsCopilotOpen(false))}
           />
 
           {/* ─── Focus-Trapped Ordered Overlays (`P1-24`) ───────────────────── */}
@@ -4244,7 +4591,6 @@ export const App: React.FC = () => {
           onRetrySession={(platform) => {
             const failed = reports[platform]?.failedSourceIds;
             if (failed?.length) void handleSyncSpecificSources('session:' + platform, failed);
-            else void handleSessionSync(platform);
           }}
           onSyncSession={(plat, login) => void handleSessionSync(plat, login)}
           onImportOpmlOrCsv={async (format, content) => {
