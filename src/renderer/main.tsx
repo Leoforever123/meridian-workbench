@@ -3,6 +3,7 @@ import '@fontsource-variable/newsreader';
 import 'katex/dist/katex.min.css';
 import './styles/tokens.css';
 import './styles/workbench.css';
+import './styles/operate.css';
 
 import React from 'react';
 import { createRoot } from 'react-dom/client';

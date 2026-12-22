@@ -1,5 +1,6 @@
 import React from 'react';
-import { ChevronDown, RefreshCw, Download, ArrowUp, ArrowDown } from 'lucide-react';
+import { Segments } from './Segments.js';
+import { Check, ChevronDown, RefreshCw, Download, ArrowUp, ArrowDown } from 'lucide-react';
 import {
   Language,
   useStrings,
@@ -323,6 +324,7 @@ export function Packs({
   const api = getMeridianApi(),
     t = useStrings(),
     locale = React.useContext(Language);
+  const [tab, setTab] = React.useState<'appearance' | 'extensions'>('appearance');
   const [raw, write] = React.useState(''),
     [preview, show] = React.useState<Result<'previewPlugin'>>(),
     [busy, wait] = React.useState(false),
@@ -407,138 +409,191 @@ export function Packs({
         errors.join(' · ')
     );
   }
+  const themesTab = tab === 'appearance';
   return (
     <>
-      <h3>{t.theme}</h3>
-      <div className="row">
-        {themeOptions(themes, t).map((v) => (
-          <button
-            aria-pressed={v.id === (settings.customThemeId ?? settings.theme)}
-            key={v.id}
-            onClick={() => switchTheme(v.id)}
-          >
-            {v.name}
-          </button>
-        ))}
-      </div>
-      <h3>meridian-plugin.json</h3>
-      <FilePicker accept=".json" max={1000000} onRead={input} />
-      <textarea
-        aria-label={t.paste}
-        placeholder={t.paste}
-        data-testid="manifest"
-        value={raw}
-        onChange={(e) => input(e.target.value)}
+      <Segments
+        label={t.packs}
+        current={tab}
+        options={[
+          { id: 'appearance', label: t.appearance },
+          { id: 'extensions', label: t.extensions },
+        ]}
+        change={(id) => {
+          setTab(id);
+          notify('');
+        }}
       />
-      {preview ? (
-        <div className="stack">
-          <strong>
-            {preview.name} · {preview.version}
-          </strong>
-          {preview.description}
-          {preview.sources.map((s, i) => (
-            <small key={i}>
-              {displaySource(s.title, t)} · {new URL(s.url).host}
-            </small>
-          ))}
-          {preview.actions.map((a) => (
-            <div key={a.id}>
-              {a.title} · {a.prompt}
-            </div>
-          ))}
-          {preview.theme && (
-            <div className="row">
-              {preview.theme.name}
-              {Object.entries(preview.theme.tokens).map(([k, v]) => (
-                <span key={k} className="swatch" title={k} style={{ backgroundColor: v }} />
-              ))}
-            </div>
-          )}
-          <button
-            className="primary"
-            data-testid="install-pack"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                await api.installPlugin({ manifest: preview });
-                input('');
-              })
-            }
-          >
-            {t.install}
-          </button>
+      {themesTab ? (
+        <div className="theme-grid">
+          {themeOptions(themes, t).map((v) => {
+            const active = v.id === (settings.customThemeId ?? settings.theme);
+            const tokens = themes.find((theme) => theme.id === v.id)?.tokens;
+            return (
+              <button
+                className="theme-card"
+                key={v.id}
+                data-testid={'preview-theme-' + v.id}
+                aria-pressed={active}
+                onClick={() => switchTheme(v.id)}
+              >
+                <span
+                  className="theme-strip"
+                  data-theme={tokens ? 'dark' : v.id}
+                  style={tokens as React.CSSProperties}
+                >
+                  {['--bg-canvas', '--bg-surface-1', '--accent-signal'].map((key) => (
+                    <i key={key} style={{ backgroundColor: 'var(' + key + ')' }} />
+                  ))}
+                </span>
+                <span className="row">
+                  {v.name}
+                  {active && <Check className="push" />}
+                </span>
+              </button>
+            );
+          })}
         </div>
       ) : (
-        <button
-          data-testid="preview-pack"
-          disabled={busy || !raw.trim()}
-          onClick={() => void run(inspect, false)}
-        >
-          {t.preview}
-        </button>
+        <>
+          {plugins.map(({ manifest: m, enabled, builtin }) => (
+            <div className="inset-card pack-card stack" key={m.id} data-testid={'pack-' + m.id}>
+              <strong className="row">
+                {builtin && m.id === 'academic'
+                  ? t.academic
+                  : builtin && m.id === 'developer'
+                    ? t.developer
+                    : locale === 'en-US' && m.titleEn
+                      ? m.titleEn
+                      : m.name}
+                <span className="tag">{m.version}</span>
+                {enabled && <span className="tag pack-enabled">{t.enabled}</span>}
+              </strong>
+              {m.description && <p>{m.description}</p>}
+              <small>
+                {m.sources.length} {m.sources.length === 1 ? t.sourceCount : t.sourcesCount} ·{' '}
+                {m.actions.length} {m.actions.length === 1 ? t.actionCount : t.actionsCount}
+              </small>
+              <div className="row">
+                {!!m.sources.length && enabled && (
+                  <button
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => void run(() => follow(m), false)}
+                  >
+                    {t.usePack}
+                  </button>
+                )}
+                <button
+                  className="secondary"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      await api.setPluginEnabled({ id: m.id, enabled: !enabled });
+                      if (enabled && m.theme && settings.customThemeId === m.theme.id)
+                        switchTheme(settings.theme);
+                    })
+                  }
+                >
+                  {enabled ? t.disable : t.enable}
+                </button>
+                {!builtin && (
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        await api.removePlugin({ id: m.id });
+                        if (m.theme && settings.customThemeId === m.theme.id)
+                          switchTheme(settings.theme);
+                      })
+                    }
+                  >
+                    {t.uninstall}
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </>
       )}
       {status && <p role="status">{status}</p>}
-      <h3>{t.installed}</h3>
-      {plugins.map(({ manifest: m, enabled, builtin }) => (
-        <div className="source-row" key={m.id} data-testid={'pack-' + m.id}>
-          <strong>
-            {builtin && m.id === 'academic'
-              ? t.academic
-              : builtin && m.id === 'developer'
-                ? t.developer
-                : locale === 'en-US' && m.titleEn
-                  ? m.titleEn
-                  : m.name}{' '}
-            · {m.version}
-          </strong>
-          <div className="row">
-            {!!m.sources.length && enabled && (
-              <button disabled={busy} onClick={() => void run(() => follow(m), false)}>
-                {t.usePack}
-              </button>
-            )}
-            <button
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  await api.setPluginEnabled({ id: m.id, enabled: !enabled });
-                  if (enabled && m.theme && settings.customThemeId === m.theme.id)
-                    switchTheme(settings.theme);
-                })
-              }
-            >
-              {enabled ? t.disable : t.enable}
-            </button>
-            {!builtin && (
+      <details className="inset-card pack-import" key={tab}>
+        <summary>{themesTab ? t.themeJson : t.packJson + ' (meridian-plugin.json)'}</summary>
+        <div className="stack">
+          <FilePicker accept=".json" max={1000000} onRead={input} />
+          <textarea
+            aria-label={t.paste}
+            placeholder={t.paste}
+            data-testid="manifest"
+            value={raw}
+            onChange={(e) => input(e.target.value)}
+          />
+          {preview ? (
+            <div className="stack">
+              <strong>
+                {preview.name} · {preview.version}
+              </strong>
+              {preview.description}
+              {preview.sources.map((s, i) => (
+                <small key={i}>
+                  {displaySource(s.title, t)} · {new URL(s.url).host}
+                </small>
+              ))}
+              {preview.actions.map((a) => (
+                <div key={a.id}>
+                  {a.title} · {a.prompt}
+                </div>
+              ))}
+              {preview.theme && (
+                <div className="row">
+                  {preview.theme.name}
+                  {Object.entries(preview.theme.tokens).map(([k, v]) => (
+                    <span key={k} className="swatch" title={k} style={{ backgroundColor: v }} />
+                  ))}
+                </div>
+              )}
               <button
+                className="primary"
+                data-testid="install-pack"
                 disabled={busy}
                 onClick={() =>
                   void run(async () => {
-                    await api.removePlugin({ id: m.id });
-                    if (m.theme && settings.customThemeId === m.theme.id)
-                      switchTheme(settings.theme);
+                    await api.installPlugin({ manifest: preview });
+                    input('');
                   })
                 }
               >
-                {t.remove}
+                {t.install}
               </button>
-            )}
-          </div>
+            </div>
+          ) : (
+            <button
+              data-testid="preview-pack"
+              disabled={busy || !raw.trim()}
+              onClick={() => void run(inspect, false)}
+            >
+              {t.preview}
+            </button>
+          )}
+          {!themesTab && (
+            <>
+              <h3>{t.packExport}</h3>
+              <div className="row">
+                {hubs.map((h) => (
+                  <button
+                    data-testid={'download-' + h.id}
+                    key={h.id}
+                    onClick={() => void run(() => exportHub(h.id), false)}
+                  >
+                    <Download />
+                    {hubTitle(h, locale)}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
         </div>
-      ))}
-      <h3>{t.packExport}</h3>
-      <div className="row">
-        {hubs.map((h) => (
-          <button
-            data-testid={'download-' + h.id}
-            key={h.id}
-            onClick={() => void run(() => exportHub(h.id), false)}
-          >
-            <Download />
-            {hubTitle(h, locale)}
-          </button>
-        ))}
-      </div>
+      </details>
     </>
   );
 }

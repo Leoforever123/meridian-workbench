@@ -96,6 +96,10 @@ function subscribe<T>(channel: string, listener: (value: T) => void) {
 // Sandboxed preloads cannot require local modules. Keep this allowlist checked
 // against the worker's method names and signatures at compile time.
 const meridianApi = Object.freeze<WorkbenchApi>({
+  subscriptionSnapshot: () => ipcRenderer.invoke('meridian:v2:subscriptionSnapshot', {}),
+  unsubscribeSources: (payload) => ipcRenderer.invoke('meridian:v2:unsubscribeSources', payload),
+  markThreadRead: (payload) => ipcRenderer.invoke('meridian:v2:markThreadRead', payload),
+  syncWhatsAppNow: () => ipcRenderer.invoke('meridian:bridges:syncWhatsApp', {}),
   listConnectors: () => ipcRenderer.invoke('meridian:v2:listConnectors', {}),
   previewSource: (payload) => ipcRenderer.invoke('meridian:v2:previewSource', payload),
   subscribeSource: (payload) => ipcRenderer.invoke('meridian:v2:subscribeSource', payload),
@@ -200,7 +204,16 @@ const meridianApi = Object.freeze<WorkbenchApi>({
     return ipcRenderer.invoke('meridian:sources:importOpmlOrCsv', { format, content });
   },
 
-  syncSessionSubscriptions(platform: 'bilibili' | 'youtube' | 'spotify'): Promise<SessionSyncReport> {
+  discoverSessionSubscriptions: (platform, options) =>
+    ipcRenderer.invoke('meridian:sources:discoverSession', {
+      platform,
+      autoLogin: options?.autoLogin,
+    }),
+  importSelectedSessionSubscriptions: (payload) =>
+    ipcRenderer.invoke('meridian:sources:importSelectedSession', payload),
+  syncSessionSubscriptions(
+    platform: 'bilibili' | 'youtube' | 'spotify'
+  ): Promise<SessionSyncReport> {
     return ipcRenderer.invoke('meridian:sources:syncSession', { platform });
   },
 
@@ -289,11 +302,11 @@ const meridianApi = Object.freeze<WorkbenchApi>({
     return ipcRenderer.invoke('meridian:messages:markRead', { messageId });
   },
 
-  triageMessage(messageId: string): Promise<{
+  triageMessage(messageId: string, thread?: boolean): Promise<{
     message: MessageRecord | null;
     unreadCounts: Record<PartitionId, number>;
   }> {
-    return ipcRenderer.invoke('meridian:messages:triage', { messageId });
+    return ipcRenderer.invoke('meridian:messages:triage', { messageId, ...(thread ? { thread } : {}) });
   },
 
   getBridgeHealth(): Promise<Record<MessagePlatform, BridgeHealth>> {
@@ -310,13 +323,15 @@ const meridianApi = Object.freeze<WorkbenchApi>({
 
   copyDraftAndFocus(
     platform: MessagePlatform,
-    draftText: string
+    draftText: string,
+    messageId?: string
   ): Promise<{
+    echo?: MessageRecord | null;
     copied: boolean;
     windowFocused: boolean;
     toastMessage: string;
   }> {
-    return ipcRenderer.invoke('meridian:bridges:copyAndFocus', { platform, draftText });
+    return ipcRenderer.invoke('meridian:bridges:copyAndFocus', { platform, draftText, messageId });
   },
 
   syncTelegramNow(): Promise<{
@@ -343,19 +358,21 @@ const meridianApi = Object.freeze<WorkbenchApi>({
     messageId: string;
     expectedChatId: string;
     text: string;
-  }): Promise<{ messageId: string }> {
+  }): Promise<{ messageId: string; echo?: MessageRecord | null }> {
     return ipcRenderer.invoke('meridian:bridges:sendTelegramBotReply', payload);
   },
 
   sendWhatsAppReply(
     chatId: string,
-    text: string
+    text: string,
+    messageId: string
   ): Promise<{
     ok: true;
     delivery: 'ws_transport_submitted' | 'http_remote_confirmed';
+    echo?: MessageRecord | null;
     remoteConfirmed: boolean;
   }> {
-    return ipcRenderer.invoke('meridian:bridges:sendWhatsAppReply', { chatId, text });
+    return ipcRenderer.invoke('meridian:bridges:sendWhatsAppReply', { chatId, text, messageId });
   },
 
   getCopilotThread(

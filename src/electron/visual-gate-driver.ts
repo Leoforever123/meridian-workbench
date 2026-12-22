@@ -334,7 +334,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     const xy: number[] = await win.webContents.executeJavaScript(`(()=>{
      const bar=document.querySelector('[data-testid="topbar"]')
      if(bar.offsetHeight!==52) throw Error('Top bar height')
-     return ['sidebar','add','language','theme','assistant-toggle'].flatMap(id=>{
+     return ['sidebar','add','language','theme','notifications-bell','assistant-toggle'].flatMap(id=>{
        const el=bar.querySelector('[data-testid="'+id+'"]'),r=el.getBoundingClientRect()
        if(r.width<24||r.height<24||r.right>innerWidth+1||r.top<0||getComputedStyle(el).visibility==='hidden')throw Error(id+' outside top bar')
        return [r.x,r.y,r.width,r.height]
@@ -459,7 +459,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       }
       await clickNavKey('today');
       await testId('add');
-      await click('[data-testid="wizard"] details summary');
+      await testId('manage');
       screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-manage.png`));
       await key('Escape');
       await testId('open-packs');
@@ -485,6 +485,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       )
         throw Error('Clipboard / archive mismatch');
       await testId('open-packs');
+      await testId('extensions');
+      await click('.pack-import > summary');
       const download = path.join(dataDir, 'meridian-plugin.json');
       win.webContents.session.once('will-download', (_event, item) => item.setSavePath(download));
       await testId('download-research');
@@ -855,6 +857,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     await sleep(60);
   }
   const pdfVisibleDuringSettings = mediaViews.getSnapshot().visible;
+  await testId('bridges');
   const darkSettingsInputAudit = await runContextStyleAudit(
     win,
     'dark-1440-settings-vault',
@@ -869,6 +872,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   );
 
   // Focus `#setting-dsh-model` inside Settings BEFORE opening Command Palette (`P1-24`, Gap 6)
+  await testId('settings-assistant');
   const settingsDshModelBeforePalette = await win.webContents.executeJavaScript(`
     (() => {
       const sel = document.getElementById('setting-dsh-model');
@@ -929,6 +933,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   `);
 
   // Scroll inside Settings to `#tg-bot-token-input`, focus it, and verify SC 2.4.11 `elementFromPoint` non-obscuration (`Gap 6`)
+  await testId('bridges');
   const scrolledSettingsInputFocusAudit = await win.webContents.executeJavaScript(`
     (() => {
       const inp = document.getElementById('tg-bot-token-input');
@@ -1363,6 +1368,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
 
   // Audit Settings Telegram Vault placeholders & SC 1.4.11 control borders in Archival Paper theme (`P1-28`)
   await click('#rail-open-settings-btn');
+  await testId('bridges');
   const paperVaultPlaceholderAudit = await win.webContents.executeJavaScript(`
     (() => Boolean(document.querySelector('#tg-bot-token-input') && document.querySelector('#tg-chat-id-input')))()
   `);

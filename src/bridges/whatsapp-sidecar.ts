@@ -7,26 +7,16 @@ import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { TextDecoder } from 'node:util';
 import { z } from 'zod';
+import { whatsAppAccount, whatsAppMismatch } from '../shared/messages.js';
 import { parseStrictCalendarIsoTimestamp } from '../core/pipelines/connectors.js';
 
 export const WHATSAPP_SIDECAR_RISK_NOTICE =
   '风险提示：可选 whatsmeow 本地桥接使用非官方多设备 Web 协议，存在中度账号限制风险；默认关闭，仅建议用于低频单聊手动回复，严禁群发或高频轮询。';
 
-export class WhatsAppSidecarSecurityError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'WhatsAppSidecarSecurityError';
-  }
-}
-
-export interface ValidatedLoopbackEndpoint {
-  protocol: 'http:' | 'ws:';
-  hostname: '127.0.0.1';
-  port: number;
-  pathname: string;
-  httpBaseUrl: string;
-  wsUrl: string;
-}
+import {
+  WhatsAppSidecarSecurityError, validateWhatsAppSidecarUrl, type ValidatedLoopbackEndpoint,
+} from '../shared/whatsapp-endpoint.js';
+export * from '../shared/whatsapp-endpoint.js';
 
 /**
  * Dedicated proxy-disabled HTTP agent (`proxyEnv: {}`) with an actual `createConnection` method override
@@ -69,141 +59,6 @@ export class LoopbackDirectHttpAgent extends http.Agent {
 }
 
 export const LOOPBACK_DIRECT_HTTP_AGENT = new LoopbackDirectHttpAgent();
-
-// Raw authority + strict RFC 3986 ASCII path guard: blocks non-canonical IPv4 spellings (`0x7f000001`,
-// `2130706433`, `localhost`, `user:pass@`), raw control chars (`\u0000..\u001f`, `\u007f`), and raw non-ASCII chars
-// that would trigger Node `ERR_UNESCAPED_CHARACTERS`.
-const STRICT_LOOPBACK_RAW_RE =
-  /^(http|ws):\/\/127\.0\.0\.1:(\d{4,5})(\/[A-Za-z0-9\-._~!$&'()*+,;=:@%/]*)?$/i;
-
-/**
- * Redacts credentials, query strings, and fragments so rejected URLs never leak secrets into errors or health status.
- */
-export function redactEndpointForDiagnostic(rawUrl: string): string {
-  if (!rawUrl || !/^[\x21-\x7e]+$/.test(rawUrl)) return '<invalid-url>';
-  try {
-    const parsed = new URL(rawUrl);
-    const portSuffix = parsed.port ? `:${parsed.port}` : '';
-    return `${parsed.protocol}//${parsed.hostname}${portSuffix}`;
-  } catch {
-    const schemeMatch = rawUrl.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
-    return schemeMatch ? `${schemeMatch[1]}://<invalid-authority>` : '<invalid-url>';
-  }
-}
-
-function assertSafeDecodedSegment(value: string): void {
-  if (
-    value === '.' ||
-    value === '..' ||
-    value.includes('/') ||
-    value.includes('\\') ||
-    /[\u0000-\u001f\u007f]/.test(value)
-  ) {
-    throw new WhatsAppSidecarSecurityError(
-      'WhatsApp sidecar 路径包含禁止的目录穿越、分隔符或控制字符编码段'
-    );
-  }
-}
-
-function validateAndNormalizeLoopbackPath(rawPath: string | undefined): string {
-  if (!rawPath || rawPath === '/') return '';
-  if (rawPath.includes('\\') || /[\u0000-\u001f\u007f]/.test(rawPath)) {
-    throw new WhatsAppSidecarSecurityError('WhatsApp sidecar 路径不得包含反斜杠或控制字符');
-  }
-  if (/%(?![0-9A-Fa-f]{2})/.test(rawPath)) {
-    throw new WhatsAppSidecarSecurityError('WhatsApp sidecar 路径包含非法百分号编码');
-  }
-  const rawSegments = rawPath.split('/');
-  const cleanSegments: string[] = [];
-
-  for (const seg of rawSegments) {
-    if (!seg) continue;
-    let cur = seg;
-    let resolved = false;
-    for (let depth = 0; depth < 3; depth++) {
-      if (/%(?![0-9A-Fa-f]{2})/.test(cur)) {
-        throw new WhatsAppSidecarSecurityError('WhatsApp sidecar 路径包含非法百分号编码');
-      }
-      let next: string;
-      try {
-        next = decodeURIComponent(cur);
-      } catch {
-        throw new WhatsAppSidecarSecurityError('WhatsApp sidecar 路径包含非法百分号编码');
-      }
-      assertSafeDecodedSegment(next);
-      if (!next.includes('%')) {
-        resolved = true;
-        break;
-      }
-      cur = next;
-    }
-    if (!resolved) {
-      throw new WhatsAppSidecarSecurityError(
-        'WhatsApp sidecar 路径包含多层未决百分号编码，已拒绝加载或持久化'
-      );
-    }
-    cleanSegments.push(seg);
-  }
-
-  return cleanSegments.length > 0 ? `/${cleanSegments.join('/')}` : '';
-}
-
-/**
- * Enforces strict loopback-only `127.0.0.1` binding (`http://` or `ws://`, explicit port 1024..65535,
- * zero credentials, zero query/fragment, zero encoded traversal segments, zero DNS hostnames).
- */
-export function validateWhatsAppSidecarUrl(rawUrl: string): ValidatedLoopbackEndpoint {
-  const safeDiag = redactEndpointForDiagnostic(rawUrl);
-  // Validate the ORIGINAL untrimmed string so trailing/leading raw controls (`\r`, `\n`, `\t`, `\u00a0`, spaces)
-  // are rejected outright rather than stripped and persisted!
-  if (!/^[\x21-\x7e]+$/.test(rawUrl)) {
-    throw new WhatsAppSidecarSecurityError(
-      `WhatsApp 本地 sidecar URL 包含空白、控制字符或非 ASCII 字符，已拒绝 ${safeDiag}`
-    );
-  }
-  const rawMatch = rawUrl.match(STRICT_LOOPBACK_RAW_RE);
-  if (!rawMatch) {
-    throw new WhatsAppSidecarSecurityError(
-      `WhatsApp 本地 sidecar 仅允许绑定规范环回地址 http://127.0.0.1:<1024..65535> 或 ws://127.0.0.1:<1024..65535>（不含凭据或查询参数），已拒绝 ${safeDiag}`
-    );
-  }
-
-  const normalizedPath = validateAndNormalizeLoopbackPath(rawMatch[3]);
-
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new WhatsAppSidecarSecurityError(`无效的 WhatsApp sidecar URL (${safeDiag})`);
-  }
-
-  const protocol = parsed.protocol;
-  if (protocol !== 'http:' && protocol !== 'ws:') {
-    throw new WhatsAppSidecarSecurityError(`不支持的协议 ${protocol}`);
-  }
-  if (parsed.hostname !== '127.0.0.1') {
-    throw new WhatsAppSidecarSecurityError(`仅允许 127.0.0.1 环回主机，已拒绝 ${parsed.hostname}`);
-  }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw new WhatsAppSidecarSecurityError('WhatsApp sidecar URL 不得包含凭据、查询参数或片段');
-  }
-
-  const port = Number(rawMatch[2]);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    throw new WhatsAppSidecarSecurityError(
-      `WhatsApp sidecar 端口必须介于 1024..65535，当前: ${rawMatch[2]}`
-    );
-  }
-
-  return {
-    protocol,
-    hostname: '127.0.0.1',
-    port,
-    pathname: normalizedPath,
-    httpBaseUrl: `http://127.0.0.1:${port}${normalizedPath}`,
-    wsUrl: `ws://127.0.0.1:${port}${normalizedPath || '/'}`,
-  };
-}
 
 /**
  * Creates or loads a per-install 32-byte (64-hex) Bearer token stored as an exact `0o0600` regular file
@@ -250,16 +105,30 @@ export function verifySidecarBearerAuthorization(
   return crypto.timingSafeEqual(expectedHeader, actualHeader);
 }
 
-const SidecarMessageEventSchema = z.object({
+const accountId = z.string().trim().min(1).max(256).optional();
+const SidecarAccountSchema = z.object({ accountId, whatsappAccount: accountId });
+const SidecarStatusSchema = SidecarAccountSchema.extend({ authenticated: z.literal(true) });
+
+function verifiedAccount(event: unknown) {
+  const account = SidecarAccountSchema.safeParse(event);
+  if (!account.success) throw new WhatsAppSidecarSecurityError(whatsAppMismatch);
+  const id = whatsAppAccount(account.data);
+  if (!id && account.data.accountId) throw new WhatsAppSidecarSecurityError(whatsAppMismatch);
+  return id;
+}
+
+const SidecarMessageEventSchema = SidecarAccountSchema.extend({
   id: z.string().min(1).max(128),
   chatName: z.string().min(1).max(160),
+  chatId: z.string().trim().min(1).max(256).optional(),
+  remoteJid: z.string().trim().min(1).max(256).optional(),
   senderName: z.string().min(1).max(160),
   text: z.string().min(1).max(8000),
   timestamp: z.string().optional(),
 });
 
 // Fail-closed authentication: `authenticated` is REQUIRED (never defaults to `true`)!
-const SidecarPollResponseSchema = z.object({
+const SidecarPollResponseSchema = SidecarAccountSchema.extend({
   authenticated: z.boolean(),
   messages: z.array(SidecarMessageEventSchema).max(100),
 });
@@ -275,12 +144,21 @@ export interface ParsedWhatsAppSidecarMessage {
   dedupeKey: string;
   meta: {
     sidecarMessageId: string;
+    sidecarEndpoint: string;
+    remoteJid?: string;
+    accountId?: string;
+    chatId?: string;
   };
 }
 
 function mapVerifiedSidecarMessage(
-  m: z.infer<typeof SidecarMessageEventSchema>
+  m: z.infer<typeof SidecarMessageEventSchema>,
+  sidecarEndpoint: string,
+  authenticatedAccount: string
 ): ParsedWhatsAppSidecarMessage {
+  const accountId = verifiedAccount(m) || authenticatedAccount;
+  if (authenticatedAccount && accountId !== authenticatedAccount)
+    throw new WhatsAppSidecarSecurityError(whatsAppMismatch);
   return {
     platform: 'whatsapp',
     bridgeType: 'whatsmeow_sidecar',
@@ -294,6 +172,10 @@ function mapVerifiedSidecarMessage(
     dedupeKey: `wa:sidecar:${m.id}`,
     meta: {
       sidecarMessageId: m.id,
+      sidecarEndpoint,
+      ...(m.remoteJid ? { remoteJid: m.remoteJid } : {}),
+      ...(accountId ? { accountId } : {}),
+      ...(m.chatId ? { chatId: m.chatId } : {}),
     },
   };
 }
@@ -539,6 +421,7 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
   private authenticated = false;
   private wsSocket: Duplex | null = null;
   private wsAuthenticated = false;
+  private wsAccount = '';
   private pendingUpgradeReq: http.ClientRequest | null = null;
   private readonly pendingHttpReqs = new Set<http.ClientRequest>();
   private readonly pendingWsReplyRejectors = new Set<(err: Error) => void>();
@@ -668,6 +551,7 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
     const wasAuth = this.authenticated || this.wsAuthenticated;
     this.authenticated = false;
     this.wsAuthenticated = false;
+    this.wsAccount = '';
     this.lastError = reason;
     if (closeSocket) {
       this.connectionGen += 1;
@@ -714,6 +598,7 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
     this.wsSocket = null;
     if (clearAuth) {
       this.wsAuthenticated = false;
+      this.wsAccount = '';
       this.authenticated = false;
     }
     if (sock) {
@@ -878,6 +763,8 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
             );
             return;
           }
+          // Bind to this socket's auth event only, never a chat event or a prior socket.
+          this.wsAccount = verifiedAccount(payloadObj);
           this.wsAuthenticated = true;
           this.authenticated = true;
           this.lastError = null;
@@ -889,19 +776,26 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
           return;
         }
 
-        if (Array.isArray(payloadObj.messages)) {
-          for (const rawMsg of payloadObj.messages) {
-            if (!isCurrentConnection() || !this.wsAuthenticated) break;
-            const valid = SidecarMessageEventSchema.safeParse(rawMsg);
-            if (valid.success) {
-              this.emit('message', mapVerifiedSidecarMessage(valid.data));
-            }
-          }
-        } else if (payloadObj.type === 'message' && payloadObj.message) {
-          const valid = SidecarMessageEventSchema.safeParse(payloadObj.message);
-          if (valid.success) {
-            this.emit('message', mapVerifiedSidecarMessage(valid.data));
-          }
+        const envelopeAccount = verifiedAccount(payloadObj);
+        if (envelopeAccount && this.wsAccount && envelopeAccount !== this.wsAccount)
+          throw new WhatsAppSidecarSecurityError(whatsAppMismatch);
+        const messages = Array.isArray(payloadObj.messages)
+          ? payloadObj.messages
+          : payloadObj.type === 'message'
+            ? [payloadObj.message]
+            : [];
+        for (const rawMsg of messages) {
+          if (!isCurrentConnection() || !this.wsAuthenticated) break;
+          const valid = SidecarMessageEventSchema.safeParse(rawMsg);
+          if (valid.success)
+            this.emit(
+              'message',
+              mapVerifiedSidecarMessage(
+                valid.data,
+                targetEndpoint.wsUrl,
+                this.wsAccount || envelopeAccount
+              )
+            );
         }
       };
 
@@ -1090,7 +984,10 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
 
       this.authenticated = true;
       this.lastError = null;
-      return parsed.messages.map((m) => mapVerifiedSidecarMessage(m));
+      const account = verifiedAccount(parsed);
+      return parsed.messages.map((m) =>
+        mapVerifiedSidecarMessage(m, targetEndpoint.httpBaseUrl, account)
+      );
     } catch (err) {
       if (this.enabled && this.connectionGen === myGen) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1100,9 +997,33 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
     }
   }
 
+  // Checking /messages here could consume unread messages. A previous poll
+  // also cannot prove which account is active at the time of a reply.
+  private async currentHttpAccount(endpoint: ValidatedLoopbackEndpoint, token: string) {
+    try {
+      const status = await this.requestImpl(
+        {
+          method: 'GET',
+          agent: LOOPBACK_DIRECT_HTTP_AGENT,
+          hostname: '127.0.0.1',
+          port: endpoint.port,
+          path: endpoint.pathname + '/status',
+          headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+        },
+        null
+      );
+      if (status.status === 200)
+        return whatsAppAccount(SidecarStatusSchema.parse(JSON.parse(status.bodyText)));
+    } catch {
+      // Do not surface a potentially private response body or transport error.
+    }
+    throw new WhatsAppSidecarSecurityError(whatsAppMismatch);
+  }
+
   async sendSingleChatManualReply(
     chatId: string,
-    text: string
+    text: string,
+    binding: { accountId: string; sidecarEndpoint: string; configuredEndpoint: string }
   ): Promise<{
     ok: true;
     delivery: 'ws_transport_submitted' | 'http_remote_confirmed';
@@ -1119,6 +1040,13 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
 
     const myGen = this.connectionGen;
     const targetEndpoint = this.endpoint;
+    if (
+      !binding?.accountId?.trim() ||
+      binding.sidecarEndpoint !== binding.configuredEndpoint ||
+      binding.sidecarEndpoint !== this.getStatus().endpoint
+    )
+      throw new WhatsAppSidecarSecurityError(whatsAppMismatch);
+    const reply = { chatId: cleanChat, text: cleanText, accountId: binding.accountId };
 
     // Re-verify exact 0600 Bearer token on every manual reply; any permission/token violation
     // immediately revokes authentication and closes any active WebSocket!
@@ -1166,8 +1094,10 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
         throw new WhatsAppSidecarSecurityError(msg);
       }
 
+      if (this.wsAccount !== reply.accountId)
+        throw new WhatsAppSidecarSecurityError(whatsAppMismatch);
       try {
-        const wsPayload = JSON.stringify({ type: 'reply', chatId: cleanChat, text: cleanText });
+        const wsPayload = JSON.stringify({ type: 'reply', ...reply });
         const frame = encodeMaskedClientWsFrame(0x1, Buffer.from(wsPayload, 'utf8'));
         await new Promise<void>((resolve, reject) => {
           let settled = false;
@@ -1224,6 +1154,7 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
           this.connectionGen !== myGen ||
           this.wsSocket !== sock ||
           !this.wsAuthenticated ||
+          this.wsAccount !== reply.accountId ||
           !this.authenticated
         ) {
           throw new WhatsAppSidecarSecurityError(
@@ -1246,7 +1177,15 @@ export class WhatsAppSidecarAdapter extends EventEmitter {
     }
 
     try {
-      const httpPayload = JSON.stringify({ chatId: cleanChat, text: cleanText });
+      const active = await this.currentHttpAccount(targetEndpoint, token);
+      if (
+        !this.enabled ||
+        this.connectionGen !== myGen ||
+        this.endpoint !== targetEndpoint ||
+        active !== reply.accountId
+      )
+        throw new WhatsAppSidecarSecurityError(whatsAppMismatch);
+      const httpPayload = JSON.stringify(reply);
       const res = await this.requestImpl(
         {
           method: 'POST',

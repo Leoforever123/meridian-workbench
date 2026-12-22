@@ -1,4 +1,6 @@
+import { validateWhatsAppSidecarUrl } from '../../shared/whatsapp-endpoint.js';
 import { getMeridianApi } from '../meridian-api.js';
+import { Segments } from './Segments.js';
 import { useStrings } from '../i18n/index.js';
 import { X, Search } from 'lucide-react';
 import React from 'react';
@@ -6,10 +8,16 @@ import type {
   TelegramCredentialsInput,
   TelegramVaultStatusPayload,
 } from '../../shared/ipc-contract.js';
-import type { DshStatusInfo, FeedItem, WorkbenchSettings } from '../../shared/types.js';
+import type {
+  BridgeHealth,
+  MessagePlatform,
+  DshStatusInfo,
+  FeedItem,
+  WorkbenchSettings,
+} from '../../shared/types.js';
 
 const FOCUSABLE_SELECTOR =
-  'button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])';
+  'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), summary, a[href], [tabindex]:not([tabindex="-1"])';
 
 interface OverlayFocusLayer {
   token: symbol;
@@ -25,15 +33,39 @@ interface OverlayFocusLayer {
 // 3. Closing the last remaining overlay restores the original workbench trigger.
 const overlayFocusStack: OverlayFocusLayer[] = [];
 
+export function dialogControls(container: HTMLElement) {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (element) => {
+      if (
+        element.matches(':disabled, input[type="hidden"]') ||
+        Number(element.getAttribute('tabindex')) < 0 ||
+        element.closest('[hidden], [inert], [aria-hidden="true"]')
+      )
+        return false;
+      for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+        if (
+          node.tagName === 'DETAILS' &&
+          !node.hasAttribute('open') &&
+          (element.parentElement !== node || node.querySelector(':scope > summary') !== element)
+        )
+          return false;
+        const style = window.getComputedStyle?.(node) ?? node.style;
+        if (style.display === 'none' || ['hidden', 'collapse'].includes(style.visibility))
+          return false;
+      }
+      return !element.getClientRects || element.getClientRects().length > 0;
+    }
+  );
+}
+
 function focusFirstControlInContainer(container: HTMLElement | null): void {
   if (!container) return;
-  if (document.activeElement && container.contains(document.activeElement)) {
-    return;
-  }
-  const preferredInput = container.querySelector<HTMLElement>(
-    'input:not([type="hidden"]):not([type="file"]):not(:disabled), select:not(:disabled), textarea:not(:disabled)'
-  );
-  const first = preferredInput ?? container.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+  const controls = dialogControls(container);
+  if (controls.includes(document.activeElement as HTMLElement)) return;
+  const first =
+    controls.find((el) => el.matches('button[role="tab"][aria-selected="true"]')) ??
+    controls.find((el) => el.matches('input:not([type="file"]), select, textarea')) ??
+    controls[0];
   first?.focus();
 }
 
@@ -111,12 +143,12 @@ export function useDialogFocusTrap(
           removed.trigger &&
           typeof removed.trigger.focus === 'function' &&
           document.contains(removed.trigger) &&
-          parentEl?.contains(removed.trigger)
+          parentEl && dialogControls(parentEl).includes(removed.trigger)
         ) {
           removed.trigger.focus();
           return;
         }
-        if (parentEl && (!document.activeElement || !parentEl.contains(document.activeElement))) {
+        if (parentEl) {
           focusFirstControlInContainer(parentEl);
         }
       });
@@ -139,9 +171,7 @@ export function useDialogFocusTrap(
       if (ev.key !== 'Tab' || !containerRef.current) {
         return;
       }
-      const focusables = Array.from(
-        containerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
-      );
+      const focusables = dialogControls(containerRef.current);
       if (focusables.length === 0) {
         return;
       }
@@ -149,11 +179,11 @@ export function useDialogFocusTrap(
       const last = focusables[focusables.length - 1]!;
       const active = document.activeElement as HTMLElement | null;
       if (ev.shiftKey) {
-        if (!active || active === first || !containerRef.current.contains(active)) {
+        if (!active || active === first || !focusables.includes(active)) {
           ev.preventDefault();
           last.focus();
         }
-      } else if (!active || active === last || !containerRef.current.contains(active)) {
+      } else if (!active || active === last || !focusables.includes(active)) {
         ev.preventDefault();
         first.focus();
       }
@@ -498,7 +528,31 @@ export function Dialog({
     </div>
   );
 }
+type SettingsSection = 'general' | 'assistant' | 'bridges';
+function SettingRow({
+  title,
+  hint,
+  children,
+}: {
+  title: string;
+  hint?: string | null;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="setting-row">
+      <div>
+        <strong>{title}</strong>
+        {hint && <small>{hint}</small>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
 export interface SettingsModalProps {
+  initialSection: SettingsSection;
+  bridgeHealth: Record<MessagePlatform, BridgeHealth>;
+  onSelfTest: () => void;
   onChooseFolder: () => void;
   isOpen: boolean;
   isTopmost: boolean;
@@ -507,7 +561,7 @@ export interface SettingsModalProps {
   dshStatus: DshStatusInfo | null;
   telegramVault: TelegramVaultStatusPayload;
   onSaveSettings: (patch: Partial<WorkbenchSettings>) => Promise<boolean>;
-  onSaveTelegramVault: (creds: TelegramCredentialsInput) => void;
+  onSaveTelegramVault: (creds: TelegramCredentialsInput) => Promise<boolean>;
   onClearTelegramVault: () => void;
   onPurgeCopilotHistory: () => void;
   onClose: () => void;
@@ -515,6 +569,9 @@ export interface SettingsModalProps {
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChooseFolder,
+  initialSection,
+  bridgeHealth,
+  onSelfTest,
   isOpen,
   isTopmost,
   stackZIndex,
@@ -527,183 +584,295 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onPurgeCopilotHistory,
   onClose,
 }) => {
+  const [section, setSection] = React.useState<SettingsSection>(initialSection);
   const [channelsText, setChannelsText] = React.useState('');
   const [sidecarEnabled, setSidecarEnabled] = React.useState(false);
   const [sidecarUrl, setSidecarUrl] = React.useState('');
+  const [vaultPending, setVaultPending] = React.useState(false);
+  const [vaultNotice, setVaultNotice] = React.useState(false);
   const [botToken, setBotToken] = React.useState('');
   const [allowedChatId, setAllowedChatId] = React.useState('');
+  const vaultDirty = !!botToken || allowedChatId !== (telegramVault.allowedChatId ?? '');
+  let invalidUrl = sidecarUrl.length > 512;
+  if (sidecarEnabled) {
+    try {
+      validateWhatsAppSidecarUrl(sidecarUrl);
+    } catch {
+      invalidUrl = true;
+    }
+  }
   const t = useStrings();
   React.useEffect(() => {
     setConfirm('');
+    setSection(initialSection);
+    setVaultNotice(false);
+    setBotToken('');
     if (!isOpen) return;
     setChannelsText(settings.telegramPublicChannels.join('\n'));
     setSidecarEnabled(settings.whatsappSidecarEnabled);
     setSidecarUrl(settings.whatsappSidecarUrl);
-    setBotToken('');
     setAllowedChatId(telegramVault.allowedChatId ?? '');
   }, [isOpen]);
   const [confirm, setConfirm] = React.useState('');
+  const ready = dshStatus?.available && dshStatus.zeroToolVerified && dshStatus.accountReady;
+  const health = bridgeHealth.wechat;
   return (
     <Dialog {...{ isOpen, isTopmost, stackZIndex, onClose }} title={t.settings} id="settings">
-      <div>
-        <label>
-          <input
-            type="checkbox"
-            data-testid="auto-translate"
-            checked={settings.autoTranslateCover !== false}
-            onChange={(e) => void onSaveSettings({ autoTranslateCover: e.target.checked })}
-          />
-          {t.autoTranslate}
-        </label>
-        <small>{t.translateHint}</small>
-      </div>
-      <h3>{t.folder}</h3>
-      <div className="row">
-        {settings.notesDirectory}
-        <button className="btn" data-testid="notes-folder" onClick={onChooseFolder}>
-          {t.pickFolder}
-        </button>
-      </div>
-      <h3>
-        {t.assistant} · {dshStatus?.accountReady ? t.ready : t.local}
-      </h3>
-      <div className="row">
-        <label>
-          {t.model}
-          <select
-            id="setting-dsh-model"
-            value={settings.dshModel}
-            onChange={(e) =>
-              void onSaveSettings({ dshModel: e.target.value as WorkbenchSettings['dshModel'] })
-            }
-          >
-            <option value="deepseek-flash">V4.1-Flash</option>
-            <option value="deepseek-v4-pro">V4-Pro</option>
-          </select>
-        </label>
-        <label>
-          {t.provider}
-          <select
-            value={settings.dshProvider}
-            onChange={(e) =>
-              void onSaveSettings({
-                dshProvider: e.target.value as WorkbenchSettings['dshProvider'],
-              })
-            }
-          >
-            <option value="deepseek-account">DeepSeek</option>
-            <option value="deepseek-official">{t.official}</option>
-          </select>
-        </label>
-      </div>
-      <button
-        onClick={() => {
-          if (confirm === 'purge') {
-            onPurgeCopilotHistory();
-            setConfirm('');
-          } else setConfirm('purge');
+      <Segments
+        label={t.settings}
+        current={section}
+        options={(['general', 'assistant', 'bridges'] as const).map((id) => ({
+          id,
+          label: t[id],
+          testId: id === 'assistant' ? 'settings-assistant' : id,
+        }))}
+        change={(id) => {
+          setConfirm('');
+          setSection(id);
         }}
-      >
-        {confirm === 'purge' ? t.confirmPurge : t.purge}
-      </button>
-      <h3>{t.privacy}</h3>
-      <label>
-        <input
-          type="checkbox"
-          checked={settings.imCloudAiConsent}
-          onChange={(e) => void onSaveSettings({ imCloudAiConsent: e.target.checked })}
-        />
-        {t.cloud}
-      </label>
-      <label>
-        {t.channels}
-        <textarea value={channelsText} onChange={(e) => setChannelsText(e.target.value)} />
-      </label>
-      <div className="row">
-        <label>
-          {t.botToken}
-          <input
-            id="tg-bot-token-input"
-            type="password"
-            autoComplete="off"
-            placeholder={t.botToken}
-            value={botToken}
-            onChange={(e) => setBotToken(e.target.value)}
-          />
-        </label>
-        <label>
-          {t.chatId}
-          <input
-            id="tg-chat-id-input"
-            placeholder={t.chatId}
-            value={allowedChatId}
-            onChange={(e) => setAllowedChatId(e.target.value)}
-          />
-        </label>
-      </div>
-      <div className="row">
-        {!telegramVault.keyringAvailable ? (
-          t.locked
-        ) : (
-          <button
-            disabled={!botToken.trim() || !allowedChatId.trim()}
-            onClick={() => {
-              onSaveTelegramVault({
-                mode: 'bot',
-                botToken: botToken.trim(),
-                allowedChatId: allowedChatId.trim(),
-              });
-              setBotToken('');
-            }}
-          >
-            {t.vault}
-          </button>
-        )}
-        {telegramVault.configured && (
-          <button
-            onClick={() => {
-              if (confirm === 'vault') {
-                onClearTelegramVault();
-                setConfirm('');
-              } else setConfirm('vault');
-            }}
-          >
-            {confirm === 'vault' ? t.confirmVault : t.clearVault}
-          </button>
-        )}
-      </div>
-      <label>
-        <input
-          type="checkbox"
-          checked={sidecarEnabled}
-          onChange={(e) => setSidecarEnabled(e.target.checked)}
-        />
-        {t.sidecar}
-      </label>
-      {sidecarEnabled && (
-        <label>
-          {t.address}
-          <input value={sidecarUrl} onChange={(e) => setSidecarUrl(e.target.value)} />
-        </label>
+      />
+      {section === 'general' && (
+        <section className="inset-card settings-group">
+          <SettingRow title={t.autoTranslate} hint={t.translateHint}>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={t.autoTranslate}
+              data-testid="auto-translate"
+              checked={settings.autoTranslateCover !== false}
+              onChange={(e) => void onSaveSettings({ autoTranslateCover: e.target.checked })}
+            />
+          </SettingRow>
+          <SettingRow title={t.folder} hint={settings.notesDirectory}>
+            <button className="btn" data-testid="notes-folder" onClick={onChooseFolder}>
+              {t.pickFolder}
+            </button>
+          </SettingRow>
+          <SettingRow title={t.resetWidths} hint={t.resetHint}>
+            <button
+              data-testid="reset-panes"
+              onClick={() =>
+                void onSaveSettings({ sidebarWidth: null, streamWidth: null, assistantWidth: null })
+              }
+            >
+              {t.resetAction}
+            </button>
+          </SettingRow>
+        </section>
       )}
-      <button
-        className="btn primary"
-        onClick={async () => {
-          if (
-            await onSaveSettings({
-              telegramPublicChannels: channelsText
-                .split(/[,\n]/)
-                .map((s) => s.trim())
-                .filter(Boolean),
-              whatsappSidecarEnabled: sidecarEnabled,
-              whatsappSidecarUrl: sidecarUrl,
-            })
-          )
-            onClose();
-        }}
-      >
-        {t.save}
-      </button>
+      {section === 'assistant' && (
+        <>
+          <section className="inset-card stack">
+            <div className="row">
+              <i className={'status-dot ' + (ready ? 'active' : '')} />
+              {ready ? t.engineReady : t.engineLocal}
+            </div>
+            <div className="field-pair">
+              <label>
+                {t.model}
+                <select
+                  id="setting-dsh-model"
+                  value={settings.dshModel}
+                  onChange={(e) =>
+                    void onSaveSettings({
+                      dshModel: e.target.value as WorkbenchSettings['dshModel'],
+                    })
+                  }
+                >
+                  <option value="deepseek-flash">V4.1-Flash</option>
+                  <option value="deepseek-v4-pro">V4-Pro</option>
+                </select>
+              </label>
+              <label>
+                {t.provider}
+                <select
+                  value={settings.dshProvider}
+                  onChange={(e) =>
+                    void onSaveSettings({
+                      dshProvider: e.target.value as WorkbenchSettings['dshProvider'],
+                    })
+                  }
+                >
+                  <option value="deepseek-account">DeepSeek</option>
+                  <option value="deepseek-official">{t.official}</option>
+                </select>
+              </label>
+            </div>
+          </section>
+          <section className="inset-card settings-group">
+            <SettingRow title={t.assistant}>
+              <button
+                className="danger"
+                onClick={() => {
+                  if (confirm === 'purge') {
+                    onPurgeCopilotHistory();
+                    setConfirm('');
+                  } else setConfirm('purge');
+                }}
+              >
+                {confirm === 'purge' ? t.confirmPurge : t.purge}
+              </button>
+            </SettingRow>
+          </section>
+        </>
+      )}
+      {section === 'bridges' && (
+        <>
+          <section className="inset-card settings-group">
+            <SettingRow title={t.cloud} hint={t.consentHint}>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={t.cloud}
+                checked={settings.imCloudAiConsent}
+                onChange={(e) => void onSaveSettings({ imCloudAiConsent: e.target.checked })}
+              />
+            </SettingRow>
+            <SettingRow title={t.dbus + ' · D-Bus'}>
+              <div className="row">
+                <span className="tag">
+                  <i className={'status-dot ' + health.state} />
+                  {t[health.state]}
+                </span>
+                <button onClick={onSelfTest}>{t.test}</button>
+              </div>
+            </SettingRow>
+          </section>
+          <section className="inset-card stack">
+            <div className="row">
+              <strong>Telegram</strong>
+              <span className="tag push">
+                {telegramVault.keyringAvailable ? t.keyring : t.locked}
+              </span>
+            </div>
+            <label>
+              {t.channels}
+              <textarea value={channelsText} onChange={(e) => setChannelsText(e.target.value)} />
+            </label>
+            <div className="field-pair">
+              <label>
+                {t.botToken}
+                <input
+                  id="tg-bot-token-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={t.botToken}
+                  disabled={vaultPending}
+                  value={botToken}
+                  onChange={(e) => setBotToken(e.target.value)}
+                />
+              </label>
+              <label>
+                {t.chatId}
+                <input
+                  id="tg-chat-id-input"
+                  placeholder={t.chatId}
+                  disabled={vaultPending}
+                  value={allowedChatId}
+                  onChange={(e) => setAllowedChatId(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="row">
+              {telegramVault.keyringAvailable && (
+                <button
+                  data-testid="save-vault"
+                  disabled={vaultPending || !botToken.trim() || !allowedChatId.trim()}
+                  onClick={async () => {
+                    setVaultPending(true);
+                    try {
+                      const ok = await onSaveTelegramVault({
+                        mode: 'bot',
+                        botToken: botToken.trim(),
+                        allowedChatId: allowedChatId.trim(),
+                      });
+                      if (ok) {
+                        setBotToken('');
+                        setAllowedChatId(allowedChatId.trim());
+                      }
+                      setVaultNotice(!ok);
+                    } finally {
+                      setVaultPending(false);
+                    }
+                  }}
+                >
+                  {t.vault}
+                </button>
+              )}
+              {vaultNotice && vaultDirty && <small role="alert">{t.pendingVault}</small>}
+              {telegramVault.configured && (
+                <button
+                  disabled={vaultPending}
+                  onClick={() => {
+                    if (confirm === 'vault') {
+                      onClearTelegramVault();
+                      setAllowedChatId('');
+                      setConfirm('');
+                    } else setConfirm('vault');
+                  }}
+                >
+                  {confirm === 'vault' ? t.confirmVault : t.clearVault}
+                </button>
+              )}
+            </div>
+          </section>
+          <section className="inset-card stack">
+            <SettingRow title={t.sidecar}>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={t.sidecar}
+                checked={sidecarEnabled}
+                onChange={(e) => setSidecarEnabled(e.target.checked)}
+              />
+            </SettingRow>
+            {sidecarEnabled && (
+              <label>
+                {t.address}
+                <input
+                  placeholder="http://127.0.0.1"
+                  aria-invalid={invalidUrl}
+                  aria-describedby={invalidUrl ? 'sidecar-error' : undefined}
+                  value={sidecarUrl}
+                  onChange={(e) => setSidecarUrl(e.target.value)}
+                />
+                {invalidUrl && (
+                  <small role="alert" id="sidecar-error">
+                    {t.invalidSidecar}
+                  </small>
+                )}
+              </label>
+            )}
+          </section>
+        </>
+      )}
+      <footer className="row action-footer">
+        <button
+          className="btn primary push"
+          disabled={vaultPending}
+          onClick={async () => {
+            if (vaultDirty || (sidecarEnabled && invalidUrl)) {
+              setSection('bridges');
+              setVaultNotice(vaultDirty);
+              return;
+            }
+            const patch: Partial<WorkbenchSettings> = {};
+            const channels = channelsText
+              .split(/[,\n]/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (JSON.stringify(channels) !== JSON.stringify(settings.telegramPublicChannels))
+              patch.telegramPublicChannels = channels;
+            if (sidecarEnabled !== settings.whatsappSidecarEnabled)
+              patch.whatsappSidecarEnabled = sidecarEnabled;
+            if (sidecarEnabled && sidecarUrl !== settings.whatsappSidecarUrl)
+              patch.whatsappSidecarUrl = sidecarUrl;
+            if (!Object.keys(patch).length || (await onSaveSettings(patch))) onClose();
+          }}
+        >
+          {t.saveChanges}
+        </button>
+      </footer>
     </Dialog>
   );
 };

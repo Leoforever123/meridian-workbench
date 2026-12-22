@@ -1,3 +1,8 @@
+import {
+  extractBilibiliUid,
+  fetchBilibiliCreatorVideos,
+  buildBilibiliFeedUrl,
+} from './bilibili.js';
 import type { SourceRecord } from '../../shared/types.js';
 import type { UpsertItemInput, UpsertSourceInput } from '../database.js';
 import { safeFetchText, type SafeFetchOptions } from '../ssrf-fetcher.js';
@@ -7,7 +12,6 @@ import {
   resolveYouTubeHandleToSource,
   fetchUsenixVenuePapers,
   parseArxivAtomXml,
-  parseNewsletterFeedXml,
   parsePaperRssOrAtomFeedXml,
   parsePodcastRssXml,
   parseYouTubeAtomXml,
@@ -24,13 +28,7 @@ async function read(source: SourceRecord, opts: SafeFetchOptions) {
 export const connectors: Record<string, Connector> = {
   github: fetchGitHub,
   youtube: async (s, o) => parseYouTubeAtomXml(await read(s, o), s.id),
-  bilibili: async (s, o) =>
-    parseNewsletterFeedXml(await read(s, { ...o, timeoutMs: 8000 }), s).map((p) => ({
-      ...p,
-      platform: 'bilibili',
-      partition: 'video',
-      mediaUrl: p.url,
-    })),
+  bilibili: fetchBilibiliCreatorVideos,
   arxiv: async (s, o) => parseArxivAtomXml(await read(s, o), s.id, 'arXiv Systems'),
   usenix: (s, o) => fetchUsenixVenuePapers(s.meta.venueShort === 'NSDI' ? 'NSDI' : 'OSDI', s.id, o),
   podcast: async (s, o) => {
@@ -88,7 +86,7 @@ export async function previewSource(
     };
   if (!value.startsWith('@') && parseYouTubeHandleCandidate(value))
     return resolveYouTubeHandleToSource(value, input.title, opts);
-  const uid = /^(?:uid:|https:\/\/space\.bilibili\.com\/)(\d{3,16})(?:[/?#].*)?$/.exec(value)?.[1];
+  const uid = extractBilibiliUid(value);
   if (uid)
     return {
       kind: 'video',
@@ -97,7 +95,7 @@ export async function previewSource(
       canonicalHandle: `uid:${uid}`,
       title: input.title ?? `Bilibili ${uid}`,
       siteUrl: `https://space.bilibili.com/${uid}`,
-      feedUrl: `https://rsshub.app/bilibili/user/video/${uid}`,
+      feedUrl: buildBilibiliFeedUrl(uid),
     };
   const source =
     input.githubMode || /^(@|https:\/\/github\.com\/|[\w-]+\/[\w.-]+$)/i.test(value)

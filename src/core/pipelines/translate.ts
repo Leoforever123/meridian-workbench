@@ -167,6 +167,10 @@ export function ledgerTranslator(db: MeridianDatabase) {
   return client;
 }
 
+function lostProtectedTerm(original: string, translated: string) {
+  return original.match(protectedTerm)?.some((term) => !translated.includes(term));
+}
+
 function cacheInput(db: MeridianDatabase, item: FeedItem) {
   const body = takeawayBody(item.takeaway ?? itemTakeaway(db, item, 'zh-CN'));
   const hash =
@@ -182,6 +186,9 @@ function cacheInput(db: MeridianDatabase, item: FeedItem) {
     )
     .get(item.id, hash);
   const cover: Cover = row ? JSON.parse(String(row.result_json)) : {};
+  // A new protected name should invalidate only translations that lost it.
+  if (cover.title && lostProtectedTerm(item.title, cover.title)) delete cover.title;
+  if (cover.takeaway && lostProtectedTerm(body, cover.takeaway)) delete cover.takeaway;
   return { body, hash, cover };
 }
 

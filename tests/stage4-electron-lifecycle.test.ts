@@ -2216,12 +2216,13 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       meta: { chatId: '2002', botId: '222222222' },
     });
 
+    let whatsappSidecarEnabled = false;
     const readSettings = async () => ({
               theme: 'dark',
               dshProvider: 'deepseek-account',
               dshModel: 'deepseek-flash',
               imCloudAiConsent: false,
-              whatsappSidecarEnabled: false,
+              whatsappSidecarEnabled,
               whatsappSidecarUrl: 'http://127.0.0.1:18440',
               telegramPublicChannels: ['telegram'],
             });
@@ -2231,9 +2232,20 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       call: async (method: string, params: Record<string, unknown>) => {
         if (method === 'getDshStatus') return healthChecks();
         if (method === 'syncAllSources') return networkSync();
-        if (method === 'bootstrap') return { settings: await readSettings(), seedReport: {totalItems: 2} };
-        if (method === 'saveWorkbenchSettings') return {...await readSettings(), ...params.settings as object};
-        if (method === 'getSettings') return {workbench: await readSettings()};
+        if (method === 'bootstrap')
+          return { settings: await readSettings(), seedReport: { totalItems: 2 } };
+        if (method === 'saveWorkbenchSettings')
+          return { ...(await readSettings()), ...(params.settings as object) };
+        if (method === 'getSettings') return { workbench: await readSettings() };
+        if (method === 'recordOutgoingReply') {
+          const origin = storedMessages.get(String(params.messageId));
+          return {
+            threadName: origin?.threadName,
+            body: params.body,
+            isUnread: false,
+            meta: { direction: 'outgoing', delivery: params.delivery },
+          };
+        }
         if (method === 'getMessage') {
           return storedMessages.get(String(params.messageId)) ?? null;
         }
@@ -2270,6 +2282,9 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     };
 
     const mockBridgeMgr = Object.assign(new EventEmitter(), {
+      whatsappSidecar: {
+        sendSingleChatManualReply: vi.fn(async () => ({ ok: true, remoteConfirmed: true })),
+      },
       applySettings: vi.fn(),
       start: async () => {},
       stop: async () => {},
@@ -2453,6 +2468,42 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     const syncTgHandler = ipcHandlers.get('meridian:bridges:syncTelegram')!;
     const sendTgReplyHandler = ipcHandlers.get('meridian:bridges:sendTelegramBotReply')!;
 
+    const sendWhatsApp = ipcHandlers.get('meridian:bridges:sendWhatsAppReply')!;
+    const manualReply = mockBridgeMgr.whatsappSidecar.sendSingleChatManualReply;
+    const wa = { messageId: 'wa', chatId: 'chat', text: 'draft' };
+    const sidecarEndpoint = (await readSettings()).whatsappSidecarUrl;
+    const origin = {
+      ...storedMessages.get('msg_botA_1')!,
+      id: wa.messageId,
+      platform: 'whatsapp' as const,
+      bridgeType: 'whatsmeow_sidecar',
+    };
+    whatsappSidecarEnabled = true;
+    await expect(sendWhatsApp(trustedEvent, { chatId: 'chat', text: 'draft' })).rejects.toThrow();
+    for (const meta of [
+      { accountId: 'me', sidecarEndpoint },
+      { chatId: 'other', accountId: 'me', sidecarEndpoint },
+      { chatId: 'chat', sidecarEndpoint },
+      { chatId: 'chat', accountId: 'me' },
+      { chatId: 'chat', accountId: 'me', sidecarEndpoint: sidecarEndpoint + '/old' },
+    ]) {
+      storedMessages.set(wa.messageId, { ...origin, meta });
+      await expect(sendWhatsApp(trustedEvent, wa)).rejects.toThrow(/mismatch/);
+    }
+    expect(manualReply).not.toHaveBeenCalled();
+    storedMessages.set(wa.messageId, {
+      ...origin,
+      meta: { remoteJid: 'chat', whatsappAccount: 'me', sidecarEndpoint },
+    });
+    await sendWhatsApp(trustedEvent, wa);
+    expect(manualReply).toHaveBeenCalledExactlyOnceWith('chat', 'draft', {
+      accountId: 'me',
+      sidecarEndpoint,
+      configuredEndpoint: sidecarEndpoint,
+    });
+    storedMessages.delete(wa.messageId);
+    whatsappSidecarEnabled = false;
+
     // 4. Configure Bot A (`111111111`, `allowedChatId: '1001'`) and poll twice (`P1-31`)
     await saveVaultHandler(trustedEvent, {
       credentials: {
@@ -2490,7 +2541,14 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         expectedChatId: '1001',
         text: 'Verified reply on Bot A',
       })
-    ).resolves.toEqual({ messageId: '77' });
+    ).resolves.toMatchObject({
+      messageId: '77',
+      echo: {
+        body: 'Verified reply on Bot A',
+        isUnread: false,
+        meta: { direction: 'outgoing', delivery: 'sent' },
+      },
+    });
 
     // 5. Rotate credentials to Bot B (`222222222`, `allowedChatId: '2002'`) -> offset MUST reset to 0 (`P1-31`)
     // and old Bot A messages MUST no longer be replyable (`P0-02`)!
@@ -2522,7 +2580,14 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         expectedChatId: '2002',
         text: 'Verified reply on Bot B',
       })
-    ).resolves.toEqual({ messageId: '77' });
+    ).resolves.toMatchObject({
+      messageId: '77',
+      echo: {
+        body: 'Verified reply on Bot B',
+        isUnread: false,
+        meta: { direction: 'outgoing', delivery: 'sent' },
+      },
+    });
 
     // 6. `P0-02`: Bot API record with matching `chatId` ('2002') but MISSING `meta.botId` MUST BE REJECTED!
     await expect(

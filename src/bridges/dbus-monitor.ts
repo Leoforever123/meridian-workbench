@@ -1914,18 +1914,28 @@ export function normalizeImNotificationToMessage(
   if (!platform) return null;
 
   const rawSummary = stripNul(notif.summary).trim() || platform.toUpperCase();
-  const rawBody = stripNul(notif.body).trim();
-  const isRedacted = detectRedactedNotificationBody(rawBody);
+  const originalBody = stripNul(notif.body).trim();
+  const counted = /^\[\d+条\]/.test(originalBody);
+  const rawBody = originalBody.replace(/^\[\d+条\]\s*/, '');
+  let isRedacted = detectRedactedNotificationBody(rawBody);
 
   // Extract group thread vs sender (`"[3条] Alice: 论文发你了"` or `"Alice: 论文发你了"` inside group summary)
-  let threadName = rawSummary;
+  const threadName = rawSummary;
   let senderName = rawSummary;
   let cleanedBody = rawBody;
 
-  const countPrefixedMatch = rawBody.match(/^(?:\[\d+条\]\s*)([^:\n]{1,40}):\s*([\s\S]+)$/);
-  if (!isRedacted && countPrefixedMatch) {
-    senderName = countPrefixedMatch[1]!.trim() || rawSummary;
-    cleanedBody = countPrefixedMatch[2]!.trim();
+  const senderMatch = rawBody.match(/^([^:：\n]{1,40})[:：](?!\/\/)\s*([\s\S]+)$/);
+  const prefix = senderMatch?.[1].trim() ?? '';
+  const looksLikeName =
+    !!prefix &&
+    !/[\d\r\n]$/.test(prefix) &&
+    !/[\r\n/]/.test(prefix) &&
+    !/^(?:https?|ftp|mailto|link|note|re|fwd?|url|time|subject|备注|链接|时间)$/i.test(prefix) &&
+    (counted || !/\s/.test(prefix));
+  if (!isRedacted && senderMatch && looksLikeName) {
+    senderName = prefix;
+    cleanedBody = senderMatch[2]!.trim();
+    isRedacted = detectRedactedNotificationBody(cleanedBody);
   }
 
   const displayBody = cleanedBody || (isRedacted ? '[通知详情已隐藏]' : rawSummary);
@@ -1946,6 +1956,7 @@ export function normalizeImNotificationToMessage(
     receivedAt: notif.receivedAt,
     dedupeKey,
     meta: {
+      isGroup: senderName !== threadName,
       appName: notif.appName,
       desktopEntry: notif.hints['desktop-entry'] ?? null,
       replacesId: notif.replacesId,

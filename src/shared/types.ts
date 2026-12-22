@@ -153,6 +153,10 @@ export interface BridgeHealth {
 }
 
 export interface MessageRecord {
+  /** SQLite insertion order for messages with the same receivedAt. */
+  seq?: number;
+  /** Additional unread messages outside the inbox preview window. */
+  earlierUnread?: number;
   bridgeSourceId?: string | null;
   id: string;
   platform: MessagePlatform;
@@ -211,6 +215,7 @@ export type ResolvedSettings = z.output<typeof WorkbenchSettingsSchema>;
 export interface AmbiguousPodcastCandidate {
   candidateId: string;
   spotifyShowId?: string;
+  hubIds?: string[];
   spotifyTitle: string;
   spotifyPublisher: string;
   options: Array<{
@@ -223,7 +228,58 @@ export interface AmbiguousPodcastCandidate {
   }>;
 }
 
+export type SessionPlatform = 'bilibili' | 'youtube' | 'spotify';
+export interface DiscoveredSubscriptionCandidate {
+  id: string;
+  platform: SessionPlatform;
+  title: string;
+  subtitle?: string | null;
+  alreadySubscribed: boolean;
+  uid?: string;
+  channelId?: string;
+  feedUrl?: string;
+  siteUrl?: string;
+  publisher?: string;
+}
+export interface SessionDiscoveryReport {
+  platform: SessionPlatform;
+  authenticated: boolean;
+  loginStageOpened?: boolean;
+  superseded?: boolean;
+  stageResetToReader?: boolean;
+  failureKind?: 'unauthenticated' | 'invalid_surface' | 'blocked';
+  totalReported?: number | null;
+  candidates: DiscoveredSubscriptionCandidate[];
+  warnings: string[];
+}
+export interface SessionSelection {
+  platform: SessionPlatform;
+  candidates: DiscoveredSubscriptionCandidate[];
+  hubIds?: string[];
+}
+
+export interface SyncFailure {
+  sourceId?: string;
+  provider: string;
+  cause: string;
+  label: string;
+  raw: string;
+}
+
+export function feedFailure(source: SourceRecord, cause: string): SyncFailure {
+  return {
+    sourceId: source.id,
+    provider: source.platform,
+    cause,
+    label: source.title,
+    raw: source.title + ': ' + cause,
+  };
+}
+
 export interface SessionSyncReport {
+  failures?: SyncFailure[];
+  /** Only feeds that actually completed, excluding skipped subscriptions. */
+  succeededSourceIds?: string[];
   platform: 'bilibili' | 'youtube' | 'spotify' | 'manual';
   authenticated: boolean;
   loginStageOpened?: boolean;
@@ -243,6 +299,8 @@ export interface SessionSyncReport {
 }
 
 export interface SeedSyncReport {
+  failures?: SyncFailure[];
+  succeededSourceIds?: string[];
   seededSources: number;
   syncedSources: number;
   totalItems: number;

@@ -9,10 +9,15 @@ import type {
   SourceRecord,
   Medium,
   SessionSyncReport,
+  SessionDiscoveryReport,
+  SessionSelection,
   AmbiguousPodcastCandidate,
 } from '../../shared/types.js';
 import type { InterestHub } from '../../shared/workbench.js';
-import { sourceDisplayLabels } from '../../shared/reading.js';
+import { SubscriptionPicker, SubscriptionManager, useSelection } from './SubscriptionLists.js';
+import { sessionEntries } from '../i18n/index.js';
+import { SessionWarnings } from './Notifications.js';
+import { Segments } from './Segments.js';
 import {
   useStrings,
   Language,
@@ -42,7 +47,10 @@ export function SessionInfo({
   report?: SessionSyncReport;
 }) {
   const t = useStrings();
-  const state = status?.verification;
+  const state =
+    report?.authenticated && (!status || status.verification === 'unknown')
+      ? 'verified'
+      : status?.verification;
   const label =
     state === 'verified'
       ? t.verified
@@ -57,11 +65,17 @@ export function SessionInfo({
               : t.unknownSession;
   return (
     <div role="status" className="session-info">
-      <strong>{providers[platform]}</strong> · {label}
+      <strong>{providers[platform]}</strong>{' '}
+      <span className="tag">{state === 'unauthenticated' ? t.signedOut : label}</span>
       {progress && !report && (
         <>
           {' '}
-          · {progress.phase === 'failed' ? t.syncError : t[progress.phase]} {progress.count}
+          ·{' '}
+          {progress.phase === 'completed' && progress.count !== undefined
+            ? t.foundCount.replace('{n}', String(progress.count))
+            : progress.phase === 'failed'
+              ? t.syncError
+              : t[progress.phase]}
         </>
       )}
       {report && (
@@ -79,11 +93,7 @@ export function SessionInfo({
             : report.failureKind === 'unauthenticated'
               ? t.unauthenticated
               : t.syncError}
-          {report.warnings.map((warning, i) => (
-            <p className="sync-warning" key={i}>
-              {syncProblem(warning, t)}
-            </p>
-          ))}
+          <SessionWarnings warnings={sessionEntries(report)} />
         </div>
       )}
     </div>
@@ -190,9 +200,22 @@ function selectiveOpml(entries: Outline[]) {
     '</body></opml>'
   );
 }
-type Tab = 'urlTab' | 'loginTab' | 'bulkTab';
+function selectiveCsv(entries: Outline[]) {
+  return entries
+    .map((e) =>
+      [e.canonicalHandle.slice('channel:'.length), e.siteUrl, e.title]
+        .map((v) => '"' + v.replaceAll('"', '""') + '"')
+        .join(',')
+    )
+    .join('\n');
+}
+type Tab = 'urlTab' | 'loginTab' | 'bulkTab' | 'manage';
 interface Props {
   returnToLogin: boolean;
+  discovery?: SessionDiscoveryReport;
+  onImportSelection: (payload: SessionSelection) => void;
+  onCancelPicker: () => void;
+  onBatchUnsubscribe: (ids: string[]) => Promise<string[]>;
   isOpen: boolean;
   isTopmost: boolean;
   stackZIndex: number;
@@ -219,13 +242,21 @@ interface Props {
   packs: React.ReactNode;
 }
 export function SubscriptionWizard(p: Props) {
-  const labels = React.useMemo(() => sourceDisplayLabels(p.sources), [p.sources]);
   const api = getMeridianApi(),
     t = useStrings(),
     locale = React.useContext(Language);
   const [tab, setTab] = React.useState<Tab>('urlTab'),
     [address, setAddress] = React.useState(''),
     [youtube, setYoutube] = React.useState(false);
+  const selectedIds = useSelection();
+  const selectedHubs = useSelection();
+  React.useEffect(() => {
+    const candidates = p.discovery?.candidates ?? [];
+    selectedIds.replace(
+      candidates.length <= 10 ? candidates.filter((c) => !c.alreadySubscribed).map((c) => c.id) : []
+    );
+    selectedHubs.clear();
+  }, [p.discovery]);
   const [preview, setPreview] = React.useState<Preview>(),
     [medium, setMedium] = React.useState<Medium>('article'),
     [title, setTitle] = React.useState(''),
@@ -291,11 +322,11 @@ export function SubscriptionWizard(p: Props) {
       p.onValidationError(t.tooBig);
       return;
     }
-    if (format === 'opml' && !entries.length && typeof api.previewOpml === 'function') {
+    if (!entries.length && typeof api.previewOpml === 'function') {
       const seq = ++request.current;
       setPending(true);
       try {
-        const { sources } = await api.previewOpml({ content });
+        const { sources } = await api.previewOpml({ content, format });
         if (request.current !== seq) return;
         setEntries(sources);
         setIncluded(sources.map((s) => s.canonicalHandle));
@@ -309,31 +340,30 @@ export function SubscriptionWizard(p: Props) {
     }
     const body =
       entries.length && included.length !== entries.length
-        ? selectiveOpml(entries.filter((s) => included.includes(s.canonicalHandle)))
+        ? (format === 'opml' ? selectiveOpml : selectiveCsv)(
+            entries.filter((s) => included.includes(s.canonicalHandle))
+          )
         : content;
     if (await p.onImportOpmlOrCsv(format, body)) bulk('');
   }
   React.useEffect(() => {
-    if (p.isOpen) setTab(p.returnToLogin ? 'loginTab' : 'urlTab');
-  }, [p.isOpen, p.returnToLogin]);
+    if (p.isOpen) setTab(p.returnToLogin || p.discovery ? 'loginTab' : 'urlTab');
+  }, [p.isOpen, p.returnToLogin, p.discovery]);
   return (
     <Dialog {...p} title={t.connect} id="wizard">
-      <div className="row tabs" role="tablist">
-        {(['urlTab', 'loginTab', 'bulkTab'] as const).map((k) => (
-          <button
-            key={k}
-            data-testid={k}
-            role="tab"
-            aria-selected={tab === k}
-            onClick={() => {
-              setTab(k);
-              setError(false);
-            }}
-          >
-            {t[k]}
-          </button>
-        ))}
-      </div>
+      <Segments
+        label={t.connect}
+        current={tab}
+        options={(['urlTab', 'loginTab', 'bulkTab', 'manage'] as const).map((id) => ({
+          id,
+          label: t[id] + (id === 'manage' ? ' (' + p.sources.length + ')' : ''),
+        }))}
+        change={(id) => {
+          setTab(id);
+          setError(false);
+        }}
+      />
+      {tab === 'manage' && <SubscriptionManager {...p} busy={busy} />}
       {tab === 'urlTab' && (
         <>
           <form
@@ -368,7 +398,26 @@ export function SubscriptionWizard(p: Props) {
               disabled={p.isBusy}
               onChange={(e) => change(e.target.value)}
             />
-            <small>{t.examples}</small>
+            <div className="row hint-chips">
+              {[
+                [t.youtubeUser, '@'],
+                [t.uid, 'uid:'],
+                [t.githubRepo, 'https://github.com/'],
+                [t.feedLink, 'https://'],
+              ].map(([label, value]) => (
+                <button
+                  type="button"
+                  key={label}
+                  onClick={() => {
+                    setYoutube(value === '@');
+                    change(value);
+                    document.getElementById('add-src-url')?.focus();
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             {address.trim().startsWith('@') && (
               <label>
                 {t.account}
@@ -389,8 +438,8 @@ export function SubscriptionWizard(p: Props) {
                 {busy ? t.busy : t.detect}
               </button>
             ) : (
-              <>
-                <div className="row">
+              <section className="inset-card stack">
+                <div className="field-pair">
                   <label>
                     {t.name}
                     <input
@@ -455,37 +504,39 @@ export function SubscriptionWizard(p: Props) {
                 >
                   {busy ? t.busy : t.subscribe}
                 </button>
-              </>
+              </section>
             )}
           </form>
-          <details>
-            <summary>
-              {t.manage} · {p.sources.length}
-            </summary>
-            {p.sources.map((s) => (
-              <div key={s.id} className="source-row">
-                <strong>{displaySource(labels.get(s.id)!, t)}</strong>
-                <div className="row">
-                  <label>
-                    <input type="checkbox" checked={!!s.muteFromAll} onChange={() => p.onMute(s)} />
-                    {t.mute}
-                  </label>
-                  <button onClick={() => p.onUnsubscribeSource(s.id)}>{t.unsubscribe}</button>
-                </div>
-              </div>
-            ))}
-          </details>
         </>
       )}
-      {tab === 'loginTab' && (
+      {tab === 'loginTab' && p.discovery && (
+        <SubscriptionPicker
+          report={p.discovery}
+          selection={selectedIds}
+          targets={selectedHubs}
+          hubs={p.hubs}
+          busy={busy}
+          back={p.onCancelPicker}
+          submit={p.onImportSelection}
+        />
+      )}
+      {tab === 'loginTab' && !p.discovery && (
         <>
-          <strong>
-            ① {t.login} → ② {t.complete} → ③ {t.sync}
-          </strong>
-          <small>{t.stayHint}</small>
+          <ol className="steps">
+            {[t.signInStep, t.chooseStep, t.importStep].map((step, i) => (
+              <li key={step}>
+                <b>{i + 1}</b>
+                {step}
+              </li>
+            ))}
+          </ol>
           {platforms.map((platform) => {
             const report = p.reports[platform];
-            const retryFeeds = report?.authenticated && !!report.failedSourceIds?.length;
+            const session = p.sessions[platform];
+            const readyToRead =
+              session?.verification !== 'unauthenticated' &&
+              (session?.verification === 'verified' || session?.cookieHint || report?.authenticated);
+            const retryFeeds = !!report?.failedSourceIds?.length;
             const retryProvider =
               report &&
               !retryFeeds &&
@@ -496,28 +547,33 @@ export function SubscriptionWizard(p: Props) {
                 report.failureKind === 'blocked' ||
                 report.failureKind === 'invalid_surface');
             return (
-              <div className="source-row" key={platform}>
+              <div className="inset-card platform-card" key={platform}>
                 <SessionInfo
                   platform={platform}
-                  status={p.sessions[platform]}
+                  status={session}
                   progress={p.progress[platform]}
-                  report={p.reports[platform]}
+                  report={report}
                 />
                 <div className="row">
                   <button
+                    className={readyToRead ? 'secondary' : 'primary'}
                     disabled={p.isBusy}
-                    className="primary"
                     data-testid={'login-' + platform}
                     onClick={() => p.onSyncSession(platform, true)}
                   >
                     {t.login}
                   </button>
                   <button
+                    className={readyToRead ? 'primary' : 'secondary'}
                     data-testid={'sync-' + platform}
                     disabled={p.isBusy}
                     onClick={() => p.onSyncSession(platform)}
                   >
-                    {retryProvider ? t.retry : t.sync}
+                    {typeof api.discoverSessionSubscriptions === 'function'
+                      ? t.readFollowings
+                      : retryProvider
+                        ? t.retry
+                        : t.sync}
                   </button>
                   {retryFeeds && (
                     <button
@@ -562,8 +618,8 @@ export function SubscriptionWizard(p: Props) {
               </button>
             </section>
           ))}
-          <div className="row">
-            {t.fallback}
+          <div className="row login-shortcuts">
+            <span>{t.fallback}</span>
             {['UID', '@handle', 'RSS', 'OPML'].map((label) => (
               <button
                 key={label}
@@ -602,14 +658,17 @@ export function SubscriptionWizard(p: Props) {
               <option value="youtube_csv">YouTube CSV</option>
             </select>
           </label>
-          <FilePicker
-            onRead={(value) => {
-              const next = /<opml\b/i.test(value) ? 'opml' : 'youtube_csv';
-              setFormat(next);
-              bulk(value, next);
-            }}
-            accept=".opml,.xml,.csv"
-          />
+          <div className="import-zone">
+            <FilePicker
+              onRead={(value) => {
+                const next = /<opml\b/i.test(value) ? 'opml' : 'youtube_csv';
+                setFormat(next);
+                bulk(value, next);
+              }}
+              accept=".opml,.xml,.csv"
+            />
+            <small>OPML · YouTube CSV</small>
+          </div>
           <label htmlFor="opml-csv-textarea">{t.paste}</label>
           <textarea
             id="opml-csv-textarea"
@@ -634,11 +693,14 @@ export function SubscriptionWizard(p: Props) {
           >
             {busy
               ? t.busy
-              : format === 'opml' && !entries.length && typeof api.previewOpml === 'function'
+              : !entries.length && typeof api.previewOpml === 'function'
                 ? t.preview
                 : t.import}
           </button>
-          {p.packs}
+          <details className="inset-card">
+            <summary>{t.packs}</summary>
+            {p.packs}
+          </details>
         </>
       )}
       {error && <p role="alert">{t[error]}</p>}

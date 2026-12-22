@@ -50,7 +50,7 @@ export const DISABLED_DSH_TOOL_AND_PRIVACY_ROWS = [
   'plan-mode',
 ] as const;
 
-const MAX_ITEM_CONTEXT_CHARS = 24_000;
+export const MAX_ITEM_CONTEXT_CHARS = 24_000;
 const MAX_IM_CONTEXT_CHARS = 4_000;
 
 const CORDIS_DUMP_YAML_SCHEMA = yaml.YAML11_SCHEMA.withTags(
@@ -1780,25 +1780,42 @@ export async function triageMessageWithConsentGate(
   options: {
     signal?: AbortSignal;
     isConsentStillGranted?: () => boolean;
+    conversation?: MessageRecord[];
     spawnImpl?: SpawnProcessFn;
   } = {}
 ): Promise<{ summary: string; draftReply: string; provenance: AiProvenance }> {
   const checkConsent = () =>
     Boolean(
       settings.imCloudAiConsent &&
-        !msg.isRedacted &&
-        (options.isConsentStillGranted ? options.isConsentStillGranted() : true)
+      !msg.isRedacted &&
+      (options.isConsentStillGranted ? options.isConsentStillGranted() : true)
     );
 
-  if (!checkConsent()) {
+  const conversation = options.conversation?.filter((m) => !m.isRedacted).slice(-12);
+  const excerpts = conversation?.map(
+    (m) =>
+      (m.meta.direction === 'outgoing' ? '[' + m.meta.delivery + '] ' : '') +
+      m.senderName.slice(0, 40) +
+      ': ' +
+      m.body.trim().slice(0, 240)
+  );
+  const fallback = () => {
     const local = generateLocalExtractiveMessageTriage(msg, settings.locale);
-    return { ...local, provenance: 'local_extractive' };
-  }
+    if (!msg.isRedacted && excerpts?.length)
+      local.summary = excerpts.map((line) => line.slice(0, 110)).join('\n');
+    return { ...local, provenance: 'local_extractive' as const };
+  };
+  if (!checkConsent()) return fallback();
 
   const res = await executeZeroToolDshPrompt({
     instruction:
+      (excerpts
+        ? 'Summarize the entire conversation, including decisions and outstanding questions. Copied drafts may not have been sent. '
+        : '') +
       `Return only JSON {"summary": "concise summary and next step in ${settings.locale ?? 'zh-CN'}", "draftReply": "short polite reply in the incoming message language, default ${settings.locale ?? 'zh-CN'}"}`,
-    untrustedContent: `Platform: ${msg.platform}\nThread: ${msg.threadName}\nSender: ${msg.senderName}\nMessage: ${msg.body}`,
+    untrustedContent:
+      excerpts?.join('\n') ??
+      `Platform: ${msg.platform}\nThread: ${msg.threadName}\nSender: ${msg.senderName}\nMessage: ${msg.body}`,
     maxContextChars: MAX_IM_CONTEXT_CHARS,
     settings,
     reasoningEffort: 'low',
@@ -1827,8 +1844,7 @@ export async function triageMessageWithConsentGate(
     }
   }
 
-  const local = generateLocalExtractiveMessageTriage(msg, settings.locale);
-  return { ...local, provenance: 'local_extractive' };
+  return fallback();
 }
 
 export async function askCopilotWithDsh(options: {

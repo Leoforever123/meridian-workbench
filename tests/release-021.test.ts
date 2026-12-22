@@ -260,6 +260,26 @@ describe('0.2.1 bilingual covers', () => {
     });
   };
   const response = (text: string) => Response.json([[[text]]]);
+  it('protects Artificial Analysis as one name through translation', async () => {
+    const title = 'Artificial Analysis released benchmarks';
+    const transport = vi.fn(async (_url: string) => response('Q9001发布了基准测试'));
+    const translate = createTranslator(transport);
+    const item = add('benchmarks', title, 'The results were published yesterday.');
+    const input = { itemIds: [item.id], locale: 'zh-CN' as const };
+    const result = await translateVisibleItems(db, input, translate);
+    expect(result[item.id].title).toBe('Artificial Analysis 发布了基准测试');
+    expect(new URL(transport.mock.calls[0][0]).searchParams.get('q')).toBe(
+      'Q9001 released benchmarks'
+    );
+    db.db.prepare("UPDATE syntheses SET result_json=? WHERE kind='zh_cover' AND scope_id=?")
+      .run(JSON.stringify({ title: '人工分析发布了基准测试', takeaway: '昨天公布了结果。' }), item.id);
+    transport.mockClear();
+    expect((await translateVisibleItems(db, input, translate))[item.id]).toMatchObject({
+      title: 'Artificial Analysis 发布了基准测试',
+      takeaway: '昨天公布了结果。',
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
   it('distinguishes Chinese technical titles and preserves term boundaries, versions and case', () => {
     for (const text of [
       '用 Claude Code 写 eBPF 内核模块',
@@ -337,7 +357,31 @@ describe('0.2.1 bilingual covers', () => {
     expect(coverExcerpt({ ...item, summaryText: line + '.' })).toBe(line);
     expect(
       db.db.prepare("SELECT input_hash FROM syntheses WHERE kind='takeaway'").get()?.input_hash
-    ).toMatch(/^v3:/);
+    ).toMatch(/^v4:/);
+  });
+  it('skips sponsor intros and short editions before choosing a sentence or the clean title', () => {
+    const title = 'What happened to the web';
+    const item = add('video', '**' + title + '**', 'Yes. December edition. 是。十二月版。');
+    expect(coverExcerpt(item)).toBe(title);
+    const content = 'Cloudflare explained the outage';
+    for (const intro of [
+      'Free and unlimited pull requests.',
+      'Code reviews now come included with the plan.',
+      'Get results in your ChatGPT workspace.',
+      'Try it free with this link.',
+      'Try it for free today.',
+      'Connect all your coding agents.',
+      'Give your coding agent a design canvas.',
+      'Run coding agents side by side.',
+      'Built on open models.',
+    ]) {
+      const summaryText = intro + ' ' + item.summaryText + content;
+      expect(coverExcerpt({ ...item, summaryText })).toBe(content);
+      expect(coverExcerpt({ ...item, summaryText: intro })).toBe(title);
+    }
+    for (const sentence of ['网络中断原因公布', 'New kernel release']) {
+      expect(coverExcerpt({ ...item, summaryText: item.summaryText + sentence })).toBe(sentence);
+    }
   });
   it('bounds transport concurrency, coalesces identical work and sends only masked text without credentials', async () => {
     let active = 0,
@@ -531,6 +575,7 @@ describe('0.2.1 bilingual covers', () => {
     const result = await highlights(db, query, undefined, new Date(), translate);
     expect(result.markdown).toContain('**Scheduling** ·');
     expect(result.markdown).toContain('调度改进了性能');
+    expect(result.markdown).toContain('。对照 two ·');
     expect(result.markdown).toContain('[1][2]');
     expect(result.markdown).not.toMatch(/\*\*(Less|Lambda|CodeRabbit)\*\*|improves|reduces/);
     expect(await highlights(db, query, undefined, new Date(), translate)).toEqual(result);

@@ -1,5 +1,6 @@
+import { buildBilibiliFeedUrl } from './bilibili.js';
 import { mediumPartition } from '../../shared/reading.js';
-import { MediumSchema } from '../../shared/types.js';
+import { feedFailure, type SyncFailure, MediumSchema } from '../../shared/types.js';
 import type { SeedSyncReport, SourceRecord } from '../../shared/types.js';
 import type { MeridianDatabase, UpsertItemInput, UpsertSourceInput } from '../database.js';
 import type { SafeFetchOptions } from '../ssrf-fetcher.js';
@@ -15,7 +16,7 @@ export const DEFAULT_SEED_SOURCES: SeedSource[] = [
     platform: 'bilibili',
     canonicalHandle: 'uid:946974',
     title: '影视飓风 · MediaStorm',
-    feedUrl: 'https://rsshub.app/bilibili/user/video/946974',
+    feedUrl: buildBilibiliFeedUrl('946974'),
     siteUrl: 'https://space.bilibili.com/946974/video',
     meta: { vipPlayback: true },
   },
@@ -25,7 +26,7 @@ export const DEFAULT_SEED_SOURCES: SeedSource[] = [
     canonicalHandle: 'uid:25876945',
     starterHubs: ['research', 'frontier'],
     title: '极客湾 Geekerwan · 芯片与系统架构 (B站)',
-    feedUrl: 'https://rsshub.app/bilibili/user/video/25876945',
+    feedUrl: buildBilibiliFeedUrl('25876945'),
     siteUrl: 'https://space.bilibili.com/25876945/video',
     meta: { vipPlayback: true },
   },
@@ -143,10 +144,19 @@ function saveRefresh(db: MeridianDatabase, source: SourceRecord, items: UpsertIt
   return { sourceId: source.id, count: items.length, error: null };
 }
 
+export function linkSourceToHubs(db: MeridianDatabase, sourceId: string, hubIds: string[] = []) {
+  if (!hubIds.length) return;
+  const insert = db.db.prepare(
+    'INSERT OR IGNORE INTO hub_sources(hub_id,source_id) SELECT id, ? FROM interest_hubs WHERE id=?'
+  );
+  for (const id of hubIds) insert.run(sourceId, id);
+}
+
 export async function confirmSpotifyCandidate(
   db: MeridianDatabase,
   input: UpsertSourceInput,
-  fetchOpts: SafeFetchOptions = {}
+  fetchOpts: SafeFetchOptions = {},
+  hubIds?: string[]
 ) {
   // Keep all network I/O outside the write transaction. A failed choice must
   // leave even a previously muted or unsubscribed copy of this feed untouched.
@@ -154,6 +164,7 @@ export async function confirmSpotifyCandidate(
   if (!items.length) throw new Error('No episodes found in podcast feed');
   return db.transaction(() => {
     const { record: source } = db.upsertSource({ ...input, subscribed: true, enabled: true });
+    linkSourceToHubs(db, source.id, hubIds);
     const syncRes = saveRefresh(db, source, items);
     return { source, syncRes, unreadCounts: db.getUnreadCounts() };
   });
@@ -179,6 +190,34 @@ export async function syncSingleSource(
   }
 }
 
+// Preserve input order for source-specific diagnostics. Service other feeds
+// before filling the pool with jobs waiting for the same Bilibili lane.
+export async function refreshSources(
+  db: MeridianDatabase,
+  sources: SourceRecord[],
+  opts?: SafeFetchOptions
+) {
+  const results: PromiseSettledResult<Awaited<ReturnType<typeof syncSingleSource>>>[] = [];
+  const work = sources
+    .map((source, index) => ({ source, index }))
+    .sort(
+      (a, b) => Number(a.source.platform === 'bilibili') - Number(b.source.platform === 'bilibili')
+    );
+  let cursor = 0;
+  async function run() {
+    while (cursor < work.length) {
+      const { source, index } = work[cursor++];
+      try {
+        results[index] = { status: 'fulfilled', value: await syncSingleSource(db, source, opts) };
+      } catch (reason) {
+        results[index] = { status: 'rejected', reason };
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, work.length) }, run));
+  return results;
+}
+
 export async function ensureSeedSourcesAndSync(
   db: MeridianDatabase,
   options: { forceSync?: boolean; fetchOpts?: SafeFetchOptions } = {}
@@ -188,23 +227,26 @@ export async function ensureSeedSourcesAndSync(
   const existingItemCount = db.listItems({ partition: 'all', limit: 10 }).length;
 
   const errors: string[] = [];
+  const failures: SyncFailure[] = [];
+  const succeededSourceIds: string[] = [];
   let syncedSources = 0;
   let upsertedItems = 0;
 
   if (options.forceSync || existingItemCount === 0) {
-    const settled = await Promise.allSettled(
-      activeSources.map((src) => syncSingleSource(db, src, options.fetchOpts))
-    );
-    for (const res of settled) {
+    const settled = await refreshSources(db, activeSources, options.fetchOpts);
+    for (const [index, res] of settled.entries()) {
       if (res.status === 'fulfilled') {
         if (res.value.error) {
           errors.push(`${res.value.sourceId}: ${res.value.error}`);
+          failures.push(feedFailure(activeSources[index], res.value.error));
         } else {
           syncedSources++;
+          succeededSourceIds.push(activeSources[index].id);
           upsertedItems += res.value.count;
         }
       } else {
         errors.push(String(res.reason));
+        failures.push(feedFailure(activeSources[index], String(res.reason)));
       }
     }
 
@@ -212,12 +254,14 @@ export async function ensureSeedSourcesAndSync(
       const discItems = await runDiscoveryRefresh(db, options.fetchOpts);
       upsertedItems += discItems.length;
     } catch (err) {
-      errors.push(`discovery: ${err instanceof Error ? err.message : String(err)}`);
+      const cause = err instanceof Error ? err.message : String(err);
+      errors.push('discovery: ' + cause);
+      failures.push({ label: 'discovery', provider: '', cause, raw: 'discovery: ' + cause });
     }
   }
 
   const totalItems = db.countVisibleLedgerItems();
-  return { seededSources, syncedSources, totalItems, upsertedItems, errors };
+  return { seededSources, syncedSources, totalItems, upsertedItems, errors, failures, succeededSourceIds };
 }
 
 export function ensureLocalSeeds(db: MeridianDatabase) {

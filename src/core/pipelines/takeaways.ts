@@ -13,7 +13,9 @@ export function cleanText(raw: string) {
 
 const abbreviation = /\b(?:[PA]\.M|U\.[SK]|E\.U|Dr|Mr|Ms|St|vs|e\.g|i\.e|Fig|No|Inc|Ltd)\./gi;
 const promo =
-  /(?:\b(?:check out|sign up for|start a free|no credit card|sponsored by|use (?:my |the )?(?:promo|discount|coupon|referral) code|patreon|affiliate|free trial|get \$[\d,]+ .*credits|use all your coding agents side by side)\b|^let['’]s break it down[.!]?$|^\d{1,2}:\d{2}\b)/i;
+  /(?:\b(?:check out|sign up for|start a free|no credit card|sponsored by|use (?:my |the )?(?:promo|discount|coupon|referral) code|patreon|affiliate|free trial|get \$[\d,]+ .*credits)\b|^let['’]s break it down[.!]?$|^\d{1,2}:\d{2}\b)/i;
+const sponsorIntro =
+  /\b(?:free and unlimited|code reviews? now come included|in your chatgpt|try it (?:for )?free|all your coding agents|coding agent a design canvas|coding agents? side by side|built on open models)\b/i;
 
 const couponCode = /\b[Uu]se\s+(?:(?:my|the)\s+)?code\s+[A-Z0-9_-]{3,}\b/;
 const redemption =
@@ -38,9 +40,11 @@ export function coverExcerpt(item: FeedItem) {
     .filter(
       (line) =>
         !promo.test(line.replace(/^[^\p{L}\p{N}]+/u, '')) &&
+        !sponsorIntro.test(line) &&
         !couponCode.test(line) &&
         !redemption.test(line) &&
-        line.replace(/\s/g, '').length >= 12
+        ((line.match(/\p{Script=Latin}/gu)?.length ?? 0) >= 16 ||
+          (line.match(/\p{Script=Han}/gu)?.length ?? 0) >= 8)
     );
   const preferred = candidates.find((s) =>
     /improv|reduc|faster|break|change|result|impact|降低|提升|改变|影响/i.test(s)
@@ -57,7 +61,7 @@ export function excerpt(raw: string, fallback = '', pattern?: RegExp) {
 }
 
 export function itemTakeaway(ledger: MeridianDatabase, item: FeedItem, locale: Locale) {
-  const revision = 'v3:' + (item.revision ?? 1);
+  const revision = 'v4:' + (item.revision ?? 1);
   const args = [item.id, locale, revision];
   const cached = ledger.db
     .prepare(

@@ -43,13 +43,7 @@ textarea::placeholder {
   font-variant-numeric: tabular-nums;
 }
 
-:focus-visible,
-.form-input:focus,
-.form-select:focus,
-.form-textarea:focus,
-.copilot-textarea:focus,
-.search-input:focus,
-.palette-search-input:focus {
+:focus-visible {
   outline: 2px solid var(--accent-signal);
   outline-offset: 2px;
 }
@@ -276,14 +270,13 @@ textarea::placeholder {
   background: var(--overlay-backdrop);
   z-index: 60;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: center;
-  padding-top: 9vh;
 }
 
 .modal-card {
   width: min(640px, 92vw);
-  max-height: 80vh;
+  max-height: 82vh;
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-lg);
@@ -474,9 +467,9 @@ button.primary:hover {
   font-weight: 650;
   padding-inline: 12px;
 }
-button.primary:disabled {
-  background: var(--bg-inset);
-  color: var(--ink-tertiary);
+button:is(.primary, .btn-primary):disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 button:active:enabled:not(:focus-visible) {
   transform: scale(0.97);
@@ -537,7 +530,7 @@ time,
   width: 22px;
 }
 .current,
-.fixed-controls span,
+.fixed-controls > button span,
 .stream-card-meta span,
 .stream-card-excerpt,
 .group-head span {
@@ -573,10 +566,10 @@ time,
 .fixed-controls {
   justify-self: end;
   display: grid;
-  grid-template-columns: 108px 46px 98px 114px;
+  grid-template-columns: 108px 46px 98px 40px 114px;
   gap: 4px;
 }
-.fixed-controls button {
+.fixed-controls > button {
   height: 32px;
 }
 .workbench-shell {
@@ -720,8 +713,7 @@ option {
 .palette-item:focus-visible {
   outline-offset: -2px;
 }
-.selection,
-.issues {
+.selection {
   padding: 10px 14px;
   background: var(--bg-inset);
   font-size: 12px;
@@ -1031,8 +1023,7 @@ summary {
   margin-top: 12px;
   font-size: 14px;
 }
-.transcript-list p,
-.message-text {
+.transcript-list p {
   line-height: 1.8;
   margin: 12px 0;
   white-space: pre-wrap;
@@ -1179,9 +1170,9 @@ summary {
 .back {
   display: none;
 }
-@media (max-width: 1199px) {
+@media (max-width: 1280px) {
   .fixed-controls {
-    grid-template-columns: 100px 40px 88px 108px;
+    grid-template-columns: 100px 40px 88px 36px 108px;
   }
   .topbar {
     grid-template-columns: 1fr minmax(190px, 27vw) auto;
@@ -1189,9 +1180,9 @@ summary {
 }
 @media (max-width: 979px) {
   .fixed-controls {
-    grid-template-columns: repeat(4, 40px);
+    grid-template-columns: repeat(5, 40px);
   }
-  .fixed-controls span {
+  .fixed-controls > button span {
     display: none;
   }
   .topbar {
@@ -1234,14 +1225,8 @@ summary {
 }
 @media (max-width: 480px) {
   .fixed-controls {
-    grid-template-columns: 32px 40px 32px 32px;
+    grid-template-columns: 32px 40px 32px 32px 32px;
     gap: 1px;
-  }
-  .modal-backdrop {
-    padding-top: 3vh;
-  }
-  .modal-card {
-    max-height: 94vh;
   }
   .modal-body {
     padding: 12px;
@@ -1302,6 +1287,9 @@ body.is-resizing * {
   display: inline-flex;
   gap: 2px;
   flex-wrap: wrap;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
 }
 .stage-embed-slot {
   display: grid;
@@ -1319,24 +1307,6 @@ body.is-resizing * {
 .stream-head .warning {
   align-self: flex-start;
 }
-.issues {
-  overflow-y: auto;
-  max-height: 35%;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.issues .row {
-  position: sticky;
-  top: 0;
-  background: var(--bg-inset);
-}
-.issues p,
-.sync-warning {
-  color: var(--semantic-caution);
-  margin-block: 6px;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
 .workbench-root.html-fullscreen {
   background: #000;
   grid-template-rows: 100vh;

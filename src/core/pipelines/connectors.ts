@@ -2062,7 +2062,8 @@ export function parseYouTubeTakeoutCsvWithStats(csvText: string): {
       skipped++;
     }
   }
-  return { sources, skipped };
+  const unique = new Map(sources.map((source) => [source.canonicalHandle, source]));
+  return { sources: [...unique.values()], skipped: skipped + sources.length - unique.size };
 }
 
 export function parseYouTubeTakeoutCsv(csvText: string): UpsertSourceInput[] {

@@ -1,3 +1,4 @@
+import { whatsAppMismatch, whatsAppReplyTarget } from '../shared/messages.js';
 import { actions } from '../core/pipelines/actions.js';
 import { archiveMarkdown, noteName, renderMarkdown } from '../core/pipelines/notes.js';
 import { markdownInput } from '../shared/workbench.js';
@@ -63,6 +64,8 @@ import {
   getSessionStatus,
   providerLoginUrls,
   runAuthenticatedSessionSync,
+  discoverSessionSubscriptions,
+  importSelectedSessionSubscriptions,
 } from './session-sync.js';
 import { runVisualGateSuite } from './visual-gate-driver.js';
 
@@ -420,6 +423,60 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
   );
 
   registerVerifiedIpcHandler(
+    'meridian:sources:discoverSession',
+    IpcSchemas.discoverSession,
+    async ({ platform, autoLogin }) => {
+      if (!mediaViews) throw Error('Media stage manager unavailable');
+      await publishStatus(platform, 'checking');
+      progress({ platform, phase: 'fetching' });
+      try {
+        const report = await discoverSessionSubscriptions(platform, mediaViews, requireLedger(), {
+          autoLogin,
+        });
+        await publishStatus(
+          platform,
+          report.authenticated
+            ? 'verified'
+            : report.failureKind === 'unauthenticated'
+              ? 'unauthenticated'
+              : 'failed'
+        );
+        progress({
+          platform,
+          phase: report.authenticated ? 'completed' : 'failed',
+          count: report.candidates.length,
+        });
+        return report;
+      } catch (error) {
+        await publishStatus(platform, 'failed');
+        progress({ platform, phase: 'failed' });
+        throw error;
+      }
+    }
+  );
+  registerVerifiedIpcHandler(
+    'meridian:sources:importSelectedSession',
+    IpcSchemas.importSelectedSession,
+    async (payload) => {
+      const { platform } = payload;
+      progress({ platform, phase: 'importing', count: payload.candidates.length });
+      try {
+        const report = await importSelectedSessionSubscriptions(payload, requireLedger());
+        progress({
+          platform,
+          phase: report.failed ? 'failed' : 'completed',
+          count: report.imported + report.updated,
+          unreadCounts: report.unreadCounts,
+        });
+        return report;
+      } catch (error) {
+        progress({ platform, phase: 'failed' });
+        throw error;
+      }
+    }
+  );
+
+  registerVerifiedIpcHandler(
     'meridian:sources:syncSession',
     IpcSchemas.syncSession,
     async ({ platform }) => {
@@ -462,7 +519,7 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
   registerVerifiedIpcHandler(
     'meridian:sources:resolveAmbiguousPodcast',
     IpcSchemas.resolveAmbiguousPodcast,
-    async ({ title, feedUrl, siteUrl, artworkUrl }) => {
+    async ({ title, feedUrl, siteUrl, artworkUrl, spotifyShowId, hubIds }) => {
       const cleanFeed = validateExternalHttpsUrl(feedUrl);
       const cleanSite = validateExternalHttpsUrl(siteUrl);
       const cleanArt = artworkUrl ? validateExternalHttpsUrl(artworkUrl) : null;
@@ -474,8 +531,9 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
         feedUrl: cleanFeed,
         siteUrl: cleanSite,
         avatarUrl: cleanArt,
+        meta: spotifyShowId ? { spotifyShowId } : undefined,
       };
-      return requireLedger().call('confirmSpotifyCandidate', { source });
+      return requireLedger().call('confirmSpotifyCandidate', { source, hubIds });
     }
   );
 
@@ -553,9 +611,9 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
 
   registerVerifiedIpcHandler(
     'meridian:messages:triage',
-    IpcSchemas.messageById,
-    async ({ messageId }) => {
-      return requireLedger().call('triageMessage', { messageId });
+    IpcSchemas.triageMessage,
+    async (payload) => {
+      return requireLedger().call('triageMessage', payload);
     }
   );
 
@@ -567,11 +625,39 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
     return bridgeManager!.triggerDbusSelfTest();
   });
 
+  // A successful transport must never be sent twice because local persistence failed.
+  async function echoReply(
+    messageId: string,
+    body: string,
+    delivery: 'copied_to_client' | 'sent' | 'submitted'
+  ) {
+    try {
+      const echo = await requireLedger().call<MessageRecord>('recordOutgoingReply', {
+        messageId,
+        body,
+        delivery,
+      });
+      return echo ? { echo } : {};
+    } catch {
+      return { echo: null };
+    }
+  }
+  registerVerifiedIpcHandler('meridian:bridges:syncWhatsApp', IpcSchemas.empty, () =>
+    bridgeManager!.pollWhatsAppSidecarOnce()
+  );
   registerVerifiedIpcHandler(
     'meridian:bridges:copyAndFocus',
     IpcSchemas.copyAndFocus,
-    async ({ platform, draftText }) => {
-      return bridgeManager!.copyDraftAndSwitchToApp(platform, draftText);
+    async ({ platform, draftText, messageId }) => {
+      if (
+        messageId &&
+        (await requireLedger().call<MessageRecord | null>('getMessage', { messageId }))
+          ?.platform !== platform
+      )
+        throw Error('Conversation mismatch');
+      const result = await bridgeManager!.copyDraftAndSwitchToApp(platform, draftText);
+      if (!messageId || !result.copied) return result;
+      return { ...result, ...(await echoReply(messageId, draftText, 'copied_to_client')) };
     }
   );
 
@@ -756,18 +842,38 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
           '所选消息缺少受验证 Bot ID 或与当前已配置 Bot 不一致，已拦截发送（请改用剪贴板复制草稿）'
         );
       }
-      return sendTelegramBotReply(telegramVault!, text, {
+      const sent = await sendTelegramBotReply(telegramVault!, text, {
         ...telegramBotFetchOptsOverride,
         expectedChatId,
       });
+      return { ...sent, ...(await echoReply(messageId, text, 'sent')) };
     }
   );
 
   registerVerifiedIpcHandler(
     'meridian:bridges:sendWhatsAppReply',
     IpcSchemas.sendWhatsAppReply,
-    async ({ chatId, text }) => {
-      return bridgeManager!.whatsappSidecar.sendSingleChatManualReply(chatId, text);
+    async ({ chatId, text, messageId }) => {
+      const message = await requireLedger().call<MessageRecord | null>('getMessage', { messageId });
+      const target = message && whatsAppReplyTarget(message);
+      if (!target || target.chatId !== chatId) throw Error(whatsAppMismatch);
+      const { workbench } = await requireLedger().call<{ workbench: WorkbenchSettings }>(
+        'getSettings'
+      );
+      if (
+        !workbench.whatsappSidecarEnabled ||
+        target.sidecarEndpoint !== workbench.whatsappSidecarUrl
+      )
+        throw Error(whatsAppMismatch);
+      const sent = await bridgeManager!.whatsappSidecar.sendSingleChatManualReply(chatId, text, {
+        accountId: target.accountId,
+        sidecarEndpoint: target.sidecarEndpoint,
+        configuredEndpoint: workbench.whatsappSidecarUrl,
+      });
+      return {
+        ...sent,
+        ...(await echoReply(messageId, text, sent.remoteConfirmed ? 'sent' : 'submitted')),
+      };
     }
   );
 

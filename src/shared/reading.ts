@@ -24,6 +24,7 @@ export function skipGreeting(text: string) {
 }
 
 const terms = [
+  'Artificial Analysis',
   'Claude Code',
   'Claude AI',
   'Google DeepMind',

@@ -1,3 +1,6 @@
+import { feedFailure, type SyncFailure } from '../shared/types.js';
+import { threadKey } from '../shared/messages.js';
+import { buildBilibiliFeedUrl } from './pipelines/bilibili.js';
 import { actions } from './pipelines/actions.js';
 import { type Upgrade, answerQuestion } from './pipelines/synthesis.js';
 import { questionInput } from '../shared/workbench.js';
@@ -43,6 +46,8 @@ import { downloadAndExtractPaperPdf } from './pipelines/pdf-grounding.js';
 import {
   confirmSpotifyCandidate,
   ensureLocalSeeds,
+  refreshSources,
+  linkSourceToHubs,
   ensureSeedSourcesAndSync,
   syncSingleSource,
 } from './pipelines/seeds.js';
@@ -123,34 +128,31 @@ async function syncSourcesBatched(
   syncFailed: number;
   syncErrors: string[];
   failedSourceIds: string[];
+  succeededSourceIds: string[];
+  failures: SyncFailure[];
 }> {
-  const batchSize = 8;
   let syncedOk = 0;
   let syncFailed = 0;
   const syncErrors: string[] = [];
   const failedSourceIds: string[] = [];
-  for (let i = 0; i < sources.length; i += batchSize) {
-    const batch = sources.slice(i, i + batchSize);
-    const settled = await Promise.allSettled(batch.map((s) => syncSingleSource(db, s)));
-    for (let j = 0; j < settled.length; j++) {
-      const res = settled[j]!;
-      const src = batch[j]!;
-      if (res.status === 'fulfilled') {
-        if (res.value.error) {
-          syncFailed++;
-          syncErrors.push(`${src.title}: ${res.value.error}`);
-          failedSourceIds.push(src.id);
-        } else {
-          syncedOk++;
-        }
-      } else {
-        syncFailed++;
-        syncErrors.push(`${src.title}: ${String(res.reason)}`);
-        failedSourceIds.push(src.id);
-      }
+  const failures: SyncFailure[] = [];
+  const succeededSourceIds: string[] = [];
+  const settled = await refreshSources(db, sources);
+  for (const [i, res] of settled.entries()) {
+    const src = sources[i];
+    const error = res.status === 'fulfilled' ? res.value.error : String(res.reason);
+    if (error) {
+      syncFailed++;
+      const failure = feedFailure(src, error);
+      failures.push(failure);
+      syncErrors.push(failure.raw);
+      failedSourceIds.push(src.id);
+    } else {
+      syncedOk++;
+      succeededSourceIds.push(src.id);
     }
   }
-  return { syncedOk, syncFailed, syncErrors, failedSourceIds };
+  return { syncedOk, syncFailed, syncErrors, failedSourceIds, succeededSourceIds, failures };
 }
 
 let health: Awaited<ReturnType<typeof getDshRuntimeStatus>> | undefined;
@@ -171,12 +173,15 @@ function checkDsh() {
   return checking;
 }
 
-function upgradeFor(requestId: number): Upgrade | undefined {
+function upgradeFor(requestId: number, privateMessages = false): Upgrade | undefined {
   if (!health?.available || !health.zeroToolVerified || !health.accountReady) return undefined;
   const settings = db.getWorkbenchSettings();
+  const consent = privateMessages ? () => db.getWorkbenchSettings().imCloudAiConsent : undefined;
   return async (instruction, untrustedContent, signal) => {
     const result = await executeZeroToolDshPrompt({
       instruction,
+      beforeSpawnCheck: consent,
+      beforeAcceptCheck: consent,
       untrustedContent,
       signal,
       settings,
@@ -216,7 +221,12 @@ async function dispatch(
       return db.listSources(Boolean(params.includeUnsubscribed));
 
     case 'confirmSpotifyCandidate':
-      return confirmSpotifyCandidate(db, params.source as UpsertSourceInput);
+      return confirmSpotifyCandidate(
+        db,
+        params.source as UpsertSourceInput,
+        {},
+        params.hubIds as string[]
+      );
 
     case 'addSource': {
       let input = params.source as UpsertSourceInput;
@@ -277,7 +287,7 @@ async function dispatch(
       const upsertedRecords = [];
       for (const src of parsed) {
         const res = db.upsertSource(src);
-        if (res.created) imported++;
+        if (res.created || res.reactivated) imported++;
         else updated++;
         upsertedRecords.push(res.record);
       }
@@ -285,12 +295,16 @@ async function dispatch(
       let syncFailed = 0;
       let syncErrors: string[] = [];
       let failedSourceIds: string[] = [];
+      let succeededSourceIds: string[] = [];
+      let failures: SyncFailure[] = [];
       if (params.skipInitialSync !== true) {
         const batchRes = await syncSourcesBatched(upsertedRecords);
         syncedOk = batchRes.syncedOk;
         syncFailed = batchRes.syncFailed;
         syncErrors = batchRes.syncErrors;
         failedSourceIds = batchRes.failedSourceIds;
+        succeededSourceIds = batchRes.succeededSourceIds;
+        failures = batchRes.failures;
       }
       return {
         imported,
@@ -301,6 +315,8 @@ async function dispatch(
         syncFailed,
         syncErrors,
         failedSourceIds,
+        succeededSourceIds,
+        failures,
         unreadCounts: db.getUnreadCounts(),
       };
     }
@@ -314,9 +330,36 @@ async function dispatch(
       let failed = 0;
       const ambiguous = [];
       const warnings: string[] = [];
-      const toSync = [];
+      const hubIds = params.hubIds as string[] | undefined;
+      const toSync: ReturnType<MeridianDatabase['listSources']> = [];
+      function include(input: UpsertSourceInput) {
+        db.transaction(() => {
+          // Selection is a snapshot. Recheck membership here in case a second
+          // operation subscribed or edited this source during discovery.
+          const existing =
+            params.selective === true &&
+            db.db
+              .prepare(
+                'SELECT id FROM sources WHERE subscribed=1 AND platform=? AND canonical_handle=?'
+              )
+              .get(input.platform, input.canonicalHandle);
+          if (existing) {
+            linkSourceToHubs(db, String(existing.id), hubIds);
+            // Keep the current source settings if discovery raced another subscription.
+            updated++;
+            return;
+          }
+          const res = db.upsertSource(input);
+          linkSourceToHubs(db, res.record.id, hubIds);
+          if (res.created || res.reactivated) imported++;
+          else updated++;
+          toSync.push(res.record);
+        });
+      }
       const failedSourceIds: string[] = [];
+      const succeededSourceIds: string[] = [];
       const feedErrors: string[] = [];
+      const failures: SyncFailure[] = [];
 
       if (platform === 'bilibili') {
         for (const e of entries) {
@@ -326,17 +369,14 @@ async function dispatch(
             skipped++;
             continue;
           }
-          const res = db.upsertSource({
+          include({
             kind: 'video',
             platform: 'bilibili',
             canonicalHandle: `uid:${uid}`,
             title,
-            feedUrl: `https://rsshub.app/bilibili/user/video/${uid}`,
+            feedUrl: buildBilibiliFeedUrl(uid),
             siteUrl: `https://space.bilibili.com/${uid}`,
           });
-          if (res.created) imported++;
-          else updated++;
-          toSync.push(res.record);
         }
       } else if (platform === 'youtube') {
         for (const e of entries) {
@@ -346,7 +386,7 @@ async function dispatch(
             skipped++;
             continue;
           }
-          const res = db.upsertSource({
+          include({
             kind: 'video',
             platform: 'youtube',
             canonicalHandle: `channel:${channelId}`,
@@ -354,9 +394,6 @@ async function dispatch(
             feedUrl: `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`,
             siteUrl: `https://www.youtube.com/channel/${channelId}`,
           });
-          if (res.created) imported++;
-          else updated++;
-          toSync.push(res.record);
         }
       } else if (platform === 'spotify') {
         for (const e of entries) {
@@ -372,12 +409,9 @@ async function dispatch(
               spotifyShowId: showId,
             });
             if (match.status === 'matched') {
-              const res = db.upsertSource(match.source);
-              if (res.created) imported++;
-              else updated++;
-              toSync.push(res.record);
+              include({ ...match.source, meta: { ...match.source.meta, spotifyShowId: showId } });
             } else if (match.status === 'ambiguous') {
-              ambiguous.push(match.candidate);
+              ambiguous.push({ ...match.candidate, hubIds });
             } else {
               skipped++;
               warnings.push(`未找到高置信度公开 RSS（可能为 Spotify 独占节目）：${title}`);
@@ -393,7 +427,9 @@ async function dispatch(
         const batchRes = await syncSourcesBatched(toSync);
         failed += batchRes.syncErrors.length;
         failedSourceIds.push(...batchRes.failedSourceIds);
+        succeededSourceIds.push(...batchRes.succeededSourceIds);
         feedErrors.push(...batchRes.syncErrors);
+        failures.push(...batchRes.failures);
         warnings.push(...feedErrors);
       }
       return {
@@ -404,7 +440,9 @@ async function dispatch(
         skipped,
         failed,
         failedSourceIds,
+        succeededSourceIds,
         feedErrors,
+        failures,
         ambiguous,
         warnings,
         unreadCounts: db.getUnreadCounts(),
@@ -581,6 +619,13 @@ async function dispatch(
       return { items, settings, unreadCounts: db.getUnreadCounts() };
     }
 
+    case 'recordOutgoingReply':
+      return db.recordOutgoingReply(
+        String(params.messageId),
+        String(params.body),
+        params.delivery as 'sent' | 'copied_to_client' | 'submitted'
+      );
+
     case 'ingestMessage': {
       const res = db.upsertMessage(
         params.message as Parameters<MeridianDatabase['upsertMessage']>[0]
@@ -607,8 +652,7 @@ async function dispatch(
 
     case 'triageMessage': {
       const msgId = String(params.messageId);
-      const all = db.listMessages();
-      const target = all.find((m) => m.id === msgId);
+      const target = db.getMessageById(msgId);
       if (!target) throw new Error(`Message not found: ${msgId}`);
 
       const aborter = new AbortController();
@@ -616,6 +660,10 @@ async function dispatch(
       try {
         const snapshotSettings = db.getWorkbenchSettings();
         const triaged = await triageMessageWithConsentGate(target, snapshotSettings, {
+          conversation:
+            params.thread === true
+              ? db.threadMessages(threadKey(target), 12, true).reverse()
+              : undefined,
           signal: aborter.signal,
           isConsentStillGranted: () => db.getWorkbenchSettings().imCloudAiConsent === true,
         });
@@ -647,6 +695,7 @@ async function dispatch(
       const startPurgeGen = copilotPurgeGeneration;
       const aborter = new AbortController();
       activeCopilotAborters.add(aborter);
+      if (contextKind === 'conversation') activeImCloudAborters.add(aborter);
 
       try {
         const settings = db.getWorkbenchSettings();
@@ -663,7 +712,7 @@ async function dispatch(
         const result = await answerQuestion(
           db,
           query,
-          item ? undefined : upgradeFor(requestId),
+          item ? undefined : upgradeFor(requestId, contextKind === 'conversation'),
           aborter.signal
         );
         const grounded = item
@@ -718,6 +767,7 @@ async function dispatch(
         };
       } finally {
         activeCopilotAborters.delete(aborter);
+        activeImCloudAborters.delete(aborter);
       }
     }
 

@@ -87,7 +87,7 @@ export function hubMessages(
     AND (?=0 OR m.is_unread=1)
     AND instr(lower(m.thread_name || ' ' || m.sender_name || ' ' ||
       CASE WHEN m.is_redacted THEN '' ELSE m.body END), lower(?)) > 0
-    ORDER BY m.received_at DESC LIMIT 200`
+    ORDER BY m.received_at DESC, m.rowid DESC LIMIT 200`
     )
     .all(hubId, Number(!!filters.unreadOnly), filters.searchQuery?.trim() ?? '');
   return rows.map((r) => ledger.getMessageById(String(r.id))!);

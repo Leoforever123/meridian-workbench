@@ -31,6 +31,11 @@ import {
   displaySource,
   subscriptionError,
   syncProblem,
+  indexSyncDiagnostics,
+  diagnosticEntry,
+  feedEntries,
+  sessionEntries,
+  type DiagnosticInput,
   syncTotals,
   dictionaries,
   hubTitle,
@@ -60,7 +65,11 @@ import type {
   SyncProgress,
   WorkbenchApi,
 } from '../shared/ipc-contract.js';
-import type { SessionSyncReport } from '../shared/types.js';
+import type {
+  SessionSyncReport,
+  SessionDiscoveryReport,
+  SessionSelection,
+} from '../shared/types.js';
 import type {
   StreamScope,
   StreamQuery,
@@ -94,13 +103,17 @@ import type {
   MessageRecord,
   PartitionId,
   SourceRecord,
+  SyncFailure,
   WorkbenchSettings,
 } from '../shared/types.js';
 import { usePaneResizers } from './components/PaneResizers.js';
 import { AssistantPane } from './components/CopilotPane.js';
 import { DiscoveryTuner } from './components/DiscoveryTuner.js';
 import { MarkdownArticle } from './components/MarkdownArticle.js';
-import { MessagingInboxStage } from './components/MessagingInbox.js';
+import { feedFailure } from '../shared/types.js';
+import { groupMessageThreads, threadKey, whatsAppMismatch } from '../shared/messages.js';
+import { Notifications } from './components/Notifications.js';
+import { MessagingInboxStage, ThreadRow, type ReplyDraft } from './components/MessagingInbox.js';
 import {
   CommandPaletteModal,
   type PaletteCommand,
@@ -182,7 +195,14 @@ const icons = {
 };
 const venues = ['OSDI', 'NSDI', 'arXiv Systems', 'arXiv AI'];
 type OverlayLayerId =
-  'copilot-drawer' | 'side' | 'dialog' | 'export' | 'sources' | 'settings' | 'palette';
+  | 'copilot-drawer'
+  | 'side'
+  | 'dialog'
+  | 'export'
+  | 'sources'
+  | 'settings'
+  | 'palette'
+  | 'notifications';
 function selectionId(key: string) {
   let a = 0x811c9dc5,
     b = 0x9e3779b9;
@@ -201,8 +221,69 @@ type SyncRetryTarget =
 
 interface SyncDiagnosticGroup {
   key: string;
-  messages: string[];
+  messages: SyncFailure[];
   retryTarget: SyncRetryTarget;
+}
+
+// A session import describes only its selection. Keep one outstanding failure
+// per source across selections, but replace provider warnings with the latest.
+function mergeSessionGroup(
+  previous: SyncDiagnosticGroup | undefined,
+  next: SyncDiagnosticGroup,
+  fallback: string
+): SyncDiagnosticGroup {
+  const feeds = new Map<string, SyncFailure>();
+  for (const entry of previous?.messages ?? [])
+    if (entry.sourceId) feeds.set(entry.sourceId, entry);
+  for (const entry of next.messages) if (entry.sourceId) feeds.set(entry.sourceId, entry);
+  if (next.retryTarget.kind === 'syncSources') {
+    for (const id of next.retryTarget.sourceIds)
+      if (!feeds.has(id)) feeds.set(id, diagnosticEntry(fallback, id));
+  }
+  if (!feeds.size) return next;
+  return {
+    key: next.key,
+    messages: [...next.messages.filter((entry) => !entry.sourceId), ...feeds.values()],
+    retryTarget: { kind: 'syncSources', groupKey: next.key, sourceIds: [...feeds.keys()] },
+  };
+}
+
+function resolveSessionFeeds(groups: SyncDiagnosticGroup[], succeeded: Set<string>) {
+  if (!succeeded.size) return groups;
+  return groups.flatMap((group) => {
+    const target = group.retryTarget;
+    if (!group.key.startsWith('session:') || target.kind !== 'syncSources') return [group];
+    const sourceIds = target.sourceIds.filter((id) => !succeeded.has(id));
+    if (sourceIds.length === target.sourceIds.length) return [group];
+    const messages = group.messages.filter(
+      (entry) => !entry.sourceId || !succeeded.has(entry.sourceId)
+    );
+    if (!messages.length) return [];
+    const retryTarget: SyncRetryTarget = sourceIds.length
+      ? { ...target, sourceIds }
+      : { kind: 'sessionSync', platform: group.key.slice(8) as Provider };
+    return [{ ...group, messages, retryTarget }];
+  });
+}
+
+// The wizard and notifications must always retry the same IDs. The latest
+// import supplies the counts and provider warnings, the group supplies feeds.
+function sessionReportWithFeeds(report: SessionSyncReport, group?: SyncDiagnosticGroup) {
+  const failures = group?.messages.filter((entry) => entry.sourceId) ?? [];
+  const providerErrors = sessionEntries(report).filter((entry) => !entry.sourceId);
+  const feedErrors = failures.map((entry) => entry.raw);
+  const providerFailures = Math.max(
+    0,
+    (report.failed ?? 0) - (report.failedSourceIds?.length ?? 0)
+  );
+  return {
+    ...report,
+    failed: providerFailures + failures.length,
+    failedSourceIds: failures.map((entry) => entry.sourceId!),
+    failures,
+    feedErrors,
+    warnings: [...providerErrors.map((entry) => entry.raw), ...feedErrors],
+  };
 }
 
 type StageSession =
@@ -323,7 +404,10 @@ export const App: React.FC = () => {
   const [syncDiagnosticGroups, setSyncDiagnosticGroups] = React.useState<SyncDiagnosticGroup[]>([]);
   const syncDiagnosticGroupsRef = React.useRef<SyncDiagnosticGroup[]>([]);
   syncDiagnosticGroupsRef.current = syncDiagnosticGroups;
-  const [showIssuesDetail, setShowIssuesDetail] = React.useState(false);
+  const [isNotificationsOpen, setNotificationsOpen] = React.useState(false);
+  const [discovery, setDiscovery] = React.useState<SessionDiscoveryReport>();
+  const discoveryEpoch = React.useRef(0);
+  const [settingsSection, setSettingsSection] = React.useState<'general' | 'bridges'>('general');
   const diagnosticGroupGenRef = React.useRef<Record<string, number>>({});
   const inFlightDiagnosticOpsRef = React.useRef<Record<string, number>>({});
 
@@ -376,7 +460,13 @@ export const App: React.FC = () => {
   );
 
   const updateSyncDiagnosticGroup = React.useCallback(
-    (key: string, messages: string[], retryTarget: SyncRetryTarget, expectedGen?: number) => {
+    (
+      key: string,
+      messages: DiagnosticInput[],
+      retryTarget: SyncRetryTarget,
+      expectedGen?: number,
+      succeededSourceIds: string[] = []
+    ) => {
       if (expectedGen !== undefined) {
         if ((diagnosticGroupGenRef.current[key] ?? 0) !== expectedGen) {
           return;
@@ -384,35 +474,36 @@ export const App: React.FC = () => {
       } else {
         diagnosticGroupGenRef.current[key] = (diagnosticGroupGenRef.current[key] ?? 0) + 1;
       }
-      const seenMessages = new Set<string>();
-      const cleaned: string[] = [];
-      for (const rawMsg of messages) {
-        const trimmed = rawMsg.trim();
-        if (trimmed.length > 0 && !seenMessages.has(trimmed)) {
-          seenMessages.add(trimmed);
-          cleaned.push(trimmed);
-        }
+      const distinct = new Map<string, SyncFailure>();
+      for (const message of messages) {
+        const entry = diagnosticEntry(message);
+        if (entry.raw)
+          distinct.set(JSON.stringify([entry.sourceId, entry.provider, entry.raw]), entry);
       }
+      const cleaned = [...distinct.values()];
+      const succeeded = new Set(succeededSourceIds);
+      const fallback = text.current.failed;
       setSyncDiagnosticGroups((prev) => {
-        const rest = prev.filter((g) => g.key !== key);
-        if (cleaned.length === 0) {
+        const groups = resolveSessionFeeds(prev, succeeded);
+        const rest = groups.filter((g) => g.key !== key);
+        const next = { key, messages: cleaned, retryTarget };
+        const group = key.startsWith('session:')
+          ? mergeSessionGroup(groups.find((g) => g.key === key), next, fallback)
+          : next;
+        if (group.messages.length === 0) {
           if (rest.length === 0) {
-            setShowIssuesDetail(false);
+            setNotificationsOpen(false);
           }
           return rest;
         }
         // Preserve ALL unresolved retry targets and ALL diagnostic messages in storage without truncation (`P1-17`);
         // presentation limits apply exclusively in JSX rendering.
-        return [{ key, messages: cleaned, retryTarget }, ...rest];
+        return [group, ...rest];
       });
     },
     []
   );
 
-  const syncIssues = React.useMemo(
-    () => syncDiagnosticGroups.flatMap((g) => g.messages),
-    [syncDiagnosticGroups]
-  );
   const [isOnline, setIsOnline] = React.useState(() =>
     typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
       ? navigator.onLine
@@ -443,7 +534,9 @@ export const App: React.FC = () => {
   const [items, setItems] = React.useState<FeedItem[]>([]);
   const [selectedItemId, setSelectedItemId] = React.useState<string | null>(null);
   const [allMessages, setAllMessages] = React.useState<MessageRecord[]>([]);
-  const [selectedMessageId, setSelectedMessageId] = React.useState<string | null>(null);
+  const [selectedThreadKey, setSelectedThreadKey] = React.useState<string | null>(null);
+  const messageRevision = React.useRef(0);
+  const activeThread = React.useRef<string | null>(null);
   const [sources, setSources] = React.useState<SourceRecord[]>([]);
   const [ambiguousPodcasts, setAmbiguousPodcasts] = React.useState<AmbiguousPodcastCandidate[]>([]);
   function dismissCandidate(id: string) {
@@ -544,6 +637,25 @@ export const App: React.FC = () => {
 
   const locale = settings.locale ?? 'zh-CN',
     t = dictionaries[locale];
+  const diagnostics = React.useMemo(() => {
+    const byId = new Map(sources.map((s) => [s.id, s]));
+    const issues = syncDiagnosticGroups.flatMap((group) =>
+      group.messages.map((entry) => {
+        // Legacy syncAll diagnostics use the stable ID as the prefix.
+        const source = byId.get(entry.sourceId ?? (group.key === 'syncAll' ? entry.label : ''));
+        return {
+          ...entry,
+          op: group.key,
+          sourceId: entry.sourceId ?? source?.id,
+          label: source?.title ?? entry.label,
+          provider: entry.provider || source?.platform || '',
+        };
+      })
+    );
+    const { groups, keys } = indexSyncDiagnostics(issues, t);
+    return { groups, issues: issues.map((entry) => ({ ...entry, key: keys.get(entry) })) };
+  }, [sources, syncDiagnosticGroups, t]);
+
   const autoTranslate = locale === 'zh-CN' && settings.autoTranslateCover !== false;
   const coverTitle = (item: FeedItem) => (autoTranslate && item.translatedTitle) || item.title;
   const coverTakeaway = (item: FeedItem) =>
@@ -586,10 +698,24 @@ export const App: React.FC = () => {
   const job = React.useRef(0);
   const [sessions, setSessions] = React.useState<Partial<Record<Provider, SessionStatus>>>({});
   const [progress, setProgress] = React.useState<Partial<Record<Provider, SyncProgress>>>({});
-  const [reports, setReports] = React.useState<Partial<Record<Provider, SessionSyncReport>>>({});
+  const [latestReports, setLatestReports] = React.useState<
+    Partial<Record<Provider, SessionSyncReport>>
+  >({});
+  const reports = React.useMemo(() => {
+    const current = { ...latestReports };
+    for (const platform of platforms) {
+      const report = current[platform];
+      if (report)
+        current[platform] = sessionReportWithFeeds(
+          report,
+          syncDiagnosticGroups.find((g) => g.key === 'session:' + platform)
+        );
+    }
+    return current;
+  }, [latestReports, syncDiagnosticGroups]);
   const [selection, select] = React.useState<FeedItem[]>([]);
   const lastChecked = React.useRef('');
-  const drafts = React.useRef(new Map<string, string>());
+  const drafts = React.useRef(new Map<string, ReplyDraft>());
   const [folded, fold] = React.useState<string[]>([]);
   const [sourceGroup, pickSource] = React.useState<string>();
   const [sourceLabels, setSourceLabels] = React.useState<Record<string, string>>({});
@@ -787,6 +913,7 @@ export const App: React.FC = () => {
   const activeLayers: OverlayLayerId[] = [];
   if (copilotIsDrawer) activeLayers.push('copilot-drawer');
   if (sideOpen && mobile) activeLayers.push('side');
+  if (isNotificationsOpen) activeLayers.push('notifications');
   if (isSourcesModalOpen) activeLayers.push('sources');
   if (isSettingsModalOpen) activeLayers.push('settings');
   if (dialog) activeLayers.push('dialog');
@@ -823,9 +950,17 @@ export const App: React.FC = () => {
   const topmostOverlay = requested.at(-1);
   const getLayerZIndex = (id: OverlayLayerId) => 50 + requested.indexOf(id) * 10;
   const closeOverlayById = React.useCallback((id: OverlayLayerId) => {
+    if (id === 'notifications') setNotificationsOpen(false);
     if (id === 'palette') setIsCommandPaletteOpen(false);
-    if (id === 'sources') setIsSourcesModalOpen(false);
-    if (id === 'settings') setIsSettingsModalOpen(false);
+    if (id === 'sources') {
+      discoveryEpoch.current++;
+      setIsSourcesModalOpen(false);
+      setDiscovery(undefined);
+    }
+    if (id === 'settings') {
+      setSettingsSection('general');
+      setIsSettingsModalOpen(false);
+    }
     if (id === 'copilot-drawer') setIsCopilotOpen(false);
     if (id === 'side') showSide(false);
     if (id === 'export') share(null);
@@ -901,23 +1036,37 @@ export const App: React.FC = () => {
     setIsDigestCollapsed(false);
   }, [selectedItem?.id]);
 
-  // Platform-filtered visible messages (`P1-27`)
-  const visibleMessages = React.useMemo(
+  const threads = React.useMemo(() => groupMessageThreads(allMessages), [allMessages]);
+  // Filter conversations without dropping the surrounding messages from a match (P1-27).
+  const visibleThreads = React.useMemo(
     () =>
-      allMessages.filter(
-        (m) =>
-          (messagePlatformFilter === 'all' || m.platform === messagePlatformFilter) &&
-          [m.body, m.senderName, m.threadName]
-            .join(' ')
-            .toLowerCase()
-            .includes(searchQuery.trim().toLowerCase())
+      threads.filter(
+        (thread) =>
+          (messagePlatformFilter === 'all' || thread.platform === messagePlatformFilter) &&
+          thread.messages.some((m) =>
+            [m.isRedacted ? '' : m.body, m.senderName, m.threadName]
+              .join(' ')
+              .toLowerCase()
+              .includes(searchQuery.trim().toLowerCase())
+          )
       ),
-    [allMessages, messagePlatformFilter, searchQuery]
+    [threads, messagePlatformFilter, searchQuery]
   );
-
-  const selectedMessage = React.useMemo(
-    () => visibleMessages.find((m) => m.id === selectedMessageId) ?? visibleMessages[0] ?? null,
-    [selectedMessageId, visibleMessages]
+  const selectedThread =
+    visibleThreads.find((thread) => thread.key === selectedThreadKey) ?? visibleThreads[0] ?? null;
+  const visibleThreadKey = selectedThread?.key ?? null;
+  React.useLayoutEffect(() => {
+    activeThread.current = visibleThreadKey;
+    // Commit even a filtered fallback before the composer can receive input.
+    if (activePartition === 'messages' && visibleThreadKey && visibleThreadKey !== selectedThreadKey)
+      setSelectedThreadKey(visibleThreadKey);
+  }, [activePartition, visibleThreadKey, selectedThreadKey]);
+  const selectedMessage =
+    selectedThread?.messages.findLast((m) => m.meta.direction !== 'outgoing') ??
+    selectedThread?.latestMessage;
+  const visibleMessages = React.useMemo(
+    () => visibleThreads.map((th) => th.latestMessage),
+    [visibleThreads]
   );
 
   // Synchronously advance `stageNavSeqRef` BEFORE `useLayoutEffect(pushStageGeometry)` whenever
@@ -940,6 +1089,7 @@ export const App: React.FC = () => {
   const effectiveCopilotItem = activePartition === 'messages' ? null : selectedItem;
   type Context = QuestionInput['contextKind'];
   const contexts: Context[] = [];
+  if (activePartition === 'messages' && selectedThread) contexts.push('conversation');
   if (effectiveCopilotItem) contexts.push('item');
   if (hubId) contexts.push('hub');
   if (venue) contexts.push('venue');
@@ -950,15 +1100,17 @@ export const App: React.FC = () => {
     : contexts[0];
   const selectionKey = JSON.stringify(selection.map((i) => i.id).sort());
   const activeCopilotContextId =
-    activeCopilotContextKind === 'item'
-      ? effectiveCopilotItem!.id
-      : activeCopilotContextKind === 'selection'
-        ? selectionId(selectionKey)
-        : activeCopilotContextKind === 'hub'
-          ? hubId
-          : activeCopilotContextKind === 'venue'
-            ? venue!
-            : 'global';
+    activeCopilotContextKind === 'conversation'
+      ? selectedThread!.key
+      : activeCopilotContextKind === 'item'
+        ? effectiveCopilotItem!.id
+        : activeCopilotContextKind === 'selection'
+          ? selectionId(selectionKey)
+          : activeCopilotContextKind === 'hub'
+            ? hubId
+            : activeCopilotContextKind === 'venue'
+              ? venue!
+              : 'global';
   const activeCopilotKey = `${activeCopilotContextKind}:${activeCopilotContextId}`;
   const activeCopilotKeyRef = React.useRef(activeCopilotKey);
   activeCopilotKeyRef.current = activeCopilotKey;
@@ -982,12 +1134,20 @@ export const App: React.FC = () => {
       setLoadingPage(true);
       try {
         if (part === 'messages') {
+          const revision = messageRevision.current;
           const list = await api.listMessages();
           if (current()) {
-            setAllMessages(list);
-            setSelectedMessageId((prev) =>
-              list.some((m) => m.id === prev) ? prev : (list[0]?.id ?? null)
-            );
+            const changed = revision !== messageRevision.current;
+            const selected = activeThread.current;
+            setAllMessages((prev) => {
+              // Keep the open thread's loaded history and any live messages or
+              // successful replies that arrived while the snapshot was in flight.
+              const byId = new Map(list.map((m) => [m.id, m]));
+              for (const m of prev) {
+                if (changed || (threadKey(m) === selected && !byId.has(m.id))) byId.set(m.id, m);
+              }
+              return [...byId.values()];
+            });
           }
           return;
         }
@@ -1242,7 +1402,9 @@ export const App: React.FC = () => {
         setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
         if (boot.seedReport.errors.length) {
           setFeedState('failed');
-          updateSyncDiagnosticGroup('syncAll', boot.seedReport.errors, { kind: 'syncAll' });
+          updateSyncDiagnosticGroup('syncAll', boot.seedReport.failures ?? boot.seedReport.errors, {
+            kind: 'syncAll',
+          });
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1272,7 +1434,13 @@ export const App: React.FC = () => {
       if (event.phase !== 'completed') return;
       if (event.unreadCounts) setUnreadCounts(event.unreadCounts);
       if (event.report)
-        updateSyncDiagnosticGroup('syncAll', event.report.errors, { kind: 'syncAll' });
+        updateSyncDiagnosticGroup(
+          'syncAll',
+          event.report.failures ?? event.report.errors,
+          { kind: 'syncAll' },
+          undefined,
+          event.report.succeededSourceIds
+        );
       void reloadItems();
       void api
         .listSources(false)
@@ -1311,11 +1479,11 @@ export const App: React.FC = () => {
       if (payload.unreadCounts) {
         setUnreadCounts(payload.unreadCounts);
       }
+      messageRevision.current++;
       setAllMessages((prev) => {
         const filtered = prev.filter((m) => m.id !== payload.record.id);
         return [payload.record, ...filtered];
       });
-      setSelectedMessageId((prev) => prev ?? payload.record.id);
     });
     const unsubStage = api.onStageState((s) => {
       stageSnapshotRef.current = s;
@@ -1483,7 +1651,7 @@ export const App: React.FC = () => {
     embedSlotEl,
     occlusionCount,
     selectedItemId,
-    selectedMessageId,
+    selectedThreadKey,
     stageSession,
   ]);
 
@@ -1644,11 +1812,68 @@ export const App: React.FC = () => {
     },
     [api, reloadItems]
   );
+  const readingThreads = React.useRef(new Set<string>());
+  const markConversationRead = React.useCallback(
+    async (key: string) => {
+      if (readingThreads.current.has(key)) return;
+      readingThreads.current.add(key);
+      try {
+        if (api.markThreadRead) {
+          const result = await api.markThreadRead({ key });
+          setUnreadCounts(result.unreadCounts);
+          messageRevision.current++;
+          // Leave any live arrival outside both the request and its response
+          // unread so the visibility effect can acknowledge it separately.
+          const known = new Set(allMessages.filter((m) => threadKey(m) === key).map((m) => m.id));
+          setAllMessages((prev) => {
+            const readIds = new Set(result.messages.map((m) => m.id));
+            return [
+              ...result.messages,
+              ...prev
+                .filter((m) => !readIds.has(m.id))
+                .map((m) => (known.has(m.id) ? { ...m, isUnread: false, earlierUnread: 0 } : m)),
+            ];
+          });
+          bump();
+        } else {
+          for (const m of allMessages.filter((m) => threadKey(m) === key && m.isUnread)) {
+            const res = await api.markMessageRead(m.id);
+            setUnreadCounts(res.unreadCounts);
+            setAllMessages((prev) =>
+              prev.map((x) => (x.id === m.id ? { ...x, isUnread: false } : x))
+            );
+          }
+        }
+      } catch {
+        showToast(text.current.failed);
+      } finally {
+        readingThreads.current.delete(key);
+      }
+    },
+    [api, allMessages, showToast]
+  );
+  React.useEffect(() => {
+    if (activePartition !== 'messages' || (mobile && !reading) || !selectedThread?.unreadCount)
+      return;
+    const check = () => {
+      if (document.visibilityState === 'visible' && document.hasFocus())
+        void markConversationRead(selectedThread.key);
+    };
+    check();
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [activePartition, mobile, reading, selectedThread, markConversationRead]);
+
   const handleSelectMessage = React.useCallback(
-    async (msg: MessageRecord) => {
+    async (msg: MessageRecord | string) => {
+      const key = typeof msg === 'string' ? msg : threadKey(msg);
       read(true);
       const nextNavSeq = ++stageNavSeqRef.current;
-      setSelectedMessageId(msg.id);
+      setSelectedThreadKey(key);
       void api
         .syncStageGeometry({
           rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
@@ -1658,19 +1883,9 @@ export const App: React.FC = () => {
           navigationSeq: nextNavSeq,
         })
         .catch(() => undefined);
-      if (msg.isUnread) {
-        try {
-          const res = await api.markMessageRead(msg.id);
-          setUnreadCounts(res.unreadCounts);
-          if (res.message) {
-            setAllMessages((prev) => prev.map((x) => (x.id === msg.id ? res.message! : x)));
-          }
-        } catch {
-          // ignore
-        }
-      }
+      await markConversationRead(key);
     },
-    [api, occlusionCount]
+    [api, occlusionCount, markConversationRead]
   );
 
   const handleToggleStar = React.useCallback(
@@ -1999,7 +2214,13 @@ export const App: React.FC = () => {
           setSyncDiagnosticGroups((prev) => prev.filter((g) => !clearableKeys.has(g.key)));
         }
         setFeedState(res.report.errors.length ? 'failed' : 'idle');
-        updateSyncDiagnosticGroup('syncAll', res.report.errors, { kind: 'syncAll' }, opGen);
+        updateSyncDiagnosticGroup(
+          'syncAll',
+          res.report.failures ?? res.report.errors,
+          { kind: 'syncAll' },
+          opGen,
+          res.report.succeededSourceIds
+        );
         try {
           const srcList = await api.listSources(false);
           if (!isDiagnosticGroupCurrent('syncAll', opGen)) {
@@ -2086,7 +2307,11 @@ export const App: React.FC = () => {
   ]);
 
   const handleSyncSpecificSources = React.useCallback(
-    async (groupKey: string, sourceIds: string[]) => {
+    async (
+      groupKey: string,
+      sourceIds: string[],
+      untouched?: { messages: SyncFailure[]; sourceIds: string[] }
+    ) => {
       const uniqueIds = [
         ...new Set(sourceIds.map((id) => id.trim()).filter((id) => id.length > 0)),
       ];
@@ -2100,8 +2325,17 @@ export const App: React.FC = () => {
       try {
         let totalSyncedOk = 0;
         let totalSyncFailed = 0;
-        const allSyncErrors: string[] = [];
-        const remainingFailedIds: string[] = [];
+        const platform = groupKey.startsWith('session:') ? (groupKey.slice(8) as Provider) : null;
+        const report = platform && reports[platform];
+        const previous = diagnostics.issues.filter((i) => i.op === groupKey);
+        const tried = new Set(uniqueIds);
+        const retained =
+          untouched?.messages ??
+          previous.filter((entry) => !entry.sourceId || !tried.has(entry.sourceId));
+        const failures: SyncFailure[] = [...retained];
+        const unresolved = new Set(untouched?.sourceIds ?? []);
+        const confirmed: string[] = [];
+        for (const entry of retained) if (entry.sourceId) unresolved.add(entry.sourceId);
         let latestUnreadCounts: Record<PartitionId, number> | null = null;
 
         for (let offset = 0; offset < uniqueIds.length; offset += SYNC_BATCH_CHUNK_SIZE) {
@@ -2110,53 +2344,56 @@ export const App: React.FC = () => {
             const res = await api.syncSources(chunk);
             totalSyncedOk += res.syncedOk;
             totalSyncFailed += res.syncFailed;
-            allSyncErrors.push(...res.syncErrors);
-            remainingFailedIds.push(...res.failedSourceIds);
+            const entries = feedEntries(res.syncErrors, res.failedSourceIds, res.failures);
+            failures.push(...entries);
+            const reported = new Set(entries.map((entry) => entry.sourceId));
+            const failed = new Set(res.failedSourceIds);
+            // Older responses lack success IDs. Only a complete accounting
+            // of this exact batch proves the remaining IDs succeeded.
+            const complete =
+              failed.size === res.syncFailed &&
+              res.syncedOk + failed.size === chunk.length &&
+              res.failedSourceIds.every((id) => chunk.includes(id));
+            const succeeded = new Set(
+              res.succeededSourceIds ?? (complete ? chunk : [])
+            );
+            for (const id of chunk) {
+              if (succeeded.has(id) && !failed.has(id) && !reported.has(id)) {
+                confirmed.push(id);
+                continue;
+              }
+              unresolved.add(id);
+              if (!reported.has(id))
+                failures.push(
+                  previous.find((entry) => entry.sourceId === id) ??
+                    diagnosticEntry(res.syncErrors[0] || text.current.failed, id)
+                );
+            }
             latestUnreadCounts = res.unreadCounts;
           } catch (chunkErr) {
             const msg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
             totalSyncFailed += chunk.length;
-            allSyncErrors.push(msg);
-            remainingFailedIds.push(...chunk);
+            for (const id of chunk) {
+              unresolved.add(id);
+              failures.push(diagnosticEntry(msg, id));
+            }
           }
         }
 
-        if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
-          return;
-        }
-        if (latestUnreadCounts) {
-          setUnreadCounts(latestUnreadCounts);
-        }
-        // Commit the narrowed `unresolvedIds` set IMMEDIATELY after processing chunks, guarded by `opGen` (`P1-17-B`)
-        const unresolvedIds = [...new Set(remainingFailedIds)];
-        const platform = groupKey.startsWith('session:') ? (groupKey.slice(8) as Provider) : null;
-        const report = platform && reports[platform];
-        // A retry of known feed IDs cannot resolve a separate provider lookup failure.
-        const providerWarnings = report?.feedErrors
-          ? report.warnings.filter((warning) => !report.feedErrors!.includes(warning))
-          : [];
+        if (!isDiagnosticGroupCurrent(groupKey, opGen)) return;
+        if (latestUnreadCounts) setUnreadCounts(latestUnreadCounts);
+        const unresolvedIds = [...unresolved];
         const providerFailures = Math.max(
           0,
           (report?.failed ?? 0) - (report?.failedSourceIds?.length ?? 0)
         );
-        const warnings = [...providerWarnings, ...allSyncErrors];
         const target: SyncRetryTarget =
-          platform && !unresolvedIds.length
-            ? { kind: 'sessionSync', platform }
-            : { kind: 'syncSources', groupKey, sourceIds: unresolvedIds };
-        updateSyncDiagnosticGroup(groupKey, warnings, target, opGen);
-        if (platform && report) {
-          setReports((prev) => ({
-            ...prev,
-            [platform]: {
-              ...report,
-              failed: providerFailures + totalSyncFailed,
-              failedSourceIds: unresolvedIds,
-              feedErrors: allSyncErrors,
-              warnings,
-            },
-          }));
-        }
+          groupKey === 'syncAll'
+            ? { kind: 'syncAll' }
+            : platform && !unresolvedIds.length
+              ? { kind: 'sessionSync', platform }
+              : { kind: 'syncSources', groupKey, sourceIds: unresolvedIds };
+        updateSyncDiagnosticGroup(groupKey, failures, target, opGen, confirmed);
 
         try {
           const srcList = await api.listSources(false);
@@ -2166,13 +2403,9 @@ export const App: React.FC = () => {
           setSources(srcList);
           setLastSyncedAt(deriveLatestSourceSyncTimestamp(srcList));
           await reloadItems();
-        } catch (refreshErr) {
+        } catch {
           if (!isDiagnosticGroupCurrent(groupKey, opGen)) {
             return;
-          }
-          const refreshMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
-          if (unresolvedIds.length > 0) {
-            updateSyncDiagnosticGroup(groupKey, [...warnings, refreshMsg], target, opGen);
           }
           showToast(text.current.failed);
           return;
@@ -2191,12 +2424,14 @@ export const App: React.FC = () => {
         const msg = err instanceof Error ? err.message : String(err);
         updateSyncDiagnosticGroup(
           groupKey,
-          [msg],
-          {
-            kind: 'syncSources',
-            groupKey,
-            sourceIds: uniqueIds,
-          },
+          [...(untouched?.messages ?? []), msg],
+          groupKey === 'syncAll'
+            ? { kind: 'syncAll' }
+            : {
+                kind: 'syncSources',
+                groupKey,
+                sourceIds: [...uniqueIds, ...(untouched?.sourceIds ?? [])],
+              },
           opGen
         );
         showToast(text.current.failed);
@@ -2206,6 +2441,7 @@ export const App: React.FC = () => {
       }
     },
     [
+      diagnostics,
       api,
       beginDiagnosticGroupOp,
       beginSyncActivity,
@@ -2233,11 +2469,12 @@ export const App: React.FC = () => {
         const failedIds = res.failedSourceIds ?? [];
         updateSyncDiagnosticGroup(
           groupKey,
-          res.syncErrors ?? [],
+          feedEntries(res.syncErrors ?? [], failedIds, res.failures),
           failedIds.length > 0
             ? { kind: 'syncSources', groupKey, sourceIds: failedIds }
             : { kind: 'importPayload', groupKey, format, content },
-          opGen
+          opGen,
+          res.succeededSourceIds
         );
         try {
           const nextSources = await api.listSources(false);
@@ -2296,15 +2533,28 @@ export const App: React.FC = () => {
   );
 
   const handleSessionSync = React.useCallback(
-    async (platform: Provider, loginOnly = false) => {
+    async (platform: Provider, loginOnly = false, selection?: SessionSelection) => {
       const syncStartNavSeq = stageNavSeqRef.current;
       const originAuthSessionId =
         stageSessionRef.current.mode === 'embed' &&
         stageSessionRef.current.authProvider === platform
           ? stageSessionRef.current.authSessionId
           : null;
-      const diagKey = `session:${platform}`;
+      const discovering =
+        loginOnly || (!selection && typeof api.discoverSessionSubscriptions === 'function');
+      const diagKey = (discovering ? 'discovery:' : 'session:') + platform;
       const opGen = beginDiagnosticGroupOp(diagKey);
+      const saveReport = (report: SessionSyncReport) => {
+        if (
+          discovering &&
+          syncDiagnosticGroupsRef.current.some(
+            (group) =>
+              group.key === 'session:' + platform && group.retryTarget.kind === 'syncSources'
+          )
+        )
+          return;
+        setLatestReports((prev) => ({ ...prev, [platform]: report }));
+      };
       beginSyncActivity();
       try {
         const openLogin = async () => {
@@ -2324,23 +2574,34 @@ export const App: React.FC = () => {
             stageResetToReader: result.stageResetToReader,
           };
         };
-        if (!loginOnly) setReports((prev) => ({ ...prev, [platform]: undefined }));
-        const report: SessionSyncReport = loginOnly
-          ? {
-              platform,
-              authenticated: false,
-              ...(await openLogin()),
-              imported: 0,
-              updated: 0,
-              skipped: 0,
-              ambiguous: [],
-              warnings: [text.current.connectionError],
-            }
-          : await api.syncSessionSubscriptions(platform);
+        let report: SessionSyncReport;
+        let found: SessionDiscoveryReport | undefined;
+        const empty = { imported: 0, updated: 0, skipped: 0, ambiguous: [] };
+        if (loginOnly) {
+          report = {
+            ...empty,
+            platform,
+            authenticated: false,
+            ...(await openLogin()),
+            warnings: [text.current.connectionError],
+          };
+        } else if (selection) {
+          report = await api.importSelectedSessionSubscriptions(selection);
+        } else if (api.discoverSessionSubscriptions) {
+          const epoch = discoveryEpoch.current;
+          found = await api.discoverSessionSubscriptions(platform, { autoLogin: false });
+          if (epoch !== discoveryEpoch.current) return;
+          // Never keep the candidate list in the persistent per-provider status.
+          const { candidates, ...status } = found;
+          report = { ...empty, ...status };
+        } else {
+          report = await api.syncSessionSubscriptions(platform);
+        }
         if (!isDiagnosticGroupCurrent(diagKey, opGen)) {
           return;
         }
-        if (!loginOnly) setReports((prev) => ({ ...prev, [platform]: report }));
+        if (!loginOnly && !found?.authenticated) saveReport(report);
+        if (selection && report.authenticated) setDiscovery(undefined);
         if (!report.authenticated) {
           if (
             report.failureKind === 'unauthenticated' &&
@@ -2379,8 +2640,7 @@ export const App: React.FC = () => {
               },
               opGen
             );
-            if (loginOnly && report.warnings.length)
-              setReports((prev) => ({ ...prev, [platform]: report }));
+            if (loginOnly && report.warnings.length) saveReport(report);
             if (report.warnings[0]) {
               showToast(syncProblem(report.warnings[0], text.current));
             }
@@ -2445,33 +2705,60 @@ export const App: React.FC = () => {
           setReturnToLogin(true);
           setIsSourcesModalOpen(true);
         }
+        if (found) {
+          updateSyncDiagnosticGroup(
+            diagKey,
+            found.warnings,
+            { kind: 'sessionSync', platform },
+            opGen
+          );
+          if (
+            found.candidates.length &&
+            !found.superseded &&
+            (stageNavSeqRef.current === syncStartNavSeq ||
+              (originAuthSessionId !== null &&
+                liveStage.mode === 'embed' &&
+                liveStage.authSessionId === originAuthSessionId))
+          ) {
+            setDiscovery(found);
+            setReturnToLogin(true);
+            setNotificationsOpen(false);
+            setIsSourcesModalOpen(true);
+          } else if (!found.candidates.length)
+            showToast(
+              found.warnings[0]
+                ? syncProblem(found.warnings[0], text.current)
+                : text.current.nothing
+            );
+          return;
+        }
         if (report.unreadCounts) {
           setUnreadCounts(report.unreadCounts);
         }
         if (report.ambiguous.length > 0) {
           setAmbiguousPodcasts((prev) => {
-            const seen = new Set(prev.map((c) => c.candidateId));
-            const merged = [...prev];
-            for (const cand of report.ambiguous) {
-              if (!seen.has(cand.candidateId)) {
-                seen.add(cand.candidateId);
-                merged.push(cand);
-              }
-            }
-            return merged;
+            const latest = new Map(prev.map((c) => [c.candidateId, c]));
+            for (const candidate of report.ambiguous) latest.set(candidate.candidateId, candidate);
+            return [...latest.values()];
+          });
+          setCandidateErrors((prev) => {
+            const next = { ...prev };
+            for (const candidate of report.ambiguous) delete next[candidate.candidateId];
+            return next;
           });
         }
         updateSyncDiagnosticGroup(
           diagKey,
-          report.warnings.length
-            ? report.warnings
+          report.warnings.length || report.failures?.length || report.failedSourceIds?.length
+            ? sessionEntries(report)
             : report.failed
               ? [syncTotals(text.current, report.imported, report.failed)]
               : [],
           report.failedSourceIds?.length
             ? { kind: 'syncSources', groupKey: diagKey, sourceIds: report.failedSourceIds }
             : { kind: 'sessionSync', platform },
-          opGen
+          opGen,
+          report.succeededSourceIds
         );
         try {
           const srcList = await api.listSources(false);
@@ -2507,19 +2794,16 @@ export const App: React.FC = () => {
           },
           opGen
         );
-        setReports((prev) => ({
-          ...prev,
-          [platform]: {
-            platform,
-            authenticated: false,
-            imported: 0,
-            skipped: 0,
-            updated: 0,
-            failed: 1,
-            warnings: [msg],
-            ambiguous: [],
-          },
-        }));
+        saveReport({
+          platform,
+          authenticated: false,
+          imported: 0,
+          skipped: 0,
+          updated: 0,
+          failed: 1,
+          warnings: [msg],
+          ambiguous: [],
+        });
         showToast(syncProblem(msg, text.current));
       } finally {
         endDiagnosticGroupOp(diagKey);
@@ -2541,47 +2825,74 @@ export const App: React.FC = () => {
     ]
   );
 
-  const handleRetryActiveDiagnostics = React.useCallback(() => {
-    if (activeSyncOpsCountRef.current > 0) {
-      return;
-    }
-    const snapshotGroups = syncDiagnosticGroupsRef.current;
-    if (snapshotGroups.length === 0) {
-      void handleSyncAllSources({ allowConcurrentBatch: true });
-      return;
-    }
-    const executed = new Set<string>();
-    for (const group of snapshotGroups) {
-      const t = group.retryTarget;
-      const sig =
-        t.kind === 'sessionSync'
-          ? `session:${t.platform}`
-          : t.kind === 'syncSources'
-            ? `sources:${t.groupKey}:${t.sourceIds.join(',')}`
-            : t.kind === 'importPayload'
-              ? `import:${t.groupKey}`
-              : t.kind;
-      if (executed.has(sig)) continue;
-      executed.add(sig);
-      if (t.kind === 'telegram') {
-        void handleSyncTelegram();
-      } else if (t.kind === 'sessionSync') {
-        void handleSessionSync(t.platform);
-      } else if (t.kind === 'syncSources') {
-        void handleSyncSpecificSources(t.groupKey, t.sourceIds);
-      } else if (t.kind === 'importPayload') {
-        void handleRetryImportPayload(t.groupKey, t.format, t.content);
-      } else {
-        void handleSyncAllSources({ allowConcurrentBatch: true });
+  const handleRetryActiveDiagnostics = React.useCallback(
+    (key?: string) => {
+      if (activeSyncOpsCountRef.current > 0) {
+        return;
       }
-    }
-  }, [
-    handleRetryImportPayload,
-    handleSessionSync,
-    handleSyncAllSources,
-    handleSyncSpecificSources,
-    handleSyncTelegram,
-  ]);
+      const snapshotGroups = syncDiagnosticGroupsRef.current;
+      const matching = diagnostics.issues.filter((i) => i.key === key);
+      const executed = new Set<string>();
+      for (const group of snapshotGroups) {
+        const t = group.retryTarget;
+        if (key) {
+          const rows = matching.filter((i) => i.op === group.key);
+          if (!rows.length) continue;
+          if (t.kind === 'syncSources' || t.kind === 'syncAll') {
+            const allowed = t.kind === 'syncSources' ? new Set(t.sourceIds) : null;
+            const ids = new Set(
+              rows.flatMap((entry) =>
+                entry.sourceId && (!allowed || allowed.has(entry.sourceId)) ? [entry.sourceId] : []
+              )
+            );
+            if (ids.size) {
+              void handleSyncSpecificSources(group.key, [...ids], {
+                sourceIds: allowed ? [...allowed].filter((id) => !ids.has(id)) : [],
+                messages: diagnostics.issues.filter(
+                  (entry) => entry.op === group.key && (!entry.sourceId || !ids.has(entry.sourceId))
+                ),
+              });
+              continue;
+            }
+            if (group.key.startsWith('session:') && t.kind === 'syncSources') {
+              void handleSessionSync(group.key.slice(8) as Provider);
+              continue;
+            }
+          }
+        }
+        const sig =
+          t.kind === 'sessionSync'
+            ? `session:${t.platform}`
+            : t.kind === 'syncSources'
+              ? `sources:${t.groupKey}:${t.sourceIds.join(',')}`
+              : t.kind === 'importPayload'
+                ? `import:${t.groupKey}`
+                : t.kind;
+        if (executed.has(sig)) continue;
+        executed.add(sig);
+        if (t.kind === 'telegram') {
+          void handleSyncTelegram();
+        } else if (t.kind === 'sessionSync') {
+          void handleSessionSync(t.platform);
+        } else if (t.kind === 'syncSources') {
+          void handleSyncSpecificSources(t.groupKey, t.sourceIds);
+        } else if (t.kind === 'importPayload') {
+          void handleRetryImportPayload(t.groupKey, t.format, t.content);
+        } else {
+          void handleSyncAllSources({ allowConcurrentBatch: true });
+        }
+      }
+    },
+    [
+      handleRetryImportPayload,
+      diagnostics,
+      reports,
+      handleSessionSync,
+      handleSyncAllSources,
+      handleSyncSpecificSources,
+      handleSyncTelegram,
+    ]
+  );
 
   const handleSaveWorkbenchSettings = React.useCallback(
     async (patch: Partial<WorkbenchSettings>, announceSuccess = false): Promise<boolean> => {
@@ -2686,7 +2997,7 @@ export const App: React.FC = () => {
           if (visibleMessages.length === 0) return;
           const curIdx = Math.max(
             0,
-            visibleMessages.findIndex((m) => m.id === selectedMessage?.id)
+            visibleMessages.findIndex((m) => threadKey(m) === selectedThread?.key)
           );
           const next =
             visibleMessages[Math.max(0, Math.min(visibleMessages.length - 1, curIdx + delta))];
@@ -2769,6 +3080,7 @@ export const App: React.FC = () => {
     isHtmlFullscreen,
     topmostOverlay,
     visibleMessages,
+    selectedThread,
   ]);
 
   const isCurrentItemPdfExtracted =
@@ -2872,6 +3184,11 @@ export const App: React.FC = () => {
         : { customThemeId: id }
     );
   }
+  // The bridge catalogue is available before the first visit to Messages.
+  const conversations = new Map(
+    bridges.map((b) => [b.platform + ':' + b.id.trim().toLowerCase(), b.threadName])
+  );
+  for (const thread of threads) conversations.set(thread.key, thread.threadName);
   const paletteCommands: PaletteCommand[] = [
     ...PARTITIONS.map((part, i) => ({
       id: part,
@@ -2892,6 +3209,15 @@ export const App: React.FC = () => {
       hint: '',
       run: () => void handleSessionSync(id),
     })),
+    ...Array.from(conversations, ([key, label]) => ({
+      id: 'thread-' + key,
+      label,
+      hint: t.messages,
+      run: () => {
+        navigate('messages');
+        void handleSelectMessage(key);
+      },
+    })),
     { id: 'add', label: t.connect, hint: '', run: () => openAdd() },
     { id: 'settings', label: t.settings, hint: '', run: () => setIsSettingsModalOpen(true) },
     { id: 'assistant', label: t.assistant, hint: 'Ctrl+J', run: () => setIsCopilotOpen((v) => !v) },
@@ -2900,6 +3226,7 @@ export const App: React.FC = () => {
   const openAdd = () => {
     showSide(false);
     setReturnToLogin(false);
+    setDiscovery(undefined);
     setIsSourcesModalOpen(true);
   };
   const muteSource = (s: SourceRecord) =>
@@ -3340,6 +3667,21 @@ export const App: React.FC = () => {
                   t[settings.theme === 'paper' ? 'paperTheme' : settings.theme]}
               </span>
             </button>
+            <Notifications
+              {...layer('notifications')}
+              expanded={isNotificationsOpen}
+              groups={diagnostics.groups}
+              busy={isSyncing}
+              onToggle={() => setNotificationsOpen((v) => !v)}
+              clear={() => setSyncDiagnosticGroups([])}
+              retry={handleRetryActiveDiagnostics}
+              accounts={() => {
+                setNotificationsOpen(false);
+                setDiscovery(undefined);
+                setReturnToLogin(true);
+                setIsSourcesModalOpen(true);
+              }}
+            />
             <button
               data-testid="assistant-toggle"
               aria-pressed={isCopilotOpen}
@@ -3508,36 +3850,7 @@ export const App: React.FC = () => {
                   ))}
                 </div>
               )}
-              {syncIssues.length > 0 && (
-                <button
-                  className="filter-pill warning"
-                  aria-controls={showIssuesDetail ? 'sync-issues' : undefined}
-                  aria-expanded={showIssuesDetail}
-                  onClick={() => setShowIssuesDetail((v) => !v)}
-                >
-                  {syncIssues.length} {t.issues}
-                </button>
-              )}
             </header>
-            {showIssuesDetail && !!syncIssues.length && (
-              <div className="issues" id="sync-issues">
-                <div className="row">
-                  <button
-                    className="btn"
-                    disabled={isSyncing}
-                    onClick={handleRetryActiveDiagnostics}
-                  >
-                    {t.retry}
-                  </button>
-                  <button className="push" onClick={() => setShowIssuesDetail(false)}>
-                    {t.close}
-                  </button>
-                </div>
-                {syncIssues.map((issue, i) => (
-                  <p key={i}>{syncProblem(issue, t)}</p>
-                ))}
-              </div>
-            )}
             {selection.length > 0 && (
               <aside className="selection row" data-testid="selection">
                 <strong>{t.selected.replace('{n}', String(selection.length))}</strong>
@@ -3664,24 +3977,14 @@ export const App: React.FC = () => {
               ) : booting || (loadingPage && (!sameStream || !items.length)) ? (
                 <p className="empty">{t.loading}</p>
               ) : activePartition === 'messages' ? (
-                visibleMessages.map((m) => (
-                  <button
-                    className="stream-card"
-                    data-testid={'message-' + m.id}
-                    key={m.id}
-                    ref={cardRef(m.id)}
-                    aria-pressed={m.id === selectedMessage?.id}
-                    onClick={() => void handleSelectMessage(m)}
-                  >
-                    <span className="stream-card-meta">
-                      {m.senderName}
-                      <time>{timestamp(m.receivedAt, locale)}</time>
-                    </span>
-                    <strong>{m.threadName}</strong>
-                    <span className="stream-card-excerpt">
-                      {m.isRedacted ? t.redacted : m.body}
-                    </span>
-                  </button>
+                visibleThreads.map((thread) => (
+                  <ThreadRow
+                    key={thread.key}
+                    thread={thread}
+                    active={thread.key === selectedThread?.key}
+                    cardRef={cardRef(thread.latestMessage.id)}
+                    onSelect={() => void handleSelectMessage(thread.latestMessage)}
+                  />
                 ))
               ) : (
                 groups.map((g) => {
@@ -3852,61 +4155,73 @@ export const App: React.FC = () => {
             {activePartition === 'messages' ? (
               <MessagingInboxStage
                 drafts={drafts.current}
-                selectedMessage={selectedMessage}
+                thread={selectedThread}
                 bridgeHealth={bridgeHealth}
                 settings={settings}
                 telegramVault={telegramVault}
-                isBusy={isSyncing}
-                onToggleCloudConsent={(enabled) =>
-                  void handleSaveWorkbenchSettings({ imCloudAiConsent: enabled })
-                }
-                onSelfTestDbus={() => {
-                  void api.triggerDbusSelfTest().then((res) => {
-                    showToast(res.dispatched ? text.current.done : text.current.failed);
-                  });
+                onSync={async (platform) => {
+                  if (platform === 'telegram') return handleSyncTelegram();
+                  try {
+                    await api.syncWhatsAppNow();
+                    await reloadItems();
+                  } catch {
+                    fail();
+                  }
                 }}
-                onSyncTelegram={() => {
-                  void handleSyncTelegram();
+                onTriageMessage={async (id, thread) => {
+                  try {
+                    const { message, unreadCounts } = await api.triageMessage(id, thread);
+                    if (message)
+                      setAllMessages((prev) => prev.map((m) => (m.id === id ? message : m)));
+                    setUnreadCounts(unreadCounts);
+                    return message;
+                  } catch {
+                    fail();
+                    return null;
+                  }
                 }}
-                onTriageMessage={(messageId) => {
-                  beginSyncActivity();
-                  void api
-                    .triageMessage(messageId)
-                    .then((res) => {
-                      if (res.message) {
-                        setAllMessages((prev) =>
-                          prev.map((m) => (m.id === res.message!.id ? res.message! : m))
-                        );
-                      }
-                      setUnreadCounts(res.unreadCounts);
-                    })
-                    .catch((err) => showToast(text.current.failed))
-                    .finally(() => endSyncActivity());
+                onReply={async (message, body, route, chatId) => {
+                  try {
+                    const result =
+                      route === 'copy'
+                        ? await api.copyDraftAndFocus(message.platform, body, message.id)
+                        : route === 'telegram'
+                          ? await api.sendTelegramBotReply({
+                              messageId: message.id,
+                              expectedChatId: chatId,
+                              text: body,
+                            })
+                          : await api.sendWhatsAppReply(chatId, body, message.id);
+                    if ('copied' in result && !result.copied) {
+                      fail();
+                      return false;
+                    }
+                    const echo = result.echo;
+                    if (echo) {
+                      messageRevision.current++;
+                      setAllMessages((prev) => [echo, ...prev.filter((m) => m.id !== echo.id)]);
+                    }
+                    showToast(
+                      echo === null
+                        ? text.current.echoFailed
+                        : route === 'copy'
+                          ? text.current.copied
+                          : 'remoteConfirmed' in result && !result.remoteConfirmed
+                            ? text.current.submitted
+                            : text.current.sent
+                    );
+                    return true;
+                  } catch (error) {
+                    if (route === 'whatsapp' && String(error).includes(whatsAppMismatch))
+                      showToast(text.current.whatsappMismatch);
+                    else fail();
+                    return false;
+                  }
                 }}
-                onCopyAndFocus={(plat, draftText) => {
-                  void api.copyDraftAndFocus(plat, draftText).then((res) => {
-                    showToast(res.copied ? text.current.copied : text.current.failed);
-                  });
+                onOpenBridgeSettings={() => {
+                  setSettingsSection('bridges');
+                  setIsSettingsModalOpen(true);
                 }}
-                onSendTelegramBotReply={(payload) => {
-                  beginSyncActivity();
-                  void api
-                    .sendTelegramBotReply(payload)
-                    .then((res) => showToast(text.current.sent))
-                    .catch((err) => showToast(text.current.failed))
-                    .finally(() => endSyncActivity());
-                }}
-                onSendWhatsAppReply={(chatId, reply) => {
-                  beginSyncActivity();
-                  void api
-                    .sendWhatsAppReply(chatId, reply)
-                    .then((res) =>
-                      showToast(res.remoteConfirmed ? text.current.sent : text.current.submitted)
-                    )
-                    .catch((err) => showToast(text.current.failed))
-                    .finally(() => endSyncActivity());
-                }}
-                onOpenBridgeSettings={() => setIsSettingsModalOpen(true)}
               />
             ) : (
               <>
@@ -3941,7 +4256,7 @@ export const App: React.FC = () => {
                           (isPaper(selectedItem) && hasPdf(selectedItem))) && (
                           <div
                             role="tablist"
-                            className="stage-mode-tabs"
+                            className="stage-mode-tabs tabs"
                             aria-label={t.stageMode}
                             onKeyDown={(e) => {
                               if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
@@ -4521,6 +4836,41 @@ export const App: React.FC = () => {
         </Dialog>
         <SubscriptionWizard
           returnToLogin={returnToLogin}
+          discovery={discovery}
+          onCancelPicker={() => setDiscovery(undefined)}
+          onImportSelection={(payload) => void handleSessionSync(payload.platform, false, payload)}
+          onBatchUnsubscribe={async (ids) => {
+            beginSyncActivity();
+            let remaining = ids;
+            try {
+              const res = await api.unsubscribeSources({ sourceIds: ids });
+              remaining = [];
+              setUnreadCounts(res.unreadCounts);
+            } catch {
+              // A lost IPC response may follow a committed transaction. Recheck below.
+            }
+            try {
+              const snapshot = await api.subscriptionSnapshot();
+              setSources(snapshot.sources);
+              setUnreadCounts(snapshot.unreadCounts);
+              const subscribed = new Set(snapshot.sources.map((source) => source.id));
+              remaining = ids.filter((id) => subscribed.has(id));
+              showToast(remaining.length ? text.current.failed : text.current.done);
+            } catch {
+              await api
+                .listSources(false)
+                .then((list) => {
+                  setSources(list);
+                  remaining = ids.filter((id) => list.some((source) => source.id === id));
+                })
+                .catch(fail);
+              fail();
+            } finally {
+              await reloadItems().catch(fail);
+              endSyncActivity();
+            }
+            return remaining;
+          }}
           hubs={hubs}
           sessions={sessions}
           reports={reports}
@@ -4543,7 +4893,7 @@ export const App: React.FC = () => {
               if (res.syncRes?.error) {
                 updateSyncDiagnosticGroup(
                   groupKey,
-                  [`${res.source.title}: ${res.syncRes.error}`],
+                  [feedFailure(res.source, res.syncRes.error)],
                   { kind: 'syncSources', groupKey, sourceIds: [res.source.id] },
                   opGen
                 );
@@ -4557,7 +4907,8 @@ export const App: React.FC = () => {
                     groupKey,
                     sourceIds: [res.source.id],
                   },
-                  opGen
+                  opGen,
+                  res.syncRes ? [res.source.id] : []
                 );
                 showToast(text.current.added);
               }
@@ -4607,11 +4958,12 @@ export const App: React.FC = () => {
               const immediateFailedIds = res.failedSourceIds ?? [];
               updateSyncDiagnosticGroup(
                 importGroupKey,
-                res.syncErrors ?? [],
+                feedEntries(res.syncErrors ?? [], immediateFailedIds, res.failures),
                 immediateFailedIds.length > 0
                   ? { kind: 'syncSources', groupKey: importGroupKey, sourceIds: immediateFailedIds }
                   : { kind: 'importPayload', groupKey: importGroupKey, format, content },
-                opGen
+                opGen,
+                res.succeededSourceIds
               );
               try {
                 const nextSources = await api.listSources(false);
@@ -4625,7 +4977,7 @@ export const App: React.FC = () => {
                     if (fallbackFailedIds.length > 0) {
                       updateSyncDiagnosticGroup(
                         importGroupKey,
-                        res.syncErrors ?? [],
+                        feedEntries(res.syncErrors ?? [], fallbackFailedIds),
                         {
                           kind: 'syncSources',
                           groupKey: importGroupKey,
@@ -4670,13 +5022,18 @@ export const App: React.FC = () => {
             }
           }}
           onResolveAmbiguous={(candidateId, option) => {
+            const candidate = ambiguousPodcasts.find((c) => c.candidateId === candidateId);
+            const currentOption = candidate?.options.find((o) => o.feedUrl === option.feedUrl);
+            if (!candidate || !currentOption) return;
             beginSyncActivity();
             void api
               .resolveAmbiguousPodcast({
-                title: option.title,
-                feedUrl: option.feedUrl,
-                siteUrl: option.siteUrl,
-                artworkUrl: option.artworkUrl,
+                spotifyShowId: candidate.spotifyShowId,
+                hubIds: candidate.hubIds,
+                title: currentOption.title,
+                feedUrl: currentOption.feedUrl,
+                siteUrl: currentOption.siteUrl,
+                artworkUrl: currentOption.artworkUrl,
               })
               .then(async (res) => {
                 if (res.syncRes.error) throw new Error(res.syncRes.error);
@@ -4695,10 +5052,18 @@ export const App: React.FC = () => {
           }}
           onDismissAmbiguous={dismissCandidate}
           onValidationError={(msg) => showToast(msg)}
-          onClose={() => setIsSourcesModalOpen(false)}
+          onClose={() => closeOverlayById('sources')}
         />
 
         <SettingsModal
+          initialSection={settingsSection}
+          bridgeHealth={bridgeHealth}
+          onSelfTest={() =>
+            void api
+              .triggerDbusSelfTest()
+              .then((res) => showToast(res.dispatched ? text.current.done : text.current.failed))
+              .catch(fail)
+          }
           onChooseFolder={() => void chooseFolder().catch(fail)}
           isOpen={visible('settings')}
           isTopmost={topmostOverlay === 'settings'}
@@ -4707,14 +5072,20 @@ export const App: React.FC = () => {
           dshStatus={dshStatus}
           telegramVault={telegramVault}
           onSaveSettings={(patch) => handleSaveWorkbenchSettings(patch, true)}
-          onSaveTelegramVault={(creds) => {
-            void api
-              .saveTelegramVault(creds)
-              .then((status) => {
-                setTelegramVault(status);
-                showToast(text.current.done);
-              })
-              .catch((err) => showToast(text.current.failed));
+          onSaveTelegramVault={async (creds) => {
+            try {
+              const status = await api.saveTelegramVault(creds);
+              if (!status.configured || status.mode !== creds.mode) {
+                showToast(text.current.failed);
+                return false;
+              }
+              setTelegramVault(status);
+              showToast(text.current.done);
+              return true;
+            } catch {
+              showToast(text.current.failed);
+              return false;
+            }
           }}
           onClearTelegramVault={() => {
             void api.clearTelegramVault().then((status) => {
@@ -4734,7 +5105,7 @@ export const App: React.FC = () => {
               showToast(text.current.done);
             });
           }}
-          onClose={() => setIsSettingsModalOpen(false)}
+          onClose={() => closeOverlayById('settings')}
         />
 
         <CommandPaletteModal

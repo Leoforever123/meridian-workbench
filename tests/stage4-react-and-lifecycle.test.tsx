@@ -690,6 +690,970 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     };
   }
 
+  // LinkeDOM uses React's legacy input polyfill. Dispatch through the mounted handler.
+  function pressComposerEnter(input: HTMLElement, mod: Record<string, unknown> = {}) {
+    return act(async () => {
+      const propsKey = Object.keys(input).find((k) => k.startsWith('__reactProps$'))!;
+      const props = (input as unknown as Record<string, { onKeyDown: (e: unknown) => void }>)[
+        propsKey
+      ];
+      props.onKeyDown({ key: 'Enter', nativeEvent: mod, preventDefault: vi.fn(), ...mod });
+    });
+  }
+
+  async function openWhatsAppInbox() {
+    const ui = await phaseTwo();
+    const { api, db, el, click, change } = ui;
+    api.listMessages = async () => db.listMessages();
+    await click(el('#rail-open-settings-btn'));
+    await click('bridges');
+    await change(el('[data-testid=settings] section:last-of-type input[role=switch]'), true);
+    await click(el('[data-testid=settings] footer button'));
+    const binding = {
+      accountId: 'me',
+      sidecarEndpoint: db.getWorkbenchSettings().whatsappSidecarUrl,
+    };
+    function receive(body: string, chatId?: string) {
+      return db.upsertMessage({
+        platform: 'whatsapp',
+        threadName: 'Sam',
+        senderName: 'Sam',
+        bridgeType: 'whatsmeow_sidecar',
+        body,
+        meta: { ...binding, chatId },
+      }).record;
+    }
+    return { ...ui, receive };
+  }
+
+  it('pins the filtered fallback composer before a live arrival can bring another draft to the top', async () => {
+    const { api, mock, db, receive, click, id, el, change } = await openWhatsAppInbox();
+    try {
+      const send = vi.spyOn(api, 'sendWhatsAppReply');
+      const a = receive('needle', 'a');
+      receive('unrelated', 'b');
+      await click('nav-messages');
+      await change(id('message-draft'), 'B draft');
+      await change(el('.search-input'), 'needle');
+      const composer = id('message-draft') as HTMLTextAreaElement;
+      composer.focus();
+      await change(composer, 'A draft');
+      await act(async () => mock.emitIncomingMessage(receive('needle too', 'b')));
+      expect(id('thread-' + a.bridgeSourceId).getAttribute('aria-pressed')).toBe('true');
+      expect(id('message-draft')).toBe(composer);
+      expect(composer.value).toBe('A draft');
+      await pressComposerEnter(composer);
+      expect(send).toHaveBeenCalledExactlyOnceWith('a', 'A draft', a.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('keeps unidentified same-name WhatsApp alerts copy-only and scopes AI drafts to the incoming message', async () => {
+    const { api, mock, db, receive, click, id, el, change, document } = await openWhatsAppInbox();
+    try {
+      const send = vi.spyOn(api, 'sendWhatsAppReply');
+      const copy = vi.spyOn(api, 'copyDraftAndFocus');
+      api.triageMessage = async (msg) => ({
+        message: db.saveMessageTriage(msg, 'summary', 'draft for B', 'local_extractive'),
+        unreadCounts: db.getUnreadCounts(),
+      });
+      receive('first');
+      await click('nav-messages');
+      expect(document.querySelector('.chat-composer input')).toBeNull();
+      await change(id('message-draft'), 'draft for A');
+      const b = receive('second');
+      await act(async () => mock.emitIncomingMessage(b));
+      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('');
+      await click(el('.chat-composer button'));
+      expect(el('.chat-name small').textContent).toContain('WhatsApp · 本地桥接');
+      expect(id('reply-primary').textContent).toBe('复制并切回 WhatsApp');
+      await pressComposerEnter(id('message-draft'));
+      expect(copy).toHaveBeenCalledExactlyOnceWith('whatsapp', 'draft for B', b.id);
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 pins a WhatsApp draft while live same-name chats and passive alerts arrive', async () => {
+    const { db, api, mock, click, id, el, change } = await phaseTwo();
+    try {
+      const receive = (chatId: string, body: string) =>
+        db.upsertMessage({
+          platform: 'whatsapp',
+          threadName: 'Sam',
+          senderName: 'Sam',
+          body,
+          bridgeType: chatId ? 'whatsmeow_sidecar' : 'dbus_passive',
+          meta: chatId ? { chatId, accountId: 'me', sidecarEndpoint: db.getWorkbenchSettings().whatsappSidecarUrl } : {},
+        }).record;
+      const first = receive('sam-1', 'One');
+      api.listMessages = async () => db.listMessages();
+      const send = vi.spyOn(api, 'sendWhatsAppReply');
+      await click(el('#rail-open-settings-btn'));
+      await click('bridges');
+      await change(el('[data-testid=settings] section:last-of-type input[role=switch]'), true);
+      await click(el('[data-testid=settings] footer button'));
+      await click('nav-messages');
+      await change(id('message-draft'), 'Personal reply');
+      const second = receive('sam-2', 'Two');
+      await act(async () => {
+        mock.emitIncomingMessage(second);
+        mock.emitIncomingMessage(receive('', 'Desktop'));
+        mock.emitIncomingMessage(receive('sam-1', 'Another message'));
+      });
+      await click('thread-' + second.bridgeSourceId);
+      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('');
+      await click('thread-' + first.bridgeSourceId);
+      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('Personal reply');
+      await click('reply-primary');
+      expect(send).toHaveBeenCalledWith('sam-1', 'Personal reply', first.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 reads only a focused visible auto-selected, live or fallback thread and requests conversation triage', async () => {
+    const { db, api, mock, click, el, document, change, win } = await phaseTwo();
+    try {
+      let focused = true,
+        visible = true;
+      Object.defineProperties(document, {
+        visibilityState: { get: () => (visible ? 'visible' : 'hidden') },
+        hasFocus: { value: () => focused },
+      });
+      const receive = (name: string, body: string) =>
+        db.upsertMessage({
+          platform: 'wechat',
+          threadName: name,
+          senderName: name,
+          body,
+          bridgeType: 'dbus_passive',
+        }).record;
+      const other = receive('Other', 'outside');
+      const first = receive('Open', 'one');
+      api.listMessages = async () => db.listMessages();
+      const triage = vi.spyOn(api, 'triageMessage');
+      await click('nav-messages');
+      expect(db.getMessageById(first.id)?.isUnread).toBe(false);
+      expect(db.getMessageById(other.id)?.isUnread).toBe(true);
+      const live = receive('Open', 'two');
+      await act(async () => mock.emitIncomingMessage(live));
+      expect(db.getMessageById(live.id)?.isUnread).toBe(false);
+      await click(el('.chat-header button'));
+      expect(triage).toHaveBeenCalledWith(live.id, true);
+      visible = false;
+      await change(el('.search-input'), 'Other');
+      expect(db.getMessageById(other.id)?.isUnread).toBe(true);
+      focused = false;
+      visible = true;
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(db.getMessageById(other.id)?.isUnread).toBe(true);
+      focused = true;
+      await act(async () => {
+        win.dispatchEvent(new Event('focus'));
+      });
+      expect(db.getMessageById(other.id)?.isUnread).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 reconciles a lost bulk response and retries only still-subscribed sources', async () => {
+    const { db, api, click, id, el, document } = await phaseTwo();
+    try {
+      const before = db.listSources();
+      const snapshot = vi.spyOn(api, 'subscriptionSnapshot');
+      const stream = vi.spyOn(api, 'queryStream');
+      const unsubscribe = vi
+        .spyOn(api, 'unsubscribeSources')
+        .mockImplementationOnce(async ({ sourceIds }) => {
+          db.unsubscribeSource(sourceIds[0]);
+          throw Error('response lost');
+        });
+      await click('add');
+      await click('manage');
+      await click(el('.filter-row .push'));
+      stream.mockClear();
+      await click('batch-unsubscribe');
+      expect(snapshot).toHaveBeenCalledOnce();
+      expect(stream).toHaveBeenCalled();
+      expect(document.querySelectorAll('.manage-list .choice-row')).toHaveLength(before.length - 1);
+      expect(id('batch-unsubscribe').textContent).toContain('(' + (before.length - 1) + ')');
+      await click('batch-unsubscribe');
+      expect(unsubscribe).toHaveBeenLastCalledWith({ sourceIds: before.slice(1).map((s) => s.id) });
+      expect(db.listSources()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('merges consecutive selective imports by source ID and removes only confirmed successes', async () => {
+    const { api, db, click, id, key, el, document } = await phaseTwo();
+    try {
+      let batch = 0;
+      api.discoverSessionSubscriptions = async (platform) => {
+        const uid = String(100 + batch++);
+        return {
+          platform,
+          authenticated: true,
+          warnings: [],
+          candidates: [
+            { id: 'uid:' + uid, uid, title: 'Same', platform, alreadySubscribed: false },
+          ],
+        };
+      };
+      const outcomes = [
+        { failed: ['a'], cause: 'HTTP 403', succeeded: [] },
+        { failed: ['b'], cause: 'HTTP 429', succeeded: [] },
+        { failed: ['a'], cause: 'HTTP 429', succeeded: [] },
+        { failed: [], cause: '', succeeded: ['unrelated'] },
+        { failed: [], cause: '', succeeded: ['b'] },
+      ];
+      api.importSelectedSessionSubscriptions = async ({ platform }) => {
+        const { failed, cause, succeeded } = outcomes.shift()!;
+        const failures = failed.map((sourceId) => ({
+          sourceId,
+          cause,
+          raw: 'Same: ' + cause,
+          provider: platform,
+          label: 'Same',
+        }));
+        return {
+          platform,
+          authenticated: true,
+          imported: 1,
+          updated: 0,
+          skipped: 0,
+          ambiguous: [],
+          failed: failed.length,
+          failedSourceIds: failed,
+          succeededSourceIds: succeeded,
+          failures,
+          warnings: failures.map((f) => f.raw),
+          feedErrors: failures.map((f) => f.raw),
+        };
+      };
+      const retry = vi.fn(async (ids: string[]) => ({
+        syncedOk: ids.length,
+        syncFailed: 0,
+        failedSourceIds: [],
+        succeededSourceIds: ids,
+        syncErrors: [],
+        unreadCounts: db.getUnreadCounts(),
+      }));
+      api.syncSources = retry;
+      await click('add');
+      await click('loginTab');
+      const importNext = async () => {
+        await click('sync-bilibili');
+        await click('import-selected');
+      };
+      await importNext();
+      await importNext();
+      expect(id('wizard').textContent).toContain('HTTP 403');
+      expect(id('wizard').textContent).toContain('HTTP 429');
+      await importNext();
+      await importNext();
+      expect(id('wizard').textContent).not.toContain('HTTP 403');
+      expect(id('wizard').querySelector('.diagnostic')?.textContent).toContain('×2');
+      expect(id('notifications-bell').textContent).toBe('2');
+      await importNext();
+      expect(id('wizard').querySelector('.diagnostic')?.textContent).toContain('×1');
+      expect(id('notifications-bell').textContent).toBe('1');
+      await click('retry-feeds-bilibili');
+      expect(retry).toHaveBeenCalledExactlyOnceWith(['a']);
+      expect(document.querySelector('[data-testid=retry-feeds-bilibili]')).toBeNull();
+      await key('Escape');
+      expect(el('[data-testid=notifications-bell]').querySelector('b')).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('keeps skipped feeds pending until a later sync succeeds or the user clears notifications', async () => {
+    const { api, db, click, id, key, el, feedListeners, document } = await phaseTwo();
+    try {
+      api.syncSessionSubscriptions = async (platform) => ({
+        platform,
+        authenticated: true,
+        imported: 2,
+        updated: 0,
+        skipped: 0,
+        failed: 2,
+        failedSourceIds: ['ok', 'skipped'],
+        warnings: ['HTTP 429'],
+        ambiguous: [],
+      });
+      await click('add');
+      await click('loginTab');
+      await click('sync-bilibili');
+      expect(id('notifications-bell').textContent).toBe('2');
+      await act(async () => {
+        for (const listener of feedListeners)
+          listener({
+            platform: 'feeds',
+            phase: 'completed',
+            report: {
+              syncedSources: 1,
+              succeededSourceIds: ['ok'],
+              errors: [],
+              totalItems: 0,
+              upsertedItems: 0,
+              seededSources: 0,
+            },
+          });
+      });
+      expect(id('notifications-bell').textContent).toBe('1');
+      expect(id('retry-feeds-bilibili')).toBeTruthy();
+      // A skipped source has neither a reported failure nor a confirmed success.
+      const retry = vi.fn(async () => ({
+        syncedOk: 0, syncFailed: 0, syncErrors: [], failedSourceIds: [],
+        unreadCounts: db.getUnreadCounts(),
+      }));
+      api.syncSources = retry;
+      await click('retry-feeds-bilibili');
+      expect(retry).toHaveBeenCalledExactlyOnceWith(['skipped']);
+      expect(id('notifications-bell').textContent).toBe('1');
+      expect(id('retry-feeds-bilibili')).toBeTruthy();
+      await key('Escape');
+      await click('notifications-bell');
+      await click(el('.notifications header button:nth-of-type(2)'));
+      await key('Escape');
+      await click('add');
+      await click('loginTab');
+      expect(document.querySelector('[data-testid=retry-feeds-bilibili]')).toBeNull();
+      expect(id('wizard').textContent).not.toContain('HTTP 429');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 keeps every same-label feed retry through discovery and partial success', async () => {
+    const { api, db, click, id, el, key, document } = await phaseTwo();
+    try {
+      api.discoverSessionSubscriptions = async (platform) => ({
+        platform,
+        authenticated: true,
+        warnings: [],
+        candidates: [
+          { id: 'uid:12', uid: '12', title: 'Same', platform, alreadySubscribed: false },
+        ],
+      });
+      const failures = ['one', 'two'].map((sourceId) => ({
+        sourceId,
+        cause: 'socket hang up',
+        raw: 'Same: socket hang up',
+        provider: 'bilibili',
+        label: 'Same',
+      }));
+      api.importSelectedSessionSubscriptions = async () => ({
+        platform: 'bilibili',
+        authenticated: true,
+        imported: 2,
+        updated: 0,
+        skipped: 0,
+        failed: 2,
+        ambiguous: [],
+        warnings: failures.map((f) => f.raw),
+        feedErrors: failures.map((f) => f.raw),
+        failures,
+        failedSourceIds: ['one', 'two'],
+      });
+      const retry = vi.fn(async (ids: string[]) => ({
+        syncedOk: 1,
+        syncFailed: ids.length - 1,
+        failedSourceIds: ids.slice(1),
+        syncErrors: ids.slice(1).map(() => failures[1].raw),
+        failures: failures.slice(1, ids.length),
+        unreadCounts: db.getUnreadCounts(),
+      }));
+      api.syncSources = retry;
+      await click('add');
+      await click('loginTab');
+      await click('sync-bilibili');
+      await click('import-selected');
+      expect(id('wizard').querySelectorAll('.diagnostic')).toHaveLength(1);
+      await click('sync-bilibili');
+      await click(el('.picker footer .push'));
+      expect(id('retry-feeds-bilibili')).toBeTruthy();
+      await key('Escape');
+      await click('notifications-bell');
+      expect(el('.diagnostic').textContent).toContain('×2');
+      await click(el('.diagnostic button'));
+      expect(retry).toHaveBeenCalledWith(['one', 'two']);
+      expect(el('.diagnostic').textContent).toContain('×1');
+      await click(el('.diagnostic button'));
+      expect(retry).toHaveBeenLastCalledWith(['two']);
+      expect(document.querySelector('.diagnostic')).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 replaces stale Spotify matches, error and hub choices on a repeat import', async () => {
+    const { db, api, click, id, document } = await phaseTwo();
+    try {
+      let version = 'old';
+      api.syncSessionSubscriptions = async (platform) => ({
+        platform,
+        authenticated: true,
+        skipped: 0,
+        imported: 0,
+        updated: 0,
+        warnings: [],
+        ambiguous: [
+          {
+            candidateId: 'same',
+            spotifyShowId: version,
+            spotifyTitle: 'Show',
+            spotifyPublisher: 'Host',
+            hubIds: [version],
+            options: [
+              {
+                title: version,
+                author: 'Host',
+                feedUrl: 'https://example.org/' + version,
+                siteUrl: 'https://example.org',
+                confidence: 0.5,
+                artworkUrl: null,
+              },
+            ],
+          },
+        ],
+      });
+      const resolve = vi.spyOn(api, 'resolveAmbiguousPodcast').mockRejectedValue(Error('offline'));
+      await click('add');
+      await click('loginTab');
+      await click('sync-spotify');
+      await click('resolve-podcast');
+      expect(document.querySelector('[data-testid=wizard] [role=alert]')).toBeTruthy();
+      version = 'new';
+      await click('sync-spotify');
+      expect(id('resolve-podcast').textContent).toContain('new');
+      expect(document.querySelector('[data-testid=wizard] [role=alert]')).toBeNull();
+      await click('resolve-podcast');
+      expect(resolve).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          spotifyShowId: 'new',
+          hubIds: ['new'],
+          feedUrl: 'https://example.org/new',
+        })
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 validates only an enabled WhatsApp URL and saves the changed settings alone', async () => {
+    const { db, api, click, el, change, document } = await phaseTwo();
+    try {
+      const save = vi.spyOn(api, 'saveWorkbenchSettings');
+      const previous = db.getWorkbenchSettings().whatsappSidecarUrl;
+      await click(el('#rail-open-settings-btn'));
+      await click('bridges');
+      const enabled = el('[data-testid=settings] section:last-of-type input[role=switch]');
+      await change(enabled, true);
+      await change(el('input[placeholder="http://127.0.0.1"]'), 'https://example.org');
+      const submit = el('[data-testid=settings] footer button');
+      await click(submit);
+      expect(el('#sidecar-error').textContent).toContain('127.0.0.1');
+      expect(save).not.toHaveBeenCalled();
+      await change(enabled, false);
+      await change(el('[data-testid=settings] textarea'), 'example');
+      await click(submit);
+      expect(save).toHaveBeenCalledWith({ telegramPublicChannels: ['example'] });
+      expect(db.getWorkbenchSettings().whatsappSidecarUrl).toBe(previous);
+      expect(document.querySelector('[data-testid=settings]')).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 retains dirty Telegram credentials on pending or failed writes, clearing only after success', async () => {
+    const { db, api, click, id, el, change, document } = await phaseTwo();
+    try {
+      const pause = pauseRequest();
+      const save = vi.spyOn(api, 'saveTelegramVault').mockImplementationOnce(async () => {
+        await pause.pending;
+        throw Error('keyring unavailable');
+      });
+      await click(el('#rail-open-settings-btn'));
+      await click('bridges');
+      const token = '123456789:' + 'x'.repeat(32);
+      await change(el('#tg-bot-token-input'), token);
+      await click('general');
+      await click(el('[data-testid=settings] footer button'));
+      expect(el('[data-testid=settings] [role=alert]')).toBeTruthy();
+      const input = el('#tg-bot-token-input') as HTMLInputElement;
+      await click('save-vault');
+      expect(input.value).toBe(token);
+      expect((id('save-vault') as HTMLButtonElement).disabled).toBe(true);
+      await act(async () => pause.resume());
+      expect(input.value).toBe(token);
+      await click('save-vault');
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(input.value).toBe('');
+      await click(el('[data-testid=settings] footer button'));
+      expect(document.querySelector('[data-testid=settings]')).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 traps focus on the outer visible summary until the disclosure opens', async () => {
+    const { document } = setupLinkedomGlobals();
+    const { useDialogFocusTrap } = await import('../src/renderer/components/Overlays.js');
+    function Nested() {
+      const ref = React.useRef<HTMLDivElement>(null);
+      useDialogFocusTrap(true, true, ref);
+      return (
+        <div ref={ref}>
+          <details id="outer">
+            <summary id="first">Visible</summary>
+            <details>
+              <summary id="inner">Nested</summary>
+              <input />
+            </details>
+          </details>
+          <input hidden />
+          <button tabIndex={-1}>Skip</button>
+          <button id="last">Done</button>
+          <details hidden>
+            <summary>Hidden</summary>
+          </details>
+        </div>
+      );
+    }
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<Nested />));
+    expect(document.activeElement?.id).toBe('first');
+    dispatchDomKeyDown(document, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement?.id).toBe('last');
+    dispatchDomKeyDown(document, { key: 'Tab' });
+    expect(document.activeElement?.id).toBe('first');
+    document.getElementById('outer')!.setAttribute('open', '');
+    const { dialogControls } = await import('../src/renderer/components/Overlays.js');
+    expect(dialogControls(document.getElementById('root')!).map((el) => el.id)).toEqual([
+      'first',
+      'inner',
+      'last',
+    ]);
+  });
+
+  it('0.2.2 groups notifications above a native view, retries, dismisses, and closes on outside click and Escape', async () => {
+    const { db, api, click, id, el, key, document, mock } = await phaseTwo();
+    try {
+      const retry = vi.fn(async () => ({
+        report: {
+          seededSources: 0,
+          syncedSources: 0,
+          totalItems: 1,
+          upsertedItems: 0,
+          errors: Array.from({ length: 500 }, (_, i) => 'Creator ' + i + ': Bilibili HTTP 403'),
+        },
+        unreadCounts: db.getUnreadCounts(),
+      }));
+      api.syncAllSources = retry;
+      expect(id('notifications-bell').querySelector('b')).toBeNull();
+      await click(el('#rail-sync-all-btn'));
+      expect(document.querySelector('.stream-head .warning,.stream-list .issues')).toBeNull();
+      expect(id('notifications-bell').textContent).toBe('99+');
+      await click('notifications-bell');
+      expect(document.activeElement).toBe(id('notifications-popover'));
+      expect(mock.geometryCalls.at(-1)?.occlusionCount).toBeGreaterThan(0);
+      expect(id('notifications-popover').querySelectorAll('.diagnostic')).toHaveLength(1);
+      expect(el('.diagnostic').textContent).toContain('×500');
+      expect(el('.diagnostic').querySelectorAll('li')).toHaveLength(8);
+      await click(el('.diagnostic button'));
+      expect(retry).toHaveBeenCalledTimes(2);
+      await key('Escape');
+      expect(id('notifications-bell').getAttribute('aria-expanded')).toBe('false');
+      await click('notifications-bell');
+      await act(async () => {
+        document.body.dispatchEvent(new Event('mousedown', { bubbles: true }));
+      });
+      expect(document.querySelector('[data-testid=notifications-popover]')).toBeNull();
+      await click('notifications-bell');
+      await click(el('.notifications header button:nth-of-type(2)'));
+      expect(id('notifications-popover').textContent).toContain('所有订阅源运行正常');
+      expect(id('notifications-popover').querySelectorAll('button')).toHaveLength(1);
+      expect(el('.notifications button').getAttribute('aria-label')).toBe(
+        dictionaries['zh-CN'].close
+      );
+      expect(id('notifications-bell').querySelector('b')).toBeNull();
+      await key('Escape');
+      await click(el('#rail-sync-all-btn'));
+      expect(id('notifications-bell').textContent).toBe('99+');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 retries only the failed sources in one diagnostic card and retains unrelated errors', async () => {
+    const { api, db, first, second, click, el, document } = await phaseTwo();
+    try {
+      const errors = [first.source.id + ': HTTP 403', second.source.id + ': HTTP 429'];
+      api.syncAllSources = async () => ({
+        report: { seededSources: 0, syncedSources: 0, totalItems: 1, upsertedItems: 0, errors },
+        unreadCounts: db.getUnreadCounts(),
+      });
+      const retry = vi.fn(async () => ({
+        syncedOk: 1,
+        syncFailed: 0,
+        syncErrors: [],
+        failedSourceIds: [],
+        unreadCounts: db.getUnreadCounts(),
+      }));
+      api.syncSources = retry;
+      await click(el('#rail-sync-all-btn'));
+      await click('notifications-bell');
+      expect(document.querySelectorAll('.diagnostic')).toHaveLength(2);
+      await click(el('.diagnostic button'));
+      expect(retry).toHaveBeenCalledWith([first.source.id]);
+      expect(document.querySelectorAll('.diagnostic')).toHaveLength(1);
+      expect(el('.diagnostic').textContent).toContain('HTTP 429');
+      await click(el('.diagnostic button'));
+      expect(retry).toHaveBeenLastCalledWith([second.source.id]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 previews Takeout CSV and imports only checked rows including quoted titles', async () => {
+    const { api, db, click, el, change, document } = await phaseTwo();
+    try {
+      const submit = vi.fn(async () => ({
+        totalParsed: 1,
+        imported: 1,
+        updated: 0,
+        skipped: 0,
+        unreadCounts: db.getUnreadCounts(),
+      }));
+      api.importOpmlOrCsv = submit;
+      await click('add');
+      await click('bulkTab');
+      await change(el('#import-format-select'), 'youtube_csv');
+      await change(
+        el('#opml-csv-textarea'),
+        [
+          'Channel Id,Channel Url,Channel Title',
+          'UCbfYPyITQ-7l4upoX8nvctg,,First',
+          'UCsBjURrPoezykLs9EqgamOA,,"Second, ""quoted"""',
+        ].join('\n')
+      );
+      await click(el('#sources-batch-import-btn'));
+      expect(submit).not.toHaveBeenCalled();
+      expect(document.querySelectorAll('.checks input')).toHaveLength(2);
+      await change(el('.checks input'), false);
+      await click(el('#sources-batch-import-btn'));
+      expect(submit).toHaveBeenCalledWith(
+        'youtube_csv',
+        '"UCsBjURrPoezykLs9EqgamOA","https://www.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA","Second, ""quoted"""'
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 reads after login, filters the picker, selects just one creator and a Hub and defaults small lists safely', async () => {
+    const { db, api, click, el, id, change, document } = await phaseTwo();
+    try {
+      const legacy = vi.spyOn(api, 'syncSessionSubscriptions');
+      const candidates = Array.from({ length: 12 }, (_, i) => ({
+        title: 'Creator ' + i,
+        platform: 'bilibili' as const,
+        uid: String(1100 + i),
+        id: 'uid:' + (1100 + i),
+        alreadySubscribed: i < 2,
+      }));
+      api.openProviderLogin = async () => ({
+        committed: true,
+        activeTarget: 'media',
+        visible: true,
+        currentUrl: null,
+        embeddedFocused: false,
+        isLoading: false,
+        lastBlockedUrl: null,
+      });
+      api.discoverSessionSubscriptions = async (platform) => ({
+        platform,
+        authenticated: true,
+        candidates,
+        warnings: ['已读取前 500 位关注'],
+      });
+      const selected = vi.fn(async () => ({
+        platform: 'bilibili' as const,
+        authenticated: true,
+        warnings: [],
+        ambiguous: [],
+        imported: 1,
+        updated: 0,
+        skipped: 0,
+        unreadCounts: db.getUnreadCounts(),
+      }));
+      api.importSelectedSessionSubscriptions = selected;
+      await click('add');
+      expect((id('detect') as HTMLButtonElement).disabled).toBe(true);
+      await change(el('#add-src-url'), 'uid:1100');
+      expect((id('detect') as HTMLButtonElement).disabled).toBe(false);
+      await click('loginTab');
+      expect(document.activeElement).toBe(id('loginTab'));
+      expect(id('login-bilibili').classList.contains('primary')).toBe(true);
+      expect(id('sync-bilibili').classList.contains('secondary')).toBe(true);
+      expect(document.querySelectorAll('.login-shortcuts button')).toHaveLength(4);
+      await click('login-bilibili');
+      await click('sync-login');
+      expect(id('subscription-picker').textContent).toContain('已读取 12 位关注（2 位已在工作台）');
+      expect((id('import-selected') as HTMLButtonElement).disabled).toBe(true);
+      expect(selected).not.toHaveBeenCalled();
+      expect(legacy).not.toHaveBeenCalled();
+      await click(el('.filter-row button:nth-child(3)'));
+      expect(document.querySelectorAll('.choice-row')).toHaveLength(2);
+      expect((id('candidate-uid:1100') as HTMLInputElement).disabled).toBe(true);
+      await click(el('.filter-row button:nth-child(2)'));
+      await change(el('.list-search input'), '1111');
+      expect(document.querySelectorAll('.choice-row')).toHaveLength(1);
+      await click(el('.filter-row .push'));
+      await click(el('.picker .choice-list + .row button'));
+      await click('manage');
+      await click('loginTab');
+      expect(id('import-selected').textContent).toContain('(1)');
+      expect(el('.picker .choice-list + .row button').getAttribute('aria-pressed')).toBe('true');
+      await click('import-selected');
+      expect(selected).toHaveBeenCalledWith({
+        platform: 'bilibili',
+        candidates: [candidates[11]],
+        hubIds: ['research'],
+      });
+      candidates.splice(4);
+      expect(id('sync-bilibili').classList.contains('primary')).toBe(true);
+      expect(id('login-bilibili').classList.contains('secondary')).toBe(true);
+      await click('sync-bilibili');
+      expect(id('import-selected').textContent).toContain('(2)');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 batches only filtered sources and exposes theme cards, settings tabs and pane reset', async () => {
+    const { db, api, click, id, el, document, key, change } = await phaseTwo();
+    try {
+      const unsubscribe = vi.spyOn(api, 'unsubscribeSources');
+      const before = db.listSources();
+      await click('add');
+      await click('manage');
+      await change(el('.list-search input'), 'Alpha');
+      await click(el('.filter-row .push'));
+      await click('batch-unsubscribe');
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+      expect(db.listSources()).toEqual(before.filter((s) => s.title !== 'Alpha'));
+      await key('Escape');
+      await click('open-packs');
+      expect(document.querySelectorAll('.theme-card')).toHaveLength(3);
+      expect(id('preview-theme-matcha').querySelectorAll('i')).toHaveLength(3);
+      await click('preview-theme-matcha');
+      expect(id('preview-theme-matcha').getAttribute('aria-pressed')).toBe('true');
+      await click('extensions');
+      expect(el('.pack-card')).toBeTruthy();
+      await key('Escape');
+      await click(el('#rail-open-settings-btn'));
+      expect(id('settings').querySelectorAll('[role=tab]')).toHaveLength(3);
+      expect(document.querySelector('#setting-dsh-model')).toBeNull();
+      db.saveWorkbenchSettings({ streamWidth: 400 });
+      await click('reset-panes');
+      expect(db.getWorkbenchSettings().streamWidth).toBeNull();
+      await click('settings-assistant');
+      expect(el('#setting-dsh-model')).toBeTruthy();
+      await click('bridges');
+      expect(el('#tg-bot-token-input')).toBeTruthy();
+      expect(document.querySelector('#setting-dsh-model')).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('uses localized pack counts and promotes subscription only for enabled packs', async () => {
+    const { db, click, id, key } = await phaseTwo();
+    try {
+      expect(dictionaries['zh-CN']).toMatchObject({
+        sourcesCount: '个订阅源',
+        actionsCount: '个快捷操作',
+      });
+      expect(dictionaries['en-US']).toMatchObject({
+        sourcesCount: 'sources',
+        actionsCount: 'actions',
+      });
+      await click('open-packs');
+      await click('extensions');
+      const card = () => id('pack-developer');
+      expect(card().querySelector('small')?.textContent).toBe('2 个订阅源 · 1 个快捷操作');
+      expect(card().querySelector('.pack-enabled')?.textContent).toBe('已启用');
+      expect(card().querySelector('.primary')?.textContent).toBe('一键订阅包内源');
+      const toggle = () => card().querySelector<HTMLElement>('button.secondary')!;
+      expect(toggle().textContent).toBe('停用');
+      await click(toggle());
+      expect(toggle().textContent).toBe('启用');
+      expect(card().querySelector('.primary, .pack-enabled')).toBeNull();
+      await key('Escape');
+      await click('language');
+      await click('open-packs');
+      await click('extensions');
+      expect(card().querySelector('small')?.textContent).toBe('2 sources · 1 action');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('labels Telegram by its inbound bridge independently of direct reply authorization', async () => {
+    const { db, api, click, id, el } = await phaseTwo();
+    try {
+      const cases = [
+        ['telegram_public_channel', '公开频道', 'Public channel'],
+        ['telegram_public_web', '公开频道', 'Public channel'],
+        ['telegram_bot_api', 'Bot 直发', 'Bot delivery'],
+        ['dbus_passive', '桌面通知', 'Desktop alerts'],
+      ].map(([bridgeType, zh, en]) => {
+        const message = db.upsertMessage({
+          platform: 'telegram',
+          threadName: '频道',
+          senderName: '频道',
+          bridgeType,
+          body: 'News',
+        }).record;
+        if (bridgeType !== 'telegram_public_channel')
+          db.recordOutgoingReply(message.id, 'Copied reply', 'copied_to_client');
+        return { thread: 'thread-' + message.bridgeSourceId, zh, en };
+      });
+      api.listMessages = async () => db.listMessages();
+      await click('nav-messages');
+      for (const lang of ['zh', 'en'] as const) {
+        if (lang === 'en') await click('language');
+        for (const test of cases) {
+          await click(test.thread);
+          expect(el('.chat-name small').textContent).toContain('Telegram · ' + test[lang]);
+          if (lang === 'en' && test.en === 'Public channel')
+            expect(el('.chat-name small').textContent).toMatch(/ · (1 message|2 messages)$/);
+          expect(id('reply-primary').textContent).toBe(
+            lang === 'zh' ? '复制并切回 Telegram' : 'Copy & focus Telegram'
+          );
+        }
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 renders one row per conversation, marks the thread read, guards IME, drafts, and persists a copied reply', async () => {
+    const { db, api, click, id, el, document, change } = await phaseTwo();
+    try {
+      const receive = (name: string, body: string, senderName = name) =>
+        db.upsertMessage({
+          platform: 'wechat',
+          threadName: name,
+          senderName,
+          body,
+          bridgeType: 'dbus_passive',
+        }).record;
+      const a = receive('爸爸', 'first');
+      receive('爸爸', 'second');
+      const group = receive('三人群', 'hello', '李四');
+      api.listMessages = async () => db.listMessages();
+      const copy = vi.fn(async (_platform: MessagePlatform, text: string, messageId?: string) => ({
+        copied: true,
+        windowFocused: true,
+        toastMessage: 'ok',
+        echo: db.recordOutgoingReply(messageId!, text, 'copied_to_client'),
+      }));
+      api.copyDraftAndFocus = copy;
+      api.triageMessage = async (msg) => ({
+        message: db.saveMessageTriage(msg, 'summary', 'draft text', 'local_extractive'),
+        unreadCounts: db.getUnreadCounts(),
+      });
+      await click('nav-messages');
+      expect(document.querySelectorAll('.thread-row')).toHaveLength(2);
+      const dm = id('thread-' + a.bridgeSourceId);
+      expect(dm.querySelector('.thread-avatar')?.textContent).toBe('爸');
+      expect(dm.querySelector('.thread-lines strong + .thread-platform')?.textContent).toBe('微信');
+      expect(document.querySelector('.thread-avatar small')).toBeNull();
+      expect(dm.textContent?.match(/爸爸/g)).toHaveLength(1);
+      expect(id('thread-' + group.bridgeSourceId).textContent).toContain('李四：hello');
+      await click(dm);
+      expect(id('reply-primary').textContent).toBe('复制并切回微信');
+      expect(el('.composer-box textarea')).toBe(id('message-draft'));
+      expect(el('.composer-box .draft-ai').textContent).toBe('AI 起草');
+      expect(db.getUnreadCounts().messages).toBe(1);
+      expect(document.querySelectorAll('.chat-entry')).toHaveLength(2);
+      expect(el('.chat-timeline').textContent).not.toContain('爸爸');
+      await click(el('.chat-composer button'));
+      const input = id('message-draft') as HTMLTextAreaElement;
+      expect(input.value).toBe('draft text');
+      expect(el('.chat-summary').textContent).toContain('summary');
+      await change(input, 'new draft');
+      const press = (mod?: Record<string, unknown>) => pressComposerEnter(input, mod);
+      for (const mod of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+        await press(mod);
+        expect(copy).not.toHaveBeenCalled();
+      }
+      await press();
+      expect(copy).toHaveBeenCalledTimes(1);
+      expect(el('.chat-entry.outgoing').textContent).toContain('new draft');
+      expect(el('.chat-entry.outgoing').textContent).toContain('已复制待粘贴');
+      expect(db.getUnreadCounts().messages).toBe(1);
+      expect(input.value).toBe('');
+      await click('assistant-toggle');
+      expect(id('context-conversation').getAttribute('aria-selected')).toBe('true');
+      await click('bridge-settings');
+      expect(id('bridges').getAttribute('aria-selected')).toBe('true');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('0.2.2 distinguishes sidecar submission from delivery and preserves a failed draft', async () => {
+    const { db, api, click, id, el, document, change } = await phaseTwo();
+    try {
+      const message = db.upsertMessage({
+        platform: 'whatsapp',
+        threadName: 'Alice',
+        senderName: 'Alice',
+        bridgeType: 'whatsapp_sidecar',
+        meta: { chatId: 'alice@local', accountId: 'me', sidecarEndpoint: db.getWorkbenchSettings().whatsappSidecarUrl },
+        body: 'Call?',
+      }).record;
+      api.listMessages = async () => db.listMessages();
+      const send = vi.fn<MeridianBridgeApi['sendWhatsAppReply']>()
+        .mockRejectedValueOnce(Error('Sidecar offline'))
+        .mockImplementation(async (_, body, messageId) => ({
+          ok: true,
+          delivery: 'ws_transport_submitted',
+          remoteConfirmed: false,
+          echo: db.recordOutgoingReply(messageId!, body, 'submitted'),
+        }));
+      api.sendWhatsAppReply = send;
+      await click(el('#rail-open-settings-btn'));
+      await click('bridges');
+      await change(el('[data-testid=settings] section:last-of-type input[role=switch]'), true);
+      await click(el('[data-testid=settings] footer button'));
+      await click('nav-messages');
+      await click(el('.thread-row'));
+      expect(document.querySelector('.chat-composer input')).toBeNull();
+      await change(id('message-draft'), 'Yes');
+      await click('reply-primary');
+      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('Yes');
+      expect(document.querySelector('.chat-entry.outgoing')).toBeNull();
+      await click('reply-primary');
+      expect(send).toHaveBeenLastCalledWith('alice@local', 'Yes', message.id);
+      expect(el('.chat-entry.outgoing').textContent).toContain('已提交，等待确认');
+      expect(db.listMessages().filter(m => m.meta.direction === 'outgoing')).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
   it('0.2.1 keeps video switches embedded, resets peeks on Escape and shields resizes and dialogs', async () => {
     const { win, document } = setupLinkedomGlobals(1440);
     const h = createBaseMockBridge();
@@ -757,6 +1721,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     expect(h.geometryCalls.at(-1)?.occlusionCount).toBe(0);
     for (const trigger of [
       '[data-testid=add]',
+      '[data-testid=notifications-bell]',
       '#rail-open-settings-btn',
       '[data-testid=new-hub]',
     ]) {
@@ -1125,8 +2090,11 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     const fetch = vi.spyOn(network, 'safeFetchText').mockImplementation(async (feed) => ({
       status: 200,
       finalUrl: feed,
-      contentType: 'application/rss+xml',
-      text: `<rss><channel><item><title>Systems</title><link>${url}</link></item></channel></rss>`,
+      contentType: 'application/json',
+      text: JSON.stringify({
+        code: 0,
+        data: { archives: [{ title: 'Systems', bvid: 'BV1xx411c7mD', pubdate: 1700000000 }] },
+      }),
     }));
     try {
       const { previewSource } = await import('../src/core/pipelines/registry.js');
@@ -1143,12 +2111,19 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         feedUrl: record.feedUrl,
       });
       await click('open-packs');
+      await click('extensions');
+      await click(el('.pack-import summary'));
       await change(id('manifest'), JSON.stringify(pack));
       await click('preview-pack');
       await click('install-pack');
       await click(el('[data-testid=pack-' + pack.id + '] button'));
       const imported = db.listSources().find((s) => s.canonicalHandle === record.canonicalHandle);
       expect(imported).toMatchObject({ platform: 'bilibili', connectorId: 'bilibili' });
+      await act(async () => {
+        await vi.waitFor(() => expect(db.listItems({ partition: 'video' })).toHaveLength(1), {
+          timeout: 2500,
+        });
+      });
       const [video] = db.listItems({ partition: 'video' });
       expect(video).toMatchObject({ platform: 'bilibili', sourceId: imported!.id, mediaUrl: url });
       await key('Escape');
@@ -1181,6 +2156,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         for (const listener of feedListeners) listener({ platform: 'feeds', phase: 'completed' });
       });
       await click('add');
+      await click('manage');
       for (const host of ['one.org', 'two.org'])
         expect(id('wizard').textContent).toContain('News · ' + host);
       await key('Escape');
@@ -1357,8 +2333,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         ambiguous: [],
         warnings: ['YouTube 请求失败 HTTP 429，请稍后重试'],
       });
-      api.syncSources = vi.fn(async () => ({
-        syncedOk: 2,
+      api.syncSources = vi.fn(async (ids: string[]) => ({
+        syncedOk: ids.length,
         syncFailed: 0,
         syncErrors: [],
         failedSourceIds: [],
@@ -1460,6 +2436,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     try {
       const settings = () => click(el('#rail-open-settings-btn'));
       await settings();
+      await click('settings-assistant');
       await click(
         Array.from(id('settings').querySelectorAll('button')).find(
           (b) => b.textContent === dictionaries['zh-CN'].purge
@@ -1468,6 +2445,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       expect(id('settings').textContent).toContain('确认清除助手历史');
       await key('Escape');
       await settings();
+      await click('settings-assistant');
       expect(id('settings').textContent).not.toContain('确认清除助手历史');
       await act(async () => {
         dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
@@ -1801,6 +2779,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       await click('theme-matcha');
       expect(document.documentElement.getAttribute('data-theme')).toBe('matcha');
       await click('open-packs');
+      await click('extensions');
+      await click(el('.pack-import summary'));
       await change(
         id('manifest'),
         JSON.stringify({
@@ -1822,6 +2802,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       expect(id('result').textContent).toContain('Note');
       await key('Escape');
       await click('open-packs');
+      await click('extensions');
       await click(el('[data-testid=pack-forest] button'));
       expect(document.querySelector('[data-testid="action-forest:note"]')).toBeNull();
       expect(db.getWorkbenchSettings().customThemeId).toBeNull();
@@ -2043,6 +3024,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       await click('add');
       await click('loginTab');
       expect(id('wizard').textContent).toContain('检测到登录记录');
+      expect(id('login-bilibili').classList.contains('secondary')).toBe(true);
+      expect(id('sync-bilibili').classList.contains('primary')).toBe(true);
       for (const p of ['bilibili', 'youtube', 'spotify']) {
         await click('login-' + p);
         expect(document.getElementById('stage-embed-slot')).toBeTruthy();
@@ -2130,7 +3113,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       api.subscribeSource = subscribe;
       await change(el('#add-src-kind'), 'document');
       await change(el('.checks input'), true);
-      await change(el('.sources-add-form > label input[type=checkbox]'), true);
+      await change(el('.sources-add-form .inset-card > label input[type=checkbox]'), true);
       await submit();
       const source = db.listSources().find((s) => s.canonicalHandle === 'github:owner/project:releases')!;
       expect(source).toMatchObject({ muteFromAll: true, config: { medium: 'document' } });
@@ -2269,7 +3252,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
 
     // Even with zero podcast items, the authentication stage mounts `#stage-embed-slot`!
     expect(document.getElementById('stage-embed-slot')).not.toBeNull();
-    expect(document.body.textContent).toContain('我已登录，立即同步订阅');
+    expect(document.body.textContent).toContain('已完成登录，读取关注');
   });
 
   it('prevents stale Discovery & Copilot responses from overwriting switched selections (P1-18), enforces nested overlay Escape/IME order & Command Palette focus sync (P1-24..P1-26)', async () => {
@@ -2597,7 +3580,9 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     await act(async () => {
       pubCard.click();
     });
-    expect(document.body.textContent).not.toContain('经已验证 Bot 发送至会话');
+    expect(
+      document.querySelector('[data-testid=reply-primary]')?.getAttribute('title')
+    ).not.toContain('经已验证 Bot 发送至会话');
 
     // Select verified Bot API message -> direct Bot send button IS rendered with destination chat_id!
     const botCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
@@ -2606,7 +3591,9 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     await act(async () => {
       botCard.click();
     });
-    expect(document.body.textContent).toContain('经已验证 Bot 发送至会话 987654321');
+    expect(document.querySelector('[data-testid=reply-primary]')?.getAttribute('title')).toBe(
+      '经已验证 Bot 发送至会话 987654321'
+    );
 
     // Real TelegramCredentialVault public destination metadata check
     const vault = new TelegramCredentialVault(path.join(tmpDir, 'vault'), {
@@ -2954,7 +3941,9 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       dispatchDomKeyDown(win, { key: '7' });
     });
     expect(document.body.textContent).toContain('Message lacking botId metadata');
-    expect(document.body.textContent).not.toContain('经已验证 Bot 发送至会话');
+    expect(
+      document.querySelector('[data-testid=reply-primary]')?.getAttribute('title')
+    ).not.toContain('经已验证 Bot 发送至会话');
 
     // 8. `P0-R2-01` & `P2-05`: Execute bulk OPML & CSV submissions with `globalThis.Buffer = undefined`!
     const savedBuffer = (globalThis as Record<string, unknown>).Buffer;
@@ -3399,24 +4388,30 @@ process.exit(0);
     // PDF stage MUST still own `#stage-embed-slot` (`meridian-pdf-ephemeral`, NOT `persist:meridian-media`)!
     expect(document.getElementById('stage-embed-slot')).toBeTruthy();
     expect(document.getElementById('stage-embed-slot')?.dataset.target).toBe('pdf');
-    expect(document.body.textContent).toContain('1 条同步提示');
+    expect(
+      document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')?.title
+    ).toBe('1 条同步提示');
 
     // 5. `P1-17`: Retry Spotify warning -> clean retry clears diagnostic banner; then Telegram error routes `重试同步` to `syncTelegramNow`
-    const issuesPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-      (b) => (b.textContent ?? '').includes('条同步提示')
+    const issuesPill = document.querySelector<HTMLButtonElement>(
+      '[data-testid=notifications-bell]'
     )!;
     await act(async () => {
       issuesPill.click();
     });
     const retryDiagBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent === '重试同步'
+      (b) => b.textContent === '全部重试'
     )!;
     await act(async () => {
       retryDiagBtn.click();
       await new Promise((r) => setTimeout(r, 20));
     });
     expect(spotifySyncCount).toBe(2);
-    expect(document.body.textContent).not.toContain('条同步提示');
+    expect(
+      document
+        .querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')
+        ?.querySelector('b')
+    ).toBeNull();
 
     let tgSyncCalls = 0;
     let generalSyncCalls = 0;
@@ -3448,16 +4443,18 @@ process.exit(0);
       await new Promise((r) => setTimeout(r, 20));
     });
     expect(tgSyncCalls).toBe(1);
-    expect(document.body.textContent).toContain('1 条同步提示');
+    expect(
+      document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')?.title
+    ).toBe('1 条同步提示');
 
-    const tgIssuesPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-      (b) => (b.textContent ?? '').includes('条同步提示')
+    const tgIssuesPill = document.querySelector<HTMLButtonElement>(
+      '[data-testid=notifications-bell]'
     )!;
     await act(async () => {
       tgIssuesPill.click();
     });
     const tgRetryBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent === '重试同步'
+      (b) => b.textContent === '全部重试'
     )!;
     await act(async () => {
       tgRetryBtn.click();
@@ -3465,7 +4462,11 @@ process.exit(0);
     });
     expect(tgSyncCalls).toBe(2);
     expect(generalSyncCalls).toBe(0);
-    expect(document.body.textContent).not.toContain('条同步提示');
+    expect(
+      document
+        .querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')
+        ?.querySelector('b')
+    ).toBeNull();
 
     // 6. `P1-24` & `P1-26`: Open Settings -> focus `#setting-dsh-model` -> open Command Palette (`Ctrl+K`) -> mixed pointer hover on `#palette-opt-3` syncs DOM focus -> Escape restores `#setting-dsh-model`!
     const settingsBtn = document.querySelector<HTMLButtonElement>('#rail-open-settings-btn')!;
@@ -3474,6 +4475,9 @@ process.exit(0);
       settingsBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('[data-testid=settings-assistant]')!.click()
+    );
     const dshModelSelect = document.getElementById('setting-dsh-model') as HTMLSelectElement;
     expect(dshModelSelect).toBeTruthy();
     dshModelSelect.focus();
@@ -3814,7 +4818,9 @@ process.exit(0);
       runSpotCmd().click();
       await new Promise((r) => setTimeout(r, 15));
     });
-    expect(document.body.textContent).toContain('1 条同步提示');
+    expect(
+      document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')?.title
+    ).toBe('1 条同步提示');
 
     // Retry Spotify -> transitions to login stage -> stale `invalid_surface` diagnostic MUST clear!
     await act(async () => {
@@ -3826,7 +4832,11 @@ process.exit(0);
       await new Promise((r) => setTimeout(r, 15));
     });
     expect(document.getElementById('stage-embed-slot')).toBeTruthy();
-    expect(document.body.textContent).not.toContain('条同步提示');
+    expect(
+      document
+        .querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')
+        ?.querySelector('b')
+    ).toBeNull();
 
     // (b) `P1-04` Bug B: Start post-login sync on Spotify auth stage (suspended), open native `videoItem`, then resolve Spotify sync!
     let resolveDelayedAuthSync!: () => void;
@@ -3843,9 +4853,9 @@ process.exit(0);
             warnings: [],
           });
       });
-    const postLoginSyncBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => (b.textContent ?? '').includes('我已登录，立即同步订阅')
-    )!;
+    const postLoginSyncBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('button')
+    ).find((b) => (b.textContent ?? '').includes('已完成登录，读取关注'))!;
     await act(async () => {
       postLoginSyncBtn.click();
     });
@@ -3952,15 +4962,17 @@ process.exit(0);
       dispatchDomKeyDown(win, { key: 'Escape' });
       await new Promise((r) => setTimeout(r, 15));
     });
-    expect(document.body.textContent).toContain('1 条同步提示');
-    const srcIssuesPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-      (b) => (b.textContent ?? '').includes('条同步提示')
+    expect(
+      document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')?.title
+    ).toBe('1 条同步提示');
+    const srcIssuesPill = document.querySelector<HTMLButtonElement>(
+      '[data-testid=notifications-bell]'
     )!;
     await act(async () => {
       srcIssuesPill.click();
     });
     const srcRetryBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent === '重试同步'
+      (b) => b.textContent === '全部重试'
     )!;
     await act(async () => {
       srcRetryBtn.click();
@@ -3968,7 +4980,11 @@ process.exit(0);
     });
     expect(syncedSourceBatches).toEqual([['src_specific_retry_42']]);
     expect(syncAllCalled).toBe(0);
-    expect(document.body.textContent).not.toContain('条同步提示');
+    expect(
+      document
+        .querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')
+        ?.querySelector('b')
+    ).toBeNull();
 
     // 5. `P1-18` & `P1-24`: At `1280px`, focus `#toolbar-toggle-copilot-btn` -> `Ctrl+J` opens Copilot drawer -> start Copilot question on `videoItem` -> switch to `newsletterItem` (busy state MUST NOT carry over!) -> open `Ctrl+K` Palette -> close lower Copilot drawer (`Ctrl+J`) -> `Escape` on Palette restores `#toolbar-toggle-copilot-btn`!
     const selectCardByTitle = async (substr: string) => {
@@ -4419,9 +5435,9 @@ process.exit(0);
     expect(document.getElementById('stage-embed-slot')).toBeTruthy();
 
     // Call 2: Start post-login sync from auth stage #1 (suspended)
-    const postLoginSyncBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => (b.textContent ?? '').includes('我已登录，立即同步订阅')
-    )!;
+    const postLoginSyncBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('button')
+    ).find((b) => (b.textContent ?? '').includes('已完成登录，读取关注'))!;
     expect(postLoginSyncBtn).toBeTruthy();
     await act(async () => {
       postLoginSyncBtn.click();
@@ -4526,8 +5542,8 @@ process.exit(0);
       await new Promise((r) => setTimeout(r, 15));
     });
 
-    const issuesBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-      (b) => (b.textContent ?? '').includes('条同步提示')
+    const issuesBtn = document.querySelector<HTMLButtonElement>(
+      '[data-testid=notifications-bell]'
     )!;
     expect(issuesBtn).toBeTruthy();
     await act(async () => {
@@ -4536,7 +5552,7 @@ process.exit(0);
     });
 
     const retry251Btn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent === '重试同步'
+      (b) => b.textContent === '全部重试'
     )!;
     await act(async () => {
       retry251Btn.click();
@@ -4550,7 +5566,7 @@ process.exit(0);
     retryRound = 1;
     const retryRemaining2Btn = Array.from(
       document.querySelectorAll<HTMLButtonElement>('button')
-    ).find((b) => b.textContent === '重试同步')!;
+    ).find((b) => b.textContent === '全部重试')!;
     await act(async () => {
       retryRemaining2Btn.click();
       await new Promise((r) => setTimeout(r, 25));
@@ -4769,13 +5785,11 @@ process.exit(0);
     };
     const findImportRetryBtn = () =>
       Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-        (b) => b.textContent === '重试同步'
+        (b) => b.textContent === '全部重试'
       );
     // Open issues drawer if closed
     if (!findImportRetryBtn()) {
-      const pill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-        (b) => (b.textContent ?? '').includes('条同步提示')
-      )!;
+      const pill = document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')!;
       await act(async () => {
         pill.click();
         await new Promise((r) => setTimeout(r, 10));
@@ -5013,10 +6027,20 @@ process.exit(0);
       (document.getElementById('sources-batch-import-btn') as HTMLButtonElement).click();
       await new Promise((r) => setTimeout(r, 15));
     });
+    const showDiagnostics = async () => {
+      if (!document.querySelector('[data-testid=notifications-popover]'))
+        await act(async () =>
+          document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')!.click()
+        );
+    };
+    await showDiagnostics();
     // While `listSources` is STILL pending, `'Immediate commit diagnostic before listSources resolves'` MUST already be visible!
     expect(document.body.textContent).toContain(
       'Immediate commit diagnostic before listSources resolves'
     );
+    await act(async () => {
+      dispatchDomKeyDown(win, { key: 'Escape' });
+    });
     await act(async () => {
       releaseSlowListSources();
       await new Promise((r) => setTimeout(r, 20));
@@ -5066,9 +6090,7 @@ process.exit(0);
     });
 
     if (!findImportRetryBtn()) {
-      const pill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-        (b) => (b.textContent ?? '').includes('条同步提示')
-      )!;
+      const pill = document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')!;
       await act(async () => {
         pill.click();
         await new Promise((r) => setTimeout(r, 10));
@@ -5330,9 +6352,7 @@ process.exit(0);
     });
 
     if (!findImportRetryBtn()) {
-      const pill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-        (b) => (b.textContent ?? '').includes('条同步提示')
-      )!;
+      const pill = document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')!;
       await act(async () => {
         pill.click();
         await new Promise((r) => setTimeout(r, 10));
@@ -5355,6 +6375,7 @@ process.exit(0);
     });
     expect(spotifyInvocations).toBe(3);
     expect(syncAllInvocations).toBe(3);
+    await showDiagnostics();
     expect(document.body.textContent).toContain('Malformed remote OPML payload');
 
     // 9. Round-10 `P1-17`:
@@ -5403,6 +6424,7 @@ process.exit(0);
       dispatchDomKeyDown(win, { key: 'Escape' });
       await new Promise((r) => setTimeout(r, 15));
     });
+    await showDiagnostics();
     expect(document.body.textContent).toContain('Malformed remote OPML payload');
 
     //    (b) Concurrent completion race:
@@ -5486,9 +6508,7 @@ process.exit(0);
     });
 
     if (!findImportRetryBtn()) {
-      const pill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-        (b) => (b.textContent ?? '').includes('条同步提示')
-      )!;
+      const pill = document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')!;
       await act(async () => {
         pill.click();
         await new Promise((r) => setTimeout(r, 10));
@@ -5621,9 +6641,7 @@ process.exit(0);
     };
 
     if (!findImportRetryBtn()) {
-      const pill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-        (b) => (b.textContent ?? '').includes('条同步提示')
-      )!;
+      const pill = document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')!;
       await act(async () => {
         pill.click();
         await new Promise((r) => setTimeout(r, 10));
@@ -5670,9 +6688,7 @@ process.exit(0);
       railSyncBtn.click();
       await new Promise((r) => setTimeout(r, 35));
     });
-    const dedupPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-      (b) => (b.textContent ?? '').includes('条同步提示')
-    );
-    expect(dedupPill?.textContent).toContain('8 条同步提示');
+    const dedupPill = document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]');
+    expect(dedupPill?.title).toBe('8 条同步提示');
   });
 });

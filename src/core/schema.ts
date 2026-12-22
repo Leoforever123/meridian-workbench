@@ -1,3 +1,6 @@
+import { establishedBilibiliAid, indexBilibiliHistory } from './bilibili-identity.js';
+import { hasWhatsAppChatConflict, threadKey } from '../shared/messages.js';
+import type { MessagePlatform } from '../shared/types.js';
 import { DatabaseSync } from 'node:sqlite';
 
 export const MIN_ELECTRON_MAJOR = 40;
@@ -713,7 +716,8 @@ function loadReconcilableItemRow(db: DatabaseSync, itemId: string): Reconcilable
 function mergeDuplicateItemRowsNonDestructively(
   db: DatabaseSync,
   survivingItemId: string,
-  obsoleteItemId: string
+  obsoleteItemId: string,
+  options: { keepOriginalDigest?: boolean } = {}
 ): void {
   const can = loadReconcilableItemRow(db, survivingItemId);
   const leg = loadReconcilableItemRow(db, obsoleteItemId);
@@ -847,7 +851,10 @@ function mergeDuplicateItemRowsNonDestructively(
   const mergedStar = Math.max(leg.is_starred, can.is_starred);
 
   const canProvRank = rankProvenance(can.ai_provenance, can.ai_digest_md);
-  const legProvRank = rankProvenance(leg.ai_provenance, leg.ai_digest_md);
+  const legProvRank =
+    options.keepOriginalDigest && can.ai_digest_md?.trim() && can.ai_digest_md !== leg.ai_digest_md
+      ? 0
+      : rankProvenance(leg.ai_provenance, leg.ai_digest_md);
   const scoreDigestMetaCompleteness = (row: ReconcilableItemRow): number =>
     (row.ai_grounding_json && row.ai_grounding_json.trim().length > 0 ? 2 : 0) +
     (row.ai_model_id && row.ai_model_id.trim().length > 0 ? 1 : 0);
@@ -961,6 +968,28 @@ function mergeDuplicateItemRowsNonDestructively(
 
   mergeCopilotThreadsOnDuplicateItem(db, can.id, leg.id);
   db.prepare('DELETE FROM items WHERE id = ?').run(leg.id);
+}
+
+export function mergeBilibiliItems(db: DatabaseSync, original: string, duplicate: string) {
+  const rows = db
+    .prepare('SELECT id, canonical_external_id, url FROM items WHERE id IN (?, ?)')
+    .all(original, duplicate);
+  if (rows.length !== 2) return;
+  const [a, b] = rows.map((row) => establishedBilibiliAid(db, row));
+  if (a && b && a !== b) return;
+
+  // The generic merger preserves reading flags, digest provenance and Copilot
+  // history. Move the newer many-to-many memberships before cascading deletes.
+  db.prepare(
+    `INSERT OR IGNORE INTO item_sources
+    SELECT ?, source_id FROM item_sources WHERE item_id=?`
+  ).run(original, duplicate);
+  db.prepare('UPDATE bilibili_aliases SET item_id=? WHERE item_id=?').run(original, duplicate);
+  db.prepare(
+    "UPDATE OR IGNORE syntheses SET scope_id=? WHERE scope_kind='item' AND scope_id=?"
+  ).run(original, duplicate);
+  db.prepare("DELETE FROM syntheses WHERE scope_kind='item' AND scope_id=?").run(duplicate);
+  mergeDuplicateItemRowsNonDestructively(db, original, duplicate, { keepOriginalDigest: true });
 }
 
 function reconcileLegacySourcesAndItems(
@@ -1517,4 +1546,107 @@ const phaseOneMigrations: Array<[number, (db: DatabaseSync) => void]> = [
       `);
     },
   ],
+  [
+    23,
+    (db) => {
+      // v19 made display names unique. Snapshot memberships before replacing
+      // the parent table (ON DELETE SET NULL / CASCADE), inside the migration.
+      db.exec(`
+        DROP TRIGGER IF EXISTS message_membership;
+        CREATE TEMP TABLE old_threads AS
+          SELECT id, bridge_source_id FROM messages;
+        CREATE TEMP TABLE old_hubs AS SELECT * FROM hub_bridge_sources;
+        CREATE INDEX old_hubs_source ON old_hubs(bridge_source_id);
+        DROP TABLE bridge_sources;
+        CREATE TABLE bridge_sources(
+          id TEXT PRIMARY KEY, platform TEXT NOT NULL, thread_name TEXT NOT NULL);
+      `);
+      const create = db.prepare(`INSERT INTO bridge_sources VALUES (?,?,?)
+        ON CONFLICT(id) DO UPDATE SET thread_name=excluded.thread_name`);
+      const assign = db.prepare('UPDATE messages SET bridge_source_id=? WHERE id=?');
+      const link = db.prepare(`INSERT OR IGNORE INTO hub_bridge_sources
+        SELECT hub_id, ? FROM old_hubs WHERE bridge_source_id=?`);
+      const rows = db.prepare(`SELECT m.id, m.platform, m.bridge_type, m.thread_name,
+        m.sender_name, m.meta_json, o.bridge_source_id FROM old_threads o
+        JOIN messages m ON m.id=o.id ORDER BY m.received_at, m.rowid`);
+      for (const row of rows.iterate()) {
+        const platform = row.platform as MessagePlatform;
+        const threadName = String(row.thread_name);
+        const old = row.bridge_source_id;
+        let meta = {};
+        try {
+          meta = JSON.parse(String(row.meta_json));
+        } catch {
+          /* legacy metadata */
+        }
+        const key = threadKey({
+          id: String(row.id),
+          platform,
+          threadName,
+          meta,
+          bridgeType: String(row.bridge_type),
+          senderName: String(row.sender_name),
+          bridgeSourceId: old && old !== platform + ':' + threadName ? String(old) : null,
+        });
+        create.run(key, platform, threadName);
+        assign.run(key, row.id);
+        link.run(key, old);
+      }
+      db.exec('DROP TABLE old_threads; DROP TABLE old_hubs;');
+    },
+  ],
+  [
+    24,
+    (db) => {
+      indexBilibiliHistory(db, mergeBilibiliItems);
+      // v23 did not include an endpoint or the alternate account field in
+      // WhatsApp thread keys. Never backfill either from today's settings.
+      rekeyWhatsAppThreads(db, false);
+    },
+  ],
+  // v24 could persist contradictory messages under one of the two verified chats.
+  [25, (db) => rekeyWhatsAppThreads(db, true)],
 ];
+
+function rekeyWhatsAppThreads(db: DatabaseSync, conflictsOnly: boolean) {
+  const filter = conflictsOnly
+    ? `meta_json LIKE '%"chatId"%' AND meta_json LIKE '%"remoteJid"%'`
+    : `bridge_type IN ('whatsmeow_sidecar','whatsapp_sidecar')
+       AND (meta_json LIKE '%"sidecarEndpoint"%' OR meta_json LIKE '%"whatsappAccount"%')`;
+  const rows = db.prepare(`SELECT id, thread_name, sender_name, bridge_type,
+    bridge_source_id, meta_json FROM messages WHERE platform='whatsapp'
+    AND ${filter} ORDER BY received_at, rowid`);
+  const create = db.prepare(`INSERT INTO bridge_sources VALUES (?,'whatsapp',?)
+    ON CONFLICT(id) DO UPDATE SET thread_name=excluded.thread_name`);
+  const assign = db.prepare('UPDATE messages SET bridge_source_id=? WHERE id=?');
+  const link = db.prepare(`INSERT OR IGNORE INTO hub_bridge_sources
+    SELECT hub_id, ? FROM hub_bridge_sources WHERE bridge_source_id=?`);
+  const oldKeys = new Set<string>();
+  for (const row of rows.all()) {
+    let meta;
+    try {
+      meta = JSON.parse(String(row.meta_json));
+    } catch {
+      continue;
+    }
+    const message = {
+      id: String(row.id),
+      platform: 'whatsapp' as const,
+      threadName: String(row.thread_name),
+      senderName: String(row.sender_name),
+      bridgeType: String(row.bridge_type),
+      bridgeSourceId: row.bridge_source_id ? String(row.bridge_source_id) : null,
+      meta,
+    };
+    if (conflictsOnly && !hasWhatsAppChatConflict(message)) continue;
+    const key = threadKey(message);
+    if (key === row.bridge_source_id) continue;
+    create.run(key, row.thread_name);
+    assign.run(key, row.id);
+    link.run(key, row.bridge_source_id);
+    if (row.bridge_source_id) oldKeys.add(String(row.bridge_source_id));
+  }
+  const removeEmpty = db.prepare(`DELETE FROM bridge_sources WHERE id=?
+    AND NOT EXISTS (SELECT 1 FROM messages WHERE bridge_source_id=bridge_sources.id)`);
+  for (const old of oldKeys) removeEmpty.run(old);
+}

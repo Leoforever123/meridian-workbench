@@ -4,8 +4,8 @@ import { LocaleSchema, MediumSchema, type SourceRecord } from '../../shared/type
 import { id, ids, highlightQuery, hubInput, streamQuery } from '../../shared/workbench.js';
 import type { MeridianDatabase, UpsertItemInput, UpsertSourceInput } from '../database.js';
 import { connectors, previewSource, fetchPreview } from './registry.js';
+import { parseYouTubeTakeoutCsvWithStats } from './connectors.js';
 import { previewOpml } from './universal-feed.js';
-import { mediumPartition } from '../../shared/reading.js';
 import { syncSingleSource } from './seeds.js';
 import { deleteHub, getHub, hubMessages, listHubs, reorderHubs, saveHub } from './hubs.js';
 import { markGroupRead, queryStream } from './streams.js';
@@ -60,6 +60,21 @@ function matchesSource(s: SourceRecord, input: UpsertSourceInput) {
 }
 
 export const actions = {
+  subscriptionSnapshot: action(empty, (db) => ({
+    sources: db.listSources(false), unreadCounts: db.getUnreadCounts(),
+  })),
+  unsubscribeSources: action(z.object({ sourceIds: z.array(id).min(1) }).strict(), (db, { sourceIds }) =>
+    db.transaction(() => {
+      for (const id of new Set(sourceIds)) db.unsubscribeSource(id);
+      return { unreadCounts: db.getUnreadCounts() };
+    })
+  ),
+  markThreadRead: action(z.object({ key: z.string().min(1).max(4096) }).strict(), (db, { key }) =>
+    db.transaction(() => ({
+      unreadCounts: db.markThreadRead(key),
+      messages: db.threadMessages(key),
+    }))
+  ),
   listConnectors: action(empty, () => Object.keys(connectors)),
   previewSource: action(source, async (db, p) => {
     // Website discovery has already parsed the feed. Only platform handles need a sample fetch.
@@ -119,18 +134,6 @@ export const actions = {
           subscribed: true,
           enabled: true,
         });
-        if (reactivating) {
-          db.db.prepare('DELETE FROM hub_sources WHERE source_id=?').run(record.id);
-          if (p.medium) {
-            const partition = mediumPartition[p.medium];
-            db.db
-              .prepare(
-                `UPDATE items SET medium=?, partition=? WHERE source_id=?
-              AND NOT EXISTS (SELECT 1 FROM item_sources WHERE item_id=items.id AND source_id!=?)`
-              )
-              .run(p.medium, partition, record.id, record.id);
-          }
-        }
         for (const hubId of p.hubIds ?? []) {
           db.db
             .prepare('INSERT OR IGNORE INTO hub_sources(hub_id,source_id) VALUES(?,?)')
@@ -146,8 +149,17 @@ export const actions = {
       };
     }
   ),
-  previewOpml: action(z.object({ content: z.string().max(5000000) }).strict(), (_, p) =>
-    previewOpml(p.content)
+  previewOpml: action(
+    z
+      .object({
+        content: z.string().max(5000000),
+        format: z.enum(['opml', 'youtube_csv']).optional(),
+      })
+      .strict(),
+    (_, p) => {
+      if (p.format !== 'youtube_csv') return previewOpml(p.content);
+      return parseYouTubeTakeoutCsvWithStats(p.content);
+    }
   ),
   setSourceMuted: action(z.object({ sourceId: id, muteFromAll: z.boolean() }).strict(), (db, p) => {
     if (

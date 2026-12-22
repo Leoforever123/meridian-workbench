@@ -1,10 +1,106 @@
 import { skipGreeting, sourceName, takeawayBody, takeawaySentence } from '../../shared/reading.js';
 import { createContext, useContext } from 'react';
-import type { FeedItem, Locale } from '../../shared/types.js';
+import type { FeedItem, Locale, SyncFailure, SessionSyncReport } from '../../shared/types.js';
 import type { InterestHub } from '../../shared/workbench.js';
 
 // Keep translations adjacent. A missing member of either pair fails type checking.
 const copy = {
+  notifications: ['通知与同步提醒', 'Notifications & sync'],
+  retryAll: ['全部重试', 'Retry all'],
+  retryOne: ['重试', 'Retry'],
+  openAccounts: ['打开账号同步', 'Open accounts'],
+  clearAll: ['清空', 'Clear'],
+  healthy: ['所有订阅源运行正常', 'All sources healthy'],
+  conversation: ['当前对话', 'Conversation'],
+  summarizeChat: ['总结对话', 'Summarize'],
+  bridgeStatus: ['桥接状态', 'Bridge status'],
+  chatSync: ['同步', 'Sync'],
+  desktopAlerts: ['桌面通知', 'Desktop alerts'],
+  publicChannel: ['公开频道', 'Public channel'],
+  botDirect: ['Bot 直发', 'Bot delivery'],
+  localBridge: ['本地桥接', 'Local bridge'],
+  oneMessage: ['1 条消息', '1 message'],
+  chatCount: ['{n} 条消息', '{n} messages'],
+  draftAi: ['AI 起草', 'Draft with AI'],
+  replyTo: ['回复 {name}…', 'Reply to {name}…'],
+  copiedToClient: ['已复制待粘贴', 'Copied, ready to paste'],
+  wechatNote: ['复制回复并自动切回微信窗口', 'Copy and switch to WeChat to paste'],
+  telegramNote: ['通过已验证 Bot 直发', 'Send via verified bot'],
+  telegramCopyOnly: ['请在 Telegram 中确认收件人并粘贴', 'Check the recipient and paste in Telegram.'],
+  whatsappNote: ['通过本地 Sidecar 直发', 'Send via local sidecar'],
+  whatsappCopyOnly: ['仅可复制，请在 WhatsApp 中确认收件人', 'Copy only. Check the recipient in WhatsApp.'],
+  whatsappMismatch: [
+    '无法核实 WhatsApp 会话、账号或桥接地址，未发送。请确认设置或复制草稿。',
+    'Could not verify the WhatsApp chat, account or endpoint. Check settings or copy the draft.',
+  ],
+  copyWechat: ['复制并切回微信', 'Copy & focus WeChat'],
+  copyBack: ['复制并切回 {app}', 'Copy & focus {app}'],
+  you: ['你', 'You'],
+  echoFailed: [
+    '操作已完成，但未能保存本地回复',
+    'Completed, but the local reply could not be saved',
+  ],
+  foundCount: ['已读取 {n} 位关注', 'Loaded {n} subscriptions'],
+  readFollowings: ['读取关注列表', 'Load followings'],
+  signInStep: ['登录平台', 'Sign in'],
+  chooseStep: ['勾选关注', 'Choose subscriptions'],
+  importStep: ['导入所选', 'Import selected'],
+  loadedCount: [
+    '已读取 {n} 位关注（{m} 位已在工作台）',
+    'Loaded {n} subscriptions ({m} already added)',
+  ],
+  pickerBack: ['返回', 'Back'],
+  uninstall: ['卸载', 'Uninstall'],
+  limitedList: [
+    '平台共报告 {n} 位关注，本次仅显示已读取的部分。',
+    'The platform reports {n} subscriptions. Only the retrieved entries are shown.',
+  ],
+  findCreator: ['搜索 UP 主 / 频道 / 播客…', 'Search creators, channels or podcasts…'],
+  pickHint: [
+    '可搜索或勾选想关注的 UP 主后再导入',
+    'Search or check the creators you want to import',
+  ],
+  pickShows: [
+    '可搜索或勾选想关注的节目或频道后再导入',
+    'Search or check shows or channels to import',
+  ],
+  chosen: ['已选择 {n} 位', '{n} selected'],
+  allFilter: ['全部', 'All'],
+  subscribed: ['已订阅', 'Subscribed'],
+  notSubscribed: ['未订阅', 'New'],
+  selectVisible: ['全选当前', 'Select visible'],
+  joinHubs: ['加入兴趣点', 'Add to interests'],
+  failedFilter: ['失败源', 'Failed'],
+  batchUnsubscribe: ['批量取消订阅', 'Unsubscribe selected'],
+  findSource: ['搜索订阅源…', 'Search sources…'],
+  hideSource: ['隐藏', 'Hide'],
+  githubRepo: ['GitHub 仓库', 'GitHub repo'],
+  feedLink: ['RSS 链接', 'RSS URL'],
+  appearance: ['外观主题', 'Appearance'],
+  extensions: ['扩展与信息包', 'Extensions & packs'],
+  themeJson: ['导入自定义主题 JSON', 'Import custom theme JSON'],
+  packJson: ['导入 / 导出扩展包', 'Import / export packs'],
+  general: ['常规与阅读', 'General & reading'],
+  bridges: ['消息与桥接', 'Messages & bridges'],
+  resetWidths: ['重置分栏宽度', 'Reset pane widths'],
+  resetHint: [
+    '恢复侧栏、信息流与助手的默认宽度',
+    'Restore default sidebar, stream and assistant widths',
+  ],
+  resetAction: ['重置', 'Reset'],
+  saveChanges: ['保存更改', 'Save changes'],
+  engineReady: ['DSH 0-Tool 已就绪', 'DSH 0-Tool ready'],
+  engineLocal: [
+    '本地模式 · DSH 暂不可用，仍可使用封面翻译与本地摘要',
+    'Local mode · DSH unavailable. Cover translation and local summaries remain available.',
+  ],
+  consentHint: [
+    '关闭时，消息摘要与对话上下文仅在本机处理。',
+    'When off, message summaries and chat context stay on this device.',
+  ],
+  dbus: ['桌面通知桥接', 'Desktop notifications'],
+  keyring: ['系统密钥环可用', 'Keyring available'],
+  signedOut: ['未登录', 'Signed out'],
   app: ['子午线工作台', 'Meridian Workbench'],
   today: ['今天', 'Today'],
   yesterday: ['昨天', 'Yesterday'],
@@ -27,7 +123,10 @@ const copy = {
   settings: ['设置', 'Settings'],
   sidebar: ['切换侧栏', 'Toggle sidebar'],
   autoTranslate: ['自动翻译外文标题与看点', 'Auto-translate non-Chinese titles & takeaways'],
-  translateHint: ['中文模式下，外文标题和看点会发送至 Google 翻译。', 'In Chinese mode, foreign titles and takeaways are sent to Google Translate.'],
+  translateHint: [
+    '中文模式下，外文标题和看点会发送至 Google 翻译。',
+    'In Chinese mode, foreign titles and takeaways are sent to Google Translate.',
+  ],
   expandStream: ['展开列表', 'Expand stream'],
   expandAI: ['展开 AI 助手', 'Expand AI'],
   collapseStream: ['收起列表', 'Collapse stream'],
@@ -143,7 +242,7 @@ const copy = {
   copy: ['复制 Markdown', 'Copy Markdown'],
   file: ['保存 .md 文件', 'Save .md File'],
   archive: ['归档至笔记文件夹', 'Archive to Notes Folder'],
-  folder: ['笔记文件夹', 'Notes folder'],
+  folder: ['笔记导出目录', 'Notes folder'],
   pickFolder: ['选择文件夹', 'Choose folder'],
   copied: ['已复制', 'Copied'],
   saved: ['已保存', 'Saved'],
@@ -204,9 +303,9 @@ const copy = {
   page: ['跳转至第 {n} 页', 'Go to page {n}'],
   image: ['加载外部插图', 'Load external image'],
   remote: ['点击后会从外部网站加载图片', 'Click to load this image from an external site'],
-  urlTab: ['添加网址或 RSS', 'Add URL or Feed'],
-  loginTab: ['平台账号登录同步', 'Connect Account'],
-  bulkTab: ['批量导入与配方', 'Import OPML & Packs'],
+  urlTab: ['添加网址 / RSS', 'Add URL or Feed'],
+  loginTab: ['账号登录导入', 'Connect Account'],
+  bulkTab: ['批量导入', 'Bulk import'],
   url: ['网址或账号', 'URL or account'],
   examples: [
     '网站、RSS、Atom、JSON Feed、RSSHub、GitHub 仓库或用户名、YouTube 频道、哔哩哔哩 UID',
@@ -216,7 +315,7 @@ const copy = {
   medium: ['内容类型', 'Medium'],
   subscribe: ['确认订阅', 'Subscribe'],
   unsubscribe: ['取消订阅', 'Unsubscribe'],
-  manage: ['管理订阅', 'Manage subscriptions'],
+  manage: ['管理已订阅', 'Manage subscriptions'],
   sample: ['最近内容', 'Recent items'],
   noSample: [
     '暂时无法预览文章，订阅后将再次尝试同步。',
@@ -237,13 +336,13 @@ const copy = {
   login: ['打开登录窗口', 'Open login window'],
   complete: ['完成账号登录', 'Sign in'],
   sync: ['一键同步订阅', 'Sync subscriptions'],
-  signed: ['我已登录，立即同步订阅', 'Signed in — Sync Subscriptions'],
+  signed: ['已完成登录，读取关注', 'Signed in, load followings'],
   stay: ['保留登录状态', 'Stay signed in'],
   stayHint: [
     '登录后，此设备会保留登录状态。可随时返回工作台。',
     'Stay signed in on this device. You can return to the workbench at any time.',
   ],
-  fallback: ['无需登录', 'Without signing in'],
+  fallback: ['无需登录：', 'Without signing in'],
   check: ['正在检查…', 'Checking…'],
   verified: ['已登录', 'Signed in'],
   cookie: ['检测到登录记录，请同步验证', 'Session found. Sync to verify'],
@@ -273,22 +372,35 @@ const copy = {
   install: ['安装', 'Install'],
   enable: ['启用', 'Enable'],
   disable: ['停用', 'Disable'],
+  enabled: ['已启用', 'Enabled'],
   packExport: ['导出兴趣点配方', 'Export interest pack'],
   installed: ['已安装', 'Installed'],
   academic: ['学术研究', 'Academic research'],
   developer: ['开发者与开源', 'Developer & GitHub'],
   evaluate: ['评估研究证据', 'Research evidence'],
   upgrade: ['升级检查清单', 'Upgrade checklist'],
-  usePack: ['订阅并创建兴趣点', 'Subscribe & create interest'],
+  usePack: ['一键订阅包内源', 'Subscribe & create interest'],
   actions: ['快捷操作', 'Quick actions'],
+  sourceCount: ['个订阅源', 'source'],
+  sourcesCount: ['个订阅源', 'sources'],
+  actionCount: ['个快捷操作', 'action'],
+  actionsCount: ['个快捷操作', 'actions'],
   privacy: ['隐私与账号', 'Privacy & accounts'],
-  cloud: ['允许 AI 在线分析消息内容', 'Allow online AI analysis of messages'],
+  cloud: ['允许云端 AI 辅助整理消息', 'Allow online AI analysis of messages'],
   purge: ['清空助手对话记录', 'Clear assistant history'],
   provider: ['服务', 'Provider'],
   official: ['官方 API', 'Official API'],
   channels: ['Telegram 公开频道，每行一个', 'Public Telegram channels, one per line'],
   botToken: ['机器人令牌', 'Bot token'],
   chatId: ['允许回复的会话 ID', 'Allowed chat ID'],
+  pendingVault: [
+    '请填写 Bot 令牌和会话 ID 并保存登录信息，或撤销输入。',
+    'Enter the bot token and chat ID and save credentials, or undo your edits.',
+  ],
+  invalidSidecar: [
+    '请使用 http://127.0.0.1 或 ws://127.0.0.1，指定 1024–65535 端口，不含凭据或查询参数。',
+    'Use http://127.0.0.1 or ws://127.0.0.1 with a port from 1024 to 65535, without credentials or query parameters.',
+  ],
   vault: ['保存登录信息', 'Save credentials'],
   clearVault: ['清除登录信息', 'Clear credentials'],
   locked: ['系统密钥环不可用', 'System keyring unavailable'],
@@ -299,7 +411,6 @@ const copy = {
   wechat: ['微信', 'WeChat'],
   redacted: ['消息内容已隐藏', 'Message hidden'],
   draft: ['回复草稿', 'Reply draft'],
-  copyDraft: ['复制并切换应用', 'Copy & switch app'],
   botSend: ['经已验证 Bot 发送至会话', 'Send via verified bot to'],
   sent: ['已发送', 'Sent'],
   submitted: ['已提交，等待确认', 'Submitted, awaiting confirmation'],
@@ -332,6 +443,8 @@ const copy = {
   syncError: ['同步失败', 'Sync failed'],
   done: ['操作完成', 'Done'],
   tryAgain: ['请重试', 'Try again'],
+  interrupted: ['连接意外中断', 'Connection interrupted'],
+  timedOut: ['连接超时', 'Connection timed out'],
   connectionError: ['无法连接，请稍后重试。', 'Unable to connect. Try again later.'],
 } satisfies Record<string, [string, string]>;
 export type Strings = Record<keyof typeof copy, string>;
@@ -400,11 +513,11 @@ export function syncProblem(raw: string, t: Strings) {
   const status = raw.match(/HTTP\s*\d{3}/i)?.[0];
   const provider = raw.match(/YouTube|Spotify|Bilibili|GitHub/i)?.[0];
   const prefix = [provider, status].filter(Boolean).join(' ');
-  if (/429|rate limit|限流/i.test(raw))
+  if (/HTTP\s*(?:412|429)\b|rate limit|频控|限流/i.test(raw))
     return [prefix, t.rateLimit, /YouTube|Takeout/i.test(raw) && t.providerFallback]
       .filter(Boolean)
       .join(' · ');
-  if (/401|403|not signed in|未登录|未.{1,12}登录|未授权|请先登录/i.test(raw))
+  if (/HTTP\s*(?:401|403)\b|not signed in|未登录|未.{1,12}登录|未授权|请先登录/i.test(raw))
     return [prefix, t.unauthenticated, /YouTube|Takeout/i.test(raw) && t.providerFallback]
       .filter(Boolean)
       .join(' · ');
@@ -426,4 +539,116 @@ export function syncTotals(t: Strings, count: number, failed = 0, imported = tru
   return (imported ? (failed ? t.partial : t.importedCount) : t.syncTotals)
     .replace('{n}', String(count))
     .replace('{f}', String(failed));
+}
+
+export interface DiagnosticSummary {
+  key: string;
+  summary: string;
+  count: number;
+  samples: string[];
+  retrySourceIds: Set<string>;
+}
+
+export type DiagnosticInput = string | SyncFailure;
+
+export function diagnosticEntry(input: DiagnosticInput, sourceId?: string): SyncFailure {
+  if (typeof input !== 'string') return input;
+  const raw = input.trim();
+  const prefix = /^(.+?)(?:[:：]\s+| · (?=HTTP|Error|Bilibili|Spotify|YouTube|GitHub))/i.exec(raw);
+  const cause = prefix ? raw.slice(prefix[0].length) : raw;
+  return { raw, sourceId, cause, label: prefix?.[1] ?? '', provider: '' };
+}
+
+// Older IPC responses have parallel arrays, sometimes one error for a whole
+// batch. Never infer an ID from a display name.
+export function feedEntries(errors: string[], ids: string[] = [], structured?: SyncFailure[]) {
+  if (structured?.length) return structured;
+  if (errors.length === 1 && ids.length > 1) return ids.map((id) => diagnosticEntry(errors[0], id));
+  return errors.map((error, i) => diagnosticEntry(error, ids[i]));
+}
+
+export function sessionEntries(report: SessionSyncReport): SyncFailure[] {
+  const feed = report.feedErrors ?? (report.failedSourceIds?.length ? report.warnings : []);
+  const counts = new Map<string, number>();
+  for (const error of feed) counts.set(error, (counts.get(error) ?? 0) + 1);
+  const provider = report.warnings.filter((warning) => {
+    const count = counts.get(warning);
+    if (!count) return true;
+    counts.set(warning, count - 1);
+    return false;
+  });
+  return [
+    ...provider.map((raw) => diagnosticEntry(raw)),
+    ...feedEntries(feed, report.failedSourceIds, report.failures),
+  ].map((entry) => ({ ...entry, provider: entry.provider || report.platform }));
+}
+
+export function groupSyncDiagnostics(issues: DiagnosticInput[], t: Strings): DiagnosticSummary[] {
+  return indexSyncDiagnostics(issues, t).groups;
+}
+
+export function indexSyncDiagnostics(issues: DiagnosticInput[], t: Strings) {
+  const keys = new Map<DiagnosticInput, string>();
+  const groups = new Map<string, DiagnosticSummary>();
+  for (const input of issues) {
+    const { raw, cause, label, provider: platform, sourceId } = diagnosticEntry(input);
+    if (!raw) continue;
+    const problem = cause
+      .replace(/https?:\/\/\S+/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const provider =
+      ['Bilibili', 'Spotify', 'YouTube', 'GitHub'].find((p) =>
+        (platform || problem).toLowerCase().includes(p.toLowerCase())
+      ) ?? platform;
+    const status = problem.match(/\bHTTP\s*(\d{3})\b/i)?.[1];
+    const transport = [
+      [/socket hang up|ECONNRESET|connection reset/i, 'reset', t.interrupted],
+      [/ETIMEDOUT|time[ -]?out|timed out|超时/i, 'timeout', t.timedOut],
+      [
+        /fetch failed|failed to fetch|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|network error/i,
+        'network',
+        t.connectionError,
+      ],
+    ] as const;
+    const network = transport.find(([pattern]) => pattern.test(problem));
+    let detail: string;
+    let normalized: string;
+    if (status) {
+      normalized = 'HTTP ' + status;
+      detail = syncProblem([provider, normalized].filter(Boolean).join(' '), t).replace(
+        /^(?:(?:Bilibili|Spotify|YouTube|GitHub)\s*)?HTTP\s*\d{3}\s*(?:·\s*)?/i,
+        ''
+      );
+      detail = normalized + ' · ' + detail;
+    } else if (network) {
+      [, normalized, detail] = network;
+    } else {
+      detail = syncProblem(problem || t.connectionError, t).replace(
+        /^(?:Bilibili|Spotify|YouTube|GitHub)\s*(?:·\s*)?/i,
+        ''
+      );
+      normalized = detail;
+    }
+    const summary = [provider, detail].filter(Boolean).join(' · ');
+    const key = JSON.stringify([provider, normalized]).toLowerCase();
+    keys.set(input, key);
+    const group: DiagnosticSummary = groups.get(key) ?? {
+      key,
+      summary,
+      count: 0,
+      samples: [],
+      retrySourceIds: new Set<string>(),
+    };
+    group.count++;
+    if (sourceId) group.retrySourceIds.add(sourceId);
+    const sample = (label || (raw !== summary ? raw : ''))
+      .replace(/https?:\/\/\S+/gi, '')
+      .trim()
+      .slice(0, 160);
+    if (sample && group.samples.length < 8 && !group.samples.includes(sample))
+      group.samples.push(sample);
+    groups.set(key, group);
+  }
+  return { groups: [...groups.values()], keys };
 }

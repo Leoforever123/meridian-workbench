@@ -2,7 +2,13 @@ import type { Provider, SessionStatus } from '../shared/ipc-contract.js';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import type { LedgerWorkerClient } from '../core/ledger-client.js';
-import type { SessionSyncReport } from '../shared/types.js';
+import type {
+  SessionSyncReport,
+  SessionDiscoveryReport,
+  SessionSelection,
+  DiscoveredSubscriptionCandidate,
+  SourceRecord,
+} from '../shared/types.js';
 import type { MediaViewsManager } from './media-views.js';
 import { isAllowedMediaUrl, isGoogleAuthFlowUrl } from './security-policy.js';
 
@@ -5096,12 +5102,33 @@ async function readBiliPage(url: string, limit: number, timeout: number) {
   return { status: res.status, ok: res.ok, text };
 }
 
+type SessionEntry = {
+  title: string;
+  uid?: string;
+  channelId?: string;
+  showId?: string;
+  publisher?: string;
+};
+type Collect = (entries: SessionEntry[], total?: number | null) => void;
+function collected(platform: Provider, warnings: string[]): SessionSyncReport {
+  return {
+    platform,
+    authenticated: true,
+    warnings,
+    imported: 0,
+    updated: 0,
+    skipped: 0,
+    ambiguous: [],
+  };
+}
+
 export async function syncBilibiliFollowings(
   mediaViews: Pick<MediaViewsManager, 'mediaSession' | 'safeLoadMediaURL'> &
     Partial<Pick<MediaViewsManager, 'getNavigationEpoch' | 'withBackgroundMediaDocument'>>,
   ledger: Pick<LedgerWorkerClient, 'call'>,
   autoLogin = true,
-  onImport?: (count: number) => void
+  onImport?: (count: number) => void,
+  onCollected?: Collect
 ): Promise<SessionSyncReport> {
   const startEpoch =
     typeof mediaViews.getNavigationEpoch === 'function'
@@ -5411,6 +5438,10 @@ export async function syncBilibiliFollowings(
     }
   }
 
+  if (onCollected) {
+    onCollected(entries, sawPositiveReportedBiliTotal ? maxReportedBiliTotal : null);
+    return collected('bilibili', warnings);
+  }
   onImport?.(entries.length);
   const report = await ledger.call<SessionSyncReport>('importSessionExtractedFollowings', {
     platform: 'bilibili',
@@ -5428,7 +5459,8 @@ export async function syncYouTubeSubscriptions(
     Partial<Pick<MediaViewsManager, 'getNavigationEpoch' | 'withBackgroundMediaDocument'>>,
   ledger: Pick<LedgerWorkerClient, 'call'>,
   autoLogin = true,
-  onImport?: (count: number) => void
+  onImport?: (count: number) => void,
+  onCollected?: Collect
 ): Promise<SessionSyncReport> {
   let expectedEpoch =
     typeof mediaViews.getNavigationEpoch === 'function'
@@ -5863,6 +5895,10 @@ export async function syncYouTubeSubscriptions(
     channelId,
     title,
   }));
+  if (onCollected) {
+    onCollected(finalEntries);
+    return collected('youtube', warnings);
+  }
   onImport?.(finalEntries.length);
   const report = await ledger.call<SessionSyncReport>('importSessionExtractedFollowings', {
     platform: 'youtube',
@@ -5880,7 +5916,8 @@ export async function syncSpotifySavedPodcasts(
     Partial<Pick<MediaViewsManager, 'withBackgroundMediaDocument' | 'getNavigationEpoch'>>,
   ledger: Pick<LedgerWorkerClient, 'call'>,
   autoLogin = true,
-  onImport?: (count: number) => void
+  onImport?: (count: number) => void,
+  onCollected?: Collect
 ): Promise<SessionSyncReport> {
   const startEpoch =
     typeof mediaViews.getNavigationEpoch === 'function'
@@ -6113,11 +6150,6 @@ export async function syncSpotifySavedPodcasts(
     };
   }
 
-  onImport?.(inspectRes.entries.length);
-  const report = await ledger.call<SessionSyncReport>('importSessionExtractedFollowings', {
-    platform: 'spotify',
-    entries: inspectRes.entries,
-  });
   const extraSpotifyWarnings: string[] = [];
   if (inspectRes.truncatedCount > 0) {
     extraSpotifyWarnings.push(
@@ -6129,6 +6161,15 @@ export async function syncSpotifySavedPodcasts(
       `Spotify 播客收藏列表较长，本次有界滚动已采集前 ${inspectRes.entries.length} 个可见播客，列表底部仍有未展开区域；如需补齐剩余节目，可通过 OPML 或粘贴播客 RSS 链接导入。`
     );
   }
+  if (onCollected) {
+    onCollected(inspectRes.entries);
+    return collected('spotify', extraSpotifyWarnings);
+  }
+  onImport?.(inspectRes.entries.length);
+  const report = await ledger.call<SessionSyncReport>('importSessionExtractedFollowings', {
+    platform: 'spotify',
+    entries: inspectRes.entries,
+  });
   if (extraSpotifyWarnings.length > 0) {
     return {
       ...report,
@@ -6154,6 +6195,97 @@ export async function runAuthenticatedSessionSync(
   return syncSpotifySavedPodcasts(mediaViews, ledger, false, onImport);
 }
 
+// Reuse the hardened provider readers up to their single import boundary.
+export async function discoverSessionSubscriptions(
+  platform: Provider,
+  mediaViews: MediaViewsManager,
+  ledger: Pick<LedgerWorkerClient, 'call'>,
+  options: { autoLogin?: boolean } = {}
+): Promise<SessionDiscoveryReport> {
+  let entries: SessionEntry[] = [];
+  let totalReported: number | null = null;
+  const collect: Collect = (list, total) => {
+    entries = list;
+    totalReported = total ?? null;
+  };
+  const reader = {
+    bilibili: syncBilibiliFollowings,
+    youtube: syncYouTubeSubscriptions,
+    spotify: syncSpotifySavedPodcasts,
+  }[platform];
+  const report = await reader(mediaViews, ledger, options.autoLogin ?? false, undefined, collect);
+  const sources = report.authenticated
+    ? await ledger.call<SourceRecord[]>('listSources', { includeUnsubscribed: false })
+    : [];
+  const subscribed = new Set(
+    sources.filter((s) => s.platform === platform).map((s) => s.canonicalHandle)
+  );
+  if (platform === 'spotify') {
+    // Earlier versions stored the original Spotify title, but no show ID.
+    // Only use that exact title when it identifies one show in the collection.
+    const legacy = new Set<unknown>();
+    for (const source of sources) {
+      if (source.meta?.spotifyShowId) subscribed.add('spotify:show:' + source.meta.spotifyShowId);
+      else if (source.meta?.resolvedFromSpotify) legacy.add(source.meta.resolvedFromSpotify);
+    }
+    for (const entry of entries) {
+      if (legacy.has(entry.title) && entries.filter((e) => e.title === entry.title).length === 1)
+        subscribed.add('spotify:show:' + entry.showId);
+    }
+  }
+  const candidates = entries.map<DiscoveredSubscriptionCandidate>(
+    ({ uid, channelId, showId, title, publisher }) => {
+      const id = uid ? 'uid:' + uid : channelId ? 'channel:' + channelId : 'spotify:show:' + showId;
+      return {
+        id,
+        platform,
+        title: title.slice(0, 240),
+        alreadySubscribed: subscribed.has(id),
+        subtitle: uid ? 'UID ' + uid : (channelId ?? publisher ?? ''),
+        uid,
+        channelId,
+        publisher,
+      };
+    }
+  );
+  const { authenticated, loginStageOpened, superseded, stageResetToReader, failureKind } = report;
+  return {
+    platform,
+    authenticated,
+    loginStageOpened,
+    superseded,
+    stageResetToReader,
+    failureKind,
+    totalReported,
+    candidates,
+    warnings: report.warnings.map((w) =>
+      w
+        .replace(/读取 B 站关注列表并导入/g, '读取 B 站关注列表，共')
+        .replace(/(上限|已|未能|未)导入/g, '$1读取')
+    ),
+  };
+}
+
+export function importSelectedSessionSubscriptions(
+  payload: SessionSelection,
+  ledger: Pick<LedgerWorkerClient, 'call'>
+) {
+  // Derive all network addresses in the worker. Never fetch renderer-provided URLs.
+  const { platform, candidates, hubIds } = payload;
+  const entries = candidates.map(({ id, title, uid, channelId, publisher }) => ({
+    uid,
+    title,
+    channelId,
+    publisher,
+    showId: platform === 'spotify' ? id.slice('spotify:show:'.length) : undefined,
+  }));
+  return ledger.call<SessionSyncReport>('importSessionExtractedFollowings', {
+    platform,
+    entries,
+    hubIds,
+    selective: true,
+  });
+}
 
 export const providerLoginUrls: Record<Provider, string> = {
   bilibili: 'https://passport.bilibili.com/login',

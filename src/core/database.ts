@@ -1,3 +1,6 @@
+import { mediumPartition } from '../shared/reading.js';
+import { bilibiliIdentity, establishedBilibiliAid } from './bilibili-identity.js';
+import { threadKey } from '../shared/messages.js';
 import { seedPlugins } from './pipelines/plugins.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -6,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   type AiProvenance,
   type Medium,
+  MediumSchema,
   type ResolvedSettings,
   type CopilotMessage,
   type DiscoveryMeta,
@@ -30,6 +34,7 @@ import { validateWhatsAppSidecarUrl } from '../bridges/whatsapp-sidecar.js';
 import { isValidSingleDatabaseFilename } from '../shared/visual-gate-policy.js';
 import {
   initializeDatabaseSchema,
+  mergeBilibiliItems,
   normalizeOrRecoverThreadMessages,
   pickNewestNumericIsoTimestamp,
   verifyRuntimeAndSqliteCapabilities,
@@ -274,10 +279,7 @@ export class MeridianDatabase {
     this.lastAutoPruneAtMs = Date.now();
   }
 
-  maybeRunPeriodicMaintenance(
-    nowMs = Date.now(),
-    intervalMs = AUTO_PRUNE_INTERVAL_MS
-  ): boolean {
+  maybeRunPeriodicMaintenance(nowMs = Date.now(), intervalMs = AUTO_PRUNE_INTERVAL_MS): boolean {
     if (nowMs - this.lastAutoPruneAtMs < intervalMs) {
       return false;
     }
@@ -303,7 +305,11 @@ export class MeridianDatabase {
     this.db.close();
   }
 
-  upsertSource(rawInput: UpsertSourceInput): { record: SourceRecord; created: boolean } {
+  upsertSource(rawInput: UpsertSourceInput): {
+    record: SourceRecord;
+    created: boolean;
+    reactivated: boolean;
+  } {
     const normalizedPlatform =
       rawInput.kind === 'podcast' && rawInput.platform === 'podcast_rss'
         ? 'podcast'
@@ -313,14 +319,44 @@ export class MeridianDatabase {
       platform: normalizedPlatform,
     };
     const existing = this.db
-      .prepare('SELECT id, subscribed FROM sources WHERE platform = ? AND canonical_handle = ?')
-      .get(input.platform, input.canonicalHandle) as { id: string; subscribed: number } | undefined;
+      .prepare(
+        'SELECT id, subscribed, config_json FROM sources WHERE platform = ? AND canonical_handle = ?'
+      )
+      .get(input.platform, input.canonicalHandle) as
+      { id: string; subscribed: number; config_json: string } | undefined;
 
-    let targetId = existing?.id ?? deterministicId('src', input.platform.toLowerCase(), input.canonicalHandle);
+    const reactivated = existing?.subscribed === 0 && input.subscribed !== false;
+    if (reactivated) {
+      if (!this.db.isTransaction) return this.transaction(() => this.upsertSource(rawInput));
+      this.db.prepare('DELETE FROM hub_sources WHERE source_id=?').run(existing.id);
+      input.muteFromAll ??= false;
+      const previous = { ...safeJsonParse<Record<string, unknown>>(existing.config_json, {}) };
+      const hadOverride = !!previous.medium;
+      delete previous.medium;
+      input.config = { ...previous, ...input.config };
+      const override = MediumSchema.safeParse(input.config.medium);
+      const defaultMedium =
+        input.kind === 'video'
+          ? 'video'
+          : input.kind === 'podcast'
+            ? 'audio'
+            : input.kind === 'paper'
+              ? 'paper'
+              : 'article';
+      const medium = override.success ? override.data : defaultMedium;
+      if (hadOverride || override.success) {
+        this.db
+          .prepare(
+            `UPDATE items SET medium=?, partition=? WHERE source_id=?
+          AND NOT EXISTS (SELECT 1 FROM item_sources WHERE item_id=items.id AND source_id!=?)`
+          )
+          .run(medium, mediumPartition[medium], existing.id, existing.id);
+      }
+    }
+    let targetId =
+      existing?.id ?? deterministicId('src', input.platform.toLowerCase(), input.canonicalHandle);
     if (!existing) {
-      const idCollision = this.db
-        .prepare('SELECT 1 FROM sources WHERE id = ?')
-        .get(targetId);
+      const idCollision = this.db.prepare('SELECT 1 FROM sources WHERE id = ?').get(targetId);
       if (idCollision) {
         // Collision-safe ID allocation when a legacy migrated source retained an old lowercase hash ID
         targetId = deterministicId(
@@ -382,13 +418,11 @@ export class MeridianDatabase {
     const row = this.db
       .prepare('SELECT * FROM sources WHERE platform = ? AND canonical_handle = ?')
       .get(input.platform, input.canonicalHandle) as Record<string, unknown>;
-    return { record: this.mapSourceRow(row), created: !existing };
+    return { record: this.mapSourceRow(row), created: !existing, reactivated };
   }
 
   unsubscribeSource(sourceId: string): void {
-    this.db
-      .prepare('UPDATE sources SET subscribed = 0, enabled = 0 WHERE id = ?')
-      .run(sourceId);
+    this.db.prepare('UPDATE sources SET subscribed = 0, enabled = 0 WHERE id = ?').run(sourceId);
   }
 
   markSourceSynced(sourceId: string, errorMessage: string | null = null): void {
@@ -398,9 +432,7 @@ export class MeridianDatabase {
         .run(new Date().toISOString(), sourceId);
     } else {
       // Failed sync attempt MUST NOT overwrite `last_synced_at` with a misleading fresh timestamp (`P1-17`)
-      this.db
-        .prepare('UPDATE sources SET last_error = ? WHERE id = ?')
-        .run(errorMessage, sourceId);
+      this.db.prepare('UPDATE sources SET last_error = ? WHERE id = ?').run(errorMessage, sourceId);
     }
   }
 
@@ -427,24 +459,64 @@ export class MeridianDatabase {
   upsertItem(input: UpsertItemInput, hydrate: false): void;
   upsertItem(input: UpsertItemInput): FeedItem;
   upsertItem(input: UpsertItemInput, hydrate = true): FeedItem | void {
-    const existing = this.db
-      .prepare('SELECT id FROM items WHERE platform = ? AND canonical_external_id = ?')
-      .get(input.platform, input.canonicalExternalId) as { id: string } | undefined;
+    const video = input.platform === 'bilibili' && input.partition !== 'discovery';
+    if (video && !this.db.isTransaction)
+      return this.transaction(() =>
+        hydrate ? this.upsertItem(input) : this.upsertItem(input, false)
+      );
+    const identity = video ? bilibiliIdentity(input) : null;
+    let canonicalId = identity?.canonicalId ?? input.canonicalExternalId;
+    let existing: { id: string } | undefined;
+    if (identity) {
+      const { aid, aliases } = identity;
+      const [bvId, avId] = aliases;
+      // A mirror GUID is only a candidate. Resolve identities before moving any
+      // memberships, digests or aliases, preferring the oldest confirmed match.
+      const candidates = this.db
+        .prepare(
+          `
+        WITH keys AS (SELECT value FROM json_each(?))
+        SELECT id, canonical_external_id, url FROM items WHERE id IN (
+          SELECT item_id FROM bilibili_aliases WHERE alias IN keys
+          UNION SELECT id FROM items WHERE platform='bilibili' AND partition!='discovery'
+            AND canonical_external_id IN keys
+        ) ORDER BY rowid`
+        )
+        .all(JSON.stringify([canonicalId, ...aliases]))
+        .map((row) => ({
+          id: String(row.id),
+          canonicalId: String(row.canonical_external_id),
+          aid: establishedBilibiliAid(this.db, row),
+        }));
+      const confirmed = candidates.filter((row) => row.aid === aid);
+      const matches = confirmed.length ? confirmed : candidates.filter((row) => !row.aid);
+      if (matches.length) {
+        existing = matches[0];
+        for (const duplicate of matches.slice(1))
+          mergeBilibiliItems(this.db, existing.id, duplicate.id);
+        const original = matches[0].canonicalId;
+        // A later RSS GUID or AV-only fallback must not demote a BV identity.
+        if (original === bvId || (canonicalId !== bvId && canonicalId !== avId))
+          canonicalId = original;
+        if (canonicalId !== original)
+          this.db
+            .prepare('UPDATE items SET canonical_external_id=? WHERE id=?')
+            .run(canonicalId, existing.id);
+      } else if (candidates.length) {
+        // The GUID belongs to another video. Avoid updating it via ON CONFLICT.
+        canonicalId = bvId;
+      }
+    } else {
+      existing = this.db
+        .prepare('SELECT id FROM items WHERE platform = ? AND canonical_external_id = ?')
+        .get(input.platform, canonicalId) as { id: string } | undefined;
+    }
 
-    let targetId =
-      existing?.id ??
-      deterministicId('itm', input.platform.toLowerCase(), input.canonicalExternalId);
+    let targetId = existing?.id ?? deterministicId('itm', input.platform.toLowerCase(), canonicalId);
     if (!existing) {
-      const idCollision = this.db
-        .prepare('SELECT 1 FROM items WHERE id = ?')
-        .get(targetId);
+      const idCollision = this.db.prepare('SELECT 1 FROM items WHERE id = ?').get(targetId);
       if (idCollision) {
-        targetId = deterministicId(
-          'itm',
-          input.platform,
-          input.canonicalExternalId,
-          crypto.randomUUID()
-        );
+        targetId = deterministicId('itm', input.platform, canonicalId, crypto.randomUUID());
       }
     }
     const summary = input.summaryText ?? '';
@@ -509,7 +581,7 @@ export class MeridianDatabase {
         targetId,
         input.sourceId,
         input.platform,
-        input.canonicalExternalId,
+        canonicalId,
         input.partition,
         input.venue ?? null,
         input.title,
@@ -545,6 +617,11 @@ export class MeridianDatabase {
         Number(Number.isFinite(Date.parse(input.publishedAt)))
       );
 
+    if (identity) {
+      const link = this.db.prepare(`INSERT INTO bilibili_aliases VALUES (?, ?)
+        ON CONFLICT(alias) DO UPDATE SET item_id=excluded.item_id WHERE item_id!=excluded.item_id`);
+      for (const alias of identity.aliases) link.run(alias, targetId);
+    }
     if (hydrate) return this.getItemById(targetId)!;
   }
 
@@ -563,9 +640,8 @@ export class MeridianDatabase {
   }
 
   getItemPages(itemId: string): PaperPage[] {
-    const row = this.db
-      .prepare('SELECT pages_json FROM items WHERE id = ?')
-      .get(itemId) as { pages_json: string } | undefined;
+    const row = this.db.prepare('SELECT pages_json FROM items WHERE id = ?').get(itemId) as
+      { pages_json: string } | undefined;
     return safeJsonParse<PaperPage[]>(row?.pages_json, []);
   }
 
@@ -621,7 +697,6 @@ export class MeridianDatabase {
           "(i.partition != 'discovery' OR COALESCE(json_extract(i.discovery_json, '$.dshVerdict'), 'not_run') != 'filtered_out')"
         );
       }
-
     }
 
     if (options.venue && options.venue !== 'all') {
@@ -777,7 +852,9 @@ export class MeridianDatabase {
 
   toggleItemStar(itemId: string): FeedItem | null {
     this.db
-      .prepare('UPDATE items SET is_starred = CASE WHEN is_starred = 1 THEN 0 ELSE 1 END WHERE id = ?')
+      .prepare(
+        'UPDATE items SET is_starred = CASE WHEN is_starred = 1 THEN 0 ELSE 1 END WHERE id = ?'
+      )
       .run(itemId);
     return this.getItemById(itemId);
   }
@@ -804,9 +881,7 @@ export class MeridianDatabase {
         : [];
     // Match actual sampling caps (`dsh_live` <= 14 non-blank pages, `local_extractive` <= 3 non-blank pages) (`P0-03`)
     const suppliedCap = provenance === 'dsh_live' ? 14 : 3;
-    const defaultSuppliedPageNumbers = nonBlankPages
-      .slice(0, suppliedCap)
-      .map((p) => p.page);
+    const defaultSuppliedPageNumbers = nonBlankPages.slice(0, suppliedCap).map((p) => p.page);
     const resolvedGrounding: ItemDigestGrounding | null =
       grounding !== undefined
         ? grounding
@@ -817,9 +892,7 @@ export class MeridianDatabase {
               nonBlankPagesCount:
                 current.fulltextStatus === 'pdf_extracted' ? nonBlankPages.length : 0,
               suppliedPagesCount:
-                current.fulltextStatus === 'pdf_extracted'
-                  ? defaultSuppliedPageNumbers.length
-                  : 0,
+                current.fulltextStatus === 'pdf_extracted' ? defaultSuppliedPageNumbers.length : 0,
               suppliedPageNumbers:
                 current.fulltextStatus === 'pdf_extracted' ? defaultSuppliedPageNumbers : [],
               samplingMode:
@@ -860,11 +933,7 @@ export class MeridianDatabase {
     return this.getItemById(itemId);
   }
 
-  savePaperExtraction(
-    itemId: string,
-    localPdfPath: string,
-    pages: PaperPage[]
-  ): FeedItem | null {
+  savePaperExtraction(itemId: string, localPdfPath: string, pages: PaperPage[]): FeedItem | null {
     const nonBlankPages = pages.filter((p) => p.text.trim().length > 0);
     if (nonBlankPages.length === 0) {
       // Blank/image-only PDF without extractable text: keep localPdfPath for visual reading,
@@ -910,35 +979,46 @@ export class MeridianDatabase {
     receivedAt?: string;
     priority?: 'normal' | 'high' | 'low';
     dedupeKey?: string;
+    bridgeSourceId?: string | null;
+    isUnread?: boolean;
     meta?: Record<string, unknown>;
   }): { record: MessageRecord; inserted: boolean } {
+    if (!this.db.isTransaction) return this.transaction(() => this.upsertMessage(input));
+    const scope = threadKey(input);
     const receivedAt = input.receivedAt ?? new Date().toISOString();
-    const dedupeKey =
+    let dedupeKey =
       input.dedupeKey ??
       crypto
         .createHash('sha256')
-        .update(
-          `${input.platform}|${input.threadName}|${input.senderName}|${input.body}|${receivedAt.slice(
-            0,
-            16
-          )}`
-        )
+        .update(`${scope}|${input.senderName}|${input.body}|${receivedAt.slice(0, 16)}`)
         .digest('hex');
 
-    const existing = this.db
-      .prepare('SELECT * FROM messages WHERE dedupe_key = ?')
-      .get(dedupeKey) as Record<string, unknown> | undefined;
+    const lookup = this.db.prepare('SELECT rowid AS seq, * FROM messages WHERE dedupe_key = ?');
+    let existing = lookup.get(dedupeKey);
+    // Some transports issue message IDs unique only within a chat.
+    if (existing && existing.bridge_source_id !== threadKey({ ...input, id: String(existing.id) })) {
+      dedupeKey = JSON.stringify([scope, dedupeKey]);
+      existing = lookup.get(dedupeKey);
+    }
     if (existing) {
       return { record: this.mapMessageRow(existing), inserted: false };
     }
 
     const id = deterministicId('msg', dedupeKey);
+    // Conflicting WhatsApp events have a per-message thread, including on replay.
+    const sourceId = threadKey({ ...input, id });
+    this.db
+      .prepare(
+        `INSERT INTO bridge_sources(id,platform,thread_name) VALUES(?,?,?)
+      ON CONFLICT(id) DO UPDATE SET thread_name=excluded.thread_name`
+      )
+      .run(sourceId, input.platform, input.threadName);
     this.db
       .prepare(
         `INSERT INTO messages (
           id, platform, bridge_type, thread_name, sender_name, body,
-          is_redacted, received_at, is_unread, priority, dedupe_key, meta_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+          is_redacted, received_at, is_unread, priority, dedupe_key, meta_json, bridge_source_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -949,35 +1029,110 @@ export class MeridianDatabase {
         input.body,
         input.isRedacted ? 1 : 0,
         receivedAt,
+        input.isUnread === false ? 0 : 1,
         input.priority ?? 'normal',
         dedupeKey,
-        JSON.stringify(input.meta ?? {})
+        JSON.stringify(input.meta ?? {}),
+        sourceId
       );
 
     const row = this.db
-      .prepare('SELECT * FROM messages WHERE id = ?')
+      .prepare('SELECT rowid AS seq, * FROM messages WHERE id = ?')
       .get(id) as Record<string, unknown>;
     return { record: this.mapMessageRow(row), inserted: true };
   }
 
+  recordOutgoingReply(
+    messageId: string,
+    body: string,
+    delivery: 'sent' | 'copied_to_client' | 'submitted'
+  ) {
+    const target = this.getMessageById(messageId);
+    if (!target || !body.trim()) throw Error('Missing conversation or reply');
+    return this.upsertMessage({
+      platform: target.platform,
+      bridgeType: 'local_reply',
+      bridgeSourceId: target.bridgeSourceId,
+      threadName: target.threadName,
+      senderName: this.locale === 'zh-CN' ? '我' : 'Me',
+      body,
+      isUnread: false,
+      dedupeKey: crypto.randomUUID(),
+      meta: {
+        direction: 'outgoing',
+        delivery,
+        isGroup: target.meta.isGroup === true,
+        ...Object.fromEntries(
+          [
+            'chatId',
+            'remoteJid',
+            'botId',
+            'accountId',
+            'whatsappAccount',
+            'sidecarEndpoint',
+          ].flatMap((field) => (target.meta[field] == null ? [] : [[field, target.meta[field]]]))
+        ),
+      },
+    }).record;
+  }
+
+  threadMessages(key: string, limit = 200, excludeRedacted = false) {
+    const rows = this.db
+      .prepare(
+        `SELECT rowid AS seq, * FROM messages WHERE bridge_source_id=? AND (?=0 OR is_redacted=0)
+      ORDER BY received_at DESC, rowid DESC LIMIT ?`
+      )
+      .all(key, Number(excludeRedacted), limit);
+    return rows.map((row) => this.mapMessageRow(row));
+  }
+
+  markThreadRead(key: string) {
+    this.db
+      .prepare('UPDATE messages SET is_unread=0 WHERE is_unread=1 AND bridge_source_id=?')
+      .run(key);
+    return this.getUnreadCounts();
+  }
+
   listMessages(platform?: MessagePlatform): MessageRecord[] {
-    const rows = (
-      platform
-        ? this.db
-            .prepare(
-              'SELECT * FROM messages WHERE platform = ? ORDER BY received_at DESC LIMIT 200'
-            )
-            .all(platform)
-        : this.db
-            .prepare('SELECT * FROM messages ORDER BY received_at DESC LIMIT 200')
-            .all()
-    ) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapMessageRow(r));
+    // Keep the recent timeline window, plus one preview for every older conversation.
+    // Count older unread rows in SQLite without shipping their bodies over IPC.
+    const rows = this.db
+      .prepare(
+        `
+      WITH recent AS (
+        SELECT rowid AS rid FROM messages WHERE (? IS NULL OR platform=?)
+        ORDER BY received_at DESC, rowid DESC LIMIT 200
+      ), previews AS (
+        SELECT (SELECT m.rowid FROM messages m WHERE m.bridge_source_id=b.id
+                ORDER BY received_at DESC, rowid DESC LIMIT 1) AS rid
+        FROM bridge_sources b WHERE (? IS NULL OR b.platform=?)
+      ), visible AS (SELECT rid FROM recent UNION SELECT rid FROM previews),
+      older AS (
+        SELECT bridge_source_id, COUNT(*) AS unread FROM messages
+        WHERE is_unread=1 AND rowid NOT IN (SELECT rid FROM visible WHERE rid IS NOT NULL)
+        GROUP BY bridge_source_id
+      )
+      SELECT m.rowid AS seq, m.*, older.unread FROM messages m
+      LEFT JOIN older USING(bridge_source_id)
+      WHERE m.rowid IN (SELECT rid FROM visible)
+      ORDER BY received_at DESC, m.rowid DESC
+    `
+      )
+      .all(platform ?? null, platform ?? null, platform ?? null, platform ?? null);
+    const counted = new Set<string>();
+    return rows.map((row) => {
+      const message = this.mapMessageRow(row);
+      if (row.unread && message.bridgeSourceId && !counted.has(message.bridgeSourceId)) {
+        message.earlierUnread = Number(row.unread);
+        counted.add(message.bridgeSourceId);
+      }
+      return message;
+    });
   }
 
   getMessageById(messageId: string): MessageRecord | null {
     const row = this.db
-      .prepare('SELECT * FROM messages WHERE id = ?')
+      .prepare('SELECT rowid AS seq, * FROM messages WHERE id = ?')
       .get(messageId) as Record<string, unknown> | undefined;
     return row ? this.mapMessageRow(row) : null;
   }
@@ -990,7 +1145,7 @@ export class MeridianDatabase {
   markMessageRead(messageId: string): MessageRecord | null {
     this.db.prepare('UPDATE messages SET is_unread = 0 WHERE id = ?').run(messageId);
     const row = this.db
-      .prepare('SELECT * FROM messages WHERE id = ?')
+      .prepare('SELECT rowid AS seq, * FROM messages WHERE id = ?')
       .get(messageId) as Record<string, unknown> | undefined;
     return row ? this.mapMessageRow(row) : null;
   }
@@ -1019,7 +1174,7 @@ export class MeridianDatabase {
       )
       .run(aiSummary, aiDraftReply, provenance, resolvedModelId, locale, messageId);
     const row = this.db
-      .prepare('SELECT * FROM messages WHERE id = ?')
+      .prepare('SELECT rowid AS seq, * FROM messages WHERE id = ?')
       .get(messageId) as Record<string, unknown> | undefined;
     return row ? this.mapMessageRow(row) : null;
   }
@@ -1070,8 +1225,7 @@ export class MeridianDatabase {
     // Fail-closed reload validation on raw persisted URL (never normalizing `%2e%2e`, numeric IPs, or credentials!)
     try {
       const checked = validateWhatsAppSidecarUrl(merged.whatsappSidecarUrl);
-      merged.whatsappSidecarUrl =
-        checked.protocol === 'ws:' ? checked.wsUrl : checked.httpBaseUrl;
+      merged.whatsappSidecarUrl = checked.protocol === 'ws:' ? checked.wsUrl : checked.httpBaseUrl;
     } catch {
       merged.whatsappSidecarUrl = DEFAULT_WORKBENCH_SETTINGS.whatsappSidecarUrl;
       merged.whatsappSidecarEnabled = false;
@@ -1095,8 +1249,7 @@ export class MeridianDatabase {
       (patch.whatsappSidecarEnabled ?? current.whatsappSidecarEnabled) === true
     ) {
       const validated = validateWhatsAppSidecarUrl(candidateUrl);
-      canonicalSidecarUrl =
-        validated.protocol === 'ws:' ? validated.wsUrl : validated.httpBaseUrl;
+      canonicalSidecarUrl = validated.protocol === 'ws:' ? validated.wsUrl : validated.httpBaseUrl;
     }
 
     const next = WorkbenchSettingsSchema.parse({
@@ -1159,8 +1312,7 @@ export class MeridianDatabase {
         'SELECT id, messages_json, updated_at FROM copilot_threads WHERE context_kind = ? AND context_id = ?'
       )
       .get(contextKind, contextId) as
-      | { id: string; messages_json: string; updated_at: string }
-      | undefined;
+      { id: string; messages_json: string; updated_at: string } | undefined;
     if (!row) return [];
 
     const all = normalizeOrRecoverThreadMessages(
@@ -1170,7 +1322,11 @@ export class MeridianDatabase {
     ) as unknown as CopilotMessage[];
     const fresh = filterNonExpiredCopilotMessages(all, maxAgeDays);
     const serializedFresh = JSON.stringify(fresh);
-    if (fresh.length === 0 && (row.messages_json ?? '').trim() !== '' && (row.messages_json ?? '').trim() !== '[]') {
+    if (
+      fresh.length === 0 &&
+      (row.messages_json ?? '').trim() !== '' &&
+      (row.messages_json ?? '').trim() !== '[]'
+    ) {
       this.db.prepare('DELETE FROM copilot_threads WHERE id = ?').run(row.id);
     } else if (fresh.length > 0 && serializedFresh !== row.messages_json) {
       this.db
@@ -1316,10 +1472,7 @@ export class MeridianDatabase {
       transcriptKind: (row.transcript_kind as TranscriptKind) ?? 'none',
       transcript: safeJsonParse<TranscriptSegment[]>(String(row.transcript_json ?? '[]'), []),
       tags: safeJsonParse<string[]>(String(row.tags_json ?? '[]'), []),
-      metrics: safeJsonParse<Record<string, number | string>>(
-        String(row.metrics_json ?? '{}'),
-        {}
-      ),
+      metrics: safeJsonParse<Record<string, number | string>>(String(row.metrics_json ?? '{}'), {}),
       discovery: row.discovery_json
         ? safeJsonParse<DiscoveryMeta | null>(String(row.discovery_json), null)
         : null,
@@ -1339,6 +1492,7 @@ export class MeridianDatabase {
     return {
       id: String(row.id),
       platform: row.platform as MessagePlatform,
+      seq: Number(row.seq),
       bridgeType: String(row.bridge_type),
       bridgeSourceId: row.bridge_source_id ? String(row.bridge_source_id) : null,
       threadName: String(row.thread_name),

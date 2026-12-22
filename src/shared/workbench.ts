@@ -9,7 +9,7 @@ export const hubInput = z
     titleEn: id.nullable().optional(),
     description: z.string().max(2000).optional(),
     sourceIds: ids.optional(),
-    bridgeSourceIds: ids.optional(),
+    bridgeSourceIds: z.array(z.string().min(1).max(4096)).max(1000).optional(),
   })
   .strict();
 export type HubInput = z.infer<typeof hubInput>;
@@ -62,11 +62,11 @@ export const highlightQuery = streamQuery
   })
   .strict();
 export type HighlightQuery = z.infer<typeof highlightQuery>;
-export const contextKind = z.enum(['item', 'global', 'hub', 'venue', 'selection']);
+export const contextKind = z.enum(['conversation', 'item', 'global', 'hub', 'venue', 'selection']);
 export const questionInput = z
   .object({
     contextKind,
-    contextId: id,
+    contextId: z.string().trim().min(1).max(4096),
     question: z.string().trim().min(1).max(8000),
     itemIds: z.array(id).min(1).max(50).optional(),
     locale: LocaleSchema.optional(),

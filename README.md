@@ -1,4 +1,4 @@
-# Meridian Workbench v0.2.1 · 子午线个人工作台
+# Meridian Workbench v0.2.2 · 子午线个人工作台
 
 Meridian is a local-first desktop reader for feeds, papers, video, podcasts and messages. Electron 40 runs the React interface and a SQLite ledger with WAL and FTS5. Summaries and research actions work offline with locally available text. DeepSeek Harness (DSH) is optional.
 
@@ -18,7 +18,7 @@ Choose **Add** in the top bar or **Add & Connect** at the bottom of the sidebar.
 
 ### Add URL or Feed
 
-Paste a website, RSS, Atom, JSON Feed or RSSHub URL. GitHub accepts `owner/repo` for releases and `@user` for public activity. For YouTube select **YouTube channel** when entering a handle. Bilibili accepts a user ID. Choose **Detect & Preview**, check the sample, select a medium and Interest Hubs, then choose **Subscribe**.
+Paste a website, RSS, Atom, JSON Feed or RSSHub URL. GitHub accepts `owner/repo` for releases and `@user` for public activity. For YouTube select **YouTube channel** when entering a handle. Bilibili accepts a user ID or space URL. Public videos load directly from Bilibili, including for older rsshub.app subscriptions. User-hosted RSS feeds still use their own server. Choose **Detect & Preview**, check the sample, select a medium and Interest Hubs, then choose **Subscribe**.
 
 **Hide from Today & All** keeps a subscription in its medium stream and Interest Hubs. Resubscribing replaces the old medium, visibility and Hub choices while preserving stars and reading history.
 
@@ -26,9 +26,12 @@ Paste a website, RSS, Atom, JSON Feed or RSSHub URL. GitHub accepts `owner/repo`
 
 1. Select Bilibili, YouTube or Spotify and choose **Open login window**.
 2. Sign in with the provider in the embedded view. **Back** returns to the reader. A detected session still needs verification.
-3. Choose **Signed in — Sync Subscriptions** (我已登录，立即同步订阅). Check imported, updated, skipped and failed counts. Use **Retry sync** for failed feeds. For HTTP 429, wait before retrying.
+3. Choose **Signed in, load followings** (已完成登录，读取关注). For an existing session, use **Load followings**. This step only reads the list.
+4. Search or filter the results, select creators and any Interest Hubs, then choose **Import selected**. Lists of ten or fewer entries preselect all new subscriptions. Larger lists start empty, including when most entries are already subscribed.
 
-You can sync a previously connected account directly. Spotify matches saved shows to public RSS feeds. Review uncertain matches and retry a failed first fetch from the same card. Some exclusive shows have no public feed. **Import OPML & Packs** accepts OPML and YouTube Takeout CSV as alternatives to account sync. Preview OPML entries and select the sources to add.
+Spotify matches selected shows to public RSS feeds. Review uncertain matches and retry a failed first fetch from the same card. Some exclusive shows have no public feed. **Bulk import** previews OPML and YouTube Takeout CSV files. In **Manage subscriptions**, filter the list and choose **Select visible** to unsubscribe in batches.
+
+The top bar bell groups sync issues by cause. Expand a group for examples or retry failed feeds. Bilibili requests run one at a time. For HTTP 412 or 429, wait before retrying.
 
 ### Interest Hubs and research tools
 
@@ -53,10 +56,14 @@ Copy Markdown, save a `.md` file or archive it to the notes folder set in Settin
 
 ## Messaging on Linux
 
+Open a conversation to mark it read. Enter sends through a verified Telegram bot or enabled WhatsApp sidecar, or copies the draft and switches clients for passive notifications. Shift+Enter adds a new line. Copied replies still need to be pasted and sent in the client. **Settings → Messages & bridges** contains the notification test, account settings and cloud consent. The Assistant uses up to 20 recent messages from the selected conversation and excludes redacted notifications.
+
 - **Unified local SQLite `messages` inbox (streaming event-driven bridge)**:
   - **WeChat / Desktop IM Passive D-Bus Monitor**: Strictly **OS-only passive session D-Bus notification capture** (`dbus-monitor --session --binary` on `org.freedesktop.Notifications.Notify`) — **never** reads WeChat local SQLite databases, **never** inspects process memory, and **never** injects hooks. Includes 1-click reply draft copy (`wl-copy` / Electron clipboard), Hyprland window focus (`hyprctl dispatch focuswindow`), and an in-app live D-Bus self-test.
   - **Telegram**: Public channel web/RSS feed ingestion plus an optional Bot API connector whose token is encrypted at rest via Chromium `safeStorage`.
   - **WhatsApp**: Covered immediately by passive D-Bus notification capture, with an optional `127.0.0.1`-only loopback `whatsmeow` sidecar receiver.
+    - Direct replies require a saved incoming `chatId` or `remoteJid`, an account ID and the same configured sidecar URL. Legacy alerts without these details are copy-only.
+    - The sidecar must identify the account with `accountId` or `whatsappAccount` on incoming events or their authenticated envelope. WebSocket authentication frames must identify the active account. HTTP sidecars must support an authenticated, read-only `GET /status` under the configured base path returning `{"authenticated":true,"accountId":"…"}`. Each reply includes `accountId` alongside `chatId` and `text`. The sidecar must check that account again at dispatch and reject a changed session.
   - **Privacy Gate**: `imCloudAiConsent` defaults to **`false`** — IM notifications stay local unless explicitly enabled in Settings, automatically using deterministic local extractive triage while off.
 
 ## Runtime & Isolation Design
@@ -122,11 +129,11 @@ npm run package:release
 
 For the graphical X11 smoke test, set `MERIDIAN_GRAPHICAL_GATE=1` and `MERIDIAN_VISUAL_GATE_OUT_DIR` to a temporary capture directory, then run `node scripts/run-visual-gate.mjs`. Set `MERIDIAN_GATE_APP` to the extracted `resources/app` directory to test a staged build. Use a dedicated display for `MERIDIAN_GATE_EXPORTS=1`, which writes to its clipboard. `MERIDIAN_GATE_DIALOGS=1` also opens the folder and Save As dialogs for interaction. The test opens provider login pages without entering credentials.
 
-## Release packages for v0.2.1
+## Release packages for v0.2.2
 
 Arch and Debian packages install both `meridian` and `meridian-workbench`. On Wayland, the launchers select native Wayland and text input v3 unless you pass an explicit `--ozone-platform` option.
 
-The Linux x64 build produces `meridian-workbench-v0.2.1-linux-x64.tar.gz`, `meridian-workbench_0.2.1_amd64.deb` and `meridian-workbench-0.2.1-1-x86_64.pkg.tar.zst`. Other targets include `meridian-workbench-v0.2.1-darwin-arm64.dmg` and `meridian-workbench-v0.2.1-win32-x64.zip`.
+The Linux x64 build produces `meridian-workbench-v0.2.2-linux-x64.tar.gz`, `meridian-workbench_0.2.2_amd64.deb` and `meridian-workbench-0.2.2-1-x86_64.pkg.tar.zst`. Other targets include `meridian-workbench-v0.2.2-darwin-arm64.dmg` and `meridian-workbench-v0.2.2-win32-x64.zip`.
 
 Meridian Workbench ships zero native C++ Node addons (using Electron 40's built-in `node:sqlite`), enabling deterministic packaging across **Linux**, **macOS**, and **Windows**:
 

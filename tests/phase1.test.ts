@@ -226,7 +226,7 @@ describe('Ledger upgrades and membership', () => {
     raw.close();
     const upgraded = new MeridianDatabase(dir);
     try {
-      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(22);
+      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(25);
       expect(upgraded.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(upgraded.getItemPages('i')[0].text).toBe('Preserved');
       expect(upgraded.getItemById('i')?.transcript[0].text).toBe('Intro');
@@ -242,7 +242,7 @@ describe('Ledger upgrades and membership', () => {
       expect(upgraded.listItems({ searchQuery: 'Scheduler' })).toHaveLength(1);
       expect(upgraded.getMessageById('m')).toMatchObject({
         body: 'hello',
-        bridgeSourceId: 'telegram:Lab',
+        bridgeSourceId: 'telegram:public:::name:Lab',
       });
       expect(upgraded.getCopilotMessages('item', 'i')[0].content).toBe('original');
       expect(upgraded.getWorkbenchSettings()).toMatchObject({

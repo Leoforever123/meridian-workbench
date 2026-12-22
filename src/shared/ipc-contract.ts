@@ -11,6 +11,8 @@ import type {
   PartitionId,
   SeedSyncReport,
   SessionSyncReport,
+  SessionSelection,
+  SessionDiscoveryReport,
   SourceKind,
   SourceRecord,
   WorkbenchSettings,
@@ -99,6 +101,8 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
   syncSources?(sourceIds: string[]): Promise<{
     syncedOk: number;
     syncFailed: number;
+    failures?: import('./types.js').SyncFailure[];
+    succeededSourceIds?: string[];
     syncErrors: string[];
     failedSourceIds: string[];
     unreadCounts: Record<PartitionId, number>;
@@ -113,12 +117,18 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
     totalParsed: number;
     syncedOk?: number;
     syncFailed?: number;
+    failures?: import('./types.js').SyncFailure[];
     syncErrors?: string[];
     failedSourceIds?: string[];
+    succeededSourceIds?: string[];
     unreadCounts: Record<PartitionId, number>;
   }>;
-  syncSessionSubscriptions(platform: 'bilibili' | 'youtube' | 'spotify'): Promise<SessionSyncReport>;
+  syncSessionSubscriptions(
+    platform: 'bilibili' | 'youtube' | 'spotify'
+  ): Promise<SessionSyncReport>;
   resolveAmbiguousPodcast(payload: {
+    spotifyShowId?: string;
+    hubIds?: string[];
     title: string;
     feedUrl: string;
     siteUrl: string;
@@ -170,7 +180,7 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
     message: MessageRecord | null;
     unreadCounts: Record<PartitionId, number>;
   }>;
-  triageMessage(messageId: string): Promise<{
+  triageMessage(messageId: string, thread?: boolean): Promise<{
     message: MessageRecord | null;
     unreadCounts: Record<PartitionId, number>;
   }>;
@@ -182,8 +192,10 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
   }>;
   copyDraftAndFocus(
     platform: MessagePlatform,
-    draftText: string
+    draftText: string,
+    messageId?: string
   ): Promise<{
+    echo?: MessageRecord | null;
     copied: boolean;
     windowFocused: boolean;
     toastMessage: string;
@@ -200,13 +212,15 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
     messageId: string;
     expectedChatId: string;
     text: string;
-  }): Promise<{ messageId: string }>;
+  }): Promise<{ messageId: string; echo?: MessageRecord | null }>;
   sendWhatsAppReply(
     chatId: string,
-    text: string
+    text: string,
+    messageId: string
   ): Promise<{
     ok: true;
     delivery: 'ws_transport_submitted' | 'http_remote_confirmed';
+    echo?: MessageRecord | null;
     remoteConfirmed: boolean;
   }>;
   getCopilotThread(
@@ -262,6 +276,12 @@ export interface SyncProgress {
 }
 
 export interface NativeApi {
+  syncWhatsAppNow(): Promise<number>;
+  discoverSessionSubscriptions(
+    platform: Provider,
+    options?: { autoLogin?: boolean }
+  ): Promise<SessionDiscoveryReport>;
+  importSelectedSessionSubscriptions(payload: SessionSelection): Promise<SessionSyncReport>;
   getSessionStatus(platform: Provider): Promise<SessionStatus>;
   openProviderLogin(platform: Provider): Promise<StageStateSnapshotPayload>;
   setStageOcclusion(occlusionCount: number, revision?: number): StageStateSnapshotPayload | null;

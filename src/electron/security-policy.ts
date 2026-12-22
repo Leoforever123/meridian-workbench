@@ -1,3 +1,4 @@
+import { buildBilibiliFeedUrl } from '../core/pipelines/bilibili.js';
 import { contextKind, questionInput } from '../shared/workbench.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -617,7 +618,53 @@ const StrictTelegramCredentialsSchema = z.discriminatedUnion('mode', [
     .strict(),
 ]);
 
+const provider = z.enum(['bilibili', 'youtube', 'spotify']);
+const hubIds = z.array(z.string().trim().min(1).max(256)).max(1000).optional();
+const showId = z.string().regex(/^[A-Za-z0-9]{12,40}$/);
+const candidate = z
+  .object({
+    id: z.string().min(1).max(100),
+    platform: provider,
+    title: z.string().trim().min(1).max(240),
+    subtitle: z.string().max(256).nullish(),
+    alreadySubscribed: z.boolean(),
+    uid: z
+      .string()
+      .regex(/^[1-9]\d{0,19}$/)
+      .optional(),
+    channelId: z
+      .string()
+      .regex(/^UC[a-zA-Z0-9_-]{20,28}$/)
+      .optional(),
+    publisher: z.string().max(240).optional(),
+    feedUrl: z.string().max(2048).optional(),
+    siteUrl: z.string().max(2048).optional(),
+  })
+  .strict();
+
 export const IpcSchemas = {
+  discoverSession: z.object({ platform: provider, autoLogin: z.boolean().optional() }).strict(),
+  importSelectedSession: z
+    .object({
+      platform: provider,
+      candidates: z.array(candidate).min(1).max(500),
+      hubIds,
+    })
+    .strict()
+    .refine(
+      ({ platform, candidates }) =>
+        (platform !== 'spotify' || candidates.length <= 300) &&
+        new Set(candidates.map((c) => c.id)).size === candidates.length &&
+        candidates.every(
+          (c) =>
+            c.platform === platform &&
+            (platform === 'bilibili'
+              ? !!c.uid && c.id === 'uid:' + c.uid
+              : platform === 'youtube'
+                ? !!c.channelId && c.id === 'channel:' + c.channelId
+                : /^spotify:show:[a-zA-Z0-9]{12,40}$/.test(c.id))
+        )
+    ),
   bootstrap: z.object({ forceSync: z.boolean().optional() }).strict(),
   listSources: z.object({ includeUnsubscribed: z.boolean().optional() }).strict(),
   addSource: z
@@ -642,6 +689,8 @@ export const IpcSchemas = {
     .strict(),
   resolveAmbiguousPodcast: z
     .object({
+      hubIds,
+      spotifyShowId: showId.optional(),
       title: z.string().min(1).max(300),
       feedUrl: z.string().min(1).max(2048),
       siteUrl: z.string().min(1).max(2048),
@@ -682,10 +731,15 @@ export const IpcSchemas = {
       platform: z.enum(['wechat', 'telegram', 'whatsapp']).optional(),
     })
     .strict(),
+  triageMessage: z.object({
+    messageId: z.string().min(1).max(256),
+    thread: z.boolean().optional(),
+  }).strict(),
   messageById: z.object({ messageId: z.string().min(1).max(256) }).strict(),
   copyAndFocus: z
     .object({
       platform: z.enum(['wechat', 'telegram', 'whatsapp']),
+      messageId: z.string().min(1).max(256).optional(),
       draftText: z.string().min(1).max(16_000),
     })
     .strict(),
@@ -703,6 +757,7 @@ export const IpcSchemas = {
     .strict(),
   sendWhatsAppReply: z
     .object({
+      messageId: z.string().min(1).max(256),
       chatId: z.string().min(1).max(256),
       text: z.string().min(1).max(4096),
     })
@@ -710,7 +765,7 @@ export const IpcSchemas = {
   getCopilotThread: z
     .object({
       contextKind,
-      contextId: z.string().min(1).max(256),
+      contextId: z.string().min(1).max(4096),
     })
     .strict(),
   askCopilot: questionInput,
@@ -1033,7 +1088,7 @@ export function prepareManualSourceAddition(
         platform: 'bilibili',
         canonicalHandle: `uid:${uid}`,
         title: customTitle?.trim() || `Bilibili UP #${uid}`,
-        feedUrl: `https://rsshub.app/bilibili/user/video/${uid}`,
+        feedUrl: buildBilibiliFeedUrl(uid),
         siteUrl: `https://space.bilibili.com/${uid}`,
       },
     };
@@ -1053,7 +1108,7 @@ export function prepareManualSourceAddition(
         platform: 'bilibili',
         canonicalHandle: `uid:${uid}`,
         title: customTitle?.trim() || `Bilibili UP #${uid}`,
-        feedUrl: `https://rsshub.app/bilibili/user/video/${uid}`,
+        feedUrl: buildBilibiliFeedUrl(uid),
         siteUrl: `https://space.bilibili.com/${uid}`,
       },
     };

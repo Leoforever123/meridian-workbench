@@ -39,6 +39,12 @@ import type { SafeFetchOptions } from '../src/core/ssrf-fetcher.js';
 
 const tempDirs: string[] = [];
 
+function replyBinding(sidecarEndpoint: string, accountId = 'account-A') {
+  return { accountId, sidecarEndpoint, configuredEndpoint: sidecarEndpoint };
+}
+const wsBinding = replyBinding('ws://127.0.0.1:29341/events');
+const httpBinding = replyBinding('http://127.0.0.1:29341/fixture');
+
 function createSandboxSafeTempDir(prefix: string): string {
   const roots = process.env.MERIDIAN_TMP_DIR
     ? [process.env.MERIDIAN_TMP_DIR]
@@ -733,6 +739,65 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     }
   });
 
+  it('checks the pinned WhatsApp endpoint and fresh HTTP identity before transmitting any draft', async () => {
+    const endpoint = httpBinding.sidecarEndpoint;
+    const writes: unknown[] = [];
+    let status: unknown;
+    const adapter = new WhatsAppSidecarAdapter(
+      createSandboxSafeTempDir('wa-binding-'),
+      async (opts, body) => {
+        if (opts.method === 'POST') {
+          writes.push(JSON.parse(body!));
+          return { status: 200, bodyText: '{"ok":true}' };
+        }
+        expect(body).toBeNull();
+        if (opts.path === '/fixture/messages')
+          return {
+            status: 200,
+            bodyText: JSON.stringify({
+              authenticated: true,
+              whatsappAccount: 'account-A',
+              messages: [
+                { id: '1', remoteJid: 'sam', chatName: 'Sam', senderName: 'Sam', text: 'Hey' },
+              ],
+            }),
+          };
+        expect(opts.path).toBe('/fixture/status');
+        return { status: 200, bodyText: JSON.stringify(status) };
+      }
+    );
+    adapter.configure({ enabled: true, url: endpoint });
+    const [inbound] = await adapter.pollMessages();
+    expect(inbound.meta).toMatchObject({
+      accountId: 'account-A',
+      remoteJid: 'sam',
+      sidecarEndpoint: endpoint,
+    });
+    const reply = () => adapter.sendSingleChatManualReply('sam', 'private', httpBinding);
+    for (status of [
+      { authenticated: true, accountId: 'account-B' },
+      { authenticated: false, accountId: 'account-A' },
+      { authenticated: true },
+      { authenticated: true, accountId: 'account-A', whatsappAccount: 'account-B' },
+    ])
+      await expect(reply()).rejects.toThrow(/account or endpoint mismatch/);
+    status = { authenticated: true, accountId: 'account-A' };
+    await expect(
+      adapter.sendSingleChatManualReply('sam', 'private', {
+        ...httpBinding,
+        configuredEndpoint: endpoint + '/other',
+      })
+    ).rejects.toThrow(/endpoint mismatch/);
+    const pending = reply();
+    adapter.configure({ enabled: true, url: endpoint + '/other' });
+    await expect(pending).rejects.toThrow(/endpoint mismatch/);
+    await expect(reply()).rejects.toThrow(/endpoint mismatch/);
+    expect(writes).toEqual([]);
+    adapter.configure({ enabled: true, url: endpoint });
+    await expect(reply()).resolves.toMatchObject({ remoteConfirmed: true });
+    expect(writes).toEqual([{ chatId: 'sam', accountId: 'account-A', text: 'private' }]);
+  });
+
   it('WhatsApp sidecar strictly enforces canonical 127.0.0.1 loopback, encoded traversal block, credential-redacted errors, exact 0600 Bearer token, fail-closed auth, and WebSocket framing', async () => {
     for (const badUrl of [
       'http://evil.example.com:8787',
@@ -849,7 +914,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     await adapter.pollMessages();
     expect(adapter.getStatus().authenticated).toBe(true);
     fs.chmodSync(tok1.tokenPath, 0o644);
-    await expect(adapter.sendSingleChatManualReply('Carol', 'Test reply')).rejects.toThrow(
+    await expect(adapter.sendSingleChatManualReply('Carol', 'Test reply', replyBinding('http://127.0.0.1:18787'))).rejects.toThrow(
       /严格 0o0?600/
     );
     expect(adapter.getStatus().authenticated).toBe(false);
@@ -890,7 +955,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       const realTransportAdapter = new WhatsAppSidecarAdapter(h1Dir);
       realTransportAdapter.configure({ enabled: true, url: 'http://127.0.0.1:29341' });
       await realTransportAdapter.pollMessages().catch(() => undefined);
-      await realTransportAdapter.sendSingleChatManualReply('ID', 'fixture').catch(() => undefined);
+      await realTransportAdapter.sendSingleChatManualReply('ID', 'fixture', replyBinding('http://127.0.0.1:29341')).catch(() => undefined);
       realTransportAdapter.configure({ enabled: true, url: 'ws://127.0.0.1:29341/events' });
       await realTransportAdapter.connectLoopbackWebSocket().catch(() => undefined);
     } finally {
@@ -1198,7 +1263,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
 
     // 1. Before `{ authenticated: true }`, manual reply MUST reject WITHOUT closing waiting socket & WITHOUT HTTP fallback,
     //    while explicit `{ authenticated: false }` revocation MUST immediately destroy the socket!
-    await expect(wsAdapter.sendSingleChatManualReply('C', 'blocked reply')).rejects.toThrow(
+    await expect(wsAdapter.sendSingleChatManualReply('C', 'blocked reply', wsBinding)).rejects.toThrow(
       /尚未完成设备认证/
     );
     expect(httpFallbackCalls).toEqual([]);
@@ -1234,7 +1299,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       Buffer.concat([
         makeServerFrame('{"authentica', 0x01),
         makeServerFrame('ping-ok', 0x89),
-        makeServerFrame('ted":true}', 0x80),
+        makeServerFrame('ted":true,"accountId":"account-A"}', 0x80),
         makeServerFrame({
           messages: [{ id: 'frag_1', chatName: 'Systems', senderName: 'Eve', text: 'Fragmented WS verified' }],
         }),
@@ -1247,7 +1312,21 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     expect(pongDecoded.opcode).toBe(0xa);
     expect(pongDecoded.payload.toString('utf8')).toBe('ping-ok');
 
-    const wsReplyRes = await wsAdapter.sendSingleChatManualReply('Systems', 'Manual WS reply');
+    expect(wsMsgs[0]).toMatchObject({
+      meta: { accountId: 'account-A', sidecarEndpoint: wsBinding.sidecarEndpoint },
+    });
+    await expect(
+      wsAdapter.sendSingleChatManualReply('Systems', 'wrong account', {
+        ...wsBinding,
+        accountId: 'account-B',
+      })
+    ).rejects.toThrow(/mismatch/);
+    expect(conn2.out).toHaveLength(1);
+    const wsReplyRes = await wsAdapter.sendSingleChatManualReply(
+      'Systems',
+      'Manual WS reply',
+      wsBinding
+    );
     expect(wsReplyRes).toEqual({
       ok: true,
       delivery: 'ws_transport_submitted',
@@ -1257,8 +1336,17 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
     expect(JSON.parse(decodeMaskedClientWsFrame(conn2.out[1]!).payload.toString('utf8'))).toEqual({
       type: 'reply',
       chatId: 'Systems',
+      accountId: 'account-A',
       text: 'Manual WS reply',
     });
+
+    for (const accountId of ['account-B', undefined]) {
+      conn2.sock.emit('data', makeServerFrame({ authenticated: true, accountId }));
+      await expect(
+        wsAdapter.sendSingleChatManualReply('Systems', 'stale account', wsBinding)
+      ).rejects.toThrow(/mismatch/);
+      expect(conn2.out).toHaveLength(2);
+    }
 
     // 3. Client outbound frame is masked, whereas `decodeServerWsFrames` REJECTS masked frames per RFC 6455 §5.1!
     const clientFrame = encodeMaskedClientWsFrame(0x1, Buffer.from('{"hello":1}', 'utf8'));
@@ -1298,12 +1386,12 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       makeWsUpgradeResponse(
         reqOpts as { headers?: Record<string, unknown> },
         conn3.sock,
-        makeServerFrame({ authenticated: true })
+        makeServerFrame({ authenticated: true, accountId: 'account-A' })
       )
     );
     expect(wsAdapter.getStatus().authenticated).toBe(true);
     fs.chmodSync(wsTok.tokenPath, 0o644);
-    await expect(wsAdapter.sendSingleChatManualReply('Systems', 'reply')).rejects.toThrow(
+    await expect(wsAdapter.sendSingleChatManualReply('Systems', 'reply', wsBinding)).rejects.toThrow(
       /严格 0o0?600/
     );
     expect(wsAdapter.getStatus().authenticated).toBe(false);
@@ -1324,10 +1412,10 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       makeWsUpgradeResponse(
         reqOpts as { headers?: Record<string, unknown> },
         connFailWrite.sock,
-        makeServerFrame({ authenticated: true })
+        makeServerFrame({ authenticated: true, accountId: 'account-A' })
       )
     );
-    await expect(wsAdapter.sendSingleChatManualReply('Systems', 'reply')).rejects.toThrow(/EPIPE/);
+    await expect(wsAdapter.sendSingleChatManualReply('Systems', 'reply', wsBinding)).rejects.toThrow(/EPIPE/);
     expect(wsAdapter.getStatus().authenticated).toBe(false);
     expect(connFailWrite.sock.destroyed).toBe(true);
 
@@ -1342,11 +1430,11 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       makeWsUpgradeResponse(
         reqOpts as { headers?: Record<string, unknown> },
         connDestroyedNoClose,
-        makeServerFrame({ authenticated: true })
+        makeServerFrame({ authenticated: true, accountId: 'account-A' })
       )
     );
     connDestroyedNoClose.destroy();
-    await expect(wsAdapter.sendSingleChatManualReply('Systems', 'reply')).rejects.toThrow(
+    await expect(wsAdapter.sendSingleChatManualReply('Systems', 'reply', wsBinding)).rejects.toThrow(
       /已关闭或不可写/
     );
     expect(wsAdapter.getStatus().authenticated).toBe(false);
@@ -2045,7 +2133,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
               if (raceAction === 'late-reply' && opts.method === 'GET') {
                 return {
                   status: 200,
-                  bodyText: JSON.stringify({ authenticated: true, messages: [] }),
+                  bodyText: JSON.stringify({ authenticated: true, accountId: 'account-A', messages: [] }),
                 };
               }
               await httpGate;
@@ -2082,9 +2170,10 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
 
         const pendingReply =
           raceAction === 'late-reply'
-            ? mgr.whatsappSidecar.sendSingleChatManualReply('Lab', 'late')
+            ? mgr.whatsappSidecar.sendSingleChatManualReply('Lab', 'late', replyBinding(saved.whatsappSidecarUrl))
             : null;
 
+        if (pendingReply) await new Promise((resolve) => setImmediate(resolve));
         let stopTask: Promise<void> | null = null;
         if (raceAction === 'stop') {
           stopTask = mgr.stop();
@@ -2197,8 +2286,8 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
           // Intentionally withhold write callback to test teardown rejection!
         },
       });
-      await wa.connectLoopbackWebSocket(makeUpgrade(heldSock, makeFrame({ authenticated: true })));
-      const pendingReply = wa.sendSingleChatManualReply('Room', 'Pending fixture');
+      await wa.connectLoopbackWebSocket(makeUpgrade(heldSock, makeFrame({ authenticated: true, accountId: 'account-A' })));
+      const pendingReply = wa.sendSingleChatManualReply('Room', 'Pending fixture', replyBinding('ws://127.0.0.1:29341/fixture'));
       await new Promise((r) => setImmediate(r));
 
       if (teardownEvent === 'revoke') {
@@ -2236,13 +2325,13 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
       [{ authenticated: true, ok: false }, false, false],
       [{}, false, false],
     ] as const) {
-      const httpWa = new WhatsAppSidecarAdapter(r5Dir, async () => ({
+      const httpWa = new WhatsAppSidecarAdapter(r5Dir, async (opts) => ({
         status: 200,
-        bodyText: JSON.stringify(respObj),
+        bodyText: JSON.stringify(opts.method === 'GET' ? { authenticated: true, accountId: 'account-A' } : respObj),
       }));
       httpWa.configure({ enabled: true, url: 'http://127.0.0.1:29341/fixture' });
       if (shouldConfirm) {
-        const ack = await httpWa.sendSingleChatManualReply('Room', 'Hello');
+        const ack = await httpWa.sendSingleChatManualReply('Room', 'Hello', httpBinding);
         expect(ack).toEqual({
           ok: true,
           delivery: 'http_remote_confirmed',
@@ -2250,7 +2339,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
         });
         expect(httpWa.getStatus().authenticated).toBe(expectedAuthAfter);
       } else {
-        await expect(httpWa.sendSingleChatManualReply('Room', 'Hello')).rejects.toThrow();
+        await expect(httpWa.sendSingleChatManualReply('Room', 'Hello', httpBinding)).rejects.toThrow();
         expect(httpWa.getStatus().authenticated).toBe(false);
       }
     }
@@ -2276,7 +2365,7 @@ describe('Stage 3 — Arch / CachyOS Linux Messaging Bridge & Security Gates', (
         wa.configure({ enabled: true, url: 'http://127.0.0.1:29341/fixture' });
         const work = [
           wa.pollMessages().then(() => 'ok', () => 'rejected'),
-          wa.sendSingleChatManualReply('Room', 'Msg').then(() => 'ok', () => 'rejected'),
+          wa.sendSingleChatManualReply('Room', 'Msg', httpBinding).then(() => 'ok', () => 'rejected'),
         ];
         const internalReqs = [
           ...((wa as unknown as { pendingHttpReqs: Set<InstanceType<typeof httpMod.ClientRequest>> })
