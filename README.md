@@ -58,7 +58,7 @@ Copy Markdown, save a `.md` file or archive it to the notes folder set in Settin
 
 ## Settings and local data
 
-**General & reading / 常规与阅读** controls automatic cover translation, the notes folder and pane resets. **Assistant / AI 助手** shows version and login indicators for each engine. Sign in using your preferred CLI, then choose **Check again / 重新检测**. Auto selects the first ready engine in the order **dsh → Codex → Claude → agy → Gemini**. Select a card to pin one engine. Choose a preset, enter a custom model ID, or keep the agent's configured default. dsh retains its own provider and model preferences.
+**General & reading / 常规与阅读** controls automatic cover translation, the notes folder and pane resets. **Assistant / AI 助手** shows version and login indicators for each engine. Sign in using your preferred CLI, then choose **Check again / 重新检测**. Auto selects the first ready engine in the order **dsh → Claude → Codex → agy → Gemini**. Select a card to pin one engine. Choose a preset, enter a custom model ID, or keep the agent's configured default. dsh retains its own provider and model preferences.
 
 Meridian starts the installed binaries with their existing account configuration and quota. If a CLI is configured with an API key or a custom provider, that provider's billing applies. The CLI may send prompts and source text to its service. To override binary discovery, set `MERIDIAN_DSH_BIN`, `MERIDIAN_CODEX_BIN`, `MERIDIAN_CLAUDE_BIN`, `MERIDIAN_AGY_BIN` or `MERIDIAN_GEMINI_BIN`. On Arch, Meridian prefers `/usr/bin/codex` and then `~/.local/bin/codex-original` ahead of the TUI wrapper.
 

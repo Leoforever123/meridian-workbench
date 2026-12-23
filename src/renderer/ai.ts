@@ -1,5 +1,5 @@
 import type { AiEngineId, AiEngineStatus } from '../core/ai/types.js';
-import type { AiProvenance, WorkbenchSettings } from '../shared/types.js';
+import { AI_ENGINES, type AiProvenance, type WorkbenchSettings } from '../shared/types.js';
 import type { Strings } from './i18n/index.js';
 
 export const engineNames: Record<AiEngineId, string> = {
@@ -12,9 +12,10 @@ export const engineNames: Record<AiEngineId, string> = {
 
 export function activeEngine(settings: WorkbenchSettings, engines: AiEngineStatus[]) {
   const choice = settings.aiEngine ?? 'auto';
-  return engines.find(
-    (e) => (choice === 'auto' || e.id === choice) && e.available && e.accountReady
-  );
+  for (const id of choice === 'auto' ? AI_ENGINES : [choice]) {
+    const ready = engines.find((e) => e.id === id && e.available && e.accountReady);
+    if (ready) return ready;
+  }
 }
 
 export function provenanceLabel(id: AiProvenance | undefined, t: Strings, model?: string | null) {

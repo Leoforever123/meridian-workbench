@@ -59,6 +59,46 @@ describe('full-text translation', () => {
     });
   }
 
+  it.each([['ai', 3000], ['fast', 1100]] as const)(
+    'makes forward progress through oversized malformed placeholders with %s',
+    async (translationEngine, limit) => {
+      db.saveWorkbenchSettings({ translationEngine });
+      const input = '⟦' + '9'.repeat(limit * 3 - 2) + '🌏Hello';
+      const chunks: string[] = [];
+      const result = await translateItemFullText(db, { itemId: item(input).id }, {
+        async execute(request) {
+          chunks.push(JSON.parse(request.untrustedContent)[0].text);
+          return translate(request);
+        },
+        async fast(text) {
+          chunks.push(text);
+          return text;
+        },
+      });
+      expect(result.translatedMd).toBe(input);
+      expect(chunks.join('')).toBe(input);
+      expect(chunks).toHaveLength(4);
+      for (const chunk of chunks) {
+        expect(chunk.length).toBeGreaterThan(0);
+        expect(chunk.length).toBeLessThanOrEqual(limit);
+        expect(Buffer.from(chunk).toString()).toBe(chunk);
+      }
+    }
+  );
+
+  it('keeps a complete placeholder intact at the model chunk boundary', async () => {
+    const input = 'w'.repeat(2999) + ' ' + '`code`' + ' ' + 'text';
+    const chunks: string[] = [];
+    const result = await translateItemFullText(db, { itemId: item(input).id }, {
+      async execute(request) {
+        chunks.push(JSON.parse(request.untrustedContent)[0].text);
+        return translate(request);
+      },
+    });
+    expect(chunks).toEqual(['w'.repeat(2999), '⟦0⟧text']);
+    expect(result.translatedMd).toBe(input);
+  });
+
   it('parses GFM, fenced code, rules and both display math styles without translating literals', () => {
     const blocks = parseMarkdownBlocks(sample);
     expect(blocks.map((b) => b.kind)).toEqual([

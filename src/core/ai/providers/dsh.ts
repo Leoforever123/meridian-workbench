@@ -19,7 +19,7 @@ export const dshProvider: AiHarnessProvider = {
   },
   defaultModels: ['deepseek-flash', 'deepseek-v4-pro'],
   resolveBinary: () => resolveExecutableOnDisk(resolveDshBinary()),
-  async getStatus(settings) {
+  async getStatus(settings, signal) {
     const binaryPath = this.resolveBinary();
     const status = binaryPath
       ? await getDshRuntimeStatus({
@@ -28,7 +28,7 @@ export const dshProvider: AiHarnessProvider = {
             settings.aiEngine && !['dsh', 'auto'].includes(settings.aiEngine)
               ? settings.dshModel
               : (settings.aiModel ?? settings.dshModel),
-        })
+        }, signal)
       : null;
     return {
       id: this.id,

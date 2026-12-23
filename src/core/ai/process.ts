@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 
 export const MAX_ITEM_CONTEXT_CHARS = 24_000;
@@ -51,6 +52,57 @@ export function framePrompt(options: {
 }
 
 export type SpawnProcessFn = typeof spawn;
+
+const separateProcessGroup = process.platform !== 'win32';
+
+// A wrapper can exit on SIGTERM while its actual CLI ignores it. Keep the
+// escalation alive independently of the leader's close event and await both.
+async function terminateProcessTree(child: ReturnType<typeof spawn>) {
+  const group = separateProcessGroup && child.pid ? -child.pid : null;
+  const send = (signal: NodeJS.Signals | 0) => {
+    try {
+      return group ? process.kill(group, signal) : child.kill(signal);
+    } catch {
+      return false; // Already exited.
+    }
+  };
+  if (!send('SIGTERM') || !group) return;
+  for (let i = 0; i < 10; i++) {
+    await delay(25);
+    if (!send(0)) return;
+  }
+  if (send('SIGKILL')) {
+    // Allow the OS to reap orphaned descendants before removing their cwd.
+    for (let i = 0; i < 10 && send(0); i++) await delay(25);
+  }
+}
+
+function watchProcess(
+  child: ReturnType<typeof spawn>,
+  opts: { signal?: AbortSignal; timeoutMs: number }
+) {
+  const state = { aborted: false, timedOut: false };
+  let termination: Promise<void> | undefined;
+  const stop = (reason: keyof typeof state) => {
+    if (termination) return;
+    state[reason] = true;
+    termination = terminateProcessTree(child);
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  };
+  const onAbort = () => stop('aborted');
+  const timer = setTimeout(() => stop('timedOut'), opts.timeoutMs);
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
+  if (opts.signal?.aborted) onAbort();
+  return {
+    state,
+    finish() {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
+      return termination;
+    },
+  };
+}
 
 function runProcessCaptureViaTempFiles(
   bin: string,
@@ -204,6 +256,7 @@ function runProcessCaptureViaTempFiles(
       child = spawn(bin, args, {
         cwd: opts.cwd,
         env: opts.env,
+        detached: separateProcessGroup,
         stdio: [stdinSpec, outFd, errFd],
       });
       closeParentFds();
@@ -215,58 +268,32 @@ function runProcessCaptureViaTempFiles(
     }
 
     let settled = false;
-    let aborted = false;
-    let timedOut = false;
+    const { state, finish } = watchProcess(child, opts);
 
     const pollTimer = opts.onLine
       ? setInterval(() => {
-          if (!settled && !timedOut && !aborted) {
+          if (!settled && !state.timedOut && !state.aborted) {
             drainIncrementalStdoutLines(false);
           }
         }, 50)
       : null;
     pollTimer?.unref?.();
 
-    const onAbort = () => {
-      aborted = true;
-      if (!settled) {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
-    };
-    opts.signal?.addEventListener('abort', onAbort, { once: true });
-
-    const timer = setTimeout(() => {
-      if (!settled) {
-        timedOut = true;
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
-    }, opts.timeoutMs);
-
-    child.on('error', (err) => {
-      if (pollTimer) clearInterval(pollTimer);
-      clearTimeout(timer);
-      opts.signal?.removeEventListener('abort', onAbort);
-      cleanupCaptureFiles();
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    });
-
-    child.on('close', (code) => {
+    child.on('error', async (err) => {
       if (settled) return;
       settled = true;
       if (pollTimer) clearInterval(pollTimer);
-      clearTimeout(timer);
-      opts.signal?.removeEventListener('abort', onAbort);
+      await finish();
+      cleanupCaptureFiles();
+      reject(err);
+    });
+
+    child.on('close', async (code) => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer) clearInterval(pollTimer);
+      await finish();
+      const { timedOut, aborted } = state;
       if (!timedOut && !aborted && opts.onLine) {
         drainIncrementalStdoutLines(true);
       }
@@ -350,6 +377,7 @@ export async function runProcessCapture(
     const child = spawnFn(bin, args, {
       cwd: opts.cwd,
       env: opts.env,
+      detached: separateProcessGroup,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -357,49 +385,21 @@ export async function runProcessCapture(
     let stderr = '';
     let lineBuf = '';
     let settled = false;
-    let aborted = false;
-    let timedOut = false;
-
-    const onAbort = () => {
-      aborted = true;
-      if (!settled) {
-        try {
-          child.kill('SIGKILL');
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-        } catch {
-          // ignore
-        }
-      }
-    };
-    opts.signal?.addEventListener('abort', onAbort, { once: true });
-
-    const timer = setTimeout(() => {
-      if (!settled) {
-        timedOut = true;
-        try {
-          child.kill('SIGKILL');
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-        } catch {
-          // ignore
-        }
-      }
-    }, opts.timeoutMs);
+    const { state, finish } = watchProcess(child, opts);
 
     let stdoutCleanlyEnded = !child.stdout;
     let stdoutDone = !child.stdout;
     let procClosed = false;
     let exitCode: number | null = null;
 
-    const tryFinalize = () => {
+    const tryFinalize = async () => {
       if (settled || !procClosed || !stdoutDone) return;
-      clearTimeout(timer);
-      opts.signal?.removeEventListener('abort', onAbort);
+      settled = true;
+      await finish();
+      const { timedOut, aborted } = state;
       if (!timedOut && !aborted && stdoutCleanlyEnded && opts.onLine && lineBuf.trim()) {
         opts.onLine(lineBuf);
       }
-      settled = true;
       resolve({
         code: timedOut || aborted ? null : exitCode,
         stdout,
@@ -412,7 +412,7 @@ export async function runProcessCapture(
 
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
-      if (timedOut || aborted) return;
+      if (state.timedOut || state.aborted) return;
       stdout += chunk;
       if (opts.onLine) {
         lineBuf += chunk;
@@ -438,13 +438,11 @@ export async function runProcessCapture(
       stderr += chunk;
     });
 
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener('abort', onAbort);
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
+    child.on('error', async (err) => {
+      if (settled) return;
+      settled = true;
+      await finish();
+      reject(err);
     });
 
     child.on('close', (code) => {

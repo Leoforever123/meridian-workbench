@@ -729,6 +729,7 @@ export const IpcSchemas = {
       itemId: z.string().trim().min(1).max(4096).optional(),
       title: z.string().max(4096).optional(),
       platform: z.string().trim().min(1).max(64).optional(),
+      durationSec: z.number().finite().positive().optional(),
       allowGoogleAuth: z.boolean().optional(),
       expectedEpoch: z.number().int().nonnegative().safe().optional(),
     })

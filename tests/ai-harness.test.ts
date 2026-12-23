@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executeCordisPrompt, resolveDshBinary } from '../src/core/dsh-runner.js';
 import { AiHarnessRegistry, aiHarness } from '../src/core/ai/registry.js';
+import { userTaskExecutor } from '../src/core/ai/tasks.js';
 import { codexPaths, codexProvider } from '../src/core/ai/providers/codex.js';
 import { resolveCliBinary } from '../src/core/ai/providers/cli.js';
 import type { AiEngineId, AiHarnessProvider, AiProviderRequest } from '../src/core/ai/types.js';
@@ -19,7 +20,7 @@ const prompt = {
 
 function stub(id: AiEngineId, accountReady = true): AiHarnessProvider {
   return {
-    ...codexProvider,
+    ...aiHarness.getProvider(id)!,
     id,
     async getStatus() {
       return {
@@ -48,21 +49,61 @@ describe('AI harness routing', () => {
       registry.registerProvider(stub(id, id !== 'dsh'));
     expect(registry.listProviders().map((p) => p.id)).toEqual([
       'dsh',
-      'codex',
       'claude',
+      'codex',
       'agy',
       'gemini',
     ]);
-    expect((await registry.resolveEffectiveProvider(defaults))?.id).toBe('codex');
+    expect((await registry.resolveEffectiveProvider(defaults))?.id).toBe('claude');
     expect(await registry.resolveEffectiveProvider({ ...defaults, aiEngine: 'dsh' })).toBeNull();
     expect(
-      await registry.execute({ ...prompt, settings: { ...defaults, aiEngine: 'agy' } })
+      await userTaskExecutor(registry)({ ...prompt, settings: { ...defaults, aiEngine: 'agy' } })
     ).toMatchObject({ provenance: 'agy', modelId: null });
     registry.registerProvider(stub('dsh'));
     expect(await registry.execute(prompt)).toMatchObject({
       provenance: 'dsh',
       modelId: defaults.dshModel,
     });
+  });
+
+  it.each(['codex', 'agy', 'gemini'] as const)(
+    'never dispatches zero-tool to %s, including through an explicit user task',
+    async (id) => {
+      const provider = stub(id);
+      const run = vi.spyOn(provider, 'execute');
+      const registry = new AiHarnessRegistry([stub('dsh', false), stub('claude', false), provider]);
+      const userTask = userTaskExecutor(registry);
+      const strict = { mode: 'zero-tool' } as const;
+      for (const aiEngine of ['auto', id] as const) {
+        const settings = { ...defaults, aiEngine };
+        expect(await registry.resolveEffectiveProvider(settings, 'summary', strict)).toBeNull();
+        expect((await registry.execute({ ...prompt, settings })).ok).toBe(false);
+        expect((await userTask({ ...prompt, settings, policy: strict })).ok).toBe(false);
+        expect((await registry.execute({
+          ...prompt, settings, policy: { mode: 'read-only-cli', allowedTools: ['shell'] },
+        })).ok).toBe(false);
+        expect(run).not.toHaveBeenCalled();
+        expect(await userTask({ ...prompt, settings, taskKind: 'summary' })).toMatchObject({
+          ok: true, provenance: id,
+        });
+        expect(run.mock.calls[0][0]).toMatchObject({ policy: { mode: 'read-only-cli' }, plugins: [] });
+        run.mockClear();
+      }
+      // A stale or incorrect resolver cannot bypass the dispatch check.
+      vi.spyOn(registry, 'resolveEffectiveProvider').mockResolvedValue(provider);
+      expect((await registry.execute({ ...prompt, policy: strict })).ok).toBe(false);
+      expect(run).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does not retry a failed strict engine with a read-only CLI', async () => {
+    const claude = stub('claude');
+    const codex = stub('codex');
+    const run = vi.spyOn(codex, 'execute');
+    vi.spyOn(claude, 'execute').mockResolvedValue({ ok: false, reason: 'failed' });
+    const execute = userTaskExecutor(new AiHarnessRegistry([codex, claude]));
+    expect(await execute(prompt)).toEqual({ ok: false, reason: 'failed' });
+    expect(run).not.toHaveBeenCalled();
   });
 
   it('shares concurrent status checks, supports forced refresh and isolates failed providers', async () => {
@@ -250,7 +291,7 @@ describe('local agent command lines', () => {
       fs.writeFileSync(path.join(dir, credential), 'model_provider = "custom"');
       await registry.listEngineStatuses(defaults, { forceRefresh: true });
       expect(
-        await registry.execute({ ...prompt, settings: { ...defaults, aiModel: 'test-model' } })
+        await userTaskExecutor(registry)({ ...prompt, settings: { ...defaults, aiModel: 'test-model' } })
       ).toMatchObject({
         ok: true,
         text: id === 'codex' ? 'final answer' : 'stdout',
@@ -384,8 +425,8 @@ describe('local agent command lines', () => {
     try {
       expect(await worker.call('listEngines')).toMatchObject([
         { id: 'dsh', installed: false },
-        { id: 'codex', available: true },
         { id: 'claude' },
+        { id: 'codex', available: true },
         { id: 'agy' },
         { id: 'gemini' },
       ]);
@@ -414,14 +455,83 @@ describe('local agent command lines', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')(
+    'drains concurrent CLI wrappers, stubborn grandchildren and capture files before shutdown',
+    async () => {
+      const tmp = path.join(dir, 'captures');
+      fs.mkdirSync(tmp);
+      vi.stubEnv('MERIDIAN_TMP_DIR', tmp);
+      vi.stubEnv('OPENAI_API_KEY', 'offline');
+      for (const id of ['DSH', 'CLAUDE', 'AGY', 'GEMINI'])
+        vi.stubEnv('MERIDIAN_' + id + '_BIN', '/missing');
+      const file = install('codex');
+      // The wrapper exits normally on SIGTERM. The long-running child ignores
+      // it, so waiting only for the wrapper's close would leave an orphan.
+      fs.writeFileSync(file, [
+        '#!/usr/bin/env node',
+        "import { spawn } from 'node:child_process';",
+        "import fs from 'node:fs';",
+        "if (process.argv.includes('--version') && !fs.existsSync(" + JSON.stringify(log) +
+          ")) { console.log('1.0'); process.exit(0); }",
+        "const program = " + JSON.stringify([
+          "process.on('SIGTERM', () => {});",
+          "require('node:fs').appendFileSync(" + JSON.stringify(log) +
+            ", JSON.stringify([process.ppid, process.pid]) + '\\n');",
+          "setInterval(() => {}, 5000);",
+        ].join('\n')) + ";",
+        "spawn(process.execPath, ['-e', program], { stdio: 'ignore' });",
+      ].join('\n'));
+      const db = new MeridianDatabase(dir);
+      db.saveWorkbenchSettings({ aiEngine: 'codex', translationEngine: 'ai' });
+      const { id: itemId } = db.upsertItem({
+        sourceId: null, platform: 'rss', canonicalExternalId: 'shutdown',
+        title: 'Task', contentMd: 'Hello world', url: 'https://example.org',
+        partition: 'newsletter', publishedAt: new Date().toISOString(),
+      });
+      db.close();
+      const worker = new LedgerWorkerClient(path.resolve('dist-electron/core/ledger-worker.js'), dir);
+      const pending = Promise.allSettled([
+        worker.call('summarizeItem', { itemId }),
+        worker.call('translateItemFullText', { itemId }),
+      ]);
+      let pids: number[] = [];
+      try {
+        const waitForPids = (count: number) => vi.waitFor(() => {
+          const lines = fs.readFileSync(log, 'utf8').trim().split('\n');
+          pids = lines.flatMap((line) => JSON.parse(line));
+          expect(pids).toHaveLength(count);
+        }, { timeout: 4000 });
+        await waitForPids(4);
+        // A forced version probe is independent of the two prompt signals.
+        const probe = Promise.allSettled([worker.call('listEngines', { forceRefresh: true })]);
+        await waitForPids(6);
+        expect(fs.readdirSync(tmp)).toHaveLength(3);
+        await Promise.all([worker.shutdown(), worker.shutdown()]);
+        expect((await pending).map((r) => r.status)).toEqual(['rejected', 'rejected']);
+        expect((await probe)[0].status).toBe('rejected');
+        expect(fs.readdirSync(tmp)).toEqual([]);
+        for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+      } finally {
+        await worker.shutdown();
+        for (const pid of pids) {
+          try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+        }
+      }
+    },
+    12_000
+  );
+
   it('cleans up on timeout and cancellation, without accepting partial output', async () => {
     install('codex', true);
     const request: AiProviderRequest = {
       ...prompt,
       modelId: null,
-      policy: { mode: 'zero-tool' },
+      policy: { mode: 'read-only-cli' },
       plugins: [],
     };
+    expect(await codexProvider.execute({ ...request, policy: { mode: 'zero-tool' } }))
+      .toMatchObject({ ok: false });
+    expect(fs.existsSync(log)).toBe(false);
     expect(await codexProvider.execute({ ...request, timeoutMs: 350 })).toMatchObject({
       ok: false,
       reason: expect.stringMatching(/timed out/),

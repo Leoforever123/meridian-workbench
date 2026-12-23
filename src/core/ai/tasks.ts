@@ -1,3 +1,4 @@
+import { READ_ONLY_CLI_ENGINES } from '../../shared/types.js';
 import type {
   AiProvenance,
   FeedItem,
@@ -12,10 +13,30 @@ import {
 import { validatePageCitations } from '../pipelines/pdf-grounding.js';
 import { formatTranscriptTimestamp } from '../pipelines/transcript.js';
 
+import type { AiHarnessRegistry } from './registry.js';
 import type { AiExecutionRequest, AiExecutionResult, AiProgressEvent } from './types.js';
 import { MAX_ITEM_CONTEXT_CHARS, sanitizeUntrustedPayload } from './process.js';
 
 type Execute = (request: AiExecutionRequest) => Promise<AiExecutionResult>;
+
+// Only user-initiated reading tasks opt into CLI read access. Never relax an
+// explicit policy or retry a failed execution with a more permissive engine.
+export function userTaskExecutor(registry: AiHarnessRegistry): Execute {
+  return async (request) => {
+    const { settings, taskKind, signal } = request;
+    if (request.policy || taskKind === 'plugin' || request.pluginIds?.length)
+      return registry.execute(request);
+
+    const selection = settings.aiEngine ?? 'auto';
+    const readOnly = selection === 'auto'
+      ? !(await registry.resolveEffectiveProvider(settings, taskKind, { mode: 'zero-tool' }, signal))
+      : READ_ONLY_CLI_ENGINES.some((id) => id === selection);
+    return registry.execute({
+      ...request,
+      policy: { mode: readOnly ? 'read-only-cli' : 'zero-tool' },
+    });
+  };
+}
 
 function formatTimedSegmentsForPrompt(segments: TranscriptSegment[]): string {
   return segments

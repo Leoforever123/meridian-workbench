@@ -511,7 +511,9 @@ interface PooledMediaTab {
   progressTimer?: NodeJS.Timeout;
   progressReady?: Promise<void>;
   savedPositionSec: number | null;
-  resumeAttempted: boolean;
+  expectedDuration: number;
+  resumePending: boolean;
+  resumeTimer?: NodeJS.Timeout;
   sampleSeq: number;
 }
 
@@ -958,10 +960,13 @@ export class MediaViewsManager {
       if (tab.summary.itemId && videoIdentity(tab.summary.url) !== videoIdentity(url)) {
         // A player can advance to a different video via history.pushState.
         // Never save its time against the original feed item.
+        if (this.activeTab === tab) this.foregroundTargetEpoch++;
         tab.summary.itemId = null;
         tab.summary.positionSec = tab.summary.durationSec = 0;
         tab.summary.resumedFromSec = null;
+        clearTimeout(tab.resumeTimer);
         tab.savedPositionSec = null;
+        tab.expectedDuration = 0;
         tab.summary.platform = mediaPlatform(url);
         tab.summary.title = tab.summary.platform;
       }
@@ -996,7 +1001,10 @@ export class MediaViewsManager {
     wc.on('media-started-playing', () => {
       if (!this.isCurrent(tab)) return;
       if (!tab.view.getVisible()) this.capture(tab, true);
-      else tab.summary.isPlaying = true;
+      else {
+        tab.summary.isPlaying = true;
+        void this.tryResume(tab);
+      }
       this.emitSnapshot();
     });
     wc.on('media-paused', () => {
@@ -1176,7 +1184,8 @@ export class MediaViewsManager {
       committedUrl: null,
       restorePdf: false,
       savedPositionSec: null,
-      resumeAttempted: false,
+      expectedDuration: options.durationSec ?? 0,
+      resumePending: false,
       sampleSeq: 0,
     };
     this.tabs.set(tab.summary.id, tab);
@@ -1197,12 +1206,14 @@ export class MediaViewsManager {
         this.emitSnapshot();
       }
     });
-    if (options.itemId) {
-      tab.progressReady = this.readProgress(tab, options.itemId).finally(() => {
-        tab.progressReady = undefined;
-      });
-    }
+    if (options.itemId) this.loadProgress(tab, options.itemId);
     return tab;
+  }
+
+  private loadProgress(tab: PooledMediaTab, itemId: string) {
+    tab.progressReady = this.readProgress(tab, itemId).finally(() => {
+      if (tab.summary.itemId === itemId) tab.progressReady = undefined;
+    });
   }
 
   private async readProgress(tab: PooledMediaTab, itemId: string) {
@@ -1218,6 +1229,7 @@ export class MediaViewsManager {
         saved.durationSec <= 0
       )
         return;
+      tab.expectedDuration = Math.max(tab.expectedDuration, saved.durationSec);
       tab.savedPositionSec = resumePosition(saved);
       tab.summary.positionSec = saved.positionSec;
       tab.summary.durationSec = saved.durationSec;
@@ -1231,11 +1243,24 @@ export class MediaViewsManager {
     await tab.progressReady;
     const position = tab.savedPositionSec;
     const itemId = tab.summary.itemId;
-    if (!this.isCurrent(tab) || !itemId || tab.resumeAttempted || !position) return;
-    tab.resumeAttempted = true;
-    const resumed = await resumePlayback(tab.view.webContents, position);
+    if (!this.isCurrent(tab) || !itemId || tab.resumePending || !position) return;
+    clearTimeout(tab.resumeTimer);
+    tab.resumePending = true;
+    const resumed = await resumePlayback(tab.view.webContents, position, tab.expectedDuration);
+    tab.resumePending = false;
+    if (!this.isCurrent(tab) || tab.summary.itemId !== itemId) return;
+    if (resumed === 'retry') {
+      // A pre-roll can outlive the metadata wait and finish without a new
+      // DOM-ready event. Retry visible tabs only, and wake hidden ones on show.
+      if (tab.view.getVisible()) {
+        tab.resumeTimer = setTimeout(() => void this.tryResume(tab), 1000);
+        tab.resumeTimer.unref();
+      }
+      return;
+    }
     tab.savedPositionSec = null;
-    if (resumed && this.isCurrent(tab) && tab.summary.itemId === itemId) {
+    if (resumed) {
+      tab.sampleSeq++; // Discard any sample taken just before the seek.
       tab.summary.resumedFromSec = tab.summary.positionSec = position;
       this.emitSnapshot();
     }
@@ -1245,17 +1270,13 @@ export class MediaViewsManager {
     if (pause) tab.summary.isPlaying = false;
     const seq = ++tab.sampleSeq;
     const itemId = tab.summary.itemId;
-    const work = samplePlayback(tab.view.webContents, pause)
+    const work = samplePlayback(tab.view.webContents, pause, tab.expectedDuration)
       .then((sample) => {
         if (!sample || seq !== tab.sampleSeq || itemId !== tab.summary.itemId) return;
-        // A hide can race the initial lookup/metadata wait. Don't overwrite
-        // a checkpoint with the player's initial zero before the seek.
-        if (
-          itemId &&
-          sample.positionSec < 5 &&
-          (tab.progressReady || tab.savedPositionSec !== null)
-        )
-          return;
+        // Never publish or persist a pre-seek sample, even if a pre-roll
+        // has already played past the normal five-second minimum.
+        if (itemId && (tab.progressReady || tab.savedPositionSec !== null)) return;
+        tab.expectedDuration = Math.max(tab.expectedDuration, sample.durationSec);
         Object.assign(tab.summary, sample);
         const progress = itemId
           ? {
@@ -1282,6 +1303,7 @@ export class MediaViewsManager {
   }
 
   private hideTab(tab: PooledMediaTab) {
+    clearTimeout(tab.resumeTimer);
     clearInterval(tab.progressTimer);
     tab.progressTimer = undefined;
     if (!tab.view.webContents.isDestroyed()) {
@@ -1361,9 +1383,16 @@ export class MediaViewsManager {
     const tabs = [...this.tabs.values()];
     const warm =
       (options.itemId && tabs.find(({ summary }) => summary.itemId === options.itemId)) ||
-      tabs.find(({ summary }) => summary.url === normalized);
+      tabs.find(({ summary }) =>
+        summary.url === normalized && (!options.itemId || !summary.itemId)
+      );
     if (warm) {
-      if (options.itemId && !warm.summary.itemId) warm.summary.itemId = options.itemId;
+      if (options.itemId && !warm.summary.itemId) {
+        warm.summary.itemId = options.itemId;
+        warm.expectedDuration = options.durationSec ?? 0;
+        this.loadProgress(warm, options.itemId);
+        if (warm.committedUrl) void this.tryResume(warm);
+      }
       if (options.title) warm.summary.title = options.title;
       return this.switchMediaTab(warm.summary.id);
     }
@@ -1702,6 +1731,7 @@ export class MediaViewsManager {
         if (!view.getVisible()) {
           view.setVisible(true);
           view.webContents.setAudioMuted(false);
+          if (tab.committedUrl && tab.savedPositionSec !== null) void this.tryResume(tab);
           tab.progressTimer = setInterval(() => this.capture(tab, false), 10_000);
           tab.progressTimer.unref();
         }
@@ -1724,6 +1754,7 @@ export class MediaViewsManager {
     const rawUrl = tab?.summary.url ?? live?.webContents.getURL();
     const visible = live?.getVisible() ?? false;
     return {
+      ownerEpoch: this.foregroundTargetEpoch,
       activeTabId: this.activeTabId,
       tabs: [...this.tabs.values()].map(({ summary }) => ({ ...summary })),
       activeTarget: this.activeTarget,

@@ -29,6 +29,7 @@ export interface CssSlotRectPayload {
 }
 
 export interface EmbeddedLoadOptions {
+  durationSec?: number;
   itemId?: string;
   title?: string;
   platform?: string;
@@ -50,6 +51,8 @@ export interface MediaTabSummary {
 }
 
 export interface StageStateSnapshotPayload {
+  /** Main-process ownership epoch. IPC replies can arrive after newer stage events. */
+  ownerEpoch?: number;
   activeTabId: string | null;
   tabs: MediaTabSummary[];
   navigationError?: string;

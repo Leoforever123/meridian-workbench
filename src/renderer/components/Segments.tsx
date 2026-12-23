@@ -5,11 +5,13 @@ export function Segments<T extends string>({
   options,
   current,
   change,
+  disabled,
 }: {
   label: string;
   options: readonly { id: T; label: string; testId?: string }[];
   current: T;
   change: (id: T) => void;
+  disabled?: boolean;
 }) {
   const group = React.useRef<HTMLDivElement>(null);
   // A scripted click or a restored tab can change selection without moving focus.
@@ -23,6 +25,7 @@ export function Segments<T extends string>({
       {options.map(({ id, label, testId }, i) => (
         <button
           key={id}
+          disabled={disabled}
           data-testid={testId ?? id}
           role="tab"
           aria-selected={current === id}

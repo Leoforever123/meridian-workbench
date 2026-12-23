@@ -903,9 +903,10 @@ export async function verifyDshZeroToolPreflight(
 }
 
 export async function getDshRuntimeStatus(
-  settings: DshModelSettings
+  settings: DshModelSettings,
+  signal?: AbortSignal
 ): Promise<DshStatusInfo> {
-  const preflight = await verifyDshZeroToolPreflight(settings);
+  const preflight = await verifyDshZeroToolPreflight(settings, { signal });
   const home = process.env.MERIDIAN_DSH_AUTH_HOME || process.env.HOME || os.homedir();
   // A signed-out profile can still have a device record. Only the account grant counts.
   const profile = process.env.MERIDIAN_DSH_AUTH_HOME ? path.join(home, '.dsh')

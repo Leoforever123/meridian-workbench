@@ -14,7 +14,8 @@ export function useReaderTranslation(
   locale: Locale,
   save: (value: ItemFullTranslation) => void,
   onError: () => void,
-  openReader: () => void
+  openReader: () => void,
+  canActOnItem: (id: string) => boolean
 ) {
   const key = JSON.stringify([item?.id, item?.revision ?? 1, locale]);
   const activeLocale = React.useRef(locale);
@@ -32,11 +33,12 @@ export function useReaderTranslation(
       : undefined;
   const mode = translation && view?.key === key ? view.mode : 'original';
   const change = (next: Mode) => {
+    if (!item || !canActOnItem(item.id)) return;
     openReader();
     setView({ key, mode: next });
   };
   async function translate() {
-    if (!item || busy.has(key)) return;
+    if (!item || busy.has(key) || !canActOnItem(item.id)) return;
     openReader();
     setBusy((prev) => new Set(prev).add(key));
     try {
@@ -73,7 +75,8 @@ export function TranslationControls({
   change,
   busy,
   translate,
-}: ReturnType<typeof useReaderTranslation>) {
+  disabled,
+}: ReturnType<typeof useReaderTranslation> & { disabled: boolean }) {
   const t = useStrings();
   if (busy)
     return (
@@ -84,7 +87,7 @@ export function TranslationControls({
     );
   if (!translation)
     return (
-      <button data-testid="translate-full" onClick={() => void translate()}>
+      <button disabled={disabled} data-testid="translate-full" onClick={() => void translate()}>
         <Languages />
         {t.translateFull}
       </button>
@@ -93,6 +96,7 @@ export function TranslationControls({
   return (
     <div className="translation-controls">
       <Segments
+        disabled={disabled}
         label={t.translateFull}
         current={mode}
         change={change}
@@ -103,6 +107,7 @@ export function TranslationControls({
         ]}
       />
       <button
+        disabled={disabled}
         data-testid="retranslate"
         aria-label={t.translateAgain}
         title={source + ' · ' + t.translateAgain}

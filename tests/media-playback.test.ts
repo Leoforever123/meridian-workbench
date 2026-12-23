@@ -64,6 +64,24 @@ describe('HTML5 playback', () => {
     expect(await samplePlayback(frame(player(2, Infinity)).wc, true)).toBeNull();
   });
 
+  it.each(['.ad-showing', '.ytp-ad-player-overlay', '#adModule', '.bpx-player-preview-wrap'])(
+    'leaves the checkpoint pending while %s is visible even on a full-length player',
+    async (selector) => {
+      const video = player(1, 3600);
+      const { wc, document } = frame(video);
+      let active = true;
+      Object.assign(document, {
+        querySelector: (query: string) => active && query.includes(selector) ? {} : null,
+      });
+      expect(await samplePlayback(wc, false, 3600)).toBeNull();
+      expect(await resumePlayback(wc, 850, 3600)).toBe('retry');
+      expect(video.currentTime).toBe(1);
+      active = false;
+      expect(await resumePlayback(wc, 850, 3600)).toBe(true);
+      expect(video.currentTime).toBe(850);
+    }
+  );
+
   it('waits for metadata and leaves both prior and intervening manual seeks alone', async () => {
     vi.useFakeTimers();
     const video = player(0, 600);

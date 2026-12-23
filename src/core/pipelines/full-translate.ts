@@ -9,6 +9,7 @@ import type {
   TranslationBlock,
 } from '../../shared/types.js';
 import { protectedTerm } from '../../shared/reading.js';
+import { userTaskExecutor } from '../ai/tasks.js';
 import { aiHarness } from '../ai/registry.js';
 import type { AiExecutionRequest, AiExecutionResult } from '../ai/types.js';
 import type { MeridianDatabase } from '../database.js';
@@ -133,21 +134,25 @@ interface Dependencies {
   fast?: (text: string, locale: Locale, signal: AbortSignal) => Promise<string | undefined>;
 }
 
+// Generated IDs are array indices (at most ten digits). Longer runs and
+// unclosed brackets are prose and must never back the split up to zero.
+const protectedToken = new RegExp('⟦[0-9]{1,10}⟧|' + protectedTerm.source, protectedTerm.flags);
+
 function splitText(text: string, limit: number) {
   const chunks: string[] = [];
   while (text.length > limit) {
     let at = text.slice(0, limit).search(/[\s。！？.!?][^\s。！？.!?]*$/u) + 1;
     if (at < limit / 2) at = limit;
-    const placeholder = text.slice(0, at).match(/⟦\d*$/);
-    if (placeholder) at -= placeholder[0].length;
-    for (const match of text.slice(at - 80, at + 80).matchAll(protectedTerm)) {
-      const start = at - 80 + match.index;
-      if (start < at && start + match[0].length > at) {
+    const windowStart = Math.max(0, at - 80);
+    for (const match of text.slice(windowStart, at + 80).matchAll(protectedToken)) {
+      const start = windowStart + match.index;
+      if (start > 0 && start < at && start + match[0].length > at) {
         at = start;
         break;
       }
     }
-    if (/[\uD800-\uDBFF]/.test(text[at - 1])) at--;
+    if (/[\uD800-\uDBFF]/.test(text[at - 1]) && /[\uDC00-\uDFFF]/.test(text[at]))
+      at = at > 1 ? at - 1 : 2;
     chunks.push(text.slice(0, at));
     text = text.slice(at);
   }
@@ -309,7 +314,7 @@ export async function translateItemFullText(
     engine = await translateWithAi(
       prose,
       targetLocale,
-      deps.execute ?? aiHarness.execute.bind(aiHarness),
+      deps.execute ?? userTaskExecutor(aiHarness),
       settings,
       signal
     ).catch(() => undefined);

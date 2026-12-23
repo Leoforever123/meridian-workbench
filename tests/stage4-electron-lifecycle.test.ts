@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1339,6 +1340,23 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('publishes the new owner when an allowed popup activates a warm tab', async () => {
+    const { manager, changed } = await pool();
+    const b = await manager.safeLoadMediaURL(video('B'), { itemId: 'B' });
+    const a = await manager.safeLoadMediaURL(video('A'), { itemId: 'A' });
+    const wc = createdViews.at(-1)!.webContents;
+    expect(wc.windowOpenHandler!({ url: video('B') })).toEqual({ action: 'deny' });
+    await tick();
+    const current = manager.getSnapshot();
+    expect(current.ownerEpoch).toBeGreaterThan(a.ownerEpoch!);
+    expect(current.activeTabId).toBe(b.activeTabId);
+    expect(current.tabs.find((t) => t.id === current.activeTabId)?.itemId).toBe('B');
+    expect(changed).toHaveBeenCalledWith(expect.objectContaining({
+      activeTabId: b.activeTabId, ownerEpoch: current.ownerEpoch,
+    }));
+    await manager.destroy();
+  });
+
   it('admits before allocation, reuses the same URL or item, and retires the least recently used of five', async () => {
     const saveMediaProgress = vi.fn();
     const { manager, win, shortcut } = await pool({ saveMediaProgress });
@@ -1509,6 +1527,47 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     });
     expect(wc.destroyed).toBe(true);
     expect(win.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps 850/3600 through a 10/30 pre-roll and retries when the feature replaces it', async () => {
+    const saved = { itemId: 'item', positionSec: 850, durationSec: 3600, updatedAt: '' };
+    const saveMediaProgress = vi.fn();
+    const { manager, changed } = await pool({ getMediaProgress: () => saved, saveMediaProgress });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    MockWebContents.nextLoad = hang;
+    const url = video('ad');
+    await manager.safeLoadMediaURL(url, { itemId: saved.itemId });
+    const wc = createdViews.at(-1)!.webContents;
+    const player = {
+      currentTime: 10, duration: 30, readyState: 1, paused: false,
+      pause() { this.paused = true; },
+    };
+    const document = Object.assign(new EventTarget(), { querySelectorAll: () => [player] });
+    wc.executeJavaScript.mockImplementation(async (code) =>
+      runInNewContext(code, { document, setTimeout, Date })
+    );
+    wc.emit('did-navigate', {}, url);
+    wc.emit('dom-ready');
+    wc.emit('did-finish-load');
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(saveMediaProgress).not.toHaveBeenCalled();
+    expect(changed.mock.calls.some(([snap]) => snap.playbackProgress)).toBe(false);
+    expect(manager.getSnapshot().tabs[0]).toMatchObject({
+      positionSec: 850, durationSec: 3600, resumedFromSec: null,
+    });
+    player.duration = 3600;
+    player.currentTime = 0;
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(player.currentTime).toBe(850);
+    expect(manager.getSnapshot().tabs[0].resumedFromSec).toBe(850);
+    player.currentTime = 861;
+    wc.emit('media-started-playing');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(saveMediaProgress).toHaveBeenCalledExactlyOnceWith({
+      itemId: saved.itemId, positionSec: 861, durationSec: 3600,
+    });
+    await manager.destroy();
     expect(vi.getTimerCount()).toBe(0);
   });
 

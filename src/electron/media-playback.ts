@@ -1,3 +1,4 @@
+import { isPrerollDuration, MAX_PREROLL_SEC, MIN_FEATURE_SEC } from '../shared/reading.js';
 import type { MediaProgressInput } from '../shared/types.js';
 
 type Position = Pick<MediaProgressInput, 'positionSec' | 'durationSec'>;
@@ -47,21 +48,33 @@ const primaryPlayer = `
       playing = active;
     }
     if (pause && active) el.pause();
-  }`;
+  }
+  // YouTube keeps an empty ad module mounted between ads. Only count an
+  // active class or a visible overlay, never the empty container itself.
+  const adActive = !!document.querySelector?.('.ad-showing, .ad-interrupting, .bpx-state-ad') ||
+    [
+      '.ytp-ad-player-overlay', '.ytp-ad-module > :not(:empty)', '#adModule:not(:empty)',
+      '.bpx-player-ad-wrap', '.bpx-player-ad-overlay', '.bpx-player-preview-wrap',
+      '.bilibili-player-video-ad', '.bilibili-player-video-preview', '.bpx-player-trial-watch'
+    ].some(selector => {
+      const overlay = document.querySelector?.(selector);
+      return overlay && !overlay.hidden && overlay.getAttribute?.('aria-hidden') !== 'true' &&
+        (overlay.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) ?? true);
+    });`;
 
-export async function samplePlayback(wc: Electron.WebContents, pause: boolean) {
+export async function samplePlayback(wc: Electron.WebContents, pause: boolean, expectedDuration = 0) {
   const result = await evaluatePlayer(
     wc,
     `(() => {
     const pause = ${pause};
     ${primaryPlayer}
-    return primary && { currentTimeSec: primary.currentTime, durationSec: primary.duration,
+    return !adActive && primary && { currentTimeSec: primary.currentTime, durationSec: primary.duration,
       isPlaying: playing && !pause };
   })()`,
     750
   );
   if (!result || typeof result !== 'object') return null;
-  const { currentTimeSec, durationSec, isPlaying } = result as Record<string, unknown>;
+  const { currentTimeSec, durationSec, isPlaying, adActive } = result as Record<string, unknown>;
   if (
     typeof currentTimeSec !== 'number' ||
     !Number.isFinite(currentTimeSec) ||
@@ -69,18 +82,23 @@ export async function samplePlayback(wc: Electron.WebContents, pause: boolean) {
     typeof durationSec !== 'number' ||
     !Number.isFinite(durationSec) ||
     durationSec <= 0 ||
+    adActive === true ||
+    isPrerollDuration(durationSec, expectedDuration) ||
     currentTimeSec > durationSec
   )
     return null;
   return { positionSec: currentTimeSec, durationSec, isPlaying: !pause && isPlaying === true };
 }
 
-export async function resumePlayback(wc: Electron.WebContents, position: number) {
+export async function resumePlayback(
+  wc: Electron.WebContents, position: number, expectedDuration = 0
+): Promise<boolean | 'retry'> {
   if (!Number.isFinite(position) || position < 5) return false;
   const result = await evaluatePlayer(
     wc,
     `(async () => {
     const position = ${position};
+    const expected = ${Number.isFinite(expectedDuration) ? expectedDuration : 0};
     const deadline = Date.now() + 8000;
     const pause = false;
     let sought = false;
@@ -89,6 +107,8 @@ export async function resumePlayback(wc: Electron.WebContents, position: number)
     try {
       for (let n = 0; n < 40 && Date.now() < deadline && !sought; n++) {
         ${primaryPlayer}
+        if (adActive || (primary && expected >= ${MIN_FEATURE_SEC} &&
+            primary.duration <= ${MAX_PREROLL_SEC} && primary.duration < expected / 2)) return 'retry';
         if (primary && primary.readyState >= 1 && position < primary.duration - 10) {
           if (primary.seeking || primary.currentTime > 3) return false;
           primary.currentTime = position;
@@ -96,12 +116,12 @@ export async function resumePlayback(wc: Electron.WebContents, position: number)
         }
         await new Promise(resolve => setTimeout(resolve, 200));
       }
-      return false;
+      return !sought && expected > 0 ? 'retry' : false;
     } finally {
       document.removeEventListener('seeking', onSeek, true);
     }
   })()`,
     8250
   );
-  return result === true;
+  return result === 'retry' || result === null ? 'retry' : result === true;
 }

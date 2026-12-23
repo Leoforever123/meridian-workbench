@@ -706,6 +706,7 @@ function EngineSettings({
         </button>
         {AI_ENGINES.map((id) => {
           const engine = engines.find((e) => e.id === id);
+          const zeroTool = engine?.capabilities.zeroToolSandbox ?? (id === 'dsh' || id === 'claude');
           const ready = engine?.available && engine.accountReady;
           const status = !engine
             ? checkingEngines
@@ -729,7 +730,7 @@ function EngineSettings({
             >
               <strong>{name}</strong>
               <span className={ready ? 'tag ready' : 'tag'}>{status}</span>
-              <small>{id === 'dsh' ? t.cordisHost : t.cliQuota}</small>
+              <span className="tag capability">{zeroTool ? t.zeroToolSandbox : t.readOnlyCli}</span>
               <small title={engine?.version ?? ''}>
                 {engine?.version?.match(/\d+\.\d+(?:\.\d+)?/)?.[0] ?? engine?.version}
               </small>

@@ -1,4 +1,4 @@
-import { mediumPartition } from '../shared/reading.js';
+import { MAX_PREROLL_SEC, MIN_FEATURE_SEC, mediumPartition } from '../shared/reading.js';
 import { bilibiliIdentity, establishedBilibiliAid } from './bilibili-identity.js';
 import { seedPlugins } from './pipelines/plugins.js';
 import crypto from 'node:crypto';
@@ -643,11 +643,16 @@ export class MeridianDatabase {
     this.db
       .prepare(
         `INSERT INTO media_playback_progress(item_id, position_sec, duration_sec, updated_at)
-      SELECT id, ?, ?, ? FROM items WHERE id=?
+      SELECT id, $position, $duration, $updated FROM items WHERE id=$id
+        AND NOT ($duration <= ${MAX_PREROLL_SEC} AND COALESCE(duration_sec, 0) >= ${MIN_FEATURE_SEC}
+          AND $duration * 2 < duration_sec)
       ON CONFLICT(item_id) DO UPDATE SET position_sec=excluded.position_sec,
-        duration_sec=excluded.duration_sec, updated_at=excluded.updated_at`
+        duration_sec=excluded.duration_sec, updated_at=excluded.updated_at
+      WHERE NOT (excluded.duration_sec <= ${MAX_PREROLL_SEC}
+        AND media_playback_progress.duration_sec >= ${MIN_FEATURE_SEC}
+        AND excluded.duration_sec * 2 < media_playback_progress.duration_sec)`
       )
-      .run(positionSec, durationSec, new Date().toISOString(), itemId);
+      .run({ $position: positionSec, $duration: durationSec, $updated: new Date().toISOString(), $id: itemId });
   }
 
   getMediaProgress(itemId: string): MediaProgress | null {

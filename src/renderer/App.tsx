@@ -253,6 +253,18 @@ type StageSession =
       authSessionId: number | null;
     };
 
+function activeMediaTab(snap: StageStateSnapshotPayload) {
+  return snap.tabs.find((tab) => tab.id === snap.activeTabId);
+}
+
+function ownsItem(stage: StageSession, snap: StageStateSnapshotPayload, id: string) {
+  if (stage.mode === 'embed' && stage.target === 'media') {
+    return stage.ownerItemId === id && snap.activeTarget === 'media' &&
+      activeMediaTab(snap)?.itemId === id;
+  }
+  return !snap.activeTabId && snap.activeTarget !== 'media';
+}
+
 function playableVideo(item: FeedItem) {
   return item.partition === 'video' && ['youtube', 'bilibili'].includes(item.platform);
 }
@@ -491,7 +503,8 @@ export const App: React.FC = () => {
     embeddedFocused: false,
   });
   const stageSnapshotRef = React.useRef<StageStateSnapshotPayload>(stageSnapshot);
-  stageSnapshotRef.current = stageSnapshot;
+  const pendingTab = React.useRef<number | null>(null);
+  const [pendingTabSeq, setPendingTabSeq] = React.useState<number | null>(null);
   const isHtmlFullscreen = Boolean(stageSnapshot.htmlFullscreen && stageSession.mode === 'embed');
   const showMediaTabs = stageSnapshot.tabs.length > 0 ||
     (stageSession.mode === 'embed' && stageSession.target === 'media');
@@ -1113,6 +1126,88 @@ export const App: React.FC = () => {
   }, [presentation, api, reloadItems]);
 
   const itemMap = new Map(items.map((i) => [i.id, i]));
+  const itemMapRef = React.useRef(itemMap);
+  itemMapRef.current = itemMap;
+
+  const beginTabChange = React.useCallback(() => {
+    const seq = ++stageNavSeqRef.current;
+    pendingTab.current = seq;
+    setPendingTabSeq(seq);
+    return seq;
+  }, []);
+  const endTabChange = React.useCallback((seq: number) => {
+    if (pendingTab.current !== seq) return;
+    pendingTab.current = null;
+    setPendingTabSeq(null);
+  }, []);
+
+  const selectMediaOwner = React.useCallback(async (snap: StageStateSnapshotPayload, seq: number) => {
+    const tab = activeMediaTab(snap);
+    if (!tab) {
+      setStageSession({ mode: 'reader' });
+      return;
+    }
+    const itemId = tab.itemId;
+    const card = itemId ? itemMapRef.current.get(itemId) : undefined;
+    const target = card ?? (itemId ? await api.getItem(itemId).catch(() => null) : null);
+    const live = activeMediaTab(stageSnapshotRef.current);
+    if (seq !== stageNavSeqRef.current || live?.id !== tab.id || live.itemId !== itemId) return;
+    const owner = target && target.id === itemId ? target : null;
+    if (owner) {
+      navigationAnchor.current = null;
+      selectedItemIdLiveRef.current = owner.id;
+      setSelectedItemId(owner.id);
+      link(card ? null : owner);
+      streamCardRefs.current.get(owner.id)?.scrollIntoView?.({ block: 'nearest' });
+    }
+    const auth = !itemId && videoIdentity(live.url) === live.url
+      ? (platforms.find((platform) => platform === live.platform) ?? null)
+      : null;
+    read(true);
+    setStageSession({
+      mode: 'embed',
+      target: 'media',
+      url: live.url,
+      ownerItemId: owner?.id ?? null,
+      ownerPartition: activePartitionRef.current,
+      authProvider: auth,
+      authSessionId: auth ? ++authSessionSeqRef.current : null,
+    });
+  }, [api]);
+
+  // Geometry replies, switchTab replies and unsolicited main-process switches
+  // all describe the same native owner. Do not replay an older IPC reply.
+  const acceptStageSnapshot = React.useCallback((snap: StageStateSnapshotPayload) => {
+    const prev = stageSnapshotRef.current;
+    if ((snap.ownerEpoch ?? 0) < (prev.ownerEpoch ?? 0)) return false;
+    stageSnapshotRef.current = snap;
+    setStageSnapshot(snap);
+    const stage = stageSessionRef.current;
+    const tab = activeMediaTab(snap);
+    const ownerChanged = prev.activeTabId !== snap.activeTabId ||
+      activeMediaTab(prev)?.itemId !== tab?.itemId;
+    if (stage.mode === 'embed' && stage.target === 'media' && ownerChanged &&
+        snap.activeTarget !== 'pdf') {
+      if (tab && !tab.itemId) {
+        // No item lookup is needed. Preserve the login request's sequence
+        // so its acknowledgement can close the subscription dialog.
+        void selectMediaOwner(snap, stageNavSeqRef.current);
+      } else {
+        const seq = beginTabChange();
+        void selectMediaOwner(snap, seq).finally(() => endTabChange(seq));
+      }
+    }
+    return true;
+  }, [beginTabChange, endTabChange, selectMediaOwner]);
+
+  // The live guard also covers keyboard shortcuts and clicks delivered before
+  // React has committed the disabled controls for a new native snapshot.
+  const canActOnItem = React.useCallback((id: string) =>
+    pendingTab.current !== stageNavSeqRef.current && selectedItemIdLiveRef.current === id &&
+    ownsItem(stageSessionRef.current, stageSnapshotRef.current, id), []);
+  const itemActionsDisabled = pendingTabSeq === stageNavSeqRef.current ||
+    !selectedItem || !ownsItem(stageSession, stageSnapshot, selectedItem.id);
+
   const groups = !sameStream
     ? []
     : page && isStream
@@ -1316,8 +1411,7 @@ export const App: React.FC = () => {
       }
     });
     const unsubStage = api.onStageState((s) => {
-      stageSnapshotRef.current = s;
-      setStageSnapshot(s);
+      if (!acceptStageSnapshot(s)) return;
       if (s.navigationError) {
         if (s.stageResetToReader) {
           stageNavSeqRef.current++;
@@ -1344,7 +1438,7 @@ export const App: React.FC = () => {
       unsubProgress();
       unsubStage();
     };
-  }, [api, runBootstrap, reloadItems, updateSyncDiagnosticGroup]);
+  }, [api, runBootstrap, reloadItems, updateSyncDiagnosticGroup, acceptStageSnapshot]);
 
   // Auto-load discovery candidates when visiting Discovery tab if empty (`P1-18` generation-guarded)
   const autoDiscoveryTriggeredRef = React.useRef(false);
@@ -1429,10 +1523,10 @@ export const App: React.FC = () => {
       setStageSession({ mode: 'reader' });
       void api
         .closeEmbeddedStage()
-        .then((snap) => setStageSnapshot(snap))
+        .then(acceptStageSnapshot)
         .catch(() => undefined);
     }
-  }, [activePartition, api, selectedItem?.id, stageSession]);
+  }, [activePartition, api, selectedItem?.id, stageSession, acceptStageSnapshot]);
 
   // Sync `#stage-embed-slot` CSS coordinates -> Main DIP bounds + occlusion lock + navigationSeq (`P1-04`, `P1-05`, `P1-23`)
   const pushStageGeometry = React.useCallback(() => {
@@ -1446,10 +1540,7 @@ export const App: React.FC = () => {
           occlusionCount,
           navigationSeq: currentNavSeq,
         })
-        .then((snap) => {
-          stageSnapshotRef.current = snap;
-          setStageSnapshot(snap);
-        })
+        .then(acceptStageSnapshot)
         .catch(() => undefined);
       return;
     }
@@ -1463,10 +1554,7 @@ export const App: React.FC = () => {
           occlusionCount,
           navigationSeq: currentNavSeq,
         })
-        .then((snap) => {
-          stageSnapshotRef.current = snap;
-          setStageSnapshot(snap);
-        })
+        .then(acceptStageSnapshot)
         .catch(() => undefined);
       return;
     }
@@ -1485,15 +1573,13 @@ export const App: React.FC = () => {
         occlusionCount,
         navigationSeq: currentNavSeq,
       })
-      .then((snap) => {
-        stageSnapshotRef.current = snap;
-        setStageSnapshot(snap);
-      })
+      .then(acceptStageSnapshot)
       .catch(() => undefined);
   }, [
     activePartition,
     api,
     effectiveReaderEntityKey,
+    acceptStageSnapshot,
     embedSlotEl,
     occlusionCount,
     selectedItemId,
@@ -1539,14 +1625,14 @@ export const App: React.FC = () => {
       } else if (action === 'escape-embedded-focus') {
         stageNavSeqRef.current += 1;
         setStageSession({ mode: 'reader' });
-        void api.closeEmbeddedStage().then((snap) => setStageSnapshot(snap));
+        void api.closeEmbeddedStage().then(acceptStageSnapshot);
         if (selectedItem) {
           streamCardRefs.current.get(selectedItem.id)?.focus();
         }
         showToast(text.current.back);
       }
     });
-  }, [api, selectedItem, showToast, isHtmlFullscreen]);
+  }, [api, selectedItem, showToast, isHtmlFullscreen, acceptStageSnapshot]);
 
   // Actions
   // After reading removes the current row, J and K resume on opposite sides of its gap.
@@ -1664,18 +1750,19 @@ export const App: React.FC = () => {
 
   const handleToggleStar = React.useCallback(
     async (item: FeedItem) => {
+      if (!canActOnItem(item.id)) return;
       const res = await api.toggleItemStar(item.id);
       if (res.item) {
         updateItem(res.item);
       }
     },
-    [api, updateItem]
+    [api, canActOnItem, updateItem]
   );
 
   const handleRunItemDigest = React.useCallback(
     async (item: FeedItem): Promise<boolean> => {
       const targetId = item.id;
-      if (summarizingItemIds[targetId]) return false;
+      if (!canActOnItem(targetId) || summarizingItemIds[targetId]) return false;
       activeSummarizingIdRef.current = targetId;
       setSummarizingItemIds((prev) => ({ ...prev, [targetId]: true }));
       if (selectedItem?.id === targetId) {
@@ -1720,7 +1807,7 @@ export const App: React.FC = () => {
         });
       }
     },
-    [api, selectedItem?.id, showToast, summarizingItemIds, updateItem]
+    [api, canActOnItem, selectedItem?.id, showToast, summarizingItemIds, updateItem]
   );
 
   const handleFetchAndExtractPdf = React.useCallback(
@@ -1822,8 +1909,7 @@ export const App: React.FC = () => {
           if (navSeq !== stageNavSeqRef.current) {
             return;
           }
-          stageSnapshotRef.current = snap;
-          setStageSnapshot(snap);
+          acceptStageSnapshot(snap);
           return;
         }
 
@@ -1851,12 +1937,12 @@ export const App: React.FC = () => {
           setStageSession(mediaSession);
           const snap = await api.loadEmbeddedStage('media', item.url, {
             itemId: item.id, title: coverTitle(item), platform: item.platform,
+            durationSec: item.durationSec && item.durationSec > 0 ? item.durationSec : undefined,
           });
           if (navSeq !== stageNavSeqRef.current) {
             return;
           }
-          stageSnapshotRef.current = snap;
-          setStageSnapshot(snap);
+          acceptStageSnapshot(snap);
           return;
         }
 
@@ -1869,7 +1955,7 @@ export const App: React.FC = () => {
         showToast(text.current.failed);
       }
     },
-    [api, handleFetchAndExtractPdf, showToast]
+    [api, acceptStageSnapshot, handleFetchAndExtractPdf, showToast]
   );
 
   const handleSelectFeedItem = React.useCallback(
@@ -1892,10 +1978,7 @@ export const App: React.FC = () => {
           void handleOpenEmbeddedStage(item);
       } else if (stage.mode === 'embed') {
         setStageSession({ mode: 'reader' });
-        void api.closeEmbeddedStage().then((snap) => {
-          stageSnapshotRef.current = snap;
-          setStageSnapshot(snap);
-        });
+        void api.closeEmbeddedStage().then(acceptStageSnapshot);
       } else {
         // Propagate reader-to-reader item click immediately across IPC even when re-selecting the same item (`P1-04`)
         void api
@@ -1906,10 +1989,7 @@ export const App: React.FC = () => {
             occlusionCount,
             navigationSeq: nextNavSeq,
           })
-          .then((snap) => {
-            stageSnapshotRef.current = snap;
-            setStageSnapshot(snap);
-          })
+          .then(acceptStageSnapshot)
           .catch(() => undefined);
       }
       if (!item.isRead) {
@@ -1924,50 +2004,20 @@ export const App: React.FC = () => {
         }
       }
     },
-    [api, handleOpenEmbeddedStage, occlusionCount, updateItem]
+    [api, acceptStageSnapshot, handleOpenEmbeddedStage, occlusionCount, updateItem]
   );
 
   async function changeMediaTab(id: string, close = false) {
     const changesOwner = !close || stageSnapshotRef.current.activeTabId === id;
-    const seq = changesOwner ? ++stageNavSeqRef.current : stageNavSeqRef.current;
+    const seq = changesOwner ? beginTabChange() : stageNavSeqRef.current;
     try {
       const snap = await (close ? api.closeTab(id) : api.switchTab(id));
-      if (seq !== stageNavSeqRef.current) return;
-      stageSnapshotRef.current = snap;
-      setStageSnapshot(snap);
-      if (!changesOwner) return;
-      const tab = snap.tabs.find((candidate) => candidate.id === snap.activeTabId);
-      if (!tab) {
-        setStageSession({ mode: 'reader' });
-        return;
-      }
-      const itemId = tab.itemId;
-      const card = itemId ? itemMap.get(itemId) : undefined;
-      const target = card ?? (itemId ? await api.getItem(itemId).catch(() => null) : null);
-      if (seq !== stageNavSeqRef.current) return;
-      if (target) {
-        navigationAnchor.current = null;
-        selectedItemIdLiveRef.current = target.id;
-        setSelectedItemId(target.id);
-        link(card ? null : target);
-        streamCardRefs.current.get(target.id)?.scrollIntoView?.({ block: 'nearest' });
-      }
-      const auth =
-        !itemId && videoIdentity(tab.url) === tab.url
-          ? (platforms.find((platform) => platform === tab.platform) ?? null)
-          : null;
-      read(true);
-      setStageSession({
-        mode: 'embed',
-        target: 'media',
-        url: tab.url,
-        ownerItemId: target?.id ?? null,
-        ownerPartition: activePartitionRef.current,
-        authProvider: auth,
-        authSessionId: auth ? ++authSessionSeqRef.current : null,
-      });
+      if (seq !== stageNavSeqRef.current || !acceptStageSnapshot(snap)) return;
+      if (changesOwner && seq === stageNavSeqRef.current) await selectMediaOwner(snap, seq);
     } catch {
       if (seq === stageNavSeqRef.current) showToast(text.current.failed);
+    } finally {
+      if (changesOwner) endTabChange(seq);
     }
   }
 
@@ -1976,9 +2026,9 @@ export const App: React.FC = () => {
     setStageSession({ mode: 'reader' });
     void api
       .closeEmbeddedStage()
-      .then((snap) => setStageSnapshot(snap))
+      .then(acceptStageSnapshot)
       .catch(() => undefined);
-  }, [api]);
+  }, [api, acceptStageSnapshot]);
 
   const handleToggleStageMode = React.useCallback(() => {
     if (stageSession.mode === 'embed') {
@@ -2719,7 +2769,7 @@ export const App: React.FC = () => {
         e.preventDefault();
         void api
           .exitEmbeddedFullscreen()
-          .then(setStageSnapshot)
+          .then(acceptStageSnapshot)
           .catch(() => undefined);
         return;
       }
@@ -2801,6 +2851,7 @@ export const App: React.FC = () => {
     activePartition,
     activePodcastEpisode,
     api,
+    acceptStageSnapshot,
     closeOverlayById,
     handleRunItemDigest,
     handleSaveWorkbenchSettings,
@@ -2904,7 +2955,7 @@ export const App: React.FC = () => {
     link(item => item && apply(item));
   }, () => showToast(text.current.translationFailed), () => {
     if (stageSession.mode === 'embed') handleCloseEmbeddedStage();
-  });
+  }, canActOnItem);
   const translated = readerTranslation.mode !== 'original' && readerTranslation.translation;
 
   function hasDistinctBody(item: FeedItem) {
@@ -3928,16 +3979,17 @@ export const App: React.FC = () => {
                     <button
                       onClick={() => void handleRunItemDigest(selectedItem)}
                       data-testid="digest"
-                      disabled={isSelectedItemSummarizing}
+                      disabled={itemActionsDisabled || isSelectedItemSummarizing}
                     >
                       <Sparkles />
                       {t.digest}
                     </button>
-                    <TranslationControls {...readerTranslation} />
+                    <TranslationControls {...readerTranslation} disabled={itemActionsDisabled} />
                     <button
                       className="push"
                       title={t.starToggle}
                       data-testid="star-item"
+                      disabled={itemActionsDisabled}
                       aria-label={t.starToggle}
                       aria-pressed={selectedItem.isStarred}
                       onClick={() => void handleToggleStar(selectedItem).catch(fail)}
@@ -3948,7 +4000,9 @@ export const App: React.FC = () => {
                       title={t.export}
                       aria-label={t.export}
                       data-testid="export-item"
-                      onClick={() =>
+                      disabled={itemActionsDisabled}
+                      onClick={() => {
+                        if (!canActOnItem(selectedItem.id)) return;
                         share({
                           title: selectedItem.title,
                           markdown: [
@@ -3964,8 +4018,8 @@ export const App: React.FC = () => {
                               url: selectedItem.url,
                             },
                           ],
-                        })
-                      }
+                        });
+                      }}
                     >
                       <Download />
                     </button>
@@ -4117,7 +4171,7 @@ export const App: React.FC = () => {
                         </strong>
                         {selectedItem.aiGrounding?.locale !== locale && (
                           <button
-                            disabled={isSelectedItemSummarizing}
+                            disabled={itemActionsDisabled || isSelectedItemSummarizing}
                             onClick={() => void handleRunItemDigest(selectedItem)}
                           >
                             {t.regenerate}

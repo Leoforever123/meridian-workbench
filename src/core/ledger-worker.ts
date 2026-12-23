@@ -28,7 +28,7 @@ import {
 import { type DshProgressEvent } from './dsh-runner.js';
 import { aiHarness } from './ai/registry.js';
 import { dshProvider } from './ai/providers/dsh.js';
-import { askCopilot, summarizeFeedItem } from './ai/tasks.js';
+import { askCopilot, summarizeFeedItem, userTaskExecutor } from './ai/tasks.js';
 import { parseMarkdownBlocks, translateItemFullText } from './pipelines/full-translate.js';
 import {
   parseYouTubeHandleCandidate,
@@ -148,7 +148,47 @@ async function syncSourcesBatched(
   return { syncedOk, syncFailed, syncErrors, failedSourceIds, succeededSourceIds, failures };
 }
 
-const execute = aiHarness.execute.bind(aiHarness);
+const runUserTask = userTaskExecutor(aiHarness);
+const activeAi = new Map<AbortController, Promise<unknown>>();
+let shuttingDown = false;
+
+async function trackAi<T>(work: (signal: AbortSignal) => Promise<T>, upstream?: AbortSignal) {
+  if (shuttingDown) throw new Error('Ledger worker is shutting down');
+  const controller = new AbortController();
+  const signal = upstream ? AbortSignal.any([controller.signal, upstream]) : controller.signal;
+  const completion = work(signal);
+  activeAi.set(controller, completion);
+  try {
+    const result = await completion;
+    // Do not persist a fallback digest or start another batch during teardown.
+    controller.signal.throwIfAborted();
+    return result;
+  } finally {
+    activeAi.delete(controller);
+  }
+}
+
+const execute: typeof runUserTask = (request) =>
+  trackAi((signal) => runUserTask({ ...request, signal }), request.signal);
+
+async function shutdown() {
+  shuttingDown = true;
+  clearInterval(maintenanceInterval);
+  aiHarness.abortStatusChecks();
+  for (const aborter of activeCopilotAborters) aborter.abort();
+  for (const controller of activeAi.keys()) controller.abort();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(activeAi.values()),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, 3000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    db.close();
+  }
+  return { closed: true };
+}
 
 function upgradeFor(requestId: number): Upgrade | undefined {
   // Screenshot runs must never spend the user's agent quota on fixture highlights.
@@ -168,6 +208,7 @@ async function dispatch(
   method: string,
   params: Record<string, unknown> = {}
 ): Promise<unknown> {
+  if (shuttingDown) throw new Error('Ledger worker is shutting down');
   if (Object.hasOwn(actions, method)) {
     return actions[method as keyof typeof actions].run(db, params, upgradeFor(requestId));
   }
@@ -711,21 +752,25 @@ async function dispatch(
     }
 
     case 'listEngines':
-      return aiHarness.listEngineStatuses(db.getWorkbenchSettings(), { forceRefresh: params.forceRefresh === true });
+      return trackAi(() => aiHarness.listEngineStatuses(db.getWorkbenchSettings(), {
+        forceRefresh: params.forceRefresh === true,
+      }));
 
     case 'translateItemFullText':
-      return translateItemFullText(db, {
+      // Track the whole document, including gaps between batches and fast fallback.
+      return trackAi((signal) => translateItemFullText(db, {
         itemId: String(params.itemId),
         targetLocale: params.targetLocale === 'en-US' || params.targetLocale === 'zh-CN' ? params.targetLocale : db.locale,
         force: params.force === true,
-      });
+        signal,
+      }, { execute: runUserTask }));
 
     case 'saveDiscoverySettings':
       return db.saveDiscoverySettings(params.settings as Partial<DiscoverySettings>);
 
     case 'getDshStatus': {
       const settings = db.getWorkbenchSettings();
-      const status = await aiHarness.getStatus(dshProvider, settings);
+      const status = await trackAi(() => aiHarness.getStatus(dshProvider, settings));
       return {
         available: status.available, version: status.version, zeroToolVerified: status.available,
         provider: settings.dshProvider, model: ['dsh', 'auto'].includes(settings.aiEngine)
@@ -1000,13 +1045,7 @@ async function dispatch(
     }
 
     case 'shutdown':
-      clearInterval(maintenanceInterval);
-      for (const aborter of activeCopilotAborters) {
-        aborter.abort();
-      }
-      activeCopilotAborters.clear();
-      db.close();
-      return { closed: true };
+      return shutdown();
 
     default:
       throw new Error(`Unknown ledger-worker method: ${method}`);

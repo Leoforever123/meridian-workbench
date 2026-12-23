@@ -14,7 +14,7 @@ export interface AiHarnessCapabilities {
 }
 
 export interface AiExecutionPolicy {
-  mode: 'zero-tool' | 'read-only-plugins' | 'trusted-plugins';
+  mode: 'zero-tool' | 'read-only-cli' | 'read-only-plugins' | 'trusted-plugins';
   extraCordisPatches?: readonly string[];
   pluginModules?: readonly string[];
   allowedTools?: readonly string[];
@@ -83,6 +83,6 @@ export interface AiHarnessProvider {
   capabilities: AiHarnessCapabilities;
   defaultModels: readonly string[];
   resolveBinary(): string | null;
-  getStatus(settings: WorkbenchSettings): Promise<AiEngineStatus>;
+  getStatus(settings: WorkbenchSettings, signal?: AbortSignal): Promise<AiEngineStatus>;
   execute(request: AiProviderRequest): Promise<AiExecutionResult>;
 }

@@ -734,6 +734,25 @@ describe('Bilingual evidence and actions', () => {
     expect(opened).toBe(false);
   });
 
+  it('rejects pre-roll durations against both feed metadata and the latest saved checkpoint', () => {
+    const sourceId = source('Clips').id;
+    const feature = add('feature', sourceId, { durationSec: 3600 }).id;
+    const unknown = add('unknown', sourceId).id;
+    const short = add('short', sourceId, { durationSec: 30 }).id;
+    const ad = { positionSec: 10, durationSec: 30 };
+    db.saveMediaProgress({ itemId: feature, ...ad });
+    expect(db.getMediaProgress(feature)).toBeNull();
+    db.saveMediaProgress({ itemId: unknown, positionSec: 850, durationSec: 3600 });
+    const saved = db.getMediaProgress(unknown);
+    expect(saved).toMatchObject({ positionSec: 850, durationSec: 3600 });
+    db.saveMediaProgress({ itemId: unknown, ...ad });
+    expect(db.getMediaProgress(unknown)).toEqual(saved);
+    db.saveMediaProgress({ itemId: unknown, positionSec: 900, durationSec: 3599 });
+    expect(db.getMediaProgress(unknown)?.positionSec).toBe(900);
+    db.saveMediaProgress({ itemId: short, ...ad });
+    expect(db.getMediaProgress(short)).toMatchObject(ad);
+  });
+
   it.each([false, true])(
     'hydrates v26 playback on every item projection (upgrade from v25 = %s)',
     (upgrade) => {

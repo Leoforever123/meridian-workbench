@@ -1,4 +1,4 @@
-import { AI_ENGINES, type WorkbenchSettings } from '../../shared/types.js';
+import { AI_ENGINES, READ_ONLY_CLI_ENGINES, type WorkbenchSettings } from '../../shared/types.js';
 import type {
   AiEngineId,
   AiEngineStatus,
@@ -15,9 +15,26 @@ import { claudeProvider } from './providers/claude.js';
 import { agyProvider } from './providers/agy.js';
 import { geminiProvider } from './providers/gemini.js';
 
+function supportsPolicy(provider: AiHarnessProvider, mode: AiExecutionPolicy['mode']) {
+  switch (mode) {
+    case 'zero-tool':
+      return provider.capabilities.zeroToolSandbox === true;
+    case 'read-only-cli':
+      return provider.capabilities.harnessKind === 'cli-agent' &&
+        READ_ONLY_CLI_ENGINES.some((id) => id === provider.id);
+    case 'read-only-plugins':
+    case 'trusted-plugins':
+      return provider.capabilities.supportsToolPlugins === true;
+    default:
+      return false;
+  }
+}
+
 export class AiHarnessRegistry {
   private providers = new Map<AiEngineId, AiHarnessProvider>();
   private plugins = new Map<string, AiHarnessPluginRegistration>();
+  // Probes are shared by concurrent tasks. Only registry shutdown cancels them.
+  private readonly probeAborter = new AbortController();
   private checks = new Map<
     AiEngineId,
     { key: string; expires: number; status: Promise<AiEngineStatus> }
@@ -50,6 +67,10 @@ export class AiHarnessRegistry {
     return [...this.plugins.values()].filter((p) => !provider || p.provider === provider);
   }
 
+  abortStatusChecks() {
+    this.probeAborter.abort();
+  }
+
   // Only cache display/readiness probes. dsh repeats sandbox validation on every launch.
   getStatus(provider: AiHarnessProvider, settings: WorkbenchSettings, force = false) {
     const key = JSON.stringify([
@@ -61,7 +82,7 @@ export class AiHarnessRegistry {
     const cached = this.checks.get(provider.id);
     if (!force && cached?.key === key && cached.expires > Date.now()) return cached.status;
     const status = Promise.resolve()
-      .then(() => provider.getStatus(settings))
+      .then(() => provider.getStatus(settings, this.probeAborter.signal))
       .catch(() => ({
         id: provider.id,
         label: provider.label,
@@ -84,13 +105,21 @@ export class AiHarnessRegistry {
     );
   }
 
-  async resolveEffectiveProvider(settings: WorkbenchSettings, taskKind?: AiTaskKind) {
+  async resolveEffectiveProvider(
+    settings: WorkbenchSettings,
+    taskKind?: AiTaskKind,
+    policy: AiExecutionPolicy = { mode: 'zero-tool' },
+    signal?: AbortSignal
+  ) {
     const selection = settings.aiEngine ?? 'auto';
     for (const provider of this.listProviders()) {
+      signal?.throwIfAborted();
+      if (!supportsPolicy(provider, policy.mode)) continue;
       if (selection !== 'auto' && selection !== provider.id) continue;
       if (taskKind === 'plugin' && !provider.capabilities.supportsToolPlugins) continue;
       const status = await this.getStatus(provider, settings);
-      if (status.available && status.accountReady) return provider;
+      if (status.available && status.accountReady && supportsPolicy(provider, policy.mode))
+        return provider;
     }
     return null;
   }
@@ -100,7 +129,7 @@ export class AiHarnessRegistry {
       request.signal?.throwIfAborted();
       const { settings, pluginIds = [] } = request;
       const policy = request.policy ?? { mode: 'zero-tool' };
-      const withPlugins = policy.mode !== 'zero-tool';
+      const withPlugins = policy.mode === 'read-only-plugins' || policy.mode === 'trusted-plugins';
       if (
         !withPlugins &&
         (pluginIds.length ||
@@ -108,7 +137,7 @@ export class AiHarnessRegistry {
           policy.pluginModules?.length ||
           policy.allowedTools?.length)
       ) {
-        throw new Error('Plugins are disabled for zero-tool tasks');
+        throw new Error('Plugins are disabled for ' + policy.mode + ' tasks');
       }
       const plugins = [...new Set(pluginIds)].map((id) => {
         const plugin = this.plugins.get(id);
@@ -123,10 +152,13 @@ export class AiHarnessRegistry {
           : settings;
       const provider = await this.resolveEffectiveProvider(
         selection,
-        withPlugins ? 'plugin' : request.taskKind
+        withPlugins ? 'plugin' : request.taskKind,
+        policy,
+        request.signal
       );
       request.signal?.throwIfAborted();
-      if (!provider) return { ok: false, reason: 'No ready AI engine' };
+      if (!provider || !supportsPolicy(provider, policy.mode))
+        return { ok: false, reason: 'No ready AI engine for ' + policy.mode };
       if (plugins.some((p) => p.provider !== provider.id))
         throw new Error('Mismatched plugin provider');
       const effective: AiExecutionPolicy = withPlugins
@@ -142,7 +174,7 @@ export class AiHarnessRegistry {
             ],
             allowedTools: policy.allowedTools ?? plugins.flatMap((p) => p.allowedTools ?? []),
           }
-        : { mode: 'zero-tool' };
+        : { mode: policy.mode };
       const modelId = settings.aiModel ?? (provider.id === 'dsh' ? settings.dshModel : null);
       return await provider.execute({ ...request, policy: effective, plugins, modelId });
     } catch (error) {
@@ -153,8 +185,8 @@ export class AiHarnessRegistry {
 
 export const aiHarness = new AiHarnessRegistry([
   dshProvider,
-  codexProvider,
   claudeProvider,
+  codexProvider,
   agyProvider,
   geminiProvider,
 ]);

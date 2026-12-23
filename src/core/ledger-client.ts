@@ -12,6 +12,7 @@ export class LedgerWorkerClient {
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
   private terminated = false;
+  private closing?: Promise<void>;
   private exitReason: Error | null = null;
 
   constructor(
@@ -84,7 +85,7 @@ export class LedgerWorkerClient {
     params: Record<string, unknown> = {},
     onProgress?: (ev: DshProgressEvent) => void
   ): Promise<T> {
-    if (this.terminated) {
+    if (this.terminated || this.closing) {
       return Promise.reject(
         this.exitReason ?? new Error('Ledger worker is already terminated')
       );
@@ -105,7 +106,11 @@ export class LedgerWorkerClient {
     });
   }
 
-  async shutdown(): Promise<void> {
+  shutdown(): Promise<void> {
+    return this.closing ??= this.stopWorker();
+  }
+
+  private async stopWorker(): Promise<void> {
     if (this.terminated) {
       return;
     }
@@ -114,7 +119,8 @@ export class LedgerWorkerClient {
       await Promise.race([
         this.call('shutdown'),
         new Promise((resolve) => {
-          timer = setTimeout(resolve, 1500);
+          // Allow the worker's 3s AI drain to finish before forced termination.
+          timer = setTimeout(resolve, 5000);
         }),
       ]);
     } catch {

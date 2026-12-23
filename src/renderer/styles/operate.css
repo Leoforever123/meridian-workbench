@@ -540,6 +540,10 @@ button.secondary:enabled:hover,
   border-color: var(--accent-signal-text);
   color: var(--ink-primary);
 }
+.engine-grid .capability {
+  max-width: 100%;
+  white-space: normal;
+}
 .engine-grid .ready {
   color: var(--semantic-verified);
   background: var(--semantic-verified-soft);

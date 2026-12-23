@@ -8,6 +8,15 @@ export const mediumPartition = {
   document: 'paper',
 } as const;
 
+// Only treat a short clip as a pre-roll when there is independent evidence
+// that the feature is much longer. Genuine short videos still get checkpoints.
+export const MAX_PREROLL_SEC = 90;
+export const MIN_FEATURE_SEC = 120;
+
+export function isPrerollDuration(observed: number, expected: number) {
+  return expected >= MIN_FEATURE_SEC && observed < expected / 2 && observed <= MAX_PREROLL_SEC;
+}
+
 export function isGitHubRelease(item: FeedItem) {
   return (
     item.platform === 'github' &&

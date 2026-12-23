@@ -57,7 +57,7 @@ export function cliProvider(spec: CliSpec): AiHarnessProvider {
     },
     defaultModels: spec.models,
     resolveBinary: () => resolveCliBinary(spec),
-    async getStatus() {
+    async getStatus(_settings, signal) {
       const binaryPath = this.resolveBinary();
       const home = process.env.HOME || os.homedir();
       const accountReady =
@@ -72,6 +72,7 @@ export function cliProvider(spec: CliSpec): AiHarnessProvider {
             captureDir,
             env: process.env,
             timeoutMs: 5000,
+            signal,
           });
           if (result.code !== 0) return null;
           return result.stdout.trim().split('\n')[0]?.slice(0, 100) || null;
@@ -96,8 +97,8 @@ export function cliProvider(spec: CliSpec): AiHarnessProvider {
       };
     },
     async execute(request) {
-      if (request.policy.mode !== 'zero-tool')
-        return { ok: false, reason: 'Unsupported plugin policy' };
+      if (request.policy.mode !== (id === 'claude' ? 'zero-tool' : 'read-only-cli'))
+        return { ok: false, reason: 'Unsupported execution policy for ' + label };
       const binary = this.resolveBinary();
       if (!binary) return { ok: false, reason: label + ' not installed' };
       if (request.signal?.aborted) return { ok: false, reason: 'Cancelled' };

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-23T12:02:02.010Z",
+  "generatedAt": "2026-12-23T13:36:57.580Z",
   "version": "0.3.0",
   "fonts": [
     "loaded",
@@ -16,15 +16,15 @@
     "rangePrefix": "%PDF-1.4",
     "domEmbedSlotRect": {
       "x": 576,
-      "y": 105,
+      "y": 145,
       "width": 547,
-      "height": 759
+      "height": 719
     },
     "pdfViewDipBounds": {
       "x": 576,
-      "y": 105,
+      "y": 145,
       "width": 547,
-      "height": 759
+      "height": 719
     },
     "pdfPlacementMatchesSlot": true,
     "composedStageArtifact": "06c-dark-1440-composed-pdfium-stage.png",
@@ -447,11 +447,11 @@
         "found": true,
         "borderColor": "rgb(133, 141, 154)",
         "surroundingBg": [
-          18,
-          20,
-          25
+          24,
+          27,
+          34
         ],
-        "contrast": 5.5
+        "contrast": 5.15
       },
       {
         "label": "providerBorder",
@@ -459,11 +459,11 @@
         "found": true,
         "borderColor": "rgb(133, 141, 154)",
         "surroundingBg": [
-          18,
-          20,
-          25
+          24,
+          27,
+          34
         ],
-        "contrast": 5.5
+        "contrast": 5.15
       }
     ]
   },
@@ -891,11 +891,11 @@
         "found": true,
         "borderColor": "rgb(103, 109, 120)",
         "surroundingBg": [
-          252,
-          251,
-          248
+          255,
+          255,
+          255
         ],
-        "contrast": 5.03
+        "contrast": 5.2
       },
       {
         "label": "providerBorder",
@@ -903,11 +903,11 @@
         "found": true,
         "borderColor": "rgb(103, 109, 120)",
         "surroundingBg": [
-          252,
-          251,
-          248
+          255,
+          255,
+          255
         ],
-        "contrast": 5.03
+        "contrast": 5.2
       }
     ]
   },
@@ -1771,157 +1771,205 @@
   "screenshots": [
     {
       "filename": "v0.3.0-zh-CN-dark.png",
-      "bytes": 239247,
+      "bytes": 239988,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "v0.3.0-zh-CN-paper.png",
-      "bytes": 238105,
+      "bytes": 238852,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "v0.3.0-zh-CN-matcha.png",
-      "bytes": 238375,
+      "bytes": 239079,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "v0.3.0-zh-CN-connect.png",
-      "bytes": 200463,
+      "bytes": 201225,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "v0.3.0-en-US-dark.png",
-      "bytes": 220831,
+      "bytes": 221127,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "v0.3.0-en-US-paper.png",
-      "bytes": 219670,
+      "bytes": 219942,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "v0.3.0-en-US-matcha.png",
-      "bytes": 220010,
+      "bytes": 220389,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "v0.3.0-en-US-connect.png",
-      "bytes": 183824,
+      "bytes": 184170,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "01-dark-1440-all-stream.png",
-      "bytes": 247632,
+      "bytes": 248305,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "01b-matcha-today.png",
-      "bytes": 247420,
+      "bytes": 248062,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "02a-embedded-video-tabs.png",
+      "bytes": 109892,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "02-dark-1440-videos-partition.png",
-      "bytes": 199571,
+      "bytes": 202700,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "03-dark-1440-podcast-audiobar.png",
-      "bytes": 194910,
+      "bytes": 193180,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "04-dark-1440-newsletter-gfm-katex.png",
-      "bytes": 201257,
+      "bytes": 200838,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "04-reader-dark-bilingual.png",
+      "bytes": 194162,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "04-reader-dark-translated.png",
+      "bytes": 173255,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "04-reader-paper-bilingual.png",
+      "bytes": 193001,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "04-reader-paper-translated.png",
+      "bytes": 172543,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "04-reader-matcha-bilingual.png",
+      "bytes": 192686,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "04-reader-matcha-translated.png",
+      "bytes": 172349,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "05-dark-1440-paper-grounded-digest.png",
-      "bytes": 246485,
+      "bytes": 248182,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "06-dark-1440-paper-pdfium-stage.png",
-      "bytes": 137159,
+      "bytes": 140059,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "06b-pdfium-ephemeral-child-view.png",
-      "bytes": 17885,
+      "bytes": 17585,
       "width": 547,
-      "height": 759
+      "height": 719
     },
     {
       "filename": "06c-dark-1440-composed-pdfium-stage.png",
-      "bytes": 153539,
+      "bytes": 156012,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "07-dark-1440-command-palette-occlusion.png",
-      "bytes": 125826,
+      "bytes": 128116,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "06-ai-local-engines.png",
+      "bytes": 173033,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "08-dark-1440-discovery-simplex.png",
-      "bytes": 193852,
+      "bytes": 201490,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "10-dark-1440-sources-modal-a11y.png",
-      "bytes": 183284,
+      "bytes": 186947,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "11-paper-1440-editorial-papers.png",
-      "bytes": 251665,
+      "bytes": 253325,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "12-paper-1440-settings-assistant.png",
-      "bytes": 185077,
+      "bytes": 186553,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "13-paper-1280-compact-reader.png",
-      "bytes": 229948,
+      "bytes": 231632,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "14-dark-1280-copilot-drawer.png",
-      "bytes": 202461,
+      "bytes": 202479,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "15-paper-860-icon-rail-reflow.png",
-      "bytes": 152466,
+      "bytes": 152204,
       "width": 860,
       "height": 720
     },
     {
       "filename": "16-dark-1440-zoom-200pct.png",
-      "bytes": 158409,
+      "bytes": 162498,
       "width": 1440,
       "height": 920
     },
@@ -1939,19 +1987,19 @@
     },
     {
       "filename": "18-dark-320px-wcag-reflow.png",
-      "bytes": 106400,
+      "bytes": 92497,
       "width": 640,
       "height": 920
     },
     {
       "filename": "19-dark-320px-sources-modal-reflow.png",
-      "bytes": 84385,
+      "bytes": 76753,
       "width": 640,
       "height": 920
     },
     {
       "filename": "20-dark-320px-settings-modal-reflow.png",
-      "bytes": 77662,
+      "bytes": 70049,
       "width": 640,
       "height": 920
     }

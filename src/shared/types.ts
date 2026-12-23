@@ -21,7 +21,8 @@ export type FulltextStatus = z.infer<typeof FulltextStatusSchema>;
 export const TranscriptKindSchema = z.enum(['none', 'timed', 'untimed_guide']);
 export type TranscriptKind = z.infer<typeof TranscriptKindSchema>;
 
-export const AI_ENGINES = ['dsh', 'codex', 'claude', 'agy', 'gemini'] as const;
+export const READ_ONLY_CLI_ENGINES = ['codex', 'agy', 'gemini'] as const;
+export const AI_ENGINES = ['dsh', 'claude', ...READ_ONLY_CLI_ENGINES] as const;
 export const AiProvenanceSchema = z.enum([
   ...AI_ENGINES, 'fast-translate', 'local-extractive', 'none',
   'dsh_live', 'local_extractive', 'dsh-v4-flash', 'dsh-v4-pro',

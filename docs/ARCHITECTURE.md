@@ -79,7 +79,9 @@
 
 `MediaViewsManager` keeps up to five live media views by default. A matching item or video can reuse its loaded view. Activating a tab updates its recency, hides and pauses the previous player, and applies the current geometry and occlusion rules. The least recently used tab retires when the pool overflows. Closing the active tab selects the most recently used survivor. The PDF viewer stays separate.
 
-Playback samples update `media_playback_progress` and the renderer's progress bars. A cold load seeks only for positions of at least five seconds and more than ten seconds before the end. A player that is already seeking or has started beyond the initial seconds retains control.
+Electron includes the current ownership epoch in stage snapshots. React checks it before applying IPC responses and uses the same selection logic for native switches and tab clicks. Item actions remain disabled until the selected card, session owner and active media tab agree.
+
+Playback samples update `media_playback_progress` and the renderer's progress bars. A cold load seeks only for positions of at least five seconds and more than ten seconds before the end. A player that is already seeking or has started beyond the initial seconds retains control. Visible ad indicators and short pre-rolls defer the seek and suppress progress updates. SQLite also rejects clips of at most 90 seconds when the item or saved checkpoint is at least two minutes long and more than twice the clip length.
 
 ## 4. Modular AI harness
 
@@ -87,9 +89,13 @@ Playback samples update `media_playback_progress` and the renderer's progress ba
 
 The ledger worker holds one `AiHarnessRegistry` from `src/core/ai/registry.ts`. The same execution path serves digests, item and scoped Copilot questions, highlights refresh, comparisons, domain actions, Hub briefings, discovery filtering and reader translation. Existing prompt packs remain data. They cannot register executable modules. The renderer can list engines through `meridian:ai:listEngines` and save validated preferences. It cannot submit binaries, plugin policies, tool names or module paths.
 
-Automatic selection tries `dsh`, `codex`, `claude`, `agy`, then `gemini`, requiring both availability and account readiness. Manual selection pins the requested engine. The registry shares probes for 30 seconds and supports forced refresh. Account checks use local login markers or provider configuration and do not verify remote quota. Unavailable engines and failed completions leave the local extract or deterministic discovery score in place. Analysis results retain their actual provider and model. A null model means the CLI chose its configured default.
+Automatic selection tries `dsh`, `claude`, `codex`, `agy`, then `gemini`, requiring both availability and account readiness. Manual selection pins the requested engine. The registry shares probes for 30 seconds and supports forced refresh. Account checks use local login markers or provider configuration and do not verify remote quota. Unavailable engines and failed completions leave the local extract or deterministic discovery score in place. Analysis results retain their actual provider and model. A null model means the CLI chose its configured default.
+
+The registry defaults to `zero-tool` and checks the capability at resolution and dispatch. Only dsh and Claude qualify. User-initiated tasks explicitly request `read-only-cli` for a pinned Codex, agy or Gemini engine, or when automatic selection finds neither zero-tool engine ready. Neither mode accepts plugin attachments.
 
 All providers accept bounded, delimiter-escaped `<UNTRUSTED_CONTENT>` on stdin in an empty working directory. The CLI adapters inherit the user's agent configuration. Codex runs ephemeral read-only exec, disables approval prompts and prefers the final answer file over stdout. Claude runs print mode with an empty tool list and no session persistence. Antigravity and Gemini use sandboxed plan mode. These read-only modes can expose read tools. The capability flags distinguish them from the dsh zero-tool guard. Temporary prompts, output files and working directories are removed after completion, timeout or cancellation.
+
+The worker cancels active requests and readiness probes on shutdown and waits up to three seconds for cleanup before closing SQLite. On POSIX, cancellation and timeout signal the entire CLI process group with SIGTERM and escalate to SIGKILL if descendants remain.
 
 ### 4.2 Cordis extensions
 

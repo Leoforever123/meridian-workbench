@@ -669,6 +669,10 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       await click('refresh-engines');
       expect(refresh).toHaveBeenCalledWith({ forceRefresh: true });
       expect(id('engine-codex').textContent).toContain('已就绪');
+      for (const engine of ['codex', 'agy', 'gemini'])
+        expect(id('engine-' + engine).textContent).toContain('只读沙箱 · CLI 额度');
+      for (const engine of ['dsh', 'claude'])
+        expect(id('engine-' + engine).textContent).toContain('零工具沙箱');
       expect(id('engine-badge').textContent).toBe('Codex');
       await click('engine-codex');
       expect(document.querySelector('#setting-dsh-provider')).toBeNull();
@@ -1275,6 +1279,97 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     } finally {
       db.close();
     }
+  });
+
+  it('allows a login tab to finish opening over an active video', async () => {
+    const { win, document } = setupLinkedomGlobals(1280);
+    const h = createMockWorkbenchApi();
+    h.itemsByPartition.all = [makeSampleFeedItem({ id: 'video' })];
+    h.api.openProviderLogin = async (platform) => {
+      const snap = await h.api.loadEmbeddedStage('media', 'https://www.youtube.com/feed/channels', {
+        platform,
+      });
+      return { ...snap, committed: true };
+    };
+    win.meridian = h.api;
+    const { App } = await import('../src/renderer/App.js');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<App />));
+    const button = (id: string) => document.querySelector<HTMLButtonElement>('[data-testid=' + id + ']');
+    for (const id of ['reader-play', 'add', 'loginTab', 'login-youtube'])
+      await act(async () => button(id)!.click());
+    expect(button('login-youtube')).toBeNull();
+    expect(button('login-back')).toBeTruthy();
+    expect(button('digest')).toBeNull();
+  });
+
+  it('reconciles native tab switches and blocks stale item actions during ownership changes', async () => {
+    const { win, document } = setupLinkedomGlobals(1280);
+    const h = createMockWorkbenchApi();
+    const a = makeSampleFeedItem({ id: 'one', title: 'A' });
+    const b = makeSampleFeedItem({
+      id: 'two', title: 'B', url: 'https://www.youtube.com/watch?v=bbbbbbbbbbb',
+    });
+    h.itemsByPartition.all = [a, b];
+    const load = vi.spyOn(h.api, 'loadEmbeddedStage');
+    const switchTab = vi.spyOn(h.api, 'switchTab');
+    const digest = vi.spyOn(h.api, 'summarizeItem');
+    const star = vi.spyOn(h.api, 'toggleItemStar');
+    const translate = vi.spyOn(h.api, 'translateFull');
+    const copy = vi.fn().mockResolvedValue(true);
+    win.meridian = Object.assign(h.api, { copyMarkdown: copy });
+    const { App } = await import('../src/renderer/App.js');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<App />));
+    const button = (id: string) => document.querySelector<HTMLButtonElement>('[data-testid=' + id + ']')!;
+    const click = (id: string) => act(async () => button(id).click());
+    await click('reader-play');
+    await click('item-two');
+    const { tabs } = await load.mock.results[1].value as StageStateSnapshotPayload;
+    const other = { ...tabs[0], id: 'outside', itemId: 'outside' };
+    const wait = pauseRequest();
+    vi.spyOn(h.api, 'getItem').mockImplementationOnce(async () => {
+      await wait.pending;
+      return makeSampleFeedItem({ id: 'outside' });
+    });
+    const controls = ['digest', 'star-item', 'translate-full', 'export-item'];
+    await act(async () => {
+      h.emitStageState({ tabs: [...tabs, other], activeTabId: other.id, ownerEpoch: 5 });
+      // Even before React commits the disabled buttons, the old handlers must be safe.
+      for (const id of controls) button(id).click();
+      dispatchDomKeyDown(win, { key: 'a' });
+    });
+    for (const id of controls) expect(button(id).disabled).toBe(true);
+    expect(digest).not.toHaveBeenCalled();
+    expect(star).not.toHaveBeenCalled();
+    expect(translate).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid=export-copy]')).toBeNull();
+
+    // A newer native activation wins against the delayed off-list lookup.
+    await act(async () => h.emitStageState({ activeTabId: a.id, currentUrl: a.url, ownerEpoch: 6 }));
+    await act(async () => wait.resume());
+    expect(button('item-one').getAttribute('aria-pressed')).toBe('true');
+    expect(switchTab).not.toHaveBeenCalled();
+    expect(load).toHaveBeenCalledTimes(2);
+    for (const id of controls) expect(button(id).disabled).toBe(false);
+    await click('digest');
+    await click('star-item');
+    await click('export-item');
+    await click('export-copy');
+    expect(digest).toHaveBeenCalledExactlyOnceWith(a.id);
+    expect(star).toHaveBeenCalledExactlyOnceWith(a.id);
+    expect(copy).toHaveBeenCalledWith(expect.objectContaining({
+      citations: [expect.objectContaining({ itemId: a.id })],
+    }));
+    await act(async () => h.emitStageState({
+      tabs: tabs.map((tab) => tab.id === a.id ? { ...tab, itemId: null } : tab), ownerEpoch: 7,
+    }));
+    for (const id of controls) expect(button(id).disabled).toBe(true);
+    await act(async () => h.emitStageState({
+      tabs, activeTabId: b.id, currentUrl: b.url, ownerEpoch: 8,
+    }));
+    await click('translate-full');
+    expect(translate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ itemId: b.id }));
   });
 
   it('switches warm tabs, synchronizes the selected card and shows live progress and resume time', async () => {
