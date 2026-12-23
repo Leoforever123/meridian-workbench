@@ -1372,6 +1372,60 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     expect(translate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ itemId: b.id }));
   });
 
+  it('blocks item Copilot prompts and submits while a native popup is pending or unowned', async () => {
+    const { win, document } = setupLinkedomGlobals();
+    const h = createMockWorkbenchApi();
+    const a = makeSampleFeedItem({ id: 'A' });
+    h.itemsByPartition.all = [a];
+    const load = vi.spyOn(h.api, 'loadEmbeddedStage');
+    const ask = vi.spyOn(h.api, 'askCopilot');
+    win.meridian = h.api;
+    const { App } = await import('../src/renderer/App.js');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<App />));
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid=reader-play]')!.click());
+    const { tabs } = await load.mock.results[0].value as StageStateSnapshotPayload;
+    const popup = { ...tabs[0], id: 'popup', itemId: 'B', url: 'https://www.youtube.com/watch?v=bbbbbbbbbbb' };
+    const wait = pauseRequest();
+    const lookup = vi.spyOn(h.api, 'getItem').mockImplementationOnce(async () => {
+      await wait.pending;
+      return null;
+    });
+    const input = document.querySelector<HTMLTextAreaElement>('#copilot-prompt-textarea')!;
+    const submit = () => document.querySelector('.copilot-pane form')!.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true })
+    );
+    const quickPrompt = () => document.querySelector<HTMLButtonElement>('.quick-prompt-grid button')!.click();
+    const propsKey = Object.keys(input).find((key) => key.startsWith('__reactProps$'))!;
+    const props = (input as unknown as Record<string, { onChange: (e: unknown) => void }>)[propsKey];
+    await act(async () => props.onChange({ target: { value: 'Explain A' } }));
+    expect(document.querySelector<HTMLButtonElement>('.copilot-pane form button')!.disabled).toBe(false);
+    await act(async () => {
+      h.emitStageState({ tabs: [...tabs, popup], activeTabId: popup.id, currentUrl: popup.url, ownerEpoch: 5 });
+      // Both handlers still have A's rendered context until React commits the switch.
+      quickPrompt();
+      submit();
+    });
+    expect(lookup).toHaveBeenCalledWith('B');
+    expect(ask).not.toHaveBeenCalled();
+    const checkNoItem = async () => {
+      expect(document.querySelector('[data-testid=context-item]')).toBeNull();
+      expect(input.value).toBe('');
+      await act(async () => quickPrompt());
+      expect(ask).not.toHaveBeenCalledWith(expect.objectContaining({ contextKind: 'item' }));
+    };
+    await checkNoItem();
+    await act(async () => wait.resume());
+    await checkNoItem();
+
+    await act(async () => h.emitStageState({ activeTabId: a.id, currentUrl: a.url, ownerEpoch: 6 }));
+    expect(input.value).toBe('Explain A');
+    await act(async () => { submit(); });
+    expect(ask).toHaveBeenLastCalledWith(expect.objectContaining({
+      contextKind: 'item', contextId: a.id, question: 'Explain A',
+    }));
+  });
+
   it('switches warm tabs, synchronizes the selected card and shows live progress and resume time', async () => {
     const { win, document } = setupLinkedomGlobals(1280);
     const h = createMockWorkbenchApi();

@@ -971,9 +971,16 @@ export const App: React.FC = () => {
     stageNavSeqRef.current += 1;
   }
 
+  // The live guard also covers keyboard shortcuts and clicks delivered before
+  // React has committed the disabled controls for a new native snapshot.
+  const canActOnItem = React.useCallback((id: string) =>
+    pendingTab.current !== stageNavSeqRef.current && selectedItemIdLiveRef.current === id &&
+    ownsItem(stageSessionRef.current, stageSnapshotRef.current, id), []);
+  const effectiveCopilotItem = selectedItem && canActOnItem(selectedItem.id) ? selectedItem : null;
+
   type Context = QuestionInput['contextKind'];
   const contexts: Context[] = [];
-  if (selectedItem) contexts.push('item');
+  if (effectiveCopilotItem) contexts.push('item');
   if (hubId) contexts.push('hub');
   if (venue) contexts.push('venue');
   if (selection.length) contexts.push('selection');
@@ -984,7 +991,7 @@ export const App: React.FC = () => {
   const selectionKey = JSON.stringify(selection.map((i) => i.id).sort());
   const activeCopilotContextId =
     activeCopilotContextKind === 'item'
-      ? selectedItem!.id
+      ? effectiveCopilotItem!.id
       : activeCopilotContextKind === 'selection'
         ? selectionId(selectionKey)
         : activeCopilotContextKind === 'hub'
@@ -1200,11 +1207,6 @@ export const App: React.FC = () => {
     return true;
   }, [beginTabChange, endTabChange, selectMediaOwner]);
 
-  // The live guard also covers keyboard shortcuts and clicks delivered before
-  // React has committed the disabled controls for a new native snapshot.
-  const canActOnItem = React.useCallback((id: string) =>
-    pendingTab.current !== stageNavSeqRef.current && selectedItemIdLiveRef.current === id &&
-    ownsItem(stageSessionRef.current, stageSnapshotRef.current, id), []);
   const itemActionsDisabled = pendingTabSeq === stageNavSeqRef.current ||
     !selectedItem || !ownsItem(stageSession, stageSnapshot, selectedItem.id);
 
@@ -4289,7 +4291,7 @@ export const App: React.FC = () => {
             isDrawerMode={!isHtmlFullscreen && isCompactViewport}
             isTopmostOverlay={!isCompactViewport || topmostOverlay === 'copilot-drawer'}
             stackZIndex={getLayerZIndex('copilot-drawer')}
-            selectedItem={selectedItem}
+            selectedItem={effectiveCopilotItem}
             contextMode={activeCopilotContextKind}
             thread={displayedCopilotThread}
             engine={activeId}
@@ -4299,9 +4301,10 @@ export const App: React.FC = () => {
             onChangeContextMode={setCopilotContextMode}
             onChangeModel={(model) => void handleSaveWorkbenchSettings({ dshModel: model, aiModel: null })}
             onAskQuestion={(question) => {
-              const reqSeq = ++copilotAskSeqRef.current;
               const contextKind = activeCopilotContextKind;
               const contextId = activeCopilotContextId;
+              if (contextKind === 'item' && !canActOnItem(contextId)) return Promise.resolve(false);
+              const reqSeq = ++copilotAskSeqRef.current;
               const expectedKey = `${contextKind}:${contextId}`;
               const expectedPurgeGen = copilotPurgeGenRef.current;
 
