@@ -837,6 +837,7 @@ for (const spec of cjsBareSpecs) {
 }
 
 await import(pathToFileURL(path.join(appDir, 'src/dsh-plugin/zero-tool-guard.mjs')).href);
+await import(pathToFileURL(path.join(appDir, 'src/dsh-plugin/memory-session-data.mjs')).href);
 
 await new Promise((resolve, reject) => {
   const w = new Worker(path.join(appDir, 'dist-electron/core/ledger-worker.js'), {
@@ -1236,10 +1237,9 @@ async function stageProductionAppPayload(destAppDir, { platform, arch }, preferr
 
     const guardDstDir = path.join(isoAppDir, 'src/dsh-plugin');
     fs.mkdirSync(guardDstDir, { recursive: true });
-    fs.copyFileSync(
-      path.join(rootDir, 'src/dsh-plugin/zero-tool-guard.mjs'),
-      path.join(guardDstDir, 'zero-tool-guard.mjs')
-    );
+    for (const plugin of ['zero-tool-guard.mjs', 'memory-session-data.mjs']) {
+      fs.copyFileSync(path.join(rootDir, 'src/dsh-plugin', plugin), path.join(guardDstDir, plugin));
+    }
 
     const prodManifest = {
       name: livePkgJson.name,

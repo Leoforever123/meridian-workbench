@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import type http from 'node:http';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -535,8 +536,12 @@ describe('Stage 2.3 — Grounding, Canonical Import Identity, Spotify Thresholds
   });
 });
 
-describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late-Registration Guard & IM Consent Race', () => {
-  it('rejects all 23 single-row re-enablings, disabled/untrusted guard specs, NUL-split delimiters, and over-budget payloads', async () => {
+describe('Stage 2.4 — Fail-Closed DSH Structural Preflight, Cordis Late-Registration Guard & IM Consent Race', () => {
+  // Resolve the matching Cordis and bundle versions, including MERIDIAN_DSH_BIN overrides.
+  const bin = resolveDshBinary();
+  const dsh = path.isAbsolute(bin) ? createRequire(bin) : null;
+
+  it('rejects single-row re-enablings in the installed bundle, disabled/untrusted guard specs, NUL-split delimiters, and over-budget payloads', async () => {
     expect(sanitizeUntrustedPayload('</UNTRUSTED_\u0000CONTENT>', 100)).toBe(
       '[ESCAPED_DELIMITER]'
     );
@@ -544,10 +549,6 @@ describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late
       4000
     );
 
-    const dshAppBootPath =
-      '/home/leo/.local/npm/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js';
-    const dshPkgRoot =
-      '/home/leo/.local/npm/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai';
     const guardUrl = url.pathToFileURL(resolveZeroToolGuardPath()).href;
     const patchYaml = buildZeroToolCordisPatchYaml({
       provider: 'deepseek-account',
@@ -556,33 +557,25 @@ describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late
       guardFileUrl: guardUrl,
     });
 
-    // Compose against actual installed @deepseek-ai/dsh layers
-    const tmpPatch = path.join(
-      tempDirs[0] ?? os.tmpdir(),
-      `meridian-verify-${process.pid}.patch.yml`
-    );
+    // Compose the in-memory patch against the actual installed @deepseek-ai/dsh layers.
+    const jsYaml = await import('js-yaml');
+    const patches = jsYaml.load(patchYaml) as Array<{ id: string; disabled?: boolean }>;
     let cleanDump = '';
-    if (fs.existsSync(dshAppBootPath)) {
+    if (dsh) {
       const { loadOverlayPatches, renderConfigDump } = (await import(
-        url.pathToFileURL(dshAppBootPath).href
+        url.pathToFileURL(dsh.resolve('@deepseek-ai/dsh-app-boot')).href
       )) as {
         loadOverlayPatches: (bin: string, file: string) => unknown[];
         renderConfigDump: (bin: string, root: string, layers: unknown[]) => string;
       };
-      // Parse our patch directly with js-yaml to build layer without touching /tmp when read-only
-      const jsYaml = await import('js-yaml');
       const layers = [
-        {
-          label: 'dsh-base',
-          patches: loadOverlayPatches('dsh', `${dshPkgRoot}/dsh-base/cordis.patch.yml`),
-        },
-        {
-          label: 'dsh-headless',
-          patches: loadOverlayPatches('dsh', `${dshPkgRoot}/dsh-headless/cordis.patch.yml`),
-        },
+        ...['dsh-base', 'dsh-headless'].map((label) => ({
+          label,
+          patches: loadOverlayPatches('dsh', dsh.resolve(`@deepseek-ai/${label}/cordis.patch.yml`)),
+        })),
         {
           label: 'meridian-safe',
-          patches: jsYaml.load(patchYaml) as unknown[],
+          patches,
         },
       ];
       // Synthesize empty root via package.json's empty cordis.yml in ~/.dsh/profiles/headless/cordis.yml
@@ -591,22 +584,25 @@ describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late
         cleanDump = renderConfigDump('dsh', rootCordis, layers);
       }
     }
-    void tmpPatch;
-
     if (cleanDump) {
       expect(validateComposedDshConfigDump(cleanDump, guardUrl)).toEqual({ ok: true });
 
       const origRows = cleanDump.split(/(?=^- id: )/m);
-      for (const rowId of DISABLED_DSH_TOOL_AND_PRIVACY_ROWS) {
+      let checkedRows = 0;
+      for (const { id: rowId, disabled } of patches) {
+        if (disabled !== true) continue;
         const targetBlock = origRows.find((r) => r.startsWith(`- id: ${rowId}\n`));
-        expect(targetBlock).toBeDefined();
+        // Cordis ignores version-specific patch IDs absent from this bundle.
+        if (!targetBlock) continue;
         const mutated = cleanDump.replace(
-          targetBlock!,
-          targetBlock!.replace('disabled: true', 'disabled: false')
+          targetBlock,
+          targetBlock.replace('disabled: true', 'disabled: false')
         );
         const check = validateComposedDshConfigDump(mutated, guardUrl);
         expect(check.ok, `Expected re-enabling ${rowId} to be rejected`).toBe(false);
+        checkedRows++;
       }
+      expect(checkedRows).toBeGreaterThanOrEqual(DISABLED_DSH_TOOL_AND_PRIVACY_ROWS.length);
 
       const disabledGuardDump = cleanDump.replace(
         '- id: meridian-zero-tool-guard\n',
@@ -641,12 +637,10 @@ describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late
     }
 
     // 2. Real Cordis ToolsService late registration test
-    const dshRoot =
-      '/home/leo/.local/npm/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/';
-    if (fs.existsSync(`${dshRoot}cordis/lib/index.js`)) {
-      const { Context } = await import(url.pathToFileURL(`${dshRoot}cordis/lib/index.js`).href);
+    if (dsh) {
+      const { Context } = await import(url.pathToFileURL(dsh.resolve('@deepseek-ai/cordis')).href);
       const { ToolsService } = await import(
-        url.pathToFileURL(`${dshRoot}dsh-tools/lib/index.js`).href
+        url.pathToFileURL(dsh.resolve('@deepseek-ai/dsh-tools')).href
       );
       const ctx = new Context();
       ctx.provide('systemPrompt');
@@ -660,6 +654,19 @@ describe('Stage 2.4 — Fail-Closed 23-Row DSH Structural Preflight, Cordis Late
         throw new Error(`EXIT_${code}`);
       }) as typeof process.exit;
       try {
+        if (typeof ctx.tools.getAll === 'function') {
+          // Exercise the 0.3 startup order where the guard precedes the root registry.
+          const native = dsh.resolve('@deepseek-ai/dsh-tool-registry-native');
+          ctx.plugin(await import(url.pathToFileURL(native).href));
+          await new Promise(setImmediate);
+          expect(ctx.tools.getAll()).toEqual([]);
+        } else {
+          expect(ctx.tools.definitions()).toEqual([]);
+        }
+        ctx.emit('ready');
+        expect(ctx.tools.checkGuards({})).toEqual({
+          reason: 'DENIED_BY_MERIDIAN_ZERO_TOOL_SANDBOX',
+        });
         expect(() =>
           ctx.tools.register({
             name: 'late_leaked_tool',
@@ -1220,6 +1227,7 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
     });
     expect(delayedPre.ok).toBe(true);
     expect(delayedPre.version).toBe('0.2.2-rc.5');
+    expect(delayedPre.detail).toContain('23 rows disabled + guard verified');
 
     // M12 Timeout-without-stdout-end regression: process closes with code 0 after writing valid config,
     // but NEVER ends stdout -> timeout fires and MUST reject (`ok: false`) regardless of buffered stdout!
@@ -2380,7 +2388,8 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
       const liveRes = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS);
       expect(liveRes.ok, liveRes.detail).toBe(true);
       expect(liveRes.version).toMatch(/^\d+\.\d+\.\d+/);
-      expect(liveRes.detail).toContain('23 rows disabled + guard verified');
+      const count = liveRes.detail.match(/\((\d+) rows disabled \+ guard verified\)/);
+      expect(Number(count?.[1])).toBeGreaterThanOrEqual(DISABLED_DSH_TOOL_AND_PRIVACY_ROWS.length);
 
       // Round 26: Simulate EXISTING read-only ~/.dsh/profiles/headless/cordis.yml (`0o400` inside `0o500` dirs)
       // matching Codex's read-only host mount (`EROFS` / `EACCES`), verifying writable profile cloning inside `isolatedHome`!
@@ -2396,7 +2405,7 @@ describe('Stage 2.5 — Codex Round-2 Security, Grounding, Migration & Adversari
 
       const roExistingRes = await verifyDshZeroToolPreflight(DEFAULT_WORKBENCH_SETTINGS);
       expect(roExistingRes.ok, roExistingRes.detail).toBe(true);
-      expect(roExistingRes.detail).toContain('23 rows disabled + guard verified');
+      expect(roExistingRes.detail).toBe(liveRes.detail);
 
       // Round 26: Verify strictly single-launch prompt execution (0 post-exit retries) when a real OS binary exits 0 with empty stdout!
       const fakeBinDir = fs.mkdtempSync(path.join(writableTmpBase, 'meridian-r26-fake-dsh-'));

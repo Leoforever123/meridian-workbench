@@ -47,6 +47,7 @@ const required = [
   'dist-electron/core/ledger-worker.js',
   'dist-electron/core/dsh-runner.js',
   'src/dsh-plugin/zero-tool-guard.mjs',
+  'src/dsh-plugin/memory-session-data.mjs',
 ];
 
 function literal(node) {
@@ -218,7 +219,7 @@ export async function verifyProductionBundles(targetRoot, options = {}) {
     const rel = relative(file);
     if (!(
       rel.startsWith('dist/') ||
-      (!renderer && (rel.startsWith('dist-electron/') || rel === 'package.json' || rel === required.at(-1)))
+      (!renderer && (rel.startsWith('dist-electron/') || rel === 'package.json' || required.includes(rel)))
     )) {
       missing(`${rel} (outside packaged payload)`);
       return false;

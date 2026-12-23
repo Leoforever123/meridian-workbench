@@ -24,6 +24,7 @@ import {
 import { validatePageCitations } from './pipelines/pdf-grounding.js';
 import { formatTranscriptTimestamp } from './pipelines/transcript.js';
 
+// Public 0.2.x baseline. Additional rows depend on the installed Cordis bundle.
 export const DISABLED_DSH_TOOL_AND_PRIVACY_ROWS = [
   'session-log-deepseek',
   'session-persistence-jsonl',
@@ -49,6 +50,26 @@ export const DISABLED_DSH_TOOL_AND_PRIVACY_ROWS = [
   'tool-result-pruner',
   'plan-mode',
 ] as const;
+
+const DSH_WORKING_DIRECTORY_ROWS = ['tool-working-directory', 'working-directory-context'] as const;
+const SHARED_DSH_ROWS = DISABLED_DSH_TOOL_AND_PRIVACY_ROWS.filter(
+  (id) => id !== DSH_WORKING_DIRECTORY_ROWS[0]
+);
+// Cordis ignores patches for absent IDs. Only the composed tree tells us which IDs exist.
+const DSH_PATCH_ROWS = new Set<string>([
+  ...SHARED_DSH_ROWS,
+  ...DSH_WORKING_DIRECTORY_ROWS,
+  'session-data-persisted',
+  'session-projection-cache', // Writes session state even when JSONL is disabled.
+  'upstream-skills',
+]);
+const MEMORY_SESSION_PLUGIN = 'memory-session-data.mjs';
+const DSH_TOOL_INFRASTRUCTURE = new Set([
+  'tool-executor-native',
+  'tool-executor-ptc',
+  'tool-registry-native',
+  'tool-registry-ptc',
+]);
 
 export const MAX_ITEM_CONTEXT_CHARS = 24_000;
 const MAX_IM_CONTEXT_CHARS = 4_000;
@@ -81,7 +102,7 @@ export function resolveDshBinary(): string {
 }
 
 /**
- * Resolves ONLY the trusted packaged `zero-tool-guard.mjs` anchored to this module's own directory
+ * Resolves the trusted packaged sandbox plugins anchored to this module's own directory
  * (never `process.cwd()`!), preventing working-directory hijacking.
  */
 export function resolveZeroToolGuardPath(): string {
@@ -94,11 +115,16 @@ export function resolveZeroToolGuardPath(): string {
   for (const candidate of candidates) {
     if (!fs.existsSync(candidate)) continue;
     const real = fs.realpathSync(candidate);
-    if (real.startsWith(`${appRoot}${path.sep}`)) {
+    const memoryPlugin = path.join(path.dirname(real), MEMORY_SESSION_PLUGIN);
+    if (
+      real.startsWith(`${appRoot}${path.sep}`) &&
+      fs.existsSync(memoryPlugin) &&
+      fs.realpathSync(memoryPlugin) === memoryPlugin
+    ) {
       return real;
     }
   }
-  throw new Error('Missing trusted packaged zero-tool-guard.mjs Cordis security plugin');
+  throw new Error('Missing trusted packaged zero-tool-guard.mjs or memory-session-data.mjs plugin');
 }
 
 export function buildHardenedDshEnv(): NodeJS.ProcessEnv {
@@ -121,7 +147,8 @@ export function buildZeroToolCordisPatchYaml(options: {
   reasoningEffort: 'low' | 'high';
   guardFileUrl: string;
 }): string {
-  const disabledBlocks = DISABLED_DSH_TOOL_AND_PRIVACY_ROWS.map(
+  const disabledBlocks = Array.from(
+    DSH_PATCH_ROWS,
     (id) => `- id: ${id}\n  disabled: true`
   ).join('\n');
 
@@ -151,6 +178,8 @@ export function buildZeroToolCordisPatchYaml(options: {
     `    model: ${options.model}`,
     `    reasoningEffort: ${options.reasoningEffort}`,
     '- insert:',
+    '    - id: meridian-memory-session-data',
+    `      name: ${JSON.stringify(new URL(MEMORY_SESSION_PLUGIN, options.guardFileUrl).href)}`,
     '    - id: meridian-zero-tool-guard',
     `      name: ${JSON.stringify(options.guardFileUrl)}`,
     '',
@@ -183,17 +212,19 @@ export function sanitizeUntrustedPayload(raw: string, maxChars: number): string 
   return `${neutralized.slice(0, keep)}${marker}`;
 }
 
-/**
- * Structurally parses `dsh --dump-config` YAML output and verifies:
- * 1. Every single one of all 23 `DISABLED_DSH_TOOL_AND_PRIVACY_ROWS` is disabled (`disabled === true`)
- *    with no duplicate active shadow entries.
- * 2. `meridian-zero-tool-guard` is present exactly once, enabled (`disabled !== true`), and points
- *    exclusively to `expectedGuardFileUrl`.
- */
 export function validateComposedDshConfigDump(
   dumpYaml: string,
   expectedGuardFileUrl: string
 ): { ok: true } | { ok: false; detail: string } {
+  const result = inspectComposedDshConfigDump(dumpYaml, expectedGuardFileUrl);
+  return result.ok ? { ok: true } : result;
+}
+
+/** Check the composed rows and trusted guard, counting only disabled rows actually present. */
+function inspectComposedDshConfigDump(
+  dumpYaml: string,
+  expectedGuardFileUrl: string
+): { ok: true; disabledRows: number } | { ok: false; detail: string } {
   let parsed: unknown;
   try {
     parsed = yaml.load(dumpYaml, { schema: CORDIS_DUMP_YAML_SCHEMA });
@@ -225,54 +256,69 @@ export function validateComposedDshConfigDump(
   };
   collectEntries(parsed);
 
-  for (const rowId of DISABLED_DSH_TOOL_AND_PRIVACY_ROWS) {
-    const matches = byId.get(rowId);
-    if (!matches || matches.length === 0) {
+  for (const rowId of SHARED_DSH_ROWS) {
+    if (!byId.has(rowId)) {
       return {
         ok: false,
         detail: `Required security-monitored row "${rowId}" missing from composed dsh tree`,
       };
     }
-    if (matches.length > 1) {
+  }
+  if (!DSH_WORKING_DIRECTORY_ROWS.some((id) => byId.has(id))) {
+    return {
+      ok: false,
+      detail: `Composed dsh tree must include ${DSH_WORKING_DIRECTORY_ROWS.join(' or ')}`,
+    };
+  }
+
+  let disabledRows = 0;
+  for (const [rowId, matches] of byId) {
+    const patched = DSH_PATCH_ROWS.has(rowId);
+    const toolProvider = /^(tool-|mcp-)/.test(rowId) && !DSH_TOOL_INFRASTRUCTURE.has(rowId);
+    if (!patched && !toolProvider) continue;
+    if (patched && matches.length > 1) {
       return {
         ok: false,
         detail: `Duplicate row id "${rowId}" (${matches.length} entries) in composed dsh tree`,
       };
     }
-    if (matches[0]!.disabled !== true) {
+    if (matches.some((row) => row.disabled !== true)) {
       return {
         ok: false,
         detail: `Security violation: row "${rowId}" is not disabled in composed dsh tree`,
       };
     }
+    disabledRows += matches.length;
   }
 
-  const guardRows = byId.get('meridian-zero-tool-guard') ?? [];
-  if (guardRows.length !== 1) {
-    return {
-      ok: false,
-      detail: `Expected exactly 1 meridian-zero-tool-guard entry, found ${guardRows.length}`,
-    };
+  const plugins = new Map([['meridian-zero-tool-guard', expectedGuardFileUrl]]);
+  if (byId.has('meridian-memory-session-data')) {
+    if (!URL.canParse(MEMORY_SESSION_PLUGIN, expectedGuardFileUrl)) {
+      return { ok: false, detail: 'Invalid trusted guard URL for memory session plugin' };
+    }
+    plugins.set(
+      'meridian-memory-session-data',
+      new URL(MEMORY_SESSION_PLUGIN, expectedGuardFileUrl).href
+    );
   }
-  const guardRow = guardRows[0]!;
-  if (guardRow.disabled !== undefined && guardRow.disabled !== false) {
-    return {
-      ok: false,
-      detail: `Security violation: meridian-zero-tool-guard has non-false disabled field (${JSON.stringify(
-        guardRow.disabled
-      )})`,
-    };
-  }
-  if (typeof guardRow.name !== 'string' || guardRow.name !== expectedGuardFileUrl) {
-    return {
-      ok: false,
-      detail: `Untrusted meridian-zero-tool-guard module specifier: ${JSON.stringify(
-        guardRow.name
-      )}`,
-    };
+  for (const [id, expectedUrl] of plugins) {
+    const rows = byId.get(id) ?? [];
+    if (rows.length !== 1) {
+      return { ok: false, detail: `Expected exactly 1 ${id} entry, found ${rows.length}` };
+    }
+    const row = rows[0]!;
+    if (row.disabled !== undefined && row.disabled !== false) {
+      return {
+        ok: false,
+        detail: `Security violation: ${id} has non-false disabled field (${JSON.stringify(row.disabled)})`,
+      };
+    }
+    if (typeof row.name !== 'string' || row.name !== expectedUrl) {
+      return { ok: false, detail: `Untrusted ${id} module specifier: ${JSON.stringify(row.name)}` };
+    }
   }
 
-  return { ok: true };
+  return { ok: true, disabledRows };
 }
 
 export type SpawnProcessFn = typeof spawn;
@@ -932,6 +978,8 @@ export function computePreflightIdentityKey(
   hasher.update(`bin:${resolvedBin}:${binStat.mtimeMs}:${binStat.size}|`);
   hasher.update(`guard:${guardPath}:`);
   hasher.update(fs.readFileSync(guardPath));
+  const memoryPlugin = path.join(path.dirname(guardPath), MEMORY_SESSION_PLUGIN);
+  if (fs.existsSync(memoryPlugin)) hasher.update(fs.readFileSync(memoryPlugin));
   hasher.update(`|patch:${patchYaml}|`);
 
   const visitedMinDepth = new Map<string, number>();
@@ -1310,12 +1358,12 @@ export async function verifyDshZeroToolPreflight(
       };
     }
 
-    const structCheck = validateComposedDshConfigDump(dump.stdout, guardFileUrl);
+    const structCheck = inspectComposedDshConfigDump(dump.stdout, guardFileUrl);
     if (!structCheck.ok) {
       return { ok: false, version, detail: structCheck.detail };
     }
 
-    const detail = `dsh v${version} · 零工具沙箱已校验 (23 rows disabled + guard verified)`;
+    const detail = `dsh v${version} · 零工具沙箱已校验 (${structCheck.disabledRows} rows disabled + guard verified)`;
     return { ok: true, version, detail, cacheKey: cacheKey ?? undefined };
   } catch (err) {
     return {

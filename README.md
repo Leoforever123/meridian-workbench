@@ -69,7 +69,7 @@ Open a conversation to mark it read. Enter sends through a verified Telegram bot
 ## Runtime & Isolation Design
 
 - **Renderer & Preload Configuration**: All Electron `BrowserWindow` and `WebContentsView` instances run with `sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, navigation/popup allowlists, and origin-checked IPC push channels.
-- **0-Tool Embedded `dsh` Runner**: Untrusted RSS, HTML, transcript, PDF, and IM text processed by `@deepseek-ai/dsh` runs in an isolated temporary workspace with all **23** tool, subagent, web, filesystem, bash, and session-persistence Cordis rows disabled and verified via preflight config inspection + `src/dsh-plugin/zero-tool-guard.mjs`. When `dsh` or credentials are absent, Meridian automatically uses deterministic local extractive summarization (`local_extractive`).
+- **Zero-tool analysis** runs DeepSeek Harness 0.2.x or 0.3.x in an empty temporary workspace. Meridian checks the composed Cordis configuration before each prompt, disables session logging and persistence, and requires an empty tool registry throughout the run. If a check fails or credentials are unavailable, Meridian uses local extractive summarization (`local_extractive`).
 - **Public-IP-Pinned Outbound Fetches**: Feed, transcript, and PDF fetches resolve DNS upfront, filter private/loopback/link-local ranges on every redirect hop, and bind sockets to the resolved public IP.
 
 ---

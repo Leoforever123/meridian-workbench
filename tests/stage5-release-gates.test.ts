@@ -72,6 +72,7 @@ function fixture() {
   put('dist-electron/core/ledger-worker.js', "import {DatabaseSync} from 'node:sqlite'");
   put('dist-electron/core/dsh-runner.js', "import {spawn} from 'node:child_process'");
   put('src/dsh-plugin/zero-tool-guard.mjs', 'export function apply() {}');
+  put('src/dsh-plugin/memory-session-data.mjs', 'export function apply() {}');
   put(
     'dist/index.html',
     '<script type="module" src="./app.js"></script><link rel="stylesheet" href="./app.css">'
@@ -124,6 +125,7 @@ describe('Production graph', () => {
       'dist/paper.png',
       'dist-electron/electron/late.mjs',
       'src/dsh-plugin/zero-tool-guard.mjs',
+      'src/dsh-plugin/memory-session-data.mjs',
     ])
       fs.unlinkSync(path.join(root, file));
     put('dist/chunk.js', 'const =');
@@ -139,6 +141,7 @@ describe('Production graph', () => {
       'paper.png',
       'late.mjs',
       'zero-tool-guard',
+      'memory-session-data',
       'syntax error',
       'missing.cjs',
       'not-found.cjs',
