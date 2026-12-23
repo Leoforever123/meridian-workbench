@@ -142,6 +142,7 @@ function createMockWorkbenchApi() {
   const progressListeners = new Set<(p: DshUiProgressPayload) => void>();
 
   let currentStage: StageStateSnapshotPayload = {
+    activeTabId: null, tabs: [],
     activeTarget: null,
     currentUrl: null,
     isLoading: false,
@@ -298,8 +299,30 @@ function createMockWorkbenchApi() {
       accountReady: true,
       detail: '0-Tool Verified',
     }),
-    loadEmbeddedStage: async (target, targetUrl) => {
+    switchTab: async (tabId) => {
+      const tab = currentStage.tabs.find((t) => t.id === tabId)!;
+      currentStage = { ...currentStage, activeTabId: tabId, activeTarget: 'media', currentUrl: tab.url };
+      return currentStage;
+    },
+    closeTab: async (tabId) => {
+      const tabs = currentStage.tabs.filter((t) => t.id !== tabId);
+      const active = tabs.find((t) => t.id === currentStage.activeTabId) ?? tabs.at(-1);
       currentStage = {
+        ...currentStage, tabs, activeTabId: active?.id ?? null,
+        activeTarget: active ? 'media' : null, currentUrl: active?.url ?? null,
+      };
+      return currentStage;
+    },
+    loadEmbeddedStage: async (target, targetUrl, options) => {
+      const id = options?.itemId ?? targetUrl;
+      const tabs = currentStage.tabs.filter((t) => t.id !== id);
+      if (target === 'media') tabs.push({
+        id, url: targetUrl, itemId: options?.itemId ?? null, title: options?.title ?? '',
+        platform: options?.platform ?? '', isPlaying: false, isLoading: false,
+        positionSec: 0, durationSec: 0, resumedFromSec: null,
+      });
+      currentStage = {
+        activeTabId: target === 'media' ? id : null, tabs,
         activeTarget: target,
         currentUrl: targetUrl,
         isLoading: false,
@@ -343,6 +366,7 @@ function createMockWorkbenchApi() {
     },
     closeEmbeddedStage: async () => {
       currentStage = {
+        activeTabId: null, tabs: currentStage.tabs,
         activeTarget: null,
         currentUrl: null,
         isLoading: false,
@@ -1039,6 +1063,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       }));
       api.openProviderLogin = async () => ({
         committed: true,
+        activeTabId: null, tabs: [],
         activeTarget: 'media',
         visible: true,
         currentUrl: null,
@@ -1176,6 +1201,60 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     }
   });
 
+  it('switches warm tabs, synchronizes the selected card and shows live progress and resume time', async () => {
+    const { win, document } = setupLinkedomGlobals(1280);
+    const h = createMockWorkbenchApi();
+    h.itemsByPartition.all = [
+      makeSampleFeedItem({
+        id: 'one',
+        title: 'First',
+        playbackPositionSec: 5,
+        playbackDurationSec: 50,
+      }),
+      makeSampleFeedItem({
+        id: 'two',
+        title: 'Second',
+        url: 'https://www.youtube.com/watch?v=bbbbbbbbbbb',
+      }),
+    ];
+    const load = vi.spyOn(h.api, 'loadEmbeddedStage');
+    const select = vi.spyOn(h.api, 'switchTab');
+    const close = vi.spyOn(h.api, 'closeTab');
+    win.meridian = h.api;
+    const { App } = await import('../src/renderer/App.js');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<App />));
+    const el = (selector: string) => document.querySelector<HTMLElement>(selector)!;
+    const click = (selector: string) => act(async () => el(selector).click());
+    expect(el('.reading .playback-progress').getAttribute('aria-valuenow')).toBe('5');
+    expect(el('[data-testid=item-one] .playback-progress > span').style.width).toBe('10%');
+    await click('[data-testid=reader-play]');
+    await click('[data-testid=item-two]');
+    expect(document.querySelectorAll('.media-tab')).toHaveLength(2);
+    expect(el('.media-strip').nextElementSibling?.id).toBe('stage-embed-slot');
+    await click('.media-tab-select');
+    expect(select).toHaveBeenCalledWith('one');
+    expect(el('[data-testid=item-one]').getAttribute('aria-pressed')).toBe('true');
+    expect(load).toHaveBeenCalledTimes(2);
+    const snap = await select.mock.results[0].value;
+    await act(async () =>
+      h.emitStageState({
+        tabs: snap.tabs.map((t: { id: string }) =>
+          t.id === 'one' ? { ...t, resumedFromSec: 263 } : t
+        ),
+        playbackProgress: { itemId: 'one', positionSec: 263, durationSec: 526 },
+      })
+    );
+    expect(el('.media-resumed').textContent).toContain('04:23');
+    expect(el('[data-testid=item-one] .playback-progress > span').style.width).toBe('50%');
+    await click('.media-tab-close');
+    expect(close).toHaveBeenCalledWith('one');
+    expect(el('[data-testid=item-two]').getAttribute('aria-pressed')).toBe('true');
+    await click('.media-tab-close');
+    expect(el('#stage-embed-slot')).toBeNull();
+    expect(el('.media-strip')).toBeNull();
+  });
+
   it('0.2.1 keeps video switches embedded, resets peeks on Escape and shields resizes and dialogs', async () => {
     const { win, document } = setupLinkedomGlobals(1440);
     const h = createMockWorkbenchApi();
@@ -1214,7 +1293,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     await navigateInsidePlayer('https://www.youtube.com/watch?v=another1234');
     await click('[data-testid=item-one]');
     expect(load).toHaveBeenCalledTimes(2);
-    expect(load).toHaveBeenLastCalledWith('media', one.url);
+    expect(load).toHaveBeenLastCalledWith('media', one.url, expect.objectContaining({ itemId: one.id, platform: one.platform }));
     await click('[data-testid=item-two]');
     await navigateInsidePlayer(two.url + '/?p=3');
     await click('[data-testid=embed]');
@@ -1222,7 +1301,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     await navigateInsidePlayer('https://www.bilibili.com/video/av23456');
     await click('[data-testid=embed]');
     expect(load).toHaveBeenCalledTimes(4);
-    expect(load).toHaveBeenLastCalledWith('media', two.url);
+    expect(load).toHaveBeenLastCalledWith('media', two.url, expect.objectContaining({ itemId: two.id, platform: two.platform }));
     expect(close).not.toHaveBeenCalled();
     expect(el('#stage-embed-slot')).toBeTruthy();
     await full();
@@ -1627,7 +1706,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       await click('nav-video');
       await click('item-' + video.id);
       await click('embed');
-      expect(load).toHaveBeenCalledWith('media', url);
+      expect(load).toHaveBeenCalledWith('media', url, expect.objectContaining({ itemId: expect.any(String) }));
     } finally {
       fetch.mockRestore();
       original.close();
@@ -2420,6 +2499,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         logins.push(platform);
         return {
           committed: true,
+          activeTabId: null, tabs: [],
           activeTarget: 'media',
           visible: true,
           currentUrl: null,
@@ -3596,6 +3676,7 @@ process.exit(0);
         });
       }
       return Promise.resolve({
+        activeTabId: null, tabs: [],
         activeTarget: 'pdf',
         currentUrl: targetUrl,
         isLoading: false,
@@ -3953,6 +4034,7 @@ process.exit(0);
     harness.api.loadEmbeddedStage = async (target, targetUrl) => {
       embeddedLoads.push({ target, url: targetUrl });
       return {
+        activeTabId: null, tabs: [],
         activeTarget: target,
         currentUrl: targetUrl,
         isLoading: false,
@@ -4625,6 +4707,7 @@ process.exit(0);
       }
       // Call 4 (`P1-05`): Rejected foreground Spotify login over active YouTube video!
       harness.emitStageState({
+        activeTabId: null, tabs: [],
         activeTarget: null,
         currentUrl: null,
         isLoading: false,
@@ -4933,6 +5016,7 @@ process.exit(0);
         // Before resolving, `stageSnapshotRef.current.activeTarget` is still `null`!
         releasePendingYtVideo = () => {
           const snap: StageStateSnapshotPayload = {
+            activeTabId: null, tabs: [],
             activeTarget: target,
             currentUrl: targetUrl,
             isLoading: false,

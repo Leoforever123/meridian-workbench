@@ -224,7 +224,7 @@ describe('Ledger upgrades and membership', () => {
     raw.close();
     const upgraded = new MeridianDatabase(dir);
     try {
-      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(25);
+      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(26);
       expect(upgraded.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(upgraded.getItemPages('i')[0].text).toBe('Preserved');
       expect(upgraded.getItemById('i')?.transcript[0].text).toBe('Intro');
@@ -288,7 +288,7 @@ describe('Ledger upgrades and membership', () => {
     let before: ReturnType<typeof snapshot>;
     try {
       const migrations = original.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all();
-      expect(migrations.map((r) => r.version)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+      expect(migrations.map((r) => r.version)).toEqual(Array.from({ length: 26 }, (_, i) => i + 1));
       // These tables only exist in upgraded profiles. Fresh ledgers must not create them.
       original.db.exec(`
         CREATE TABLE messages(id TEXT PRIMARY KEY, body TEXT, is_unread INTEGER);
@@ -734,6 +734,65 @@ describe('Bilingual evidence and actions', () => {
     expect(opened).toBe(false);
   });
 
+  it.each([false, true])(
+    'hydrates v26 playback on every item projection (upgrade from v25 = %s)',
+    (upgrade) => {
+      const item = add('watch', source('Video').id, { platform: 'youtube', partition: 'video' });
+      if (upgrade) {
+        db.db.exec(
+          'DROP TABLE media_playback_progress; DELETE FROM schema_migrations WHERE version=26'
+        );
+        expect(db.db.prepare('SELECT MAX(version) v FROM schema_migrations').get()?.v).toBe(25);
+        initializeDatabaseSchema(db.db, true);
+      }
+      expect(db.db.prepare('SELECT MAX(version) v FROM schema_migrations').get()?.v).toBe(26);
+      const itemId = item.id;
+      expect(db.getMediaProgress(itemId)).toBeNull();
+      expect(db.getItemById(itemId)).toMatchObject({
+        playbackPositionSec: 0,
+        playbackDurationSec: 0,
+        playbackUpdatedAt: null,
+      });
+      db.saveMediaProgress({ itemId, positionSec: 12, durationSec: 120 });
+      db.saveMediaProgress({ itemId, positionSec: 24.25, durationSec: 121.5 });
+      for (const [positionSec, durationSec] of [
+        [-1, 12],
+        [NaN, 12],
+        [10, Infinity],
+        [10, NaN],
+        [0, 0],
+        [0, -5],
+        [30, 10],
+      ])
+        db.saveMediaProgress({ itemId, positionSec, durationSec });
+      const saved = db.getMediaProgress(itemId);
+      expect(saved).toEqual({
+        itemId,
+        positionSec: 24.25,
+        durationSec: 121.5,
+        updatedAt: expect.any(String),
+      });
+      expect(Date.parse(saved!.updatedAt)).toBeGreaterThan(0);
+      for (const result of [
+        db.getItemById(itemId),
+        db.listItems()[0],
+        db.listItems({ searchQuery: 'Kernel' })[0],
+        queryStream(db, { scope: { kind: 'all' } }).groups[0].items[0],
+      ]) {
+        expect(result).toMatchObject({
+          id: itemId,
+          playbackPositionSec: 24.25,
+          playbackDurationSec: 121.5,
+          playbackUpdatedAt: saved!.updatedAt,
+        });
+      }
+      db.db.prepare('DELETE FROM items WHERE id=?').run(itemId);
+      expect(db.getMediaProgress(itemId)).toBeNull();
+      db.saveMediaProgress({ itemId, positionSec: 5, durationSec: 30 });
+      expect(db.getMediaProgress(itemId)).toBeNull();
+    }
+  );
+
   it('serves local bootstrap, batch preview/import, selections, threads and partial extraction errors through the real worker', async () => {
     const ledger = new MeridianDatabase(dir);
     const item = ledger.upsertItem({
@@ -770,10 +829,15 @@ describe('Bilingual evidence and actions', () => {
           skipInitialSync: true,
         })
       ).toMatchObject({ imported: 1 });
+      const progress = { itemId: item.id, positionSec: 35, durationSec: 120 };
+      await worker.call('saveMediaProgress', progress);
+      expect(await worker.call('getMediaProgress', { itemId: item.id })).toMatchObject(progress);
       const cards = await worker.call<FeedItem[]>('listItems');
+      expect(cards[0].playbackPositionSec).toBe(35);
       expect(cards[0].takeaway).toContain('看点');
       expect(cards[0].translatedTitle).toBe('研究论文');
       expect(await worker.call('getItem', { itemId: item.id })).toMatchObject({
+        playbackDurationSec: 120,
         translatedTitle: '研究论文', translatedTakeaway: '研究论文',
       });
       expect(await worker.call('translateVisibleItems', { itemIds: [item.id], locale: 'zh-CN' }))

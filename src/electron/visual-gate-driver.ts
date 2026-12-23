@@ -499,11 +499,11 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     const geometry: Record<string, Electron.Rectangle> = {};
     const checkStage = async (name: string) => {
       const target = name === 'pdf' ? 'pdf' : 'media';
-      const child = target === 'pdf' ? mediaViews.pdfView : mediaViews.mediaView;
       await waitFor(
-        () => mediaViews.getSnapshot().activeTarget === target && child.getVisible(),
+        () => mediaViews.getSnapshot().activeTarget === target && mediaViews.getSnapshot().visible,
         name
       );
+      const child = target === 'pdf' ? mediaViews.pdfView : mediaViews.mediaView;
       const bounds = child.getBounds();
       const slot = await evaluate(
         `document.getElementById('stage-embed-slot').getBoundingClientRect().toJSON()`

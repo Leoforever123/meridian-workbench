@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {
   type BrowserWindow,
@@ -8,7 +7,12 @@ import {
   screen,
   session,
 } from 'electron';
-import type { GlobalShortcutAction, StageStateSnapshotPayload } from '../shared/ipc-contract.js';
+import type {
+  EmbeddedLoadOptions, GlobalShortcutAction, MediaTabSummary, StageStateSnapshotPayload,
+} from '../shared/ipc-contract.js';
+import { videoIdentity } from '../shared/reading.js';
+import type { MediaProgress, MediaProgressInput } from '../shared/types.js';
+import { resumePlayback, resumePosition, samplePlayback } from './media-playback.js';
 import { resolveActiveVisualGateOutDir } from '../shared/visual-gate-policy.js';
 import {
   type CssSlotRect,
@@ -74,7 +78,6 @@ async function loadMediaWebContentsAllowingRedirects(
   normalizedUrl: string,
   options: {
     isAllowedMainFrameUrl: (targetUrl: string) => boolean;
-    onAllowedMainFrameHop?: (targetUrl: string) => void;
     isSuperseded: () => boolean;
     registerAbortCleanup?: (abortWait: () => void) => void;
   }
@@ -108,7 +111,6 @@ async function loadMediaWebContentsAllowingRedirects(
       fatalLatestTargetError = null;
       latestCrossDocTargetUrl = targetUrl;
       expectedLatestMainFrameTargetUrl = targetUrl;
-      options.onAllowedMainFrameHop?.(targetUrl);
     } else {
       blockedMainFrameFollowUp = true;
       committedLatestReplacement = false;
@@ -490,11 +492,65 @@ export type StageStateSnapshot = StageStateSnapshotPayload;
 export const MEDIA_PARTITION = 'persist:meridian-media';
 export const PDF_EPHEMERAL_PARTITION = 'meridian-pdf-ephemeral';
 
+interface MediaViewsOptions {
+  isOffscreenGate?: boolean;
+  maxTabs?: number;
+  getMediaProgress?: (itemId: string) => Promise<MediaProgress | null> | MediaProgress | null;
+  saveMediaProgress?: (progress: MediaProgressInput) => void | Promise<void>;
+}
+
+interface PooledMediaTab {
+  view: WebContentsView;
+  summary: MediaTabSummary;
+  lastUsed: number;
+  pendingUrl: string | null;
+  committedUrl: string | null;
+  restorePdf: boolean;
+  error?: Error;
+  commitTimer?: NodeJS.Timeout;
+  progressTimer?: NodeJS.Timeout;
+  progressReady?: Promise<void>;
+  savedPositionSec: number | null;
+  resumeAttempted: boolean;
+  sampleSeq: number;
+}
+
+const hiddenBounds = { x: 0, y: 0, width: 0, height: 0 };
+
+function mediaPlatform(url: string) {
+  const host = new URL(url).hostname;
+  if (isGoogleAuthFlowUrl(url) || /(^|\.)youtube\.com$/.test(host)) return 'youtube';
+  if (/(^|\.)bilibili\.com$/.test(host)) return 'bilibili';
+  if (host.endsWith('.spotify.com')) return 'spotify';
+  return host;
+}
+
 export class MediaViewsManager {
   readonly mediaSession: Session;
   readonly pdfSession: Session;
-  readonly mediaView: WebContentsView;
   readonly pdfView: WebContentsView;
+  private readonly tabs = new Map<string, PooledMediaTab>();
+  private readonly maxTabs: number;
+  private activeTabId: string | null = null;
+  private nextId = 0;
+  private useCounter = 0;
+  private readonly pendingWrites = new Set<Promise<void>>();
+  private destroying?: Promise<void>;
+
+  private get activeTab() {
+    return this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+  }
+
+  private mostRecentTab() {
+    return [...this.tabs.values()].sort((a, b) => b.lastUsed - a.lastUsed)[0];
+  }
+
+  // Compatibility for legacy session inspection and the desktop visual gate.
+  get mediaView(): WebContentsView {
+    const tab = this.activeTab ?? this.mostRecentTab();
+    if (!tab) throw new Error('No open media tab');
+    return tab.view;
+  }
 
   private activeTarget: 'media' | 'pdf' | null = null;
   private htmlFullscreenTarget: 'media' | 'pdf' | null = null;
@@ -509,11 +565,6 @@ export class MediaViewsManager {
   private navigationSeq = 0;
   private foregroundTargetEpoch = 0;
   private lastRendererNavSeq: number | null = null;
-  private committedGoogleAuthActive = false;
-  private pendingGoogleAuthActive = false;
-  private pendingMediaMainFrameUrl: string | null = null;
-  private pendingMediaMainFrameSeq = 0;
-  private activeMediaLoadCancel: (() => void) | null = null;
   private mediaFocused = false;
   private pdfFocused = false;
   private lastRect: CssSlotRect = { x: 0, y: 0, width: 0, height: 0, visible: false };
@@ -532,10 +583,12 @@ export class MediaViewsManager {
     private readonly pdfCacheDir: string,
     private readonly onShortcut: (action: GlobalShortcutAction) => void,
     private readonly onStateChanged: (snapshot: StageStateSnapshot) => void,
-    options?: { isOffscreenGate?: boolean }
+    private readonly options: MediaViewsOptions = {}
   ) {
+    const { maxTabs = 5 } = options;
+    this.maxTabs = Number.isSafeInteger(maxTabs) && maxTabs > 0 ? maxTabs : 5;
     this.isOffscreenGate =
-      options?.isOffscreenGate ??
+      options.isOffscreenGate ??
       resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) !== null;
     this.mediaSession = session.fromPartition(MEDIA_PARTITION);
     const verifiedRamRoot =
@@ -550,7 +603,7 @@ export class MediaViewsManager {
       this.ephemeralPdfSessionDir = ephDir;
       this.onProcessExitCleanup = () => {
         try {
-          fs.rmSync(ephDir, { recursive: true, force: true });
+          fs.rmSync(ephDir, { recursive: true, force: true, maxRetries: 2 });
         } catch {
           // ignore exit cleanup error
         }
@@ -567,19 +620,6 @@ export class MediaViewsManager {
     this.configureMediaSessionSecurity();
     this.configurePdfSessionSecurity();
 
-    this.mediaView = new WebContentsView({
-      webPreferences: {
-        session: this.mediaSession,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        webSecurity: true,
-        allowRunningInsecureContent: false,
-        disableHtmlFullscreenWindowResize: true,
-        navigateOnDragDrop: false,
-        offscreen: this.isOffscreenGate,
-      },
-    });
     this.pdfView = new WebContentsView({
       webPreferences: {
         session: this.pdfSession,
@@ -595,23 +635,18 @@ export class MediaViewsManager {
       },
     });
 
-    this.mediaView.setVisible(false);
     this.pdfView.setVisible(false);
-    this.mediaView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
     this.pdfView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
 
-    this.mainWindow.contentView.addChildView(this.mediaView);
     this.mainWindow.contentView.addChildView(this.pdfView);
 
-    this.attachMediaNavigationGuards();
     this.attachPdfNavigationGuards();
     this.attachFocusTracking();
     this.attachShortcutForwarding(this.mainWindow.webContents, false);
-    this.attachShortcutForwarding(this.mediaView.webContents, true);
     this.attachShortcutForwarding(this.pdfView.webContents, true);
 
-    this.attachFullscreen(this.mediaView, 'media');
     this.attachFullscreen(this.pdfView, 'pdf');
+    this.mainWindow.on('close', this.onWindowClose);
     this.mainWindow.on('resize', this.onDisplayMetricsChanged);
     this.mainWindow.on('enter-full-screen', this.onWindowEnterFullscreen);
     this.mainWindow.on('leave-full-screen', this.onWindowLeaveFullscreen);
@@ -624,6 +659,8 @@ export class MediaViewsManager {
         this.destroyed ||
         this.mainWindow.isDestroyed() ||
         this.activeTarget !== target ||
+        (target === 'media' && view !== this.activeTab?.view) ||
+        !view.getVisible() ||
         this.stageMode !== 'embed' ||
         this.occlusionCount ||
         this.htmlFullscreenTarget
@@ -639,7 +676,11 @@ export class MediaViewsManager {
       this.onDisplayMetricsChanged();
     });
     view.webContents.on('leave-html-full-screen', () => {
-      if (this.htmlFullscreenTarget !== target) return;
+      if (
+        this.htmlFullscreenTarget !== target ||
+        (target === 'media' && view !== this.activeTab?.view)
+      )
+        return;
       this.clearHtmlFullscreen(false);
       this.onDisplayMetricsChanged();
     });
@@ -673,8 +714,8 @@ export class MediaViewsManager {
     if (!target) return;
     // Clear first: both native and DOM exit can dispatch another leave event.
     this.htmlFullscreenTarget = null;
-    const wc = (target === 'pdf' ? this.pdfView : this.mediaView).webContents;
-    if (exitDOM && !wc.isDestroyed()) {
+    const wc = (target === 'pdf' ? this.pdfView : this.activeTab?.view)?.webContents;
+    if (exitDOM && wc && !wc.isDestroyed()) {
       void wc
         .executeJavaScript(
           'if (document.fullscreenElement) document.exitFullscreen().catch(() => {})'
@@ -753,19 +794,6 @@ export class MediaViewsManager {
   }
 
   private attachFocusTracking(): void {
-    this.mediaView.webContents.on('focus', () => {
-      if (this.mediaView.getVisible()) {
-        this.mediaFocused = true;
-        this.pdfFocused = false;
-        this.emitSnapshot();
-      }
-    });
-    this.mediaView.webContents.on('blur', () => {
-      if (this.mediaFocused) {
-        this.mediaFocused = false;
-        this.emitSnapshot();
-      }
-    });
     this.pdfView.webContents.on('focus', () => {
       if (this.pdfView.getVisible()) {
         this.pdfFocused = true;
@@ -781,194 +809,204 @@ export class MediaViewsManager {
     });
   }
 
-  private getEffectiveGoogleAuthActive(): boolean {
-    return this.pendingMediaMainFrameUrl !== null
-      ? this.pendingGoogleAuthActive
-      : this.committedGoogleAuthActive;
+  private isCurrent(tab: PooledMediaTab): boolean {
+    return !this.destroyed && this.tabs.get(tab.summary.id) === tab;
   }
 
-  private reconcileCommittedGoogleAuthWithLiveUrl(): void {
-    const wc = this.mediaView.webContents;
-    const liveUrl = wc.isDestroyed() ? '' : wc.getURL();
-    this.committedGoogleAuthActive =
-      this.committedGoogleAuthActive && Boolean(liveUrl && isGoogleAuthFlowUrl(liveUrl));
+  private canNavigate(tab: PooledMediaTab, url: string, mainFrame: boolean): boolean {
+    if (!this.isCurrent(tab)) return false;
+    if (isAllowedMediaUrl(url)) return true;
+    // Only a previously admitted Google document or a top-level YouTube
+    // sign-in can authorize Google. A pending departure takes precedence.
+    const origin = tab.pendingUrl ?? tab.committedUrl;
+    if (!origin || !isGoogleAuthFlowUrl(url)) return false;
+    return (
+      isGoogleAuthFlowUrl(origin) ||
+      (mainFrame && /(^|\.)youtube\.com$/.test(new URL(origin).hostname))
+    );
   }
 
-  private checkMediaNavigationAllowed(targetUrl: string, isMainFrame = true): boolean {
-    if (isAllowedMediaUrl(targetUrl, { allowGoogleAuth: this.getEffectiveGoogleAuthActive() })) {
-      return true;
-    }
-    // Automatically open scoped Google auth eligibility ONLY for top-level main-frame YouTube sign-in redirects (`P1-01`)
-    if (!isMainFrame) {
-      return false;
-    }
-    const currentUrl = this.mediaView.webContents.isDestroyed()
-      ? ''
-      : this.mediaView.webContents.getURL();
-    // When an active main-frame load attempt is in flight (`pendingMediaMainFrameUrl`), bind authentication
-    // eligibility strictly to that active attempt rather than the previously committed provider document (`P2-02`)!
-    const effectiveOriginUrl =
-      this.pendingMediaMainFrameUrl !== null
-        ? this.pendingMediaMainFrameUrl
-        : currentUrl && currentUrl !== 'about:blank'
-          ? currentUrl
-          : '';
-    if (effectiveOriginUrl && isGoogleAuthFlowUrl(targetUrl)) {
-      try {
-        const curHost = new URL(effectiveOriginUrl).hostname.toLowerCase();
-        if (curHost === 'youtube.com' || curHost.endsWith('.youtube.com')) {
-          this.pendingGoogleAuthActive = true;
-          return true;
-        }
-      } catch {
-        return false;
+  private failNavigation(tab: PooledMediaTab, reason: string, blockedUrl?: string) {
+    if (!this.isCurrent(tab)) return;
+    const active = this.activeTab === tab;
+    tab.pendingUrl = null;
+    tab.summary.isLoading = false;
+    if (blockedUrl && active) this.lastBlockedUrl = blockedUrl.slice(0, 256);
+    const rollback = !tab.committedUrl;
+    if (rollback) {
+      if (active) {
+        this.clearHtmlFullscreen();
+        this.activeTabId = null;
+        this.activeTarget = this.desiredGeometryTarget = tab.restorePdf ? 'pdf' : null;
+        this.stageMode = this.activeTarget ? 'embed' : 'reader';
+        this.foregroundTargetEpoch++;
       }
+      tab.error = Object.assign(new Error(reason), {
+        stageResetToReader: active && !tab.restorePdf,
+      });
+      void this.retireTab(tab);
+      this.recomputeAndApplyBounds();
     }
-    return false;
+    if (active) {
+      this.onStateChanged({
+        ...this.getSnapshot(),
+        navigationError: reason,
+        stageResetToReader: rollback && !tab.restorePdf,
+      });
+    } else this.emitSnapshot();
   }
 
-  private recordAcceptedMainFramePendingTarget(targetUrl: string): void {
-    const wasAuthorizedGoogle =
-      isGoogleAuthFlowUrl(targetUrl) &&
-      (this.pendingGoogleAuthActive || this.committedGoogleAuthActive);
-    this.pendingMediaMainFrameUrl = targetUrl;
-    this.pendingGoogleAuthActive = wasAuthorizedGoogle;
-  }
-
-  private commitGoogleAuthStateAfterMediaNavigate(committedUrl: string): void {
-    const wasAuthorizedGoogleCommit =
-      Boolean(committedUrl) &&
-      isGoogleAuthFlowUrl(committedUrl) &&
-      (this.pendingGoogleAuthActive || this.committedGoogleAuthActive);
-    this.committedGoogleAuthActive = wasAuthorizedGoogleCommit;
-    if (!committedUrl || !isGoogleAuthFlowUrl(committedUrl)) {
-      this.pendingGoogleAuthActive = false;
-    }
-  }
-
-  private attachMediaNavigationGuards(): void {
-    const wc = this.mediaView.webContents;
-
-    wc.on('will-attach-webview', (event) => {
-      event.preventDefault();
-    });
-
-    wc.on('will-navigate', (event, targetUrl, _isInPlace?: boolean, isMainFrameArg?: boolean) => {
-      const resolvedMainFrame =
-        typeof isMainFrameArg === 'boolean'
-          ? isMainFrameArg
-          : typeof (event as { isMainFrame?: unknown })?.isMainFrame === 'boolean'
-            ? Boolean((event as { isMainFrame?: boolean }).isMainFrame)
-            : true;
-      if (!this.checkMediaNavigationAllowed(targetUrl, resolvedMainFrame)) {
+  private attachMediaNavigationGuards(tab: PooledMediaTab): void {
+    const wc = tab.view.webContents;
+    const guard = (
+      event: { preventDefault(): void; isMainFrame?: boolean },
+      url: string,
+      mainFrame: boolean
+    ) => {
+      if (!this.canNavigate(tab, url, mainFrame)) {
         event.preventDefault();
-        if (resolvedMainFrame) {
-          this.recordBlockedNavigation(targetUrl);
-        }
-      } else if (resolvedMainFrame) {
-        // Track pending main-frame navigation context uniformly across page-initiated links and programmatic loads (`P2-02`)!
-        this.recordAcceptedMainFramePendingTarget(targetUrl);
+        if (mainFrame) this.failNavigation(tab, 'Blocked media navigation', url);
+      } else if (mainFrame) {
+        tab.pendingUrl = url;
       }
-    });
-
-    wc.on('will-redirect', (event, targetUrl, _isInPlace?: boolean, isMainFrameArg?: boolean) => {
-      // Fail closed (`false`) when `isMainFrame` is absent or false so subframe redirects can NEVER activate `googleAuthFlowActive` (`P1-01`)
-      const resolvedMainFrame =
-        typeof isMainFrameArg === 'boolean'
-          ? isMainFrameArg
-          : typeof (event as { isMainFrame?: unknown })?.isMainFrame === 'boolean'
-            ? Boolean((event as { isMainFrame?: boolean }).isMainFrame)
-            : false;
-      if (!this.checkMediaNavigationAllowed(targetUrl, resolvedMainFrame)) {
-        event.preventDefault();
-        if (resolvedMainFrame) {
-          this.recordBlockedNavigation(targetUrl);
-        }
-      } else if (resolvedMainFrame) {
-        this.recordAcceptedMainFramePendingTarget(targetUrl);
-      }
-    });
-
+    };
+    wc.on('will-attach-webview', (event) => event.preventDefault());
+    wc.on('will-navigate', (event, url, _inPlace, main) =>
+      guard(event, url, main ?? event.isMainFrame ?? true)
+    );
+    wc.on('will-redirect', (event, url, _inPlace, main) =>
+      guard(event, url, main ?? event.isMainFrame ?? false)
+    );
     wc.on('will-frame-navigate', (details) => {
-      if (!details.isMainFrame && details.url === 'about:blank') {
-        return;
-      }
-      if (!this.checkMediaNavigationAllowed(details.url, details.isMainFrame)) {
-        details.preventDefault();
-        if (details.isMainFrame) {
-          this.recordBlockedNavigation(details.url);
-        }
-      } else if (details.isMainFrame) {
-        this.recordAcceptedMainFramePendingTarget(details.url);
-      }
+      if (!details.isMainFrame && details.url === 'about:blank') return;
+      guard(details, details.url, details.isMainFrame);
     });
 
-    wc.setWindowOpenHandler(({ url: popupUrl }) => {
-      // Inactive, hidden, or modal-occluded views must NEVER initiate navigation or steal stage ownership (`P1-03`)
+    wc.setWindowOpenHandler(({ url }) => {
+      const normalized = normalizeMediaStageUrl(url);
       if (
-        this.stageMode !== 'embed' ||
-        this.activeTarget !== 'media' ||
-        this.occlusionCount > 0 ||
-        !this.mediaView.getVisible()
+        this.activeTab !== tab ||
+        !tab.view.getVisible() ||
+        !this.canNavigate(tab, normalized, true)
       ) {
-        this.recordBlockedNavigation(popupUrl);
+        if (this.isCurrent(tab)) this.recordBlockedNavigation(url);
         return { action: 'deny' };
       }
-      const normalized = normalizeMediaStageUrl(popupUrl);
-      if (this.checkMediaNavigationAllowed(normalized, true)) {
-        const allowPopupAuth =
-          this.getEffectiveGoogleAuthActive() || isGoogleAuthFlowUrl(normalized);
-        const popupExpectedEpoch = this.foregroundTargetEpoch;
-        setImmediate(() => {
-          if (
-            !this.destroyed &&
-            this.stageMode === 'embed' &&
-            this.activeTarget === 'media' &&
-            this.occlusionCount === 0 &&
-            this.mediaView.getVisible()
-          ) {
-            void this.safeLoadMediaURL(normalized, {
-              allowGoogleAuth: allowPopupAuth,
-              expectedEpoch: popupExpectedEpoch,
-              timeoutMs: 25_000,
-            }).catch(() => undefined);
-          }
-        });
-      } else {
-        this.recordBlockedNavigation(popupUrl);
-      }
+      const expectedEpoch = this.foregroundTargetEpoch;
+      setImmediate(() => {
+        if (
+          this.activeTab === tab &&
+          tab.view.getVisible() &&
+          this.canNavigate(tab, normalized, true)
+        ) {
+          void this.safeLoadMediaURL(normalized, {
+            allowGoogleAuth: isGoogleAuthFlowUrl(normalized),
+            expectedEpoch,
+          }).catch(() => undefined);
+        }
+      });
       return { action: 'deny' };
     });
 
-    wc.on('did-start-loading', () => this.emitSnapshot());
+    wc.on('did-start-loading', () => {
+      if (!this.isCurrent(tab)) return;
+      tab.summary.isLoading = true;
+      this.emitSnapshot();
+    });
     wc.on('did-stop-loading', () => {
-      if (this.pendingMediaMainFrameSeq === 0 && !wc.isDestroyed() && !wc.isLoading()) {
-        this.pendingMediaMainFrameUrl = null;
-        this.pendingGoogleAuthActive = false;
-        this.reconcileCommittedGoogleAuthWithLiveUrl();
+      if (!this.isCurrent(tab) || wc.isDestroyed() || wc.isLoading()) return;
+      tab.summary.isLoading = false;
+      if (!tab.committedUrl) {
+        this.failNavigation(tab, 'ERR_ABORTED');
+        return;
       }
+      tab.pendingUrl = null;
       this.emitSnapshot();
     });
-    wc.on('did-fail-load', (_ev, _code, _desc, validatedURL, isMainFrame) => {
-      if (isMainFrame === false) return;
-      if (
-        this.pendingMediaMainFrameSeq === 0 &&
-        (!validatedURL || this.pendingMediaMainFrameUrl === validatedURL)
-      ) {
-        this.pendingMediaMainFrameUrl = null;
-        this.pendingGoogleAuthActive = false;
-        this.reconcileCommittedGoogleAuthWithLiveUrl();
+
+    wc.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+      if (isMainFrame === false || !this.isCurrent(tab)) return;
+      const current = tab.pendingUrl ?? tab.committedUrl;
+      if (url && url !== current && (tab.pendingUrl || url !== tab.summary.url)) return;
+      if (code === -3) {
+        // A YouTube theme refresh replaces the initial navigation in the
+        // same native stack. Never stop/close it re-entrantly.
+        setImmediate(() => {
+          if (
+            !tab.committedUrl &&
+            tab.pendingUrl === current &&
+            !wc.isDestroyed() &&
+            !wc.isLoading()
+          )
+            this.failNavigation(tab, 'ERR_ABORTED');
+        });
+        return;
+      }
+      this.failNavigation(tab, (description || 'ERR_FAILED').slice(0, 140) + ' (' + code + ')');
+    });
+
+    const commit = (url: string, inPage: boolean) => {
+      if (!this.isCurrent(tab) || (inPage && (!tab.committedUrl || tab.pendingUrl))) return;
+      if (!this.canNavigate(tab, url, true)) {
+        this.failNavigation(tab, 'Blocked media navigation', url);
+        return;
+      }
+      if (!inPage && tab.pendingUrl && new URL(url).href !== new URL(tab.pendingUrl).href) {
+        // A superseded redirect hop is not evidence of the latest commit.
+        return;
+      }
+      if (tab.summary.itemId && videoIdentity(tab.summary.url) !== videoIdentity(url)) {
+        // A player can advance to a different video via history.pushState.
+        // Never save its time against the original feed item.
+        tab.summary.itemId = null;
+        tab.summary.positionSec = tab.summary.durationSec = 0;
+        tab.summary.resumedFromSec = null;
+        tab.savedPositionSec = null;
+        tab.summary.platform = mediaPlatform(url);
+        tab.summary.title = tab.summary.platform;
+      }
+      if (!inPage) {
+        clearTimeout(tab.commitTimer);
+        tab.committedUrl = url;
+        tab.pendingUrl = null;
+      }
+      tab.summary.url = url;
+      this.emitSnapshot();
+    };
+    wc.on('did-navigate', (_event, url) => commit(url, false));
+    wc.on('did-navigate-in-page', (_event, url, main) => {
+      if (main !== false) commit(url, true);
+    });
+    wc.on('page-title-updated', (_event, title) => {
+      if (this.isCurrent(tab) && !tab.summary.itemId && title) {
+        tab.summary.title = title.slice(0, 512);
+        this.emitSnapshot();
       }
     });
-    wc.on('did-navigate', (_ev, navUrl) => {
-      this.commitGoogleAuthStateAfterMediaNavigate(navUrl);
-      if (this.pendingMediaMainFrameSeq === 0) {
-        this.pendingMediaMainFrameUrl = null;
-        this.pendingGoogleAuthActive = false;
-      }
+    const onReady = () => {
+      if (!this.isCurrent(tab) || wc.isDestroyed()) return;
+      if (!tab.committedUrl && wc.getURL() && wc.getURL() !== 'about:blank')
+        commit(wc.getURL(), false);
+      if (!tab.committedUrl) return;
+      if (!tab.view.getVisible()) void this.capture(tab, true);
+      void this.tryResume(tab);
+    };
+    wc.on('dom-ready', onReady);
+    wc.on('did-finish-load', onReady);
+    wc.on('media-started-playing', () => {
+      if (!this.isCurrent(tab)) return;
+      if (!tab.view.getVisible()) this.capture(tab, true);
+      else tab.summary.isPlaying = true;
       this.emitSnapshot();
     });
-    wc.on('did-navigate-in-page', () => this.emitSnapshot());
+    wc.on('media-paused', () => {
+      if (!this.isCurrent(tab)) return;
+      tab.summary.isPlaying = false;
+      this.emitSnapshot();
+    });
+    wc.on('destroyed', () => {
+      if (this.isCurrent(tab)) void this.closeMediaTab(tab.summary.id);
+    });
   }
 
   private isInternalChromiumPdfViewerSubframe(urlStr: string, isMainFrame: boolean): boolean {
@@ -1046,13 +1084,22 @@ export class MediaViewsManager {
     wc.on('did-navigate', () => this.emitSnapshot());
   }
 
-  private attachShortcutForwarding(
-    wc: Electron.WebContents,
-    isEmbeddedChildView: boolean
-  ): void {
+  private attachShortcutForwarding(wc: Electron.WebContents, isEmbeddedChildView: boolean): void {
     wc.on('before-input-event', (event, input) => {
-      if (this.htmlFullscreenTarget && input.type === 'keyDown' && input.key === 'Escape' &&
-          !input.isComposing && !input.control && !input.meta && !input.shift && !input.alt) {
+      if (isEmbeddedChildView) {
+        const view = this.activeTarget === 'pdf' ? this.pdfView : this.activeTab?.view;
+        if (!view?.getVisible() || view.webContents !== wc) return;
+      }
+      if (
+        this.htmlFullscreenTarget &&
+        input.type === 'keyDown' &&
+        input.key === 'Escape' &&
+        !input.isComposing &&
+        !input.control &&
+        !input.meta &&
+        !input.shift &&
+        !input.alt
+      ) {
         event.preventDefault();
         this.exitEmbeddedFullscreen();
         return;
@@ -1088,201 +1135,269 @@ export class MediaViewsManager {
     this.emitSnapshot();
   }
 
-  private cancelInFlightMediaLoadWait(): void {
-    const fn = this.activeMediaLoadCancel;
-    this.activeMediaLoadCancel = null;
-    fn?.();
-  }
-
   getNavigationEpoch(): number {
     return this.foregroundTargetEpoch;
   }
 
+  private createTab(url: string, options: EmbeddedLoadOptions): PooledMediaTab {
+    const view = new WebContentsView({
+      webPreferences: {
+        session: this.mediaSession,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        disableHtmlFullscreenWindowResize: true,
+        navigateOnDragDrop: false,
+        offscreen: this.isOffscreenGate,
+      },
+    });
+    view.setVisible(false);
+    view.setBounds(hiddenBounds);
+    view.webContents.setAudioMuted(true);
+    const platform = options.platform ?? mediaPlatform(url);
+    const tab: PooledMediaTab = {
+      view,
+      summary: {
+        id: 'media-' + ++this.nextId,
+        url,
+        itemId: options.itemId ?? null,
+        title: options.title || platform,
+        platform,
+        isLoading: true,
+        isPlaying: false,
+        positionSec: 0,
+        durationSec: 0,
+        resumedFromSec: null,
+      },
+      lastUsed: 0,
+      pendingUrl: url,
+      committedUrl: null,
+      restorePdf: false,
+      savedPositionSec: null,
+      resumeAttempted: false,
+      sampleSeq: 0,
+    };
+    this.tabs.set(tab.summary.id, tab);
+    this.mainWindow.contentView.addChildView(view);
+    this.attachMediaNavigationGuards(tab);
+    this.attachShortcutForwarding(view.webContents, true);
+    this.attachFullscreen(view, 'media');
+    view.webContents.on('focus', () => {
+      if (tab === this.activeTab && view.getVisible()) {
+        this.mediaFocused = true;
+        this.pdfFocused = false;
+        this.emitSnapshot();
+      }
+    });
+    view.webContents.on('blur', () => {
+      if (this.activeTab === tab && this.mediaFocused) {
+        this.mediaFocused = false;
+        this.emitSnapshot();
+      }
+    });
+    if (options.itemId) {
+      tab.progressReady = this.readProgress(tab, options.itemId).finally(() => {
+        tab.progressReady = undefined;
+      });
+    }
+    return tab;
+  }
+
+  private async readProgress(tab: PooledMediaTab, itemId: string) {
+    try {
+      const saved = await this.options.getMediaProgress?.(itemId);
+      if (
+        !saved ||
+        !this.isCurrent(tab) ||
+        tab.summary.itemId !== itemId ||
+        !Number.isFinite(saved.positionSec) ||
+        !Number.isFinite(saved.durationSec) ||
+        saved.positionSec < 0 ||
+        saved.durationSec <= 0
+      )
+        return;
+      tab.savedPositionSec = resumePosition(saved);
+      tab.summary.positionSec = saved.positionSec;
+      tab.summary.durationSec = saved.durationSec;
+      this.emitSnapshot();
+    } catch {
+      // Playback remains available if the ledger is temporarily unavailable.
+    }
+  }
+
+  private async tryResume(tab: PooledMediaTab) {
+    await tab.progressReady;
+    const position = tab.savedPositionSec;
+    const itemId = tab.summary.itemId;
+    if (!this.isCurrent(tab) || !itemId || tab.resumeAttempted || !position) return;
+    tab.resumeAttempted = true;
+    const resumed = await resumePlayback(tab.view.webContents, position);
+    tab.savedPositionSec = null;
+    if (resumed && this.isCurrent(tab) && tab.summary.itemId === itemId) {
+      tab.summary.resumedFromSec = tab.summary.positionSec = position;
+      this.emitSnapshot();
+    }
+  }
+
+  private capture(tab: PooledMediaTab, pause: boolean) {
+    if (pause) tab.summary.isPlaying = false;
+    const seq = ++tab.sampleSeq;
+    const itemId = tab.summary.itemId;
+    const work = samplePlayback(tab.view.webContents, pause)
+      .then((sample) => {
+        if (!sample || seq !== tab.sampleSeq || itemId !== tab.summary.itemId) return;
+        // A hide can race the initial lookup/metadata wait. Don't overwrite
+        // a checkpoint with the player's initial zero before the seek.
+        if (
+          itemId &&
+          sample.positionSec < 5 &&
+          (tab.progressReady || tab.savedPositionSec !== null)
+        )
+          return;
+        Object.assign(tab.summary, sample);
+        const progress = itemId
+          ? {
+              itemId,
+              positionSec: sample.positionSec,
+              durationSec: sample.durationSec,
+            }
+          : undefined;
+        if (!this.destroyed)
+          this.onStateChanged({ ...this.getSnapshot(), playbackProgress: progress });
+        if (progress && this.options.saveMediaProgress) {
+          // Once sampled the view can close. Only shutdown needs to wait on SQLite.
+          const write = Promise.resolve(this.options.saveMediaProgress(progress)).catch(
+            () => undefined
+          );
+          this.pendingWrites.add(write);
+          void write.finally(() => this.pendingWrites.delete(write));
+        }
+      })
+      .catch(() => undefined);
+    this.pendingWrites.add(work);
+    void work.finally(() => this.pendingWrites.delete(work));
+    return work;
+  }
+
+  private hideTab(tab: PooledMediaTab) {
+    clearInterval(tab.progressTimer);
+    tab.progressTimer = undefined;
+    if (!tab.view.webContents.isDestroyed()) {
+      tab.view.webContents.setAudioMuted(true);
+      tab.view.setVisible(false);
+      tab.view.setBounds(hiddenBounds);
+    }
+    return this.capture(tab, true);
+  }
+
+  private retireTab(tab: PooledMediaTab) {
+    this.tabs.delete(tab.summary.id);
+    clearTimeout(tab.commitTimer);
+    tab.pendingUrl = tab.committedUrl = null;
+    const capture = this.hideTab(tab);
+    if (!this.mainWindow.isDestroyed()) this.mainWindow.contentView.removeChildView(tab.view);
+    return capture.finally(() => {
+      if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
+    });
+  }
+
+  switchMediaTab(tabId: string): StageStateSnapshot {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.view.webContents.isDestroyed()) throw new Error('Unknown media tab');
+    if (this.activeTab !== tab) {
+      this.clearHtmlFullscreen();
+      this.mediaFocused = false;
+      tab.restorePdf = this.activeTarget === 'pdf' && !this.pdfPending;
+    }
+    this.navigationSeq++;
+    this.foregroundTargetEpoch++;
+    this.lastBlockedUrl = null;
+    this.activeTarget = this.desiredGeometryTarget = 'media';
+    this.activeTabId = tabId;
+    this.stageMode = 'embed';
+    this.pdfFocused = false;
+    tab.lastUsed = ++this.useCounter;
+    if (this.tabs.size > this.maxTabs) {
+      const oldest = [...this.tabs.values()].sort((a, b) => a.lastUsed - b.lastUsed)[0];
+      void this.retireTab(oldest);
+    }
+    this.recomputeAndApplyBounds();
+    this.emitSnapshot();
+    return { ...this.getSnapshot(), committed: true };
+  }
+
+  async closeMediaTab(tabId: string): Promise<StageStateSnapshot> {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return this.getSnapshot();
+    const active = this.activeTab === tab;
+    if (active) this.clearHtmlFullscreen();
+    const closed = this.retireTab(tab);
+    if (active) {
+      const next = this.mostRecentTab();
+      if (next) this.switchMediaTab(next.summary.id);
+      else this.closeEmbeddedStage();
+    } else this.emitSnapshot();
+    await closed;
+    return this.getSnapshot();
+  }
+
   async safeLoadMediaURL(
     rawUrl: string,
-    options: { allowGoogleAuth?: boolean; timeoutMs?: number; expectedEpoch?: number } = {}
+    options: EmbeddedLoadOptions & { timeoutMs?: number } = {}
   ): Promise<StageStateSnapshot> {
     if (
-      options.expectedEpoch !== undefined &&
-      this.foregroundTargetEpoch !== options.expectedEpoch
+      this.destroyed ||
+      (options.expectedEpoch !== undefined && this.foregroundTargetEpoch !== options.expectedEpoch)
     ) {
-      // Pre-navigation supersession: a newer foreground PDF/media load or close happened while
-      // provider authentication inspection was still in flight (`P1-04` Race A, `P1-06`).
       return { ...this.getSnapshot(), committed: false };
     }
     const normalized = normalizeMediaStageUrl(rawUrl);
-    const allowAuth = Boolean(options.allowGoogleAuth);
-    if (!isAllowedMediaUrl(normalized, { allowGoogleAuth: allowAuth })) {
+    if (!isAllowedMediaUrl(normalized, { allowGoogleAuth: options.allowGoogleAuth === true })) {
       this.recordBlockedNavigation(rawUrl);
       throw new Error(`Blocked media navigation outside allowlist: ${rawUrl.slice(0, 140)}`);
     }
-    if (this.htmlFullscreenTarget) this.exitEmbeddedFullscreen();
-    this.foregroundTargetEpoch += 1;
-    const seq = ++this.navigationSeq;
-    this.cancelInFlightMediaLoadWait();
-    const prevTarget = this.activeTarget;
-    const prevDesiredTarget = this.desiredGeometryTarget;
-    const prevStageMode = this.stageMode;
-    this.pendingGoogleAuthActive = allowAuth && isGoogleAuthFlowUrl(normalized);
-    this.pendingMediaMainFrameUrl = normalized;
-    this.pendingMediaMainFrameSeq = seq;
-    this.lastBlockedUrl = null;
-    let didResetOwnedMediaStage = false;
-
-    const rollbackOrResetFailedMediaLoad = (opts?: { deferNativeStop?: boolean }) => {
-      if (!this.destroyed && this.navigationSeq === seq) {
-        this.navigationSeq += 1;
-        const rollbackFloorSeq = this.navigationSeq;
-        this.pendingMediaMainFrameUrl = null;
-        this.pendingMediaMainFrameSeq = 0;
-        this.pendingGoogleAuthActive = false;
-        this.reconcileCommittedGoogleAuthWithLiveUrl();
-        if (prevTarget === 'pdf') {
-          // Preserve an already-open PDF document when foreground media/login navigation fails (`P1-05`)
-          this.activeTarget = 'pdf';
-          this.desiredGeometryTarget = prevDesiredTarget ?? 'pdf';
-          this.stageMode = prevStageMode;
-        } else {
-          // Never expose a previously loaded unrelated media document on failed navigation (`P1-05`)
-          didResetOwnedMediaStage = true;
-          this.stageMode = 'reader';
-          this.activeTarget = null;
-          this.desiredGeometryTarget = null;
-        }
-        if (opts?.deferNativeStop) {
-          // Defer `webContents.stop()` out of `loadURL` rejection microtasks so Chromium never
-          // mutates `FrameTreeNode` re-entrantly during `NavigationRequest::BeginNavigation()`.
-          const mediaWc = this.mediaView.webContents;
-          setImmediate(() => {
-            if (
-              !this.destroyed &&
-              this.navigationSeq === rollbackFloorSeq &&
-              !mediaWc.isDestroyed() &&
-              mediaWc.isLoading()
-            ) {
-              mediaWc.stop();
-            }
-          });
-        } else if (
-          !this.mediaView.webContents.isDestroyed() &&
-          this.mediaView.webContents.isLoading()
-        ) {
-          this.mediaView.webContents.stop();
-        }
-        this.recomputeAndApplyBounds();
-        this.emitSnapshot();
-      }
-    };
-
-    let timedOutBySelf = false;
-    let abortRedirectWait = null as (() => void) | null;
-    const loadPromise = loadMediaWebContentsAllowingRedirects(
-      this.mediaView.webContents,
-      normalized,
-      {
-        isAllowedMainFrameUrl: (u) =>
-          isAllowedMediaUrl(u, {
-            allowGoogleAuth: allowAuth || this.getEffectiveGoogleAuthActive(),
-          }) || this.checkMediaNavigationAllowed(u, true),
-        onAllowedMainFrameHop: (hopUrl) => {
-          if (this.pendingMediaMainFrameSeq === seq) {
-            const hopIsAuthorizedGoogle =
-              isGoogleAuthFlowUrl(hopUrl) &&
-              (allowAuth || this.pendingGoogleAuthActive || this.committedGoogleAuthActive);
-            this.pendingMediaMainFrameUrl = hopUrl;
-            this.pendingGoogleAuthActive = hopIsAuthorizedGoogle;
-          }
-        },
-        isSuperseded: () => this.destroyed || timedOutBySelf || this.navigationSeq !== seq,
-        registerAbortCleanup: (fn) => {
-          abortRedirectWait = fn;
-          this.activeMediaLoadCancel = fn;
-        },
-      }
-    );
-    let loadSucceededForSeq = false;
+    const tabs = [...this.tabs.values()];
+    const warm =
+      (options.itemId && tabs.find(({ summary }) => summary.itemId === options.itemId)) ||
+      tabs.find(({ summary }) => summary.url === normalized);
+    if (warm) {
+      if (options.itemId && !warm.summary.itemId) warm.summary.itemId = options.itemId;
+      if (options.title) warm.summary.title = options.title;
+      return this.switchMediaTab(warm.summary.id);
+    }
+    const tab = this.createTab(normalized, options);
+    this.switchMediaTab(tab.summary.id);
+    const seq = this.navigationSeq;
+    // Session login callers can bound the initial handshake. A committed
+    // document can continue loading resources indefinitely.
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      tab.commitTimer = setTimeout(() => {
+        if (!tab.committedUrl) this.failNavigation(tab, 'ERR_TIMED_OUT');
+      }, options.timeoutMs);
+      tab.commitTimer.unref();
+    }
     try {
-      if (options.timeoutMs && options.timeoutMs > 0) {
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        // Suppress unhandled rejection if `loadPromise` settles after timeout cancellation
-        void loadPromise.catch(() => undefined);
-        try {
-          await Promise.race([
-            loadPromise,
-            new Promise<never>((_resolve, reject) => {
-              timer = setTimeout(() => {
-                if (!this.destroyed && this.navigationSeq === seq) {
-                  timedOutBySelf = true;
-                  rollbackOrResetFailedMediaLoad({ deferNativeStop: false });
-                }
-                abortRedirectWait?.();
-                reject(new Error(`媒体视图导航超时 (${options.timeoutMs}ms): ${normalized}`));
-              }, options.timeoutMs);
-            }),
-          ]);
-        } finally {
-          if (timer) clearTimeout(timer);
-        }
-      } else {
-        await loadPromise;
-      }
-      loadSucceededForSeq = !this.destroyed && this.navigationSeq === seq;
-      if (loadSucceededForSeq) {
-        const finalCommittedUrl = this.mediaView.webContents.isDestroyed()
-          ? normalized
-          : this.mediaView.webContents.getURL() || normalized;
-        this.committedGoogleAuthActive =
-          isGoogleAuthFlowUrl(finalCommittedUrl) &&
-          (allowAuth || this.pendingGoogleAuthActive || this.committedGoogleAuthActive);
-      }
+      const started = tab.view.webContents.loadURL(normalized);
+      void started.catch((err) => {
+        if (!this.isCurrent(tab) || tab.committedUrl || tab.pendingUrl !== normalized) return;
+        if (isChromiumErrAborted(err)) {
+          setImmediate(() => {
+            if (!tab.committedUrl && tab.pendingUrl === normalized)
+              this.failNavigation(tab, 'ERR_ABORTED');
+          });
+        } else this.failNavigation(tab, err instanceof Error ? err.message : 'ERR_FAILED');
+      });
     } catch (err) {
-      abortRedirectWait?.();
-      // If `loadURL` rejected (e.g. `ERR_ABORTED`) because a newer stage transition incremented
-      // `this.navigationSeq` (and called `stop()`), classify cleanly as superseded (`committed: false`)
-      // rather than an actionable navigation error (`P1-06`).
-      if (this.destroyed || (!timedOutBySelf && this.navigationSeq !== seq)) {
-        if (this.pendingMediaMainFrameSeq === seq) {
-          this.pendingMediaMainFrameUrl = null;
-          this.pendingMediaMainFrameSeq = 0;
-          this.pendingGoogleAuthActive = false;
-          this.reconcileCommittedGoogleAuthWithLiveUrl();
-        }
-        this.recomputeAndApplyBounds();
-        return { ...this.getSnapshot(), committed: false };
-      }
-      rollbackOrResetFailedMediaLoad({ deferNativeStop: !timedOutBySelf });
-      if (err && typeof err === 'object') {
-        (err as Error & { stageResetToReader?: boolean }).stageResetToReader =
-          didResetOwnedMediaStage;
-      }
-      throw err;
-    } finally {
-      if (this.activeMediaLoadCancel === abortRedirectWait) {
-        this.activeMediaLoadCancel = null;
-      }
-      if (this.pendingMediaMainFrameSeq === seq) {
-        this.pendingMediaMainFrameUrl = null;
-        this.pendingMediaMainFrameSeq = 0;
-        this.pendingGoogleAuthActive = false;
-        if (!loadSucceededForSeq) {
-          this.reconcileCommittedGoogleAuthWithLiveUrl();
-        }
-      }
+      this.failNavigation(tab, err instanceof Error ? err.message : 'ERR_FAILED');
     }
-
-    if (this.destroyed || this.navigationSeq !== seq) {
-      // Superseded by a newer stage navigation (`safeLoadPdfURL`, `closeEmbeddedStage`, or `syncGeometry(reader)`):
-      // report `committed: false` without stealing `activeTarget` (`P1-06`)
-      this.recomputeAndApplyBounds();
+    // Let same-turn failures and superseding navigations settle, without
+    // waiting for network traffic, DOM readiness or did-finish-load.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (this.destroyed || this.navigationSeq !== seq)
       return { ...this.getSnapshot(), committed: false };
-    }
-
-    this.activeTarget = 'media';
-    this.desiredGeometryTarget = 'media';
-    this.stageMode = 'embed';
-    this.pdfFocused = false;
-    this.recomputeAndApplyBounds();
-    this.emitSnapshot();
+    if (tab.error) throw tab.error;
     return { ...this.getSnapshot(), committed: true };
   }
 
@@ -1290,9 +1405,6 @@ export class MediaViewsManager {
     if (this.htmlFullscreenTarget) this.exitEmbeddedFullscreen();
     this.foregroundTargetEpoch += 1;
     const seq = ++this.navigationSeq;
-    this.cancelInFlightMediaLoadWait();
-    this.pendingMediaMainFrameUrl = null;
-    this.pendingMediaMainFrameSeq = 0;
     // Hold the native view hidden through async admission and all intervening resize events.
     this.pdfPending = true;
     this.recomputeAndApplyBounds();
@@ -1309,9 +1421,8 @@ export class MediaViewsManager {
       return this.getSnapshot();
     }
 
-    this.committedGoogleAuthActive = false;
-    this.pendingGoogleAuthActive = false;
     this.lastBlockedUrl = null;
+    this.activeTabId = null;
     this.activeTarget = 'pdf';
     this.desiredGeometryTarget = 'pdf';
     this.stageMode = 'embed';
@@ -1363,7 +1474,9 @@ export class MediaViewsManager {
   ): Promise<T> {
     const normalized = normalizeMediaStageUrl(targetUrl);
     if (!isAllowedMediaUrl(normalized, { allowGoogleAuth: false })) {
-      throw new Error(`Blocked background sync navigation outside allowlist: ${targetUrl.slice(0, 140)}`);
+      throw new Error(
+        `Blocked background sync navigation outside allowlist: ${targetUrl.slice(0, 140)}`
+      );
     }
     const bgView = new WebContentsView({
       webPreferences: {
@@ -1377,6 +1490,7 @@ export class MediaViewsManager {
         offscreen: this.isOffscreenGate,
       },
     });
+    bgView.webContents.setAudioMuted(true);
     bgView.setVisible(false);
     bgView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
     bgView.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -1495,16 +1609,9 @@ export class MediaViewsManager {
       }
       // Unconditionally invalidate any pending async admission or load whenever React asserts `reader` (`P1-04` Race B)
       this.navigationSeq += 1;
-      this.cancelInFlightMediaLoadWait();
-      this.pendingMediaMainFrameUrl = null;
-      this.pendingMediaMainFrameSeq = 0;
-      this.committedGoogleAuthActive = false;
-      this.pendingGoogleAuthActive = false;
+      this.activeTabId = null;
       this.activeTarget = null;
       this.desiredGeometryTarget = null;
-      if (!this.mediaView.webContents.isDestroyed() && this.mediaView.webContents.isLoading()) {
-        this.mediaView.webContents.stop();
-      }
       if (!this.pdfView.webContents.isDestroyed() && this.pdfView.webContents.isLoading()) {
         this.pdfView.webContents.stop();
       }
@@ -1532,19 +1639,12 @@ export class MediaViewsManager {
     const closingPdf = this.activeTarget === 'pdf';
     this.foregroundTargetEpoch += 1;
     this.navigationSeq += 1;
-    this.cancelInFlightMediaLoadWait();
-    this.pendingMediaMainFrameUrl = null;
-    this.pendingMediaMainFrameSeq = 0;
-    this.committedGoogleAuthActive = false;
-    this.pendingGoogleAuthActive = false;
     this.stageMode = 'reader';
+    this.activeTabId = null;
     this.activeTarget = null;
     this.desiredGeometryTarget = null;
     this.mediaFocused = false;
     this.pdfFocused = false;
-    if (!this.mediaView.webContents.isDestroyed() && this.mediaView.webContents.isLoading()) {
-      this.mediaView.webContents.stop();
-    }
     if (!this.pdfView.webContents.isDestroyed() && this.pdfView.webContents.isLoading()) {
       this.pdfView.webContents.stop();
     }
@@ -1593,100 +1693,104 @@ export class MediaViewsManager {
     const targetMatchesDesired =
       this.desiredGeometryTarget === null || this.desiredGeometryTarget === this.activeTarget;
 
-    if (this.activeTarget === 'media' && targetMatchesDesired && dip.visible) {
-      this.pdfFocused = false;
-      this.pdfView.setVisible(false);
-      this.pdfView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
-      this.mediaView.setBounds(dip.bounds);
-      this.mediaView.setVisible(true);
-    } else if (this.activeTarget === 'pdf' && !this.pdfPending && targetMatchesDesired && dip.visible) {
-      this.mediaFocused = false;
-      this.mediaView.setVisible(false);
-      this.mediaView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
-      this.pdfView.setBounds(dip.bounds);
-      this.pdfView.setVisible(true);
-    } else {
-      this.mediaFocused = false;
-      this.pdfFocused = false;
-      this.mediaView.setVisible(false);
-      this.pdfView.setVisible(false);
-      this.mediaView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
-      this.pdfView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+    const media = this.activeTab;
+    for (const tab of this.tabs.values()) {
+      const { view } = tab;
+      if (view.webContents.isDestroyed()) continue;
+      if (tab === media && targetMatchesDesired && dip.visible) {
+        view.setBounds(dip.bounds);
+        if (!view.getVisible()) {
+          view.setVisible(true);
+          view.webContents.setAudioMuted(false);
+          tab.progressTimer = setInterval(() => this.capture(tab, false), 10_000);
+          tab.progressTimer.unref();
+        }
+      } else if (view.getVisible()) {
+        void this.hideTab(tab);
+      }
     }
+    if (!media?.view.getVisible()) this.mediaFocused = false;
+    const pdfVisible =
+      this.activeTarget === 'pdf' && !this.pdfPending && targetMatchesDesired && dip.visible;
+    if (!pdfVisible) this.pdfFocused = false;
+    this.pdfView.setBounds(pdfVisible ? dip.bounds : hiddenBounds);
+    this.pdfView.setVisible(pdfVisible);
   }
 
   getSnapshot(): StageStateSnapshot {
-    const activeWc =
-      this.activeTarget === 'media'
-        ? this.mediaView.webContents
-        : this.activeTarget === 'pdf'
-          ? this.pdfView.webContents
-          : null;
-    const rawUrl = activeWc && !activeWc.isDestroyed() ? activeWc.getURL() : '';
-    const visible =
-      this.activeTarget === 'media'
-        ? this.mediaView.getVisible()
-        : this.activeTarget === 'pdf'
-          ? this.pdfView.getVisible()
-          : false;
-    const embeddedFocused =
-      visible &&
-      ((this.activeTarget === 'media' && this.mediaFocused) ||
-        (this.activeTarget === 'pdf' && this.pdfFocused));
+    const tab = this.activeTab;
+    const view = this.activeTarget === 'pdf' ? this.pdfView : tab?.view;
+    const live = view && !view.webContents.isDestroyed() ? view : null;
+    const rawUrl = tab?.summary.url ?? live?.webContents.getURL();
+    const visible = live?.getVisible() ?? false;
     return {
+      activeTabId: this.activeTabId,
+      tabs: [...this.tabs.values()].map(({ summary }) => ({ ...summary })),
       activeTarget: this.activeTarget,
       htmlFullscreen: this.htmlFullscreenTarget !== null,
       currentUrl: rawUrl && rawUrl !== 'about:blank' ? rawUrl : null,
-      isLoading: Boolean(activeWc && !activeWc.isDestroyed() && activeWc.isLoading()),
+      isLoading: tab?.summary.isLoading ?? live?.webContents.isLoading() ?? false,
       lastBlockedUrl: this.lastBlockedUrl,
       visible,
-      embeddedFocused,
+      embeddedFocused: visible && (tab ? this.mediaFocused : this.pdfFocused),
     };
   }
 
   private emitSnapshot(): void {
-    if (this.destroyed) {
-      return;
-    }
-    this.onStateChanged(this.getSnapshot());
+    if (!this.destroyed) this.onStateChanged(this.getSnapshot());
   }
 
-  destroy(): void {
-    if (this.destroyed) {
-      return;
+  private readonly onWindowClose = (event: Electron.Event) => {
+    if (this.destroyed || (!this.tabs.size && !this.pendingWrites.size)) return;
+    event.preventDefault();
+    void this.destroy().finally(() => {
+      if (!this.mainWindow.isDestroyed()) this.mainWindow.close();
+    });
+  };
+
+  private async closePdfView() {
+    if (!this.pdfView.webContents.isDestroyed()) {
+      this.pdfView.setVisible(false);
+      if (!this.mainWindow.isDestroyed()) this.mainWindow.contentView.removeChildView(this.pdfView);
+      this.pdfView.webContents.close();
     }
+    // Chromium can still be creating quota files during clearStorageData.
+    // Keep the exit handler as a fallback if clearing or removal fails.
+    await this.pdfSession.clearStorageData();
+    if (this.ephemeralPdfSessionDir) {
+      await fs.promises.rm(this.ephemeralPdfSessionDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 2,
+      });
+    }
+    if (this.onProcessExitCleanup) process.off('exit', this.onProcessExitCleanup);
+  }
+
+  destroy(): Promise<void> {
+    if (this.destroying) return this.destroying;
     this.clearHtmlFullscreen();
     this.destroyed = true;
+    this.mainWindow.off('close', this.onWindowClose);
     this.mainWindow.off('resize', this.onDisplayMetricsChanged);
     this.mainWindow.off('enter-full-screen', this.onWindowEnterFullscreen);
     this.mainWindow.off('leave-full-screen', this.onWindowLeaveFullscreen);
-    this.navigationSeq += 1;
-    this.cancelInFlightMediaLoadWait();
-    this.pendingMediaMainFrameUrl = null;
-    this.pendingMediaMainFrameSeq = 0;
+    this.navigationSeq++;
     screen.off('display-metrics-changed', this.onDisplayMetricsChanged);
-    try {
-      this.mediaView.setVisible(false);
-      this.pdfView.setVisible(false);
-      void this.pdfSession.clearStorageData().catch(() => undefined);
-      if (!this.mainWindow.isDestroyed()) {
-        this.mainWindow.contentView.removeChildView(this.mediaView);
-        this.mainWindow.contentView.removeChildView(this.pdfView);
-      }
-      if (!this.mediaView.webContents.isDestroyed()) {
-        this.mediaView.webContents.close();
-      }
-      if (!this.pdfView.webContents.isDestroyed()) {
-        this.pdfView.webContents.close();
-      }
-      if (this.onProcessExitCleanup) {
-        process.off('exit', this.onProcessExitCleanup);
-      }
-      if (this.ephemeralPdfSessionDir) {
-        fs.rmSync(this.ephemeralPdfSessionDir, { recursive: true, force: true });
-      }
-    } catch {
-      // ignore teardown errors
-    }
+    const closing = [...this.tabs.values()].map((tab) => this.retireTab(tab));
+    this.activeTabId = this.activeTarget = null;
+    const cleanup = Promise.allSettled([
+      ...closing,
+      ...this.pendingWrites,
+      this.closePdfView(),
+    ]).then(() => Promise.allSettled(this.pendingWrites));
+    let timer: NodeJS.Timeout;
+    this.destroying = Promise.race([
+      cleanup.then(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 2000);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    return this.destroying;
   }
 }

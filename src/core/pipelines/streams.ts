@@ -1,6 +1,6 @@
 import { sourceDisplayLabels } from '../../shared/reading.js';
 import { z } from 'zod';
-import { buildSafeFts5Query, CARD_COLUMNS, type MeridianDatabase } from '../database.js';
+import { buildSafeFts5Query, CARD_COLUMNS, PLAYBACK_JOIN, type MeridianDatabase } from '../database.js';
 import type { StreamPage, StreamQuery } from '../../shared/workbench.js';
 import { hydrateCover } from './translate.js';
 
@@ -62,7 +62,7 @@ function streamPlan(ledger: MeridianDatabase, query: StreamQuery, now: Date, sin
     where.push(group + '=?');
     params.push(query.sourceGroup);
   }
-  const from = `FROM items i LEFT JOIN sources s ON s.id=${
+  const from = `FROM items i ${PLAYBACK_JOIN} LEFT JOIN sources s ON s.id=${
     saved
       ? 'i.source_id'
       : `(

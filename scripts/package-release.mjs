@@ -1353,12 +1353,13 @@ async function stageProductionAppPayload(destAppDir, { platform, arch }, preferr
 
 const linuxDisplayFlags = [
   'if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then',
-  '  display_flags=(--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3)',
+  '  display_flags=(--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --disable-features=Vulkan)',
   'else',
   '  display_flags=(--ozone-platform-hint=auto)',
   'fi',
   'for arg in "$@"; do',
   '  if [[ "$arg" == --ozone-platform* ]]; then display_flags=(); break; fi',
+  '  if [[ "$arg" == --disable-features* ]]; then display_flags=("${display_flags[@]:0:3}"); fi',
   'done',
 ];
 

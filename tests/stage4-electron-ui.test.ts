@@ -484,6 +484,7 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         } as never,
         mediaView: { webContents: { getURL: () => 'https://www.youtube.com/feed/channels' } } as never,
         safeLoadMediaURL: async () => ({
+          activeTabId: null, tabs: [],
           activeTarget: 'media',
           currentUrl: null,
           isLoading: false,

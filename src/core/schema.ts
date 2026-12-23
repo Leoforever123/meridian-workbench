@@ -1502,4 +1502,11 @@ const phaseOneMigrations: Array<[number, (db: DatabaseSync) => void]> = [
   [23, () => {}],
   [24, (db) => indexBilibiliHistory(db, mergeBilibiliItems)],
   [25, () => {}],
+  [26, (db) => db.exec(`
+    CREATE TABLE IF NOT EXISTS media_playback_progress (
+      item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+      position_sec REAL NOT NULL DEFAULT 0,
+      duration_sec REAL NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    )`)],
 ];

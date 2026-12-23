@@ -91,7 +91,20 @@ export interface ItemDigestGrounding {
   generatedAt: string;
 }
 
+export interface MediaProgressInput {
+  itemId: string;
+  positionSec: number;
+  durationSec: number;
+}
+
+export interface MediaProgress extends MediaProgressInput {
+  updatedAt: string;
+}
+
 export interface FeedItem {
+  playbackPositionSec?: number;
+  playbackDurationSec?: number;
+  playbackUpdatedAt?: string | null;
   medium?: Medium;
   revision?: number;
   detailLoaded?: boolean;

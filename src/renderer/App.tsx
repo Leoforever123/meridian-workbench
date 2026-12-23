@@ -77,6 +77,7 @@ import type {
 } from '../shared/workbench.js';
 import {
   briefingRange,
+  videoIdentity,
   isGitHubRelease,
   needsChineseTranslation,
   takeawayBody,
@@ -110,6 +111,7 @@ import {
   Dialog,
 } from './components/Overlays.js';
 import { PodcastAudioBar } from './components/PodcastAudioBar.js';
+import { MediaTabs, PlaybackProgress } from './components/MediaTabs.js';
 import { shouldSuppressWorkbenchSingleKeyShortcut } from './design-tokens.js';
 import { parseStrictPublicHttpsUrl } from '../shared/url-policy.js';
 import { formatClockSeconds, getMeridianApi } from './meridian-api.js';
@@ -248,21 +250,6 @@ type StageSession =
 
 function playableVideo(item: FeedItem) {
   return item.partition === 'video' && ['youtube', 'bilibili'].includes(item.platform);
-}
-
-function videoIdentity(rawUrl: string) {
-  if (!URL.canParse(rawUrl)) return rawUrl;
-  const { hostname, pathname, searchParams } = new URL(rawUrl);
-  if (hostname === 'youtu.be') return 'youtube:' + pathname.split('/')[1];
-  if (/(^|\.)youtube\.com$/.test(hostname)) {
-    const id = searchParams.get('v') ?? pathname.match(/^\/(?:embed|shorts|live)\/([^/]+)/)?.[1];
-    if (id) return 'youtube:' + id;
-  }
-  if (/(^|\.)bilibili\.com$/.test(hostname)) {
-    const id = pathname.match(/\/video\/(BV[a-zA-Z0-9]+|av\d+)(?:\/|$)/i)?.[1];
-    if (id) return 'bilibili:' + id;
-  }
-  return rawUrl;
 }
 
 function needsVideoLoad(item: FeedItem, stage: StageSession, currentUrl: string | null) {
@@ -482,8 +469,12 @@ export const App: React.FC = () => {
   const [stageSession, setStageSession] = React.useState<StageSession>({ mode: 'reader' });
   const stageSessionRef = React.useRef<StageSession>(stageSession);
   stageSessionRef.current = stageSession;
+  const priorPdf = React.useRef<StageSession | null>(null);
+  if (stageSession.mode === 'embed' && stageSession.target === 'pdf') priorPdf.current = stageSession;
   const authSessionSeqRef = React.useRef(0);
   const [stageSnapshot, setStageSnapshot] = React.useState<StageStateSnapshotPayload>({
+    activeTabId: null,
+    tabs: [],
     activeTarget: null,
     currentUrl: null,
     isLoading: false,
@@ -494,6 +485,8 @@ export const App: React.FC = () => {
   const stageSnapshotRef = React.useRef<StageStateSnapshotPayload>(stageSnapshot);
   stageSnapshotRef.current = stageSnapshot;
   const isHtmlFullscreen = Boolean(stageSnapshot.htmlFullscreen && stageSession.mode === 'embed');
+  const showMediaTabs = stageSnapshot.tabs.length > 0 ||
+    (stageSession.mode === 'embed' && stageSession.target === 'media');
   const [fullscreenPeek, setFullscreenPeek] = React.useState<'left' | 'right' | null>(null);
   React.useLayoutEffect(() => {
     if (!isHtmlFullscreen) setFullscreenPeek(null);
@@ -1295,6 +1288,24 @@ export const App: React.FC = () => {
     const unsubStage = api.onStageState((s) => {
       stageSnapshotRef.current = s;
       setStageSnapshot(s);
+      if (s.navigationError) {
+        if (s.stageResetToReader) {
+          stageNavSeqRef.current++;
+          setStageSession({ mode: 'reader' });
+        } else if (s.activeTarget === 'pdf' && priorPdf.current) {
+          stageNavSeqRef.current++;
+          setStageSession(priorPdf.current);
+        }
+        showToast(text.current.connectionError);
+      }
+      const sample = s.playbackProgress;
+      if (sample) {
+        const update = (item: FeedItem) => item.id === sample.itemId
+          ? { ...item, playbackPositionSec: sample.positionSec, playbackDurationSec: sample.durationSec }
+          : item;
+        setItems((list) => list.map(update));
+        link((item) => item && update(item));
+      }
     });
 
     return () => {
@@ -1478,6 +1489,10 @@ export const App: React.FC = () => {
     embedSlotEl,
     isCopilotOpen,
     isHtmlFullscreen,
+    showMediaTabs,
+    mobile,
+    panes.width,
+    settings.sidebarCollapsed,
     fullscreenPeek,
     panes.preview,
     pushStageGeometry,
@@ -1804,7 +1819,9 @@ export const App: React.FC = () => {
             authSessionId: null,
           };
           setStageSession(mediaSession);
-          const snap = await api.loadEmbeddedStage('media', item.url);
+          const snap = await api.loadEmbeddedStage('media', item.url, {
+            itemId: item.id, title: coverTitle(item), platform: item.platform,
+          });
           if (navSeq !== stageNavSeqRef.current) {
             return;
           }
@@ -1879,6 +1896,50 @@ export const App: React.FC = () => {
     },
     [api, handleOpenEmbeddedStage, occlusionCount, updateItem]
   );
+
+  async function changeMediaTab(id: string, close = false) {
+    const changesOwner = !close || stageSnapshotRef.current.activeTabId === id;
+    const seq = changesOwner ? ++stageNavSeqRef.current : stageNavSeqRef.current;
+    try {
+      const snap = await (close ? api.closeTab(id) : api.switchTab(id));
+      if (seq !== stageNavSeqRef.current) return;
+      stageSnapshotRef.current = snap;
+      setStageSnapshot(snap);
+      if (!changesOwner) return;
+      const tab = snap.tabs.find((candidate) => candidate.id === snap.activeTabId);
+      if (!tab) {
+        setStageSession({ mode: 'reader' });
+        return;
+      }
+      const itemId = tab.itemId;
+      const card = itemId ? itemMap.get(itemId) : undefined;
+      const target = card ?? (itemId ? await api.getItem(itemId).catch(() => null) : null);
+      if (seq !== stageNavSeqRef.current) return;
+      if (target) {
+        navigationAnchor.current = null;
+        selectedItemIdLiveRef.current = target.id;
+        setSelectedItemId(target.id);
+        link(card ? null : target);
+        streamCardRefs.current.get(target.id)?.scrollIntoView?.({ block: 'nearest' });
+      }
+      const auth =
+        !itemId && videoIdentity(tab.url) === tab.url
+          ? (platforms.find((platform) => platform === tab.platform) ?? null)
+          : null;
+      read(true);
+      setStageSession({
+        mode: 'embed',
+        target: 'media',
+        url: tab.url,
+        ownerItemId: target?.id ?? null,
+        ownerPartition: activePartitionRef.current,
+        authProvider: auth,
+        authSessionId: auth ? ++authSessionSeqRef.current : null,
+      });
+    } catch {
+      if (seq === stageNavSeqRef.current) showToast(text.current.failed);
+    }
+  }
 
   const handleCloseEmbeddedStage = React.useCallback(() => {
     stageNavSeqRef.current += 1;
@@ -3668,6 +3729,7 @@ export const App: React.FC = () => {
                                 {density === 'comfortable' && (
                                   <span className="stream-card-excerpt">{coverTakeaway(i)}</span>
                                 )}
+                                <PlaybackProgress item={i} />
                               </button>
                             </div>
                           );
@@ -3876,6 +3938,14 @@ export const App: React.FC = () => {
                 )
               )}
             </header>
+            {showMediaTabs && (
+              <MediaTabs
+                tabs={stageSnapshot.tabs}
+                activeTabId={stageSnapshot.activeTabId}
+                onSelect={(id) => void changeMediaTab(id)}
+                onClose={(id) => void changeMediaTab(id, true)}
+              />
+            )}
             {stageSession.mode === 'embed' ? (
               <div
                 className="stage-embed-slot"
@@ -3896,6 +3966,7 @@ export const App: React.FC = () => {
                     {byline(selectedItem, t)} · {timestamp(selectedItem.publishedAt, locale)}
                   </div>
                   <h2 className="monograph-title">{coverTitle(selectedItem)}</h2>
+                  <PlaybackProgress item={selectedItem} />
                   {coverTitle(selectedItem) !== selectedItem.title && (
                     <p className="original-title">{selectedItem.title}</p>
                   )}

@@ -5,6 +5,7 @@ import type {
   DiscoverySettings,
   DshStatusInfo,
   FeedItem,
+  MediaProgressInput,
   PartitionId,
   SeedSyncReport,
   SessionSyncReport,
@@ -25,7 +26,32 @@ export interface CssSlotRectPayload {
   visible: boolean;
 }
 
+export interface EmbeddedLoadOptions {
+  itemId?: string;
+  title?: string;
+  platform?: string;
+  allowGoogleAuth?: boolean;
+  expectedEpoch?: number;
+}
+
+export interface MediaTabSummary {
+  id: string;
+  itemId: string | null;
+  title: string;
+  url: string;
+  platform: string;
+  isLoading: boolean;
+  isPlaying: boolean;
+  positionSec: number;
+  durationSec: number;
+  resumedFromSec: number | null;
+}
+
 export interface StageStateSnapshotPayload {
+  activeTabId: string | null;
+  tabs: MediaTabSummary[];
+  navigationError?: string;
+  playbackProgress?: MediaProgressInput;
   htmlFullscreen?: boolean;
   activeTarget: 'media' | 'pdf' | null;
   currentUrl: string | null;
@@ -165,7 +191,9 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
   }>;
   saveWorkbenchSettings(settings: Partial<WorkbenchSettings>): Promise<WorkbenchSettings>;
   getDshStatus(): Promise<DshStatusInfo>;
-  loadEmbeddedStage(target: 'media' | 'pdf', url: string): Promise<StageStateSnapshotPayload>;
+  loadEmbeddedStage(target: 'media' | 'pdf', url: string, options?: EmbeddedLoadOptions): Promise<StageStateSnapshotPayload>;
+  switchTab(tabId: string): Promise<StageStateSnapshotPayload>;
+  closeTab(tabId: string): Promise<StageStateSnapshotPayload>;
   syncStageGeometry(payload: {
     rect: CssSlotRectPayload;
     stageMode: 'reader' | 'embed';

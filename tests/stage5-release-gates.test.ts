@@ -297,13 +297,29 @@ describe('Production graph', () => {
       expect(fs.readFileSync(launcher, 'utf8')).toContain(
         '${display_flags[@]+"${display_flags[@]}"}'
       );
+      const script = fs.readFileSync(launcher, 'utf8');
+      const flags = script.slice(script.indexOf('if [[ -n "${WAYLAND_DISPLAY:-}"'), script.lastIndexOf('exec "'));
+      const launch = (display: string, ...args: string[]) => {
+        const proc = capture(tmp, 'bash', [
+          '-uc', 'EXTRA_ARGS=("$@")\n' + flags + '\necho "${display_flags[*]}"', 'launcher', ...args,
+        ], { env: { ...process.env, WAYLAND_DISPLAY: display } });
+        expect(proc.status, proc.stderr).toBe(0);
+        return proc.stdout.trim();
+      };
+      const wayland = '--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3';
+      expect(launch('wayland-1')).toBe(wayland + ' --disable-features=Vulkan');
+      expect(launch('wayland-1', '--disable-features=Foo')).toBe(wayland);
+      expect(launch('wayland-1', '--ozone-platform=x11')).toBe('');
+      expect(launch('')).toBe('--ozone-platform-hint=auto');
     }
     expect(fs.readFileSync(start, 'utf8').match(/\$\{EXTRA_ARGS\[@\]\+/g)).toHaveLength(2);
     run('ar', ['x', artifact('.deb'), 'data.tar.gz']);
     const deb = path.join(tmp, 'deb');
     fs.mkdirSync(deb);
     run('bsdtar', ['-xf', 'data.tar.gz', '-C', deb, '*/bin/meridian-workbench']);
-    run('bash', ['-n', path.join(deb, 'usr/bin/meridian-workbench')]);
+    const debLauncher = path.join(deb, 'usr/bin/meridian-workbench');
+    run('bash', ['-n', debLauncher]);
+    expect(fs.readFileSync(debLauncher, 'utf8')).toContain('exec /opt/meridian-workbench/meridian-workbench');
   }, 30000);
 
   it('packages Windows x64 PE and macOS arm64 Mach-O fixtures through the release script', () => {

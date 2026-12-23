@@ -184,5 +184,5 @@ export function usePaneResizers(
       />
     );
   }
-  return { style, dragging, splitter, preview };
+  return { style, dragging, splitter, preview, width };
 }

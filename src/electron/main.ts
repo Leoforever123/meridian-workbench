@@ -25,6 +25,7 @@ import { verifyRuntimeAndSqliteCapabilities } from '../core/schema.js';
 import type {
   DiscoverySettings,
   DshStatusInfo,
+  MediaProgress,
   PartitionId,
   SeedSyncReport,
   SourceRecord,
@@ -262,7 +263,7 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
     try {
       const snap = await mediaViews.safeLoadMediaURL(providerLoginUrls[platform], {
         allowGoogleAuth: platform === 'youtube',
-        timeoutMs: 25000,
+        platform,
       });
       if (snap.committed) await publishStatus(platform, 'unknown').catch(() => {});
       return { ...snap, superseded: !snap.committed };
@@ -595,17 +596,30 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
   registerVerifiedIpcHandler(
     'meridian:stage:loadEmbedded',
     IpcSchemas.loadEmbeddedStage,
-    async ({ target, url: targetUrl }) => {
+    async ({ target, url: targetUrl, ...options }) => {
       if (!mediaViews) {
         throw new Error('Media stage manager unavailable');
       }
       if (target === 'media') {
-        return mediaViews.safeLoadMediaURL(targetUrl, { timeoutMs: 25_000 });
+        return mediaViews.safeLoadMediaURL(targetUrl, options);
       }
+      if (
+        options.expectedEpoch !== undefined &&
+        options.expectedEpoch !== mediaViews.getNavigationEpoch()
+      )
+        return { ...mediaViews.getSnapshot(), committed: false };
       return mediaViews.safeLoadPdfURL(targetUrl);
     }
   );
 
+  registerVerifiedIpcHandler('meridian:stage:switchTab', IpcSchemas.switchTab, ({ tabId }) => {
+    if (!mediaViews || isShuttingDown) throw new Error('Stage unavailable');
+    return mediaViews.switchMediaTab(tabId);
+  });
+  registerVerifiedIpcHandler('meridian:stage:closeTab', IpcSchemas.closeTab, ({ tabId }) => {
+    if (!mediaViews || isShuttingDown) throw new Error('Stage unavailable');
+    return mediaViews.closeMediaTab(tabId);
+  });
   registerVerifiedIpcHandler(
     'meridian:stage:syncGeometry',
     IpcSchemas.syncStageGeometry,
@@ -613,6 +627,8 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
       if (isShuttingDown || !mediaViews) {
         return {
           activeTarget: null,
+          activeTabId: null,
+          tabs: [],
           currentUrl: null,
           isLoading: false,
           lastBlockedUrl: null,
@@ -633,6 +649,8 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
     if (isShuttingDown || !mediaViews) {
       return {
         activeTarget: null,
+        activeTabId: null,
+        tabs: [],
         currentUrl: null,
         isLoading: false,
         lastBlockedUrl: null,
@@ -760,7 +778,11 @@ async function createWorkbenchWindow(
     (stageSnapshot: StageStateSnapshot) => {
       sendToMainWindow('meridian:event:stageState', stageSnapshot);
     },
-    { isOffscreenGate: isVisualGate }
+    {
+      isOffscreenGate: isVisualGate,
+      getMediaProgress: (itemId) => ledgerClient?.call<MediaProgress | null>('getMediaProgress', { itemId }) ?? null,
+      saveMediaProgress: (progress) => ledgerClient?.call<void>('saveMediaProgress', { ...progress }),
+    }
   );
 
   registerMeridianPdfProtocol(mediaViews.pdfSession, pdfCacheDir);
@@ -808,7 +830,7 @@ export async function shutdownGracefully(): Promise<void> {
   }
   isShuttingDown = true;
   try {
-    mediaViews?.destroy();
+    await mediaViews?.destroy();
     mediaViews = null;
   } catch {
     // ignore view cleanup error

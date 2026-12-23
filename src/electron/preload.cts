@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type {
   BootstrapResponsePayload,
   CssSlotRectPayload,
+  EmbeddedLoadOptions,
   DshUiProgressPayload,
   GlobalShortcutAction,
   WorkbenchApi,
@@ -312,8 +313,16 @@ const meridianApi = Object.freeze<WorkbenchApi>({
     return ipcRenderer.invoke('meridian:dsh:status', {});
   },
 
-  loadEmbeddedStage(target: 'media' | 'pdf', url: string): Promise<StageStateSnapshotPayload> {
-    return ipcRenderer.invoke('meridian:stage:loadEmbedded', { target, url });
+  loadEmbeddedStage(target: 'media' | 'pdf', url: string, options?: EmbeddedLoadOptions): Promise<StageStateSnapshotPayload> {
+    return ipcRenderer.invoke('meridian:stage:loadEmbedded', { ...options, target, url });
+  },
+
+  switchTab(tabId: string): Promise<StageStateSnapshotPayload> {
+    return ipcRenderer.invoke('meridian:stage:switchTab', { tabId });
+  },
+
+  closeTab(tabId: string): Promise<StageStateSnapshotPayload> {
+    return ipcRenderer.invoke('meridian:stage:closeTab', { tabId });
   },
 
   syncStageGeometry(payload: {

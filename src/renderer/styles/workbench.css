@@ -1367,3 +1367,125 @@ body.is-resizing * {
     transition: background 140ms ease-out;
   }
 }
+
+/* A fixed flex row keeps the native slot below the controls even while titles load. */
+.media-strip {
+  display: flex;
+  flex: 0 0 40px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-inline: 10px;
+  background: var(--bg-surface-1);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.html-fullscreen .media-strip {
+  display: none;
+}
+.media-tabs {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+.media-tab {
+  display: flex;
+  align-items: center;
+  flex: 0 1 200px;
+  min-width: min(138px, 100%);
+  border-radius: var(--radius-sm);
+  color: var(--ink-secondary);
+}
+.media-tab:hover {
+  background: var(--bg-inset);
+}
+.media-tab[data-active='true'] {
+  background: var(--accent-signal-soft);
+  color: var(--accent-signal-text);
+}
+.media-tab button {
+  padding: 0;
+  outline-offset: -2px;
+  font-size: 12px;
+  color: inherit;
+}
+.media-tab button.media-tab-select {
+  flex: 1;
+  min-width: 0;
+  padding-left: 9px;
+  background: transparent;
+}
+.media-tab-title {
+  flex: 1;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.media-tab svg.lucide {
+  width: 13px;
+  height: 13px;
+}
+.media-tab .playing {
+  fill: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .media-tab svg.loading {
+    animation: media-loading 1.2s linear infinite;
+  }
+}
+@keyframes media-loading {
+  to { transform: rotate(360deg); }
+}
+.media-tab button.media-tab-close {
+  flex: none;
+  min-height: 26px;
+  margin-right: 2px;
+}
+.media-dot {
+  flex: 0 0 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-signal);
+}
+.media-dot[data-platform='youtube'] { background: #e64848; }
+.media-dot[data-platform='bilibili'] { background: #2ca8d9; }
+.media-dot[data-platform='spotify'] { background: #20ac64; }
+.media-resumed {
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 3px 8px;
+  border-radius: 12px;
+  color: var(--accent-signal-text);
+  background: var(--accent-signal-soft);
+}
+.playback-progress {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  overflow: hidden;
+}
+.playback-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--accent-signal);
+}
+.reading .playback-progress {
+  margin-block: 12px;
+}
+.stream-card {
+  position: relative;
+}
+.stream-card .playback-progress {
+  position: absolute;
+  inset: auto 12px 5px 4px;
+  height: 2px;
+}
+.compact .playback-progress {
+  bottom: 2px;
+}

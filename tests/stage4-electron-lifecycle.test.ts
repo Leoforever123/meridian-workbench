@@ -28,6 +28,11 @@ interface MockSessionState {
 }
 
 class MockWebContents extends EventEmitter {
+  static nextLoad?: (this: MockWebContents, url: string) => Promise<void>;
+  muted = false;
+  setAudioMuted(value: boolean) { this.muted = value; }
+  executeJavaScript = vi.fn(async (_code: string): Promise<unknown> => null);
+  loads: string[] = [];
   currentUrl = 'about:blank';
   loading = false;
   destroyed = false;
@@ -62,6 +67,11 @@ class MockWebContents extends EventEmitter {
     this.windowOpenHandler = fn;
   }
   async loadURL(targetUrl: string): Promise<void> {
+    this.loads.push(targetUrl);
+    if (MockWebContents.nextLoad) {
+      this.loadHook = MockWebContents.nextLoad;
+      MockWebContents.nextLoad = undefined;
+    }
     this.loading = true;
     this.emit('did-start-loading');
     if (this.loadHook) {
@@ -275,6 +285,8 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
   const cleanupDirs: string[] = [];
 
   afterEach(() => {
+    vi.useRealTimers();
+    MockWebContents.nextLoad = undefined;
     createdViews.length = 0;
     createdWindows.length = 0;
     ipcHandlers.clear();
@@ -304,9 +316,9 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       getContentBounds: () => ({ width: 1440, height: 900 }),
     });
     const manager = new MediaViewsManager(win as never, os.tmpdir(), vi.fn(), vi.fn());
-    const [media, pdf] = createdViews;
+    const [pdf] = createdViews;
     const exit = vi.fn(async () => undefined);
-    Object.assign(media.webContents, { executeJavaScript: exit });
+
     const slot = { x: 528, y: 100, width: 912, height: 800, visible: true };
     const geometry = {
       rect: slot,
@@ -314,9 +326,11 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       activeTarget: 'media' as const,
       occlusionCount: 0,
     };
-    const enter = () => media.webContents.emit('enter-html-full-screen');
+    const enter = () => manager.mediaView.webContents.emit('enter-html-full-screen');
     manager.syncGeometry(geometry);
     await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    const media = createdViews[1];
+    Object.assign(media.webContents, { executeJavaScript: exit });
     pdf.webContents.emit('enter-html-full-screen');
     expect(fullscreen).toBe(false);
     enter();
@@ -400,8 +414,6 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         getContentBounds: () => ({ width: 1440, height: 900 }),
       });
       const manager = new MediaViewsManager(win as never, os.tmpdir(), vi.fn(), vi.fn());
-      const wc = createdViews[0].webContents;
-      Object.assign(wc, { executeJavaScript: async () => undefined });
       manager.syncGeometry({
         rect: { x: 528, y: 100, width: 912, height: 800, visible: true },
         stageMode: 'embed',
@@ -409,6 +421,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         occlusionCount: 0,
       });
       await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+      const wc = createdViews.at(-1)!.webContents;
       wc.emit('enter-html-full-screen');
       expect(win.setFullScreen).toHaveBeenCalledExactlyOnceWith(true);
       expect(fullscreen).toBe(false);
@@ -491,7 +504,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(manager.pdfView.getVisible()).toBe(true);
     expect(manager.mediaView.getVisible()).toBe(false);
 
-    const mediaWc = manager.mediaView.webContents as unknown as MockWebContents;
+    let mediaWc = manager.mediaView.webContents as unknown as MockWebContents;
     const popupDecision = mediaWc.windowOpenHandler!({
       url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     });
@@ -688,7 +701,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     const origWithBg = manager.withBackgroundMediaDocument.bind(manager);
     vi.spyOn(manager, 'withBackgroundMediaDocument').mockImplementation(async (targetUrl, fn) => {
       return origWithBg(targetUrl, async (bgWc) => {
-        (bgWc as unknown as MockWebContents & { executeJavaScript: () => Promise<unknown> }).executeJavaScript =
+        (bgWc as unknown as { executeJavaScript: () => Promise<unknown> }).executeJavaScript =
           async () => ({
             signedOut: false,
             invalidDocument: false,
@@ -809,10 +822,11 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     await manager.safeLoadMediaURL('https://accounts.google.com/ServiceLogin', {
       allowGoogleAuth: true,
     });
-    expect(mediaWc.getURL()).toBe('https://accounts.google.com/ServiceLogin');
+    expect(manager.mediaView.webContents.getURL()).toBe('https://accounts.google.com/ServiceLogin');
 
     // Navigating back to YouTube automatically exits Google Auth flow
     await manager.safeLoadMediaURL('https://www.youtube.com/feed/channels');
+    mediaWc = manager.mediaView.webContents as unknown as MockWebContents;
     let preventedAfterAuthExit = false;
     mediaWc.emit(
       'will-navigate',
@@ -939,7 +953,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       activeTarget: 'pdf',
       occlusionCount: 0,
     });
-    mediaWc.loadHook = async () => {
+    MockWebContents.nextLoad = async () => {
       throw new Error('ERR_CONNECTION_RESET');
     };
     const rejectedLoginSpotify = await syncSpotifySavedPodcasts(
@@ -954,13 +968,20 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       },
       { call: async () => ({}) as never }
     );
-    mediaWc.loadHook = undefined;
+    MockWebContents.nextLoad = undefined;
     expect(rejectedLoginSpotify.loginStageOpened).toBe(false);
     expect(rejectedLoginSpotify.failureKind).toBe('blocked');
     expect(manager.getSnapshot().activeTarget).toBe('pdf');
     expect(manager.pdfView.getVisible()).toBe(true);
     expect(manager.mediaView.getVisible()).toBe(false);
 
+    // Login attempts in the next scenarios need a fresh navigation.
+    async function closeLoginTabs() {
+      for (const tab of manager.getSnapshot().tabs) {
+        if (!tab.url.includes('/watch?')) await manager.closeMediaTab(tab.id);
+      }
+    }
+    await closeLoginTabs();
     // 8c. `P1-06` Bug B: Superseded foreground Bilibili login MUST report `loginStageOpened: false` and leave newer PDF visible!
     const { syncBilibiliFollowings } = await import('../src/electron/session-sync.js');
     let biliLoadStarted!: () => void;
@@ -968,7 +989,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       biliLoadStarted = r;
     });
     let resumeBiliLoad!: () => void;
-    mediaWc.loadHook = async () => {
+    MockWebContents.nextLoad = async () => {
       biliLoadStarted();
       await new Promise<void>((r) => {
         resumeBiliLoad = r;
@@ -993,13 +1014,14 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       occlusionCount: 0,
     });
     resumeBiliLoad();
-    mediaWc.loadHook = undefined;
+    MockWebContents.nextLoad = undefined;
     const supersededBiliRes = await supersededBiliPromise;
     expect(supersededBiliRes.loginStageOpened).toBe(false);
     expect(manager.getSnapshot().activeTarget).toBe('pdf');
     expect(manager.pdfView.getVisible()).toBe(true);
     expect(manager.mediaView.getVisible()).toBe(false);
 
+    await closeLoginTabs();
     // 8d. `P1-04` Race A: Suspend Bilibili `/nav` BEFORE foreground navigation starts -> open PDF -> resolve `-101`:
     //     MUST NOT replace the newer PDF and MUST report `loginStageOpened: false`!
     manager.closeEmbeddedStage();
@@ -1063,7 +1085,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     expect(manager.getSnapshot().activeTarget).toBe('media');
     expect(manager.mediaView.getVisible()).toBe(true);
 
-    mediaWc.loadHook = async () => {
+    MockWebContents.nextLoad = async () => {
       throw new Error('ERR_CONNECTION_RESET');
     };
     const rejectedOverMedia = await syncSpotifySavedPodcasts(
@@ -1079,7 +1101,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       },
       { call: async () => ({}) as never }
     );
-    mediaWc.loadHook = undefined;
+    MockWebContents.nextLoad = undefined;
     expect(rejectedOverMedia.loginStageOpened).toBe(false);
     expect(rejectedOverMedia.stageResetToReader).toBe(true);
     expect(manager.getSnapshot().activeTarget).toBeNull();
@@ -1094,7 +1116,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         ytLoadEntered = r;
       });
       let resumeYtLoad!: () => void;
-      mediaWc.loadHook = async () => {
+      MockWebContents.nextLoad = async () => {
         ytLoadEntered();
         await new Promise<void>((r) => {
           resumeYtLoad = r;
@@ -1124,8 +1146,9 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         occlusionCount: 0,
       });
       resumeYtLoad();
-      mediaWc.loadHook = undefined;
+      MockWebContents.nextLoad = undefined;
       const ytRes = await ytPromise;
+      await closeLoginTabs();
       expect(ytRes.loginStageOpened, `YouTube HTTP ${ytStatus} supersession`).toBe(false);
       expect(ytRes.superseded, `YouTube HTTP ${ytStatus} superseded flag`).toBe(true);
       expect(ytRes.warnings, `YouTube HTTP ${ytStatus} no false login-opened warning`).toEqual([]);
@@ -1193,7 +1216,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         loginLoadEntered = r;
       });
       let abortLoginLoad!: (err: Error) => void;
-      mediaWc.loadHook = async () => {
+      MockWebContents.nextLoad = async () => {
         loginLoadEntered();
         await new Promise<void>((_resolve, reject) => {
           abortLoginLoad = reject;
@@ -1240,10 +1263,10 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
               );
 
       await waitLoginLoad;
-      // User transitions stage in reader mode (calling `stop()` and bumping `navigationSeq`), causing `loadURL` to reject `ERR_ABORTED (-3)`!
+      // The user returns to reader mode before login navigation is acknowledged.
       manager.closeEmbeddedStage();
       abortLoginLoad(new Error('ERR_ABORTED (-3) loading login URL'));
-      mediaWc.loadHook = undefined;
+      MockWebContents.nextLoad = undefined;
       const abortedRes = await syncPromise;
       expect(abortedRes.loginStageOpened, `${provider} aborted superseded opened`).toBe(false);
       expect(abortedRes.superseded, `${provider} aborted superseded flag`).toBe(true);
@@ -1253,884 +1276,459 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
       expect(abortedRes.warnings, `${provider} aborted superseded warnings`).toEqual([]);
     }
 
-    // 9. `P1-13`: `safeLoadMediaURL` enforces bounded `timeoutMs` and resets to `null` when no PDF was active
-    manager.closeEmbeddedStage();
-    mediaWc.loadHook = () =>
-      new Promise<void>(() => {
-        // Hung navigation
-      });
-    await expect(
-      manager.safeLoadMediaURL('https://www.bilibili.com/video/BV1xx411c7mD', { timeoutMs: 25 })
-    ).rejects.toThrow(/导航超时/);
-    expect(mediaWc.isLoading()).toBe(false);
-    expect(manager.getSnapshot().activeTarget).toBeNull();
-    mediaWc.loadHook = undefined;
-
-    // 10. Regression (Desktop ANR / SIGSEGV fix): YouTube dark-mode client-side `&themeRefresh=1` replacement
-    //     navigation (`ERR_ABORTED (-3)`) completes cleanly without re-entrant `stop()`, and blocked passive
-    //     background SSO subframes do NOT trigger false-positive `lastBlockedUrl` danger badges.
-    let stopCalledSynchronouslyInLoadHook = false;
-    let inThemeRefreshAbort = false;
-    const origStop = mediaWc.stop.bind(mediaWc);
-    mediaWc.stop = () => {
-      if (inThemeRefreshAbort) {
-        stopCalledSynchronouslyInLoadHook = true;
-      }
-      origStop();
-    };
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=pcAHBLaR3jY') {
-        const refreshed = 'https://www.youtube.com/watch?v=pcAHBLaR3jY&themeRefresh=1';
-        mediaWc.emit('will-frame-navigate', {
-          url: refreshed,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        // Passive background Google SSO iframe blocked in subframe -> MUST NOT set `lastBlockedUrl`!
-        let passiveSsoBlocked = false;
-        mediaWc.emit('will-frame-navigate', {
-          url: 'https://accounts.google.com/ServiceLogin?service=youtube&passive=true',
-          isMainFrame: false,
-          preventDefault: () => {
-            passiveSsoBlocked = true;
-          },
-        });
-        expect(passiveSsoBlocked).toBe(true);
-        setTimeout(() => {
-          mediaWc.currentUrl = refreshed;
-          mediaWc.loading = false;
-          mediaWc.emit('did-navigate', {}, refreshed);
-          mediaWc.emit('did-finish-load');
-          mediaWc.emit('did-stop-loading');
-        }, 10);
-        inThemeRefreshAbort = true;
-        try {
-          const abortErr = Object.assign(
-            new Error(`ERR_ABORTED (-3) loading '${refreshed}'`),
-            { errno: -3, code: 'ERR_ABORTED' }
-          );
-          throw abortErr;
-        } finally {
-          Promise.resolve().then(() => {
-            inThemeRefreshAbort = false;
-          });
-        }
-      }
-    };
-    const ytThemeSnap = await manager.safeLoadMediaURL(
-      'https://www.youtube.com/watch?v=pcAHBLaR3jY',
-      { timeoutMs: 2000 }
-    );
-    expect(stopCalledSynchronouslyInLoadHook).toBe(false);
-    expect(ytThemeSnap.committed).toBe(true);
-    expect(ytThemeSnap.activeTarget).toBe('media');
-    expect(ytThemeSnap.currentUrl).toBe(
-      'https://www.youtube.com/watch?v=pcAHBLaR3jY&themeRefresh=1'
-    );
-    expect(ytThemeSnap.lastBlockedUrl).toBeNull();
-    mediaWc.loadHook = undefined;
-    mediaWc.stop = origStop;
-
-    // Main-frame disallowed navigation STILL populates `lastBlockedUrl`!
-    let mainDisallowedPrevented = false;
-    mediaWc.emit('will-frame-navigate', {
-      url: 'https://evil.example/phish',
-      isMainFrame: true,
-      preventDefault: () => {
-        mainDisallowedPrevented = true;
-      },
-    });
-    expect(mainDisallowedPrevented).toBe(true);
-    expect(manager.getSnapshot().lastBlockedUrl).toBe('https://evil.example/phish');
-
-    // 11. Round 17 regressions (`P1-05` & `P2-03`):
-    //     (a) Aborted replacement navigation when Video A was previously loaded MUST reject and reset `activeTarget`
-    //         to `null` rather than falsely committing Video A under Video B's selection (`P1-05`).
-    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
-      timeoutMs: 2000,
-    });
-    expect(manager.getSnapshot().currentUrl).toBe('https://www.youtube.com/watch?v=AAAAAAAAAAA');
-
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=BBBBBBBBBBB') {
-        const replacementUrl = 'https://www.youtube.com/watch?v=BBBBBBBBBBB&themeRefresh=1';
-        mediaWc.emit('will-frame-navigate', {
-          url: replacementUrl,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        setTimeout(() => {
-          // Both Video B and its replacement abort with ERR_ABORTED (-3); `getURL()` remains Video A!
-          mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', replacementUrl, true);
-          mediaWc.loading = false;
-          mediaWc.emit('did-stop-loading');
-        }, 10);
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${replacementUrl}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    await expect(
-      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=BBBBBBBBBBB', { timeoutMs: 2000 })
-    ).rejects.toThrow(/ERR_ABORTED/);
-    expect(manager.getSnapshot().activeTarget).toBeNull();
-    expect(manager.mediaView.getVisible()).toBe(false);
-    await new Promise((r) => setTimeout(r, 15));
-    mediaWc.loadHook = undefined;
-
-    //     (b) Consecutive replacement navigation timeouts MUST release all temporary WebContents listeners (`P2-03`).
-    const trackedEvents = [
-      'will-navigate',
-      'will-redirect',
-      'will-frame-navigate',
-      'did-navigate',
-      'did-navigate-in-page',
-    ] as const;
-    const baselineListeners = Object.fromEntries(
-      trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)])
-    );
-    mediaWc.loadHook = async (u) => {
-      const replacementUrl = `${u}&themeRefresh=1`;
-      mediaWc.emit('will-frame-navigate', {
-        url: replacementUrl,
-        isMainFrame: true,
-        preventDefault: () => {},
-      });
-      // Replacement starts (`loading = true`) and hangs until timeout!
-      throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${replacementUrl}'`), {
-        errno: -3,
-        code: 'ERR_ABORTED',
-      });
-    };
-    for (let attempt = 0; attempt < 3; attempt++) {
-      await expect(
-        manager.safeLoadMediaURL(`https://www.youtube.com/watch?v=TIMEOUT000${attempt}`, {
-          timeoutMs: 30,
-        })
-      ).rejects.toThrow(/导航超时/);
-    }
-    await new Promise((r) => setTimeout(r, 15));
-    const afterListeners = Object.fromEntries(
-      trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)])
-    );
-    expect(afterListeners).toEqual(baselineListeners);
-    mediaWc.loadHook = undefined;
-
-    // 12. Round 18 regressions (`P1-05` stale Video A in-page history/fragment events & `P2-03` pending initial `loadURL()` timeouts):
-    //     (a) Double abort followed by Video A emitting `did-navigate-in-page` (history pushState OR `#fragment` change) MUST reject (`P1-05`)!
-    for (const staleInPageUrl of [
-      'https://www.youtube.com/watch?v=AAAAAAAAAAA&t=42s',
-      'https://www.youtube.com/watch?v=AAAAAAAAAAA#chapter=2',
-    ]) {
-      await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
-        timeoutMs: 2000,
-      });
-      expect(manager.getSnapshot().currentUrl).toBe('https://www.youtube.com/watch?v=AAAAAAAAAAA');
-
-      mediaWc.loadHook = async (u) => {
-        if (u === 'https://www.youtube.com/watch?v=BBBBBBBBBBB') {
-          const repUrl = 'https://www.youtube.com/watch?v=BBBBBBBBBBB&themeRefresh=1';
-          mediaWc.emit('will-frame-navigate', {
-            url: repUrl,
-            isMainFrame: true,
-            preventDefault: () => {},
-          });
-          setTimeout(() => {
-            // Both Video B and replacement abort, then Video A emits same-document history/fragment event!
-            mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', repUrl, true);
-            mediaWc.currentUrl = staleInPageUrl;
-            mediaWc.emit('did-navigate-in-page', {}, staleInPageUrl, true);
-            mediaWc.loading = false;
-            mediaWc.emit('did-stop-loading');
-          }, 10);
-          throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repUrl}'`), {
-            errno: -3,
-            code: 'ERR_ABORTED',
-          });
-        }
-      };
-
-      await expect(
-        manager.safeLoadMediaURL('https://www.youtube.com/watch?v=BBBBBBBBBBB', { timeoutMs: 2000 })
-      ).rejects.toThrow(/ERR_ABORTED/);
-      expect(manager.getSnapshot().activeTarget).toBeNull();
-      expect(manager.mediaView.getVisible()).toBe(false);
-      await new Promise((r) => setTimeout(r, 15));
-      mediaWc.loadHook = undefined;
-    }
-
-    //     (b) Genuine replacement commit (`did-navigate` to Video B&themeRefresh=1) followed by post-commit `history.replaceState`
-    //         (`did-navigate-in-page` stripping `&themeRefresh=1`) SUCCEEDS cleanly!
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=CCCCCCCCCCC') {
-        const repUrl = 'https://www.youtube.com/watch?v=CCCCCCCCCCC&themeRefresh=1';
-        mediaWc.emit('will-frame-navigate', {
-          url: repUrl,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        setTimeout(() => {
-          mediaWc.currentUrl = repUrl;
-          mediaWc.emit('did-navigate', {}, repUrl);
-          mediaWc.currentUrl = u;
-          mediaWc.emit('did-navigate-in-page', {}, u, true);
-          mediaWc.loading = false;
-          mediaWc.emit('did-finish-load');
-          mediaWc.emit('did-stop-loading');
-        }, 10);
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repUrl}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    const cleanReplaceStateSnap = await manager.safeLoadMediaURL(
-      'https://www.youtube.com/watch?v=CCCCCCCCCCC',
-      { timeoutMs: 2000 }
-    );
-    expect(cleanReplaceStateSnap.committed).toBe(true);
-    expect(cleanReplaceStateSnap.activeTarget).toBe('media');
-    expect(cleanReplaceStateSnap.currentUrl).toBe('https://www.youtube.com/watch?v=CCCCCCCCCCC');
-    mediaWc.loadHook = undefined;
-
-    //     (c) Three consecutive PENDING initial `loadURL()` timeouts (never-settling promise!) MUST retain ZERO temporary listeners (`P2-03`)!
-    const beforeInitialTimeoutListeners = Object.fromEntries(
-      trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)])
-    );
-    mediaWc.loadHook = () =>
-      new Promise<void>(() => {
-        // Unsettled initial loadURL promise
-      });
-    for (let attempt = 0; attempt < 3; attempt++) {
-      await expect(
-        manager.safeLoadMediaURL(`https://www.youtube.com/watch?v=INITPEND00${attempt}`, {
-          timeoutMs: 25,
-        })
-      ).rejects.toThrow(/导航超时/);
-    }
-    await new Promise((r) => setTimeout(r, 15));
-    const afterInitialTimeoutListeners = Object.fromEntries(
-      trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)])
-    );
-    expect(afterInitialTimeoutListeners).toEqual(beforeInitialTimeoutListeners);
-    mediaWc.loadHook = undefined;
-
-    // 13. Round 19 regressions (`P1-05` off-chain cross-document `did-navigate` rejection & `P2-02` immediate cancellation on stage close/reader):
-    //     (a) Request Video B -> replacement Video B&themeRefresh=1 announced -> replacement aborts while an OFF-CHAIN cross-document
-    //         `did-navigate` commits an unrelated allowed URL -> MUST reject and reset `activeTarget` to `null` (`P1-05`)!
-    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
-      timeoutMs: 2000,
-    });
-    expect(manager.getSnapshot().currentUrl).toBe('https://www.youtube.com/watch?v=AAAAAAAAAAA');
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=BBBBBBBBBBB') {
-        const repUrl = 'https://www.youtube.com/watch?v=BBBBBBBBBBB&themeRefresh=1';
-        mediaWc.emit('will-frame-navigate', {
-          url: repUrl,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        setTimeout(() => {
-          mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', repUrl, true);
-          const offChainAllowedUrl = 'https://www.youtube.com/watch?v=AAAAAAAAAAA';
-          mediaWc.currentUrl = offChainAllowedUrl;
-          mediaWc.emit('did-navigate', {}, offChainAllowedUrl);
-          mediaWc.loading = false;
-          mediaWc.emit('did-stop-loading');
-        }, 10);
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repUrl}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    await expect(
-      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=BBBBBBBBBBB', { timeoutMs: 2000 })
-    ).rejects.toThrow(/ERR_ABORTED/);
-    expect(manager.getSnapshot().activeTarget).toBeNull();
-    expect(manager.mediaView.getVisible()).toBe(false);
-    await new Promise((r) => setTimeout(r, 15));
-    mediaWc.loadHook = undefined;
-
-    //     (b) Three consecutive superseded/cancelled unsettled initial `loadURL()` calls terminated by explicit `closeEmbeddedStage()`
-    //         AND a pending `loadURL()` terminated by `syncGeometry(reader)` MUST settle immediately (`committed: false`) with ZERO retained listeners (`P2-02`)!
-    const beforeCancelListeners = Object.fromEntries(
-      trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)])
-    );
-    mediaWc.loadHook = () =>
-      new Promise<void>(() => {
-        // Never-settling initial loadURL promise
-      });
-    const cancelStartMs = Date.now();
-    const p1 = manager.safeLoadMediaURL('https://www.youtube.com/watch?v=CANCELPEND1', {
-      timeoutMs: 10_000,
-    });
-    const p2 = manager.safeLoadMediaURL('https://www.youtube.com/watch?v=CANCELPEND2', {
-      timeoutMs: 10_000,
-    });
-    const p3 = manager.safeLoadMediaURL('https://www.youtube.com/watch?v=CANCELPEND3', {
-      timeoutMs: 10_000,
-    });
-    manager.closeEmbeddedStage();
-    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
-    expect(Date.now() - cancelStartMs).toBeLessThan(1000);
-    expect([r1.committed, r2.committed, r3.committed]).toEqual([false, false, false]);
-    expect(Object.fromEntries(trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)]))).toEqual(
-      beforeCancelListeners
-    );
-
-    const p4 = manager.safeLoadMediaURL('https://www.youtube.com/watch?v=CANCELPEND4', {
-      timeoutMs: 10_000,
-    });
-    manager.syncGeometry({
-      rect: { x: 280, y: 64, width: 800, height: 520, visible: false },
-      stageMode: 'reader',
-      activeTarget: null,
-      occlusionCount: 0,
-    });
-    const r4 = await p4;
-    expect(r4.committed).toBe(false);
-    expect(Object.fromEntries(trackedEvents.map((ev) => [ev, mediaWc.listenerCount(ev)]))).toEqual(
-      beforeCancelListeners
-    );
-    mediaWc.loadHook = undefined;
-
-    // 14. Round 20 regressions (`P1-05` earlier redirect hop commits rejected after later redirect & `P2-02` same-URL supersession preserves YouTube -> Google auth eligibility):
-    //     (a) Replacement C redirects to D (`will-redirect` to D), then earlier hop C emits `did-navigate` -> MUST reject (`P1-05`)!
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=REDIRECTB01') {
-        const repC = 'https://www.youtube.com/watch?v=REDIRECTB01&themeRefresh=1';
-        const hopD = 'https://www.youtube.com/watch?v=REDIRECTB01&themeRefresh=1&app=desktop';
-        mediaWc.emit('will-frame-navigate', {
-          url: repC,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        setTimeout(() => {
-          mediaWc.emit('will-redirect', { isMainFrame: true }, hopD, false, true);
-          // Superseded earlier hop C commits instead of D!
-          mediaWc.currentUrl = repC;
-          mediaWc.emit('did-navigate', {}, repC);
-          mediaWc.loading = false;
-          mediaWc.emit('did-stop-loading');
-        }, 10);
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repC}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    await expect(
-      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=REDIRECTB01', { timeoutMs: 2000 })
-    ).rejects.toThrow(/ERR_ABORTED/);
-    expect(manager.getSnapshot().activeTarget).toBeNull();
-    await new Promise((r) => setTimeout(r, 15));
-
-    //     (b) Original B redirects directly to D (`will-redirect` to D), then earlier B emits `did-navigate` -> MUST reject (`P1-05`)!
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=REDIRECTB02') {
-        const hopD = 'https://www.youtube.com/watch?v=REDIRECTB02&app=desktop';
-        mediaWc.emit('will-redirect', { isMainFrame: true }, hopD, false, true);
-        setTimeout(() => {
-          mediaWc.currentUrl = u;
-          mediaWc.emit('did-navigate', {}, u);
-          mediaWc.loading = false;
-          mediaWc.emit('did-stop-loading');
-        }, 10);
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${u}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    await expect(
-      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=REDIRECTB02', { timeoutMs: 2000 })
-    ).rejects.toThrow(/ERR_ABORTED/);
-    expect(manager.getSnapshot().activeTarget).toBeNull();
-    await new Promise((r) => setTimeout(r, 15));
-
-    //     (c) Replacement C redirects to D (`will-redirect` to D), and latest hop D commits -> SUCCEEDS cleanly (`P1-05`)!
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=REDIRECTB03') {
-        const repC = 'https://www.youtube.com/watch?v=REDIRECTB03&themeRefresh=1';
-        const hopD = 'https://www.youtube.com/watch?v=REDIRECTB03&themeRefresh=1&app=desktop';
-        mediaWc.emit('will-frame-navigate', {
-          url: repC,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        setTimeout(() => {
-          mediaWc.emit('will-redirect', { isMainFrame: true }, hopD, false, true);
-          mediaWc.currentUrl = hopD;
-          mediaWc.emit('did-navigate', {}, hopD);
-          mediaWc.loading = false;
-          mediaWc.emit('did-finish-load');
-          mediaWc.emit('did-stop-loading');
-        }, 10);
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repC}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    const hopDSnap = await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=REDIRECTB03', {
-      timeoutMs: 2000,
-    });
-    expect(hopDSnap.committed).toBe(true);
-    expect(hopDSnap.currentUrl).toBe(
-      'https://www.youtube.com/watch?v=REDIRECTB03&themeRefresh=1&app=desktop'
-    );
-    mediaWc.loadHook = undefined;
-
-    //     (d) Two consecutive identical YouTube `safeLoadMediaURL` calls from `about:blank` MUST preserve `pendingMediaMainFrameUrl`
-    //         for the active second load so an immediate Google sign-in redirect is ALLOWED (`P2-02`)!
-    manager.closeEmbeddedStage();
-    mediaWc.currentUrl = 'about:blank';
-    let resolveSecondIdenticalLoad!: () => void;
-    let identicalCallIdx = 0;
-    mediaWc.loadHook = () => {
-      identicalCallIdx += 1;
-      if (identicalCallIdx === 1) {
-        return new Promise<void>(() => {
-          // First load never settles natively; cancelled when second identical load starts
-        });
-      }
-      return new Promise<void>((resolve) => {
-        resolveSecondIdenticalLoad = () => {
-          mediaWc.currentUrl = 'https://accounts.google.com/ServiceLogin?service=youtube';
-          mediaWc.loading = false;
-          resolve();
-        };
-      });
-    };
-    const sameUrlFirst = manager.safeLoadMediaURL('https://www.youtube.com/feed/channels', {
-      timeoutMs: 5000,
-    });
-    const sameUrlSecond = manager.safeLoadMediaURL('https://www.youtube.com/feed/channels', {
-      timeoutMs: 5000,
-    });
-    const firstSameSnap = await sameUrlFirst;
-    expect(firstSameSnap.committed).toBe(false);
-    // Now, while `sameUrlSecond` is still pending and `mediaWc.getURL()` is still `'about:blank'`,
-    // emit a top-level main-frame redirect to Google sign-in: MUST NOT be prevented!
-    let googleAuthRedirectPrevented = false;
-    mediaWc.emit(
-      'will-navigate',
-      {
-        preventDefault: () => {
-          googleAuthRedirectPrevented = true;
-        },
-      },
-      'https://accounts.google.com/ServiceLogin?service=youtube'
-    );
-    expect(googleAuthRedirectPrevented).toBe(false);
-    resolveSecondIdenticalLoad();
-    const secondSameSnap = await sameUrlSecond;
-    expect(secondSameSnap.committed).toBe(true);
-    mediaWc.loadHook = undefined;
-
-    // 15. Round 21 regressions (`P2-02` cross-provider pending YouTube/Spotify authentication context & `P2-03` delayed earlier-hop ERR_ABORTED after latest commit):
-    //     (a) Committed Spotify document -> pending YouTube navigation -> Google sign-in redirect MUST BE ALLOWED (`P2-02`)!
-    await manager.safeLoadMediaURL('https://open.spotify.com/collection/podcasts', {
-      timeoutMs: 2000,
-    });
-    expect(mediaWc.getURL()).toBe('https://open.spotify.com/collection/podcasts');
-    let resolveYtFromSpotify!: () => void;
-    mediaWc.loadHook = () =>
-      new Promise<void>((resolve) => {
-        resolveYtFromSpotify = () => {
-          mediaWc.currentUrl = 'https://accounts.google.com/ServiceLogin?service=youtube';
-          mediaWc.loading = false;
-          resolve();
-        };
-      });
-    const pendingYtAfterSpotify = manager.safeLoadMediaURL(
-      'https://www.youtube.com/feed/channels',
-      { timeoutMs: 5000 }
-    );
-    let spotifyToYtAuthPrevented = false;
-    mediaWc.emit(
-      'will-navigate',
-      {
-        preventDefault: () => {
-          spotifyToYtAuthPrevented = true;
-        },
-      },
-      'https://accounts.google.com/ServiceLogin?service=youtube'
-    );
-    expect(spotifyToYtAuthPrevented).toBe(false);
-    resolveYtFromSpotify();
-    expect((await pendingYtAfterSpotify).committed).toBe(true);
-    mediaWc.loadHook = undefined;
-
-    //     (b) Committed YouTube document -> pending Spotify navigation -> Google sign-in redirect MUST BE BLOCKED (`P2-02`)!
-    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
-      timeoutMs: 2000,
-    });
-    expect(mediaWc.getURL()).toBe('https://www.youtube.com/watch?v=AAAAAAAAAAA');
-    let resolveSpotifyFromYt!: () => void;
-    mediaWc.loadHook = () =>
-      new Promise<void>((resolve) => {
-        resolveSpotifyFromYt = () => {
-          mediaWc.currentUrl = 'https://open.spotify.com/collection/podcasts';
-          mediaWc.loading = false;
-          resolve();
-        };
-      });
-    const pendingSpotifyAfterYt = manager.safeLoadMediaURL(
-      'https://open.spotify.com/collection/podcasts',
-      { timeoutMs: 5000 }
-    );
-    let ytToSpotifyAuthPrevented = false;
-    mediaWc.emit(
-      'will-navigate',
-      {
-        preventDefault: () => {
-          ytToSpotifyAuthPrevented = true;
-        },
-      },
-      'https://accounts.google.com/ServiceLogin?service=youtube'
-    );
-    expect(ytToSpotifyAuthPrevented).toBe(true);
-    resolveSpotifyFromYt();
-    expect((await pendingSpotifyAfterYt).committed).toBe(true);
-    mediaWc.loadHook = undefined;
-
-    //     (c) Pending YouTube navigation redirects in-tab to Spotify, then attempts Google sign-in -> MUST BE BLOCKED (`P2-02`)!
-    let resolveCrossHop!: () => void;
-    mediaWc.loadHook = () =>
-      new Promise<void>((resolve) => {
-        resolveCrossHop = () => {
-          mediaWc.currentUrl = 'https://open.spotify.com/collection/podcasts';
-          mediaWc.loading = false;
-          resolve();
-        };
-      });
-    const pendingCrossHop = manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
-      timeoutMs: 5000,
-    });
-    mediaWc.emit(
-      'will-redirect',
-      { isMainFrame: true, preventDefault: () => {} },
-      'https://open.spotify.com/collection/podcasts',
-      false,
-      true
-    );
-    let postCrossHopGooglePrevented = false;
-    mediaWc.emit(
-      'will-navigate',
-      {
-        preventDefault: () => {
-          postCrossHopGooglePrevented = true;
-        },
-      },
-      'https://accounts.google.com/ServiceLogin?service=youtube'
-    );
-    expect(postCrossHopGooglePrevented).toBe(true);
-    resolveCrossHop();
-    await pendingCrossHop;
-    mediaWc.loadHook = undefined;
-
-    //     (d) Replacement C redirects to D, D commits (`did-navigate` to D), and then earlier hop C emits delayed `ERR_ABORTED`
-    //         -> MUST preserve D's valid commit and resolve (`committed: true`) (`P2-03`)!
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=STALEABRT01') {
-        const repC = 'https://www.youtube.com/watch?v=STALEABRT01&themeRefresh=1';
-        const hopD = 'https://www.youtube.com/watch?v=STALEABRT01&themeRefresh=1&app=desktop';
-        mediaWc.emit('will-frame-navigate', {
-          url: repC,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        setTimeout(() => {
-          mediaWc.emit('will-redirect', { isMainFrame: true }, hopD, false, true);
-          mediaWc.currentUrl = hopD;
-          mediaWc.emit('did-navigate', {}, hopD);
-          // Delayed abort arrives for earlier superseded hop C AFTER D has already committed!
-          mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', repC, true);
-          mediaWc.loading = false;
-          mediaWc.emit('did-finish-load');
-          mediaWc.emit('did-stop-loading');
-        }, 10);
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${repC}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    const staleAbortSnap = await manager.safeLoadMediaURL(
-      'https://www.youtube.com/watch?v=STALEABRT01',
-      { timeoutMs: 2000 }
-    );
-    expect(staleAbortSnap.committed).toBe(true);
-    expect(staleAbortSnap.currentUrl).toBe(
-      'https://www.youtube.com/watch?v=STALEABRT01&themeRefresh=1&app=desktop'
-    );
-    mediaWc.loadHook = undefined;
-
-    // 16. Round 22 regressions (`P2-02` page-link-initiated cross-provider authentication context & `P2-03` pre-setImmediate target failure/abort):
-    //     (a) Committed Spotify -> page-link `will-navigate` to YouTube -> redirect to Google sign-in MUST BE ALLOWED (`P2-02`)!
-    await manager.safeLoadMediaURL('https://open.spotify.com/collection/podcasts', {
-      timeoutMs: 2000,
-    });
-    expect(mediaWc.getURL()).toBe('https://open.spotify.com/collection/podcasts');
-    let pageLinkToYtPrevented = false;
-    mediaWc.emit(
-      'will-navigate',
-      {
-        preventDefault: () => {
-          pageLinkToYtPrevented = true;
-        },
-      },
-      'https://www.youtube.com/watch?v=AAAAAAAAAAA'
-    );
-    expect(pageLinkToYtPrevented).toBe(false);
-    let pageLinkSpotifyToYtGooglePrevented = false;
-    mediaWc.emit(
-      'will-redirect',
-      {
-        isMainFrame: true,
-        preventDefault: () => {
-          pageLinkSpotifyToYtGooglePrevented = true;
-        },
-      },
-      'https://accounts.google.com/ServiceLogin?service=youtube',
-      false,
-      true
-    );
-    expect(pageLinkSpotifyToYtGooglePrevented).toBe(false);
-    mediaWc.emit('did-stop-loading');
-
-    //     (b) Committed YouTube -> page-link `will-navigate` to Spotify -> redirect to Google sign-in MUST BE BLOCKED (`P2-02`)!
-    await manager.safeLoadMediaURL('https://www.youtube.com/watch?v=AAAAAAAAAAA', {
-      timeoutMs: 2000,
-    });
-    expect(mediaWc.getURL()).toBe('https://www.youtube.com/watch?v=AAAAAAAAAAA');
-    let pageLinkToSpotifyPrevented = false;
-    mediaWc.emit(
-      'will-navigate',
-      {
-        preventDefault: () => {
-          pageLinkToSpotifyPrevented = true;
-        },
-      },
-      'https://open.spotify.com/collection/podcasts'
-    );
-    expect(pageLinkToSpotifyPrevented).toBe(false);
-    let pageLinkYtToSpotifyGooglePrevented = false;
-    mediaWc.emit(
-      'will-redirect',
-      {
-        isMainFrame: true,
-        preventDefault: () => {
-          pageLinkYtToSpotifyGooglePrevented = true;
-        },
-      },
-      'https://accounts.google.com/ServiceLogin?service=youtube',
-      false,
-      true
-    );
-    expect(pageLinkYtToSpotifyGooglePrevented).toBe(true);
-    mediaWc.emit('did-stop-loading');
-
-    //     (c) Target D commits AND synchronously aborts (`-3`) BEFORE `setImmediate` yields -> MUST BE REJECTED (`P2-03`)!
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=EARLYFAIL01') {
-        const hopD = 'https://www.youtube.com/watch?v=EARLYFAIL01&themeRefresh=1';
-        mediaWc.emit('will-frame-navigate', {
-          url: hopD,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        mediaWc.currentUrl = hopD;
-        mediaWc.emit('did-navigate', {}, hopD);
-        // Immediate abort of hopD BEFORE initial loadURL rejection yields through setImmediate!
-        mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', hopD, true);
-        mediaWc.loading = false;
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${u}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    await expect(
-      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=EARLYFAIL01', { timeoutMs: 2000 })
-    ).rejects.toThrow(/ERR_ABORTED/);
-    expect(manager.getSnapshot().activeTarget).toBeNull();
-
-    //     (d) Target D commits AND synchronously fails with network error (`-101`) BEFORE `setImmediate` yields -> MUST BE REJECTED (`P2-03`)!
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=EARLYFAIL02') {
-        const hopD = 'https://www.youtube.com/watch?v=EARLYFAIL02&themeRefresh=1';
-        mediaWc.emit('will-frame-navigate', {
-          url: hopD,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        mediaWc.currentUrl = hopD;
-        mediaWc.emit('did-navigate', {}, hopD);
-        mediaWc.emit('did-fail-load', {}, -101, 'ERR_CONNECTION_RESET', hopD, true);
-        mediaWc.loading = false;
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${u}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    await expect(
-      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=EARLYFAIL02', { timeoutMs: 2000 })
-    ).rejects.toThrow(/ERR_CONNECTION_RESET/);
-    expect(manager.getSnapshot().activeTarget).toBeNull();
-    mediaWc.loadHook = undefined;
-
-    // 17. Round 23 regressions (`P2-02` committed Google auth rollback on canceled non-Google departure & `P2-03` post-fragment cross-doc target failure):
-    //     (a) Committed Google auth document -> page-initiated `will-navigate` to Spotify -> canceled before commit -> Google auth continuation MUST BE ALLOWED (`P2-02`)!
-    await manager.safeLoadMediaURL('https://accounts.google.com/ServiceLogin?service=youtube', {
-      allowGoogleAuth: true,
-      timeoutMs: 2000,
-    });
-    expect(mediaWc.getURL()).toBe('https://accounts.google.com/ServiceLogin?service=youtube');
-    let departureToSpotifyPrevented = false;
-    mediaWc.emit(
-      'will-navigate',
-      {
-        preventDefault: () => {
-          departureToSpotifyPrevented = true;
-        },
-      },
-      'https://open.spotify.com/collection/podcasts'
-    );
-    expect(departureToSpotifyPrevented).toBe(false);
-    // While Spotify departure is still pending, an unauthenticated redirect to Google from Spotify MUST remain blocked!
-    let googleDuringPendingSpotifyPrevented = false;
-    mediaWc.emit(
-      'will-redirect',
-      {
-        isMainFrame: true,
-        preventDefault: () => {
-          googleDuringPendingSpotifyPrevented = true;
-        },
-      },
-      'https://accounts.google.com/v3/signin/identifier',
-      false,
-      true
-    );
-    expect(googleDuringPendingSpotifyPrevented).toBe(true);
-    // Cancel the pending Spotify departure without committing (`mediaWc.getURL()` remains on Google auth)
-    mediaWc.loading = false;
-    mediaWc.emit(
-      'did-fail-load',
-      {},
-      -3,
-      'ERR_ABORTED',
-      'https://open.spotify.com/collection/podcasts',
-      true
-    );
-    mediaWc.emit('did-stop-loading');
-    // Now continuing Google sign-in from the still-committed Google auth page MUST BE ALLOWED!
-    let googleContinuationAfterCancelPrevented = false;
-    mediaWc.emit(
-      'will-navigate',
-      {
-        preventDefault: () => {
-          googleContinuationAfterCancelPrevented = true;
-        },
-      },
-      'https://accounts.google.com/v3/signin/challenge'
-    );
-    expect(googleContinuationAfterCancelPrevented).toBe(false);
-    mediaWc.currentUrl = 'https://accounts.google.com/v3/signin/challenge';
-    mediaWc.emit('did-navigate', {}, 'https://accounts.google.com/v3/signin/challenge');
-    mediaWc.emit('did-stop-loading');
-
-    //     (b) Programmatic `safeLoadMediaURL` to Spotify that aborts before committing ALSO restores committed Google auth (`P2-02`)!
-    mediaWc.loadHook = async () => {
-      mediaWc.loading = false;
-      throw Object.assign(
-        new Error("ERR_ABORTED (-3) loading 'https://open.spotify.com/collection/podcasts'"),
-        { errno: -3, code: 'ERR_ABORTED' }
-      );
-    };
-    await expect(
-      manager.safeLoadMediaURL('https://open.spotify.com/collection/podcasts', { timeoutMs: 2000 })
-    ).rejects.toThrow(/ERR_ABORTED/);
-    mediaWc.loadHook = undefined;
-    let googleContAfterFailedProgrammaticPrevented = false;
-    mediaWc.emit(
-      'will-navigate',
-      {
-        preventDefault: () => {
-          googleContAfterFailedProgrammaticPrevented = true;
-        },
-      },
-      'https://accounts.google.com/v3/signin/pwd'
-    );
-    expect(googleContAfterFailedProgrammaticPrevented).toBe(false);
-    mediaWc.emit('did-stop-loading');
-
-    //     (c) Latest target `hopD` commits, emits `did-navigate-in-page` (`#fragment`), and then underlying cross-doc `hopD` aborts (`-3`) -> MUST REJECT (`P2-03`)!
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=FRAGFAIL001') {
-        const hopD = 'https://www.youtube.com/watch?v=FRAGFAIL001&themeRefresh=1';
-        const hopDFrag = `${hopD}#t=30s`;
-        mediaWc.emit('will-frame-navigate', {
-          url: hopD,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        setTimeout(() => {
-          mediaWc.currentUrl = hopD;
-          mediaWc.emit('did-navigate', {}, hopD);
-          mediaWc.currentUrl = hopDFrag;
-          mediaWc.emit('did-navigate-in-page', {}, hopDFrag, true);
-          // Underlying cross-document URL `hopD` (without `#t=30s`) aborts!
-          mediaWc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', hopD, true);
-          mediaWc.loading = false;
-          mediaWc.emit('did-stop-loading');
-        }, 10);
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${u}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    await expect(
-      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=FRAGFAIL001', { timeoutMs: 2000 })
-    ).rejects.toThrow(/ERR_ABORTED/);
-
-    //     (d) Latest target `hopD` commits, emits `did-navigate-in-page` (`#fragment`), and then underlying cross-doc `hopD` reports network failure (`-101`) -> MUST REJECT (`P2-03`)!
-    mediaWc.loadHook = async (u) => {
-      if (u === 'https://www.youtube.com/watch?v=FRAGFAIL002') {
-        const hopD = 'https://www.youtube.com/watch?v=FRAGFAIL002&themeRefresh=1';
-        const hopDFrag = `${hopD}#t=45s`;
-        mediaWc.emit('will-frame-navigate', {
-          url: hopD,
-          isMainFrame: true,
-          preventDefault: () => {},
-        });
-        setTimeout(() => {
-          mediaWc.currentUrl = hopD;
-          mediaWc.emit('did-navigate', {}, hopD);
-          mediaWc.currentUrl = hopDFrag;
-          mediaWc.emit('did-navigate-in-page', {}, hopDFrag, true);
-          mediaWc.emit('did-fail-load', {}, -101, 'ERR_CONNECTION_RESET', hopD, true);
-          mediaWc.loading = false;
-          mediaWc.emit('did-stop-loading');
-        }, 10);
-        throw Object.assign(new Error(`ERR_ABORTED (-3) loading '${u}'`), {
-          errno: -3,
-          code: 'ERR_ABORTED',
-        });
-      }
-    };
-    await expect(
-      manager.safeLoadMediaURL('https://www.youtube.com/watch?v=FRAGFAIL002', { timeoutMs: 2000 })
-    ).rejects.toThrow(/ERR_CONNECTION_RESET/);
-    mediaWc.loadHook = undefined;
-
-    manager.destroy();
+    await manager.destroy();
   }, 20_000);
+
+  const video = (id: string) => 'https://www.youtube.com/watch?v=' + id;
+  const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const slot = { x: 500, y: 100, width: 700, height: 600, visible: true };
+  const geometry = {
+    rect: slot,
+    stageMode: 'embed',
+    activeTarget: 'media',
+    occlusionCount: 0,
+  } as const;
+  const hang = () => new Promise<never>(() => {});
+
+  async function pool(
+    options: ConstructorParameters<
+      typeof import('../src/electron/media-views.js').MediaViewsManager
+    >[4] = {}
+  ) {
+    const { MediaViewsManager } = await import('../src/electron/media-views.js');
+    const win = Object.assign(new EventEmitter(), {
+      webContents: Object.assign(new MockWebContents(), { getZoomFactor: () => 1 }),
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      isDestroyed: () => false,
+      isFullScreen: () => false,
+      setFullScreen: vi.fn(),
+      close: vi.fn(),
+      getContentBounds: () => ({ width: 1440, height: 900 }),
+    });
+    const changed = vi.fn();
+    const shortcut = vi.fn();
+    const manager = new MediaViewsManager(win as never, os.tmpdir(), shortcut, changed, options);
+    manager.syncGeometry(geometry);
+    return { manager, win, changed, shortcut };
+  }
+
+  it('paints on navigation start even when loadURL never settles, without a post-commit timeout', async () => {
+    const { manager, changed } = await pool();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const url = 'https://www.bilibili.com/video/BV1ekUSzqE8f';
+    MockWebContents.nextLoad = hang;
+    const pending = manager.safeLoadMediaURL(url, { itemId: 'one', timeoutMs: 25_000 });
+    const view = createdViews.at(-1)!;
+    const wc = view.webContents;
+    expect(view.visible).toBe(true);
+    expect(view.bounds).toEqual({ x: 500, y: 100, width: 700, height: 600 });
+    expect(await pending).toMatchObject({ currentUrl: url, visible: true, isLoading: true });
+    wc.currentUrl = url;
+    wc.emit('did-navigate', {}, url);
+    wc.emit('dom-ready');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(manager.getSnapshot()).toMatchObject({
+      activeTarget: 'media',
+      visible: true,
+      tabs: [{ itemId: 'one', isLoading: true }],
+    });
+    wc.loading = false;
+    wc.emit('did-stop-loading');
+    expect(changed).toHaveBeenLastCalledWith(expect.objectContaining({ isLoading: false }));
+    await manager.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('admits before allocation, reuses the same URL or item, and retires the least recently used of five', async () => {
+    const saveMediaProgress = vi.fn();
+    const { manager, win, shortcut } = await pool({ saveMediaProgress });
+    await expect(manager.safeLoadMediaURL('https://evil.example/')).rejects.toThrow(/allowlist/);
+    expect(createdViews).toHaveLength(1); // PDF only
+    const ids: string[] = [];
+    for (const id of ['A', 'B', 'C', 'D', 'E']) {
+      const snap = await manager.safeLoadMediaURL(video(id), { itemId: id, title: 'Video ' + id });
+      const view = createdViews.at(-1)!;
+      ids.push(snap.activeTabId!);
+      expect(view.ctorOptions).toMatchObject({
+        webPreferences: {
+          session: manager.mediaSession,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+        },
+      });
+      expect(view.webContents.listenerCount('will-redirect')).toBe(1);
+      expect(view.webContents.listenerCount('will-frame-navigate')).toBe(1);
+      expect(view.webContents.listenerCount('will-attach-webview')).toBe(1);
+      expect(view.webContents.listenerCount('did-fail-load')).toBe(1);
+      expect(view.webContents.listenerCount('did-navigate')).toBe(1);
+      expect(view.webContents.listenerCount('will-navigate')).toBe(1);
+    }
+    const [, a, b, c, , e] = createdViews;
+    expect(manager.switchMediaTab(ids[0]).activeTabId).toBe(ids[0]);
+    expect(a.visible).toBe(true);
+    expect(e.visible).toBe(false);
+    a.webContents.focus();
+    e.webContents.blur();
+    expect(manager.getSnapshot().embeddedFocused).toBe(true);
+    e.webContents.emit('enter-html-full-screen');
+    expect(manager.getSnapshot().htmlFullscreen).toBe(false);
+    a.webContents.emit(
+      'before-input-event',
+      { preventDefault() {} },
+      { type: 'keyDown', key: 'j', control: true }
+    );
+    expect(shortcut).toHaveBeenCalledWith('toggle-copilot');
+    const reused = await manager.safeLoadMediaURL(video('A') + '&t=37', { itemId: 'A' });
+    expect(reused.activeTabId).toBe(ids[0]);
+    expect((await manager.safeLoadMediaURL(video('A'))).activeTabId).toBe(ids[0]);
+    expect(a.webContents.loads).toHaveLength(1);
+    await expect(manager.safeLoadMediaURL('file:///etc/passwd', { itemId: 'A' })).rejects.toThrow();
+    b.webContents.executeJavaScript.mockResolvedValue({ currentTimeSec: 12, durationSec: 90 });
+    const sixth = await manager.safeLoadMediaURL(video('F'), { itemId: 'F' });
+    expect(sixth.tabs.map((tab) => tab.itemId)).toEqual(['A', 'C', 'D', 'E', 'F']);
+    expect(saveMediaProgress).toHaveBeenCalledWith({
+      itemId: 'B',
+      positionSec: 12,
+      durationSec: 90,
+    });
+    expect(b.webContents.destroyed).toBe(true);
+    expect(win.contentView.removeChildView).toHaveBeenCalledWith(b);
+    expect(() => manager.switchMediaTab(ids[1])).toThrow();
+    expect((await manager.closeMediaTab(ids[2])).activeTabId).toBe(sixth.activeTabId);
+    expect(c.webContents.destroyed).toBe(true);
+    expect((await manager.closeMediaTab(sixth.activeTabId!)).activeTabId).toBe(ids[0]);
+    const before = manager.getSnapshot();
+    await manager.withBackgroundMediaDocument(
+      'https://open.spotify.com/collection/podcasts',
+      async (wc) => {
+        expect(manager.getSnapshot()).toEqual(before);
+        expect(createdViews.at(-1)?.visible).toBe(false);
+        expect(wc).not.toBe(a.webContents);
+      }
+    );
+    expect(createdViews.at(-1)!.webContents.destroyed).toBe(true);
+    await manager.destroy();
+    expect(createdViews.every((v) => v.webContents.destroyed)).toBe(true);
+  });
+
+  it('bounds uncommitted login loads, eviction reads and closing a single-tab pool', async () => {
+    const { manager, changed } = await pool({ maxTabs: 1 });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    MockWebContents.nextLoad = hang;
+    await manager.safeLoadMediaURL('https://www.youtube.com/feed/channels', { timeoutMs: 500 });
+    const failed = createdViews.at(-1)!;
+    await vi.advanceTimersByTimeAsync(510);
+    expect(changed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        navigationError: 'ERR_TIMED_OUT',
+        stageResetToReader: true,
+      })
+    );
+    expect(failed.webContents.destroyed).toBe(true);
+    await manager.safeLoadMediaURL(video('A'));
+    const first = createdViews.at(-1)!;
+    first.webContents.executeJavaScript.mockImplementation(hang);
+    const next = await manager.safeLoadMediaURL(video('B'));
+    expect(first.visible).toBe(false);
+    expect(next.tabs).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(800);
+    expect(first.webContents.destroyed).toBe(true);
+    expect(await manager.closeMediaTab(next.activeTabId!)).toMatchObject({
+      activeTabId: null,
+      activeTarget: null,
+      tabs: [],
+      visible: false,
+    });
+    await manager.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('pauses and samples on every hide, suppresses late autoplay, and flushes window close', async () => {
+    const saveMediaProgress = vi.fn();
+    const { manager, win } = await pool({ maxTabs: 2, saveMediaProgress });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const url = video('FIRST');
+    const first = await manager.safeLoadMediaURL(url, { itemId: 'A' });
+    const wc = createdViews.at(-1)!.webContents;
+    wc.executeJavaScript.mockResolvedValue({
+      currentTimeSec: 42,
+      durationSec: 81,
+      isPlaying: true,
+    });
+    wc.emit('media-started-playing');
+    expect(manager.getSnapshot().tabs[0].isPlaying).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(wc.executeJavaScript).toHaveBeenCalledWith(expect.stringContaining('pause = false'));
+    expect(saveMediaProgress).toHaveBeenCalledWith({
+      itemId: 'A',
+      positionSec: 42,
+      durationSec: 81,
+    });
+    const checkPaused = async () => {
+      await tick();
+      expect(wc.muted).toBe(true);
+      expect(wc.executeJavaScript).toHaveBeenLastCalledWith(
+        expect.stringContaining('pause = true')
+      );
+      expect(manager.getSnapshot().tabs[0]).toMatchObject({ positionSec: 42, isPlaying: false });
+      expect(wc.destroyed).toBe(false);
+      wc.executeJavaScript.mockClear();
+    };
+    manager.setStageOcclusion(1);
+    await checkPaused();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(wc.executeJavaScript).not.toHaveBeenCalled();
+    wc.emit('media-started-playing');
+    await checkPaused();
+    manager.setStageOcclusion(0);
+    expect(wc.muted).toBe(false);
+    manager.closeEmbeddedStage();
+    await checkPaused();
+    expect((await manager.safeLoadMediaURL(url)).activeTabId).toBe(first.activeTabId);
+    manager.syncGeometry({ ...geometry, stageMode: 'reader', activeTarget: null });
+    await checkPaused();
+    manager.syncGeometry(geometry);
+    manager.switchMediaTab(first.activeTabId!);
+    await manager.safeLoadPdfURL('https://arxiv.org/pdf/2501.00001.pdf');
+    await checkPaused();
+    manager.switchMediaTab(first.activeTabId!);
+    await manager.safeLoadMediaURL(video('SECOND'));
+    await checkPaused();
+    manager.switchMediaTab(first.activeTabId!);
+    expect(wc.loads).toEqual([url]);
+    wc.executeJavaScript.mockResolvedValue({ currentTimeSec: 65, durationSec: 81 });
+    const preventDefault = vi.fn();
+    win.emit('close', { preventDefault });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    await tick();
+    expect(saveMediaProgress).toHaveBeenLastCalledWith({
+      itemId: 'A',
+      positionSec: 65,
+      durationSec: 81,
+    });
+    expect(wc.destroyed).toBe(true);
+    expect(win.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('seeks once on DOM readiness even if ledger lookup completes late, never re-seeks warm tabs', async () => {
+    type Progress = import('../src/shared/types.js').MediaProgress;
+    let resolve!: (value: Progress) => void;
+    const getMediaProgress = vi.fn(
+      () =>
+        new Promise<Progress>((r) => {
+          resolve = r;
+        })
+    );
+    const { manager } = await pool({ getMediaProgress });
+    MockWebContents.nextLoad = hang;
+    const url = video('resume');
+    const first = await manager.safeLoadMediaURL(url, { itemId: 'item' });
+    const wc = createdViews.at(-1)!.webContents;
+    wc.executeJavaScript.mockResolvedValue(true);
+    wc.emit('did-navigate', {}, url);
+    wc.emit('dom-ready');
+    resolve({ itemId: 'item', positionSec: 263, durationSec: 360, updatedAt: '' });
+    await tick();
+    expect(wc.executeJavaScript).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('position = 263')
+    );
+    expect(manager.getSnapshot().tabs[0].resumedFromSec).toBe(263);
+    wc.emit('did-finish-load');
+    manager.closeEmbeddedStage();
+    manager.switchMediaTab(first.activeTabId!);
+    await tick();
+    expect(
+      wc.executeJavaScript.mock.calls.filter(([code]) => code.includes('currentTime = position'))
+    ).toHaveLength(1);
+    expect(getMediaProgress).toHaveBeenCalledOnce();
+    await manager.destroy();
+  });
+
+  it('keeps Google eligibility local to the pending or committed provider in each tab', async () => {
+    const { manager } = await pool();
+    const google = 'https://accounts.google.com/ServiceLogin';
+    const spotify = 'https://open.spotify.com/collection/podcasts';
+    const youtube = video('Auth');
+    const attempt = (wc: MockWebContents, url: string, main = true, event = 'will-redirect') => {
+      const preventDefault = vi.fn();
+      wc.emit(event, { preventDefault }, url, false, main);
+      return !preventDefault.mock.calls.length;
+    };
+    await manager.safeLoadMediaURL(google, { allowGoogleAuth: true });
+    const auth = createdViews.at(-1)!.webContents;
+    await manager.safeLoadMediaURL(spotify);
+    const other = createdViews.at(-1)!.webContents;
+    expect(attempt(other, google)).toBe(false);
+    expect(attempt(auth, google + '/step')).toBe(true);
+    expect(attempt(auth, spotify, true, 'will-navigate')).toBe(true);
+    expect(attempt(auth, google)).toBe(false);
+    auth.emit('did-stop-loading');
+    expect(attempt(auth, google + '/continue')).toBe(true);
+    expect(attempt(auth, spotify)).toBe(true);
+    auth.emit('did-navigate', {}, spotify);
+    expect(attempt(auth, google)).toBe(false);
+    expect(attempt(other, youtube, true, 'will-navigate')).toBe(true);
+    expect(attempt(other, google, false)).toBe(false);
+    expect(attempt(other, google)).toBe(true);
+    MockWebContents.nextLoad = hang;
+    const first = manager.safeLoadMediaURL(youtube);
+    const same = manager.safeLoadMediaURL(youtube);
+    const yt = createdViews.at(-1)!.webContents;
+    expect((await first).committed).toBe(false);
+    expect((await same).committed).toBe(true);
+    expect(yt.loads).toEqual([youtube]);
+    expect(attempt(yt, google, false)).toBe(false);
+    expect(attempt(yt, google)).toBe(true);
+    expect(attempt(yt, spotify)).toBe(true);
+    expect(attempt(yt, google)).toBe(false);
+    expect(manager.getSnapshot().activeTarget).toBeNull();
+    expect(attempt(yt, google)).toBe(false);
+    await manager.destroy();
+  });
+
+  it.each(['failure', 'redirect', 'earlier hop', 'unrelated', 'stale history', 'stale fragment'])(
+    'rolls back an uncommitted replacement on %s and ignores failures from hidden tabs',
+    async (scenario) => {
+      const { manager, changed } = await pool();
+      const a = await manager.safeLoadMediaURL(video('A'));
+      const original = video('B');
+      const latest = original + '&themeRefresh=1';
+      MockWebContents.nextLoad = hang;
+      await manager.safeLoadMediaURL(original);
+      const wc = createdViews.at(-1)!.webContents;
+      wc.emit('will-redirect', { isMainFrame: true }, latest, false, true);
+      wc.emit('did-fail-load', {}, -101, 'ERR_CONNECTION_RESET', original, true);
+      wc.emit('did-fail-load', {}, -101, 'ERR_CONNECTION_RESET', latest, false);
+      expect(manager.getSnapshot().visible).toBe(true);
+      if (scenario === 'redirect') {
+        const preventDefault = vi.fn();
+        wc.emit('will-redirect', { preventDefault }, 'https://evil.example/', false, true);
+        expect(preventDefault).toHaveBeenCalledOnce();
+      } else if (scenario === 'failure') {
+        wc.emit('did-fail-load', {}, -101, 'ERR_CONNECTION_RESET', latest, true);
+      } else {
+        wc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', latest, true);
+        const stale = scenario === 'earlier hop' ? original : video('A');
+        if (scenario.startsWith('stale'))
+          wc.emit(
+            'did-navigate-in-page',
+            {},
+            stale + (scenario === 'stale history' ? '&t=20' : '#chapter'),
+            true
+          );
+        else wc.emit('did-navigate', {}, stale);
+        wc.loading = false;
+        wc.emit('did-stop-loading');
+      }
+      expect(manager.getSnapshot().activeTabId).toBeNull();
+      expect(changed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          navigationError: expect.any(String),
+          stageResetToReader: true,
+        })
+      );
+      expect(manager.getSnapshot().tabs).toEqual(a.tabs);
+      MockWebContents.nextLoad = hang;
+      await manager.safeLoadMediaURL(video('C'));
+      const hidden = createdViews.at(-1)!.webContents;
+      manager.switchMediaTab(a.activeTabId!);
+      hidden.emit('did-fail-load', {}, -101, 'ERR_CONNECTION_RESET', video('C'), true);
+      expect(manager.getSnapshot()).toMatchObject({ activeTabId: a.activeTabId, visible: true });
+      await manager.destroy();
+    }
+  );
+
+  it('follows theme replacement without re-entrant stop and keeps a valid commit through late errors', async () => {
+    const { manager, changed } = await pool();
+    const original = video('Refresh');
+    const replacement = original + '&themeRefresh=1';
+    const latest = replacement + '&next=1';
+    MockWebContents.nextLoad = async function () {
+      this.emit('will-frame-navigate', { url: replacement, isMainFrame: true });
+      this.emit('will-redirect', { isMainFrame: true }, latest, false, true);
+      throw Object.assign(Error('ERR_ABORTED'), { errno: -3 });
+    };
+    const opened = manager.safeLoadMediaURL(original, { itemId: 'item' });
+    const wc = createdViews.at(-1)!.webContents;
+    const stop = vi.spyOn(wc, 'stop');
+    await opened;
+    const preventDefault = vi.fn();
+    wc.emit('will-frame-navigate', {
+      url: 'https://accounts.google.com/',
+      isMainFrame: false,
+      preventDefault,
+    });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(manager.getSnapshot().lastBlockedUrl).toBeNull();
+    wc.emit('did-navigate', {}, latest);
+    wc.emit('did-navigate-in-page', {}, original + '#chapter', true);
+    wc.emit('did-fail-load', {}, -3, 'ERR_ABORTED', replacement, true);
+    wc.emit('did-fail-load', {}, -101, 'ERR_CONNECTION_RESET', latest, true);
+    expect(changed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        navigationError: expect.stringContaining('ERR_CONNECTION_RESET'),
+        stageResetToReader: false,
+      })
+    );
+    expect(manager.getSnapshot()).toMatchObject({
+      visible: true,
+      currentUrl: original + '#chapter',
+    });
+    expect(stop).not.toHaveBeenCalled();
+    wc.emit('did-navigate-in-page', {}, video('Other'), true);
+    expect(manager.getSnapshot().tabs[0].itemId).toBeNull();
+    await manager.destroy();
+  });
+
+  it('leaves no temporary listeners after a background timeout or replacement abort', async () => {
+    const { manager } = await pool();
+    const initial = video('A');
+    const replacement = video('B');
+    const latest = video('C');
+    for (const scenario of ['hang', 'redirect hang', 'abort', 'fail', 'success']) {
+      MockWebContents.nextLoad = async function () {
+        if (scenario === 'hang') return hang();
+        this.emit('will-frame-navigate', { isMainFrame: true, url: replacement });
+        this.emit('will-redirect', { isMainFrame: true }, latest, false, true);
+        if (scenario !== 'redirect hang') {
+          this.currentUrl = latest;
+          this.emit('did-navigate', {}, latest);
+          this.currentUrl += '#fragment';
+          this.emit('did-navigate-in-page', {}, this.currentUrl, true);
+          if (scenario === 'fail')
+            this.emit('did-fail-load', {}, -101, 'ERR_CONNECTION_RESET', latest, true);
+          else
+            this.emit(
+              'did-fail-load',
+              {},
+              -3,
+              'ERR_ABORTED',
+              scenario === 'abort' ? latest : replacement,
+              true
+            );
+          this.loading = false;
+          this.emit('did-stop-loading');
+        }
+        throw Object.assign(Error('ERR_ABORTED'), { errno: -3 });
+      };
+      const result = manager.withBackgroundMediaDocument(initial, async (wc) => wc.getURL(), 50);
+      if (scenario === 'success') expect(await result).toBe(latest + '#fragment');
+      else await expect(result).rejects.toThrow(/ERR_ABORTED|ERR_CONNECTION_RESET|超时/);
+      const wc = createdViews.at(-1)!.webContents;
+      for (const event of [
+        'did-navigate',
+        'did-navigate-in-page',
+        'did-fail-load',
+        'did-stop-loading',
+      ])
+        expect(wc.listenerCount(event)).toBe(0);
+      expect(wc.destroyed).toBe(true);
+      expect(manager.getSnapshot().tabs).toHaveLength(0);
+    }
+    await manager.destroy();
+  });
 
   it('gates boot, early IPC and outbound events by origin and refreshes health on model changes', async () => {
     process.env.MERIDIAN_IMPORT_ONLY = '1';
@@ -2223,6 +1821,41 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     win.webContents.mainFrame.url = mainMod.allowedDistIndexFileUrl;
 
     const trustedEvent = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
+    const open = ipcHandlers.get('meridian:stage:loadEmbedded')!;
+    const select = ipcHandlers.get('meridian:stage:switchTab')!;
+    const close = ipcHandlers.get('meridian:stage:closeTab')!;
+    const payload = {
+      target: 'media',
+      url: video('Fixture'),
+      itemId: 'one',
+      platform: 'youtube',
+      title: 'One',
+    };
+    await expect(open(trustedEvent, { ...payload, expectedEpoch: -1 })).rejects.toThrow();
+    await expect(open(trustedEvent, { ...payload, allowGoogleAuth: 'true' })).rejects.toThrow();
+    await expect(open(trustedEvent, { ...payload, url: 'https://evil.example' })).rejects.toThrow(
+      /allowlist/
+    );
+    await expect(open(trustedEvent, { ...payload, expectedEpoch: 22 })).resolves.toMatchObject({
+      committed: false,
+      activeTabId: null,
+      tabs: [],
+    });
+    const loaded = (await open(trustedEvent, payload)) as { activeTabId: string };
+    const tabId = loaded.activeTabId;
+    await expect(select(trustedEvent, { tabId, url: payload.url })).rejects.toThrow();
+    await expect(close(trustedEvent, { tabId: '' })).rejects.toThrow();
+    await expect(close({ sender: win.webContents, senderFrame: {} }, { tabId })).rejects.toThrow(
+      /IPC rejected/
+    );
+    await expect(select(trustedEvent, { tabId })).resolves.toMatchObject({
+      activeTabId: tabId,
+      tabs: [{ id: tabId, itemId: 'one', platform: 'youtube', title: 'One' }],
+    });
+    await expect(close(trustedEvent, { tabId })).resolves.toMatchObject({
+      activeTabId: null,
+      tabs: [],
+    });
     // Neither provider resolves in this fixture. Bootstrap still returns the local ledger.
     const snapshot = await ipcHandlers.get('meridian:bootstrap')!(trustedEvent, {});
     expect(snapshot).toMatchObject({ seedReport: { totalItems: 2 }, dshStatus: { available: false } });
@@ -2387,7 +2020,9 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         { label: 'whitespace', value: '   \t\n  ', expectOffscreen: false, expectShow: true },
       ]) {
         createdWindows.length = 0;
-        createdViews.length = 0;
+        vi.useRealTimers();
+    MockWebContents.nextLoad = undefined;
+    createdViews.length = 0;
         ipcHandlers.clear();
         if (envCase.value === undefined) {
           delete process.env.MERIDIAN_VISUAL_GATE_OUT_DIR;

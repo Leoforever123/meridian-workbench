@@ -114,3 +114,18 @@ export function briefingRange(at: Date, period: 'daily' | 'weekly') {
   start.setDate(start.getDate() - 6);
   return day(start) + ' – ' + day(at);
 }
+
+export function videoIdentity(rawUrl: string) {
+  if (!URL.canParse(rawUrl)) return rawUrl;
+  const { hostname, pathname, searchParams } = new URL(rawUrl);
+  if (hostname === 'youtu.be') return 'youtube:' + pathname.split('/')[1];
+  if (/(^|\.)youtube\.com$/.test(hostname)) {
+    const id = searchParams.get('v') ?? pathname.match(/^\/(?:embed|shorts|live)\/([^/]+)/)?.[1];
+    if (id) return 'youtube:' + id;
+  }
+  if (/(^|\.)bilibili\.com$/.test(hostname)) {
+    const id = pathname.match(/\/video\/(BV[a-zA-Z0-9]+|av\d+)(?:\/|$)/i)?.[1];
+    if (id) return 'bilibili:' + id;
+  }
+  return rawUrl;
+}

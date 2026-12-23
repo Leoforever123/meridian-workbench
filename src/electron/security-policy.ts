@@ -720,8 +720,15 @@ export const IpcSchemas = {
     .object({
       target: z.enum(['media', 'pdf']),
       url: z.string().min(1).max(4096),
+      itemId: z.string().trim().min(1).max(4096).optional(),
+      title: z.string().max(4096).optional(),
+      platform: z.string().trim().min(1).max(64).optional(),
+      allowGoogleAuth: z.boolean().optional(),
+      expectedEpoch: z.number().int().nonnegative().safe().optional(),
     })
     .strict(),
+  switchTab: z.object({ tabId: z.string().trim().min(1).max(128) }).strict(),
+  closeTab: z.object({ tabId: z.string().trim().min(1).max(128) }).strict(),
   stageOcclusion: z
     .object({
       occlusionCount: z.number().int().min(0).max(100),

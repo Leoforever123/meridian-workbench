@@ -163,11 +163,12 @@ unset NODE_OPTIONS
 export MERIDIAN_ELECTRON_BIN="$ELECTRON_BIN"
 
 if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-  display_flags=(--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3)
+  display_flags=(--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 --disable-features=Vulkan)
 else
   display_flags=(--ozone-platform-hint=auto)
 fi
 for arg in ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; do
   if [[ "$arg" == --ozone-platform* ]]; then display_flags=(); break; fi
+  if [[ "$arg" == --disable-features* ]]; then display_flags=("${display_flags[@]:0:3}"); fi
 done
 exec "$ELECTRON_BIN" ${display_flags[@]+"${display_flags[@]}"} "$ROOT_DIR" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

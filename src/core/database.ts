@@ -15,6 +15,8 @@ import {
   type DiscoverySettings,
   DiscoverySettingsSchema,
   type FeedItem,
+  type MediaProgress,
+  type MediaProgressInput,
   type FulltextStatus,
   type ItemDigestGrounding,
   type ItemPartition,
@@ -232,7 +234,10 @@ export function visibleItem(unmuted = false): string {
     ${unmuted ? 'AND a.mute_from_all=0' : ''}))`;
 }
 
+export const PLAYBACK_JOIN = 'LEFT JOIN media_playback_progress mp ON mp.item_id=i.id';
 export const CARD_COLUMNS = `i.id, i.medium, i.revision, i.platform, i.canonical_external_id, i.partition,
+  mp.position_sec AS playback_position_sec, mp.duration_sec AS playback_duration_sec,
+  mp.updated_at AS playback_updated_at,
   i.venue, i.title, i.author, i.url, i.media_url, i.pdf_url, i.local_pdf_path, i.thumbnail_url,
   i.published_at, i.duration_sec, i.summary_text, i.fulltext_status, i.pages_count, i.transcript_kind,
   i.tags_json, i.metrics_json, i.discovery_json, i.ai_digest_md, i.ai_provenance, i.ai_model_id,
@@ -617,11 +622,51 @@ export class MeridianDatabase {
     if (hydrate) return this.getItemById(targetId)!;
   }
 
+  saveMediaProgress({ itemId, positionSec, durationSec }: MediaProgressInput): void {
+    if (
+      typeof itemId !== 'string' ||
+      !itemId.trim() ||
+      !Number.isFinite(positionSec) ||
+      positionSec < 0 ||
+      !Number.isFinite(durationSec) ||
+      durationSec <= 0 ||
+      positionSec > durationSec
+    )
+      return;
+    // A feed refresh can delete the item between sampling the player and this write.
+    this.db
+      .prepare(
+        `INSERT INTO media_playback_progress(item_id, position_sec, duration_sec, updated_at)
+      SELECT id, ?, ?, ? FROM items WHERE id=?
+      ON CONFLICT(item_id) DO UPDATE SET position_sec=excluded.position_sec,
+        duration_sec=excluded.duration_sec, updated_at=excluded.updated_at`
+      )
+      .run(positionSec, durationSec, new Date().toISOString(), itemId);
+  }
+
+  getMediaProgress(itemId: string): MediaProgress | null {
+    if (typeof itemId !== 'string' || !itemId.trim()) return null;
+    const row = this.db
+      .prepare(
+        `SELECT position_sec, duration_sec, updated_at
+      FROM media_playback_progress WHERE item_id=?`
+      )
+      .get(itemId);
+    return row
+      ? {
+          itemId,
+          positionSec: Number(row.position_sec),
+          durationSec: Number(row.duration_sec),
+          updatedAt: String(row.updated_at),
+        }
+      : null;
+  }
+
   getItemById(itemId: string, projection: 'full' | 'card' = 'full'): FeedItem | null {
     const row = this.db
       .prepare(
         `SELECT ${CARD_COLUMNS}${projection === 'full' ? ', i.content_md, i.transcript_json' : ''}
-         FROM items i
+         FROM items i ${PLAYBACK_JOIN}
          LEFT JOIN sources s ON s.id = COALESCE(
            (SELECT source_id FROM subscribed_items WHERE item_id=i.id
             ORDER BY mute_from_all, source_id LIMIT 1), i.source_id)
@@ -659,7 +704,7 @@ export class MeridianDatabase {
       options.partition === 'podcast'
         ? `${CARD_COLUMNS}, CASE WHEN octet_length(i.transcript_json)<=4096 THEN i.transcript_json END AS transcript_json`
         : CARD_COLUMNS;
-    const sourceJoin = `LEFT JOIN sources s ON s.id = (SELECT a.source_id FROM subscribed_items a
+    const sourceJoin = `${PLAYBACK_JOIN} LEFT JOIN sources s ON s.id = (SELECT a.source_id FROM subscribed_items a
       WHERE a.item_id=i.id ${all ? 'AND a.mute_from_all=0' : ''} ORDER BY a.source_id LIMIT 1)`;
     const params: Array<string | number> = [];
 
@@ -1194,6 +1239,9 @@ export class MeridianDatabase {
 
   mapItemRow(row: Record<string, unknown>): FeedItem {
     return {
+      playbackPositionSec: Number(row.playback_position_sec ?? 0),
+      playbackDurationSec: Number(row.playback_duration_sec ?? 0),
+      playbackUpdatedAt: row.playback_updated_at ? String(row.playback_updated_at) : null,
       id: String(row.id),
       sourceId: row.source_id ? String(row.source_id) : null,
       sourceTitle: row.source_title ? String(row.source_title) : undefined,

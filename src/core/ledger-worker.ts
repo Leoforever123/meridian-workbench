@@ -456,6 +456,16 @@ async function dispatch(
         .map((item) => hydrateCover(db, item, locale, autoTranslateCover));
     }
 
+    case 'saveMediaProgress':
+      return db.saveMediaProgress({
+        itemId: params.itemId as string,
+        positionSec: params.positionSec as number,
+        durationSec: params.durationSec as number,
+      });
+
+    case 'getMediaProgress':
+      return db.getMediaProgress(params.itemId as string);
+
     case 'getItem': {
       const item = db.getItemById(String(params.itemId));
       const { locale = 'zh-CN', autoTranslateCover = true } = db.getWorkbenchSettings();
