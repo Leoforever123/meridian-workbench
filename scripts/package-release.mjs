@@ -23,7 +23,7 @@ function parseArgs(argv) {
     electronZip: null,
     electronDir: '/usr/lib/electron40',
     outDir: path.join(rootDir, 'release'),
-    releaseTag: process.env.MERIDIAN_RELEASE_TAG || `v${pkgJson.version || "0.2.2"}`,
+    releaseTag: process.env.MERIDIAN_RELEASE_TAG || `v${pkgJson.version}`,
     stageArchPkgdir: null,
     withArchPkg: false,
   };
@@ -53,7 +53,7 @@ function parseArgs(argv) {
   --arch <x64|arm64>                    Target CPU architecture
   --electron-zip <path>                 Path to official prebuilt electron-v40.*-<platform>-<arch>.zip
   --electron-dir <path>                 Local system Electron 40 directory (default: /usr/lib/electron40)
-  --release-tag <tag>                   Release version tag (default: v0.2.2)
+  --release-tag <tag>                   Release version tag (default: v${pkgJson.version})
   --out-dir <dir>                       Output directory for release artifacts (default: ./release)
   --stage-arch-pkgdir <dir>             Stage Arch Linux PKGBUILD pkgdir layout
   --with-arch-pkg                       Also build native Arch .pkg.tar.zst alongside --electron-zip`);
@@ -885,7 +885,7 @@ await new Promise((resolve, reject) => {
       if (prop === 'whenReady') return () => new Promise(() => {});
       if (prop === 'getPath') return () => os.tmpdir();
       if (prop === 'getAppPath') return () => appDir;
-      if (prop === 'getVersion') return () => '0.2.2';
+      if (prop === 'getVersion') return () => ${JSON.stringify(pkgJson.version)};
       if (prop === 'getName') return () => 'meridian-workbench';
       if (prop === 'then') return undefined;
       return makeProxy();
@@ -1733,12 +1733,12 @@ function buildDebianPackage(populatedLinuxBundleDir, arch, releaseTag, outDir, t
     `Architecture: ${debArch}`,
     `Installed-Size: ${installedKiB}`,
     'Depends: libgtk-3-0 | libgtk-3-0t64, libnss3, libasound2 | libasound2t64, libgbm1, libdrm2',
-    'Recommends: poppler-utils, dbus, wl-clipboard',
+    'Recommends: poppler-utils',
     'Maintainer: Leo <https://github.com/Leoforever123/meridian-workbench>',
     'Homepage: https://github.com/Leoforever123/meridian-workbench',
-    'Description: Local-first sovereign research, media, and messaging workbench',
-    ' Meridian Workbench unifies Bilibili/YouTube/Podcast/Newsletter/Paper streams,',
-    ' passive desktop IM triage, and a 0-Tool DeepSeek Harness sandbox in SQLite.',
+    'Description: Local-first workbench for personal information, media, and research',
+    ' Read feeds, play media, and research papers in a local SQLite library',
+    ' with optional analysis from DeepSeek Harness.',
     '',
   ].join('\n');
   fs.writeFileSync(path.join(ctrlRoot, 'control'), controlText, { mode: 0o644 });
@@ -1792,7 +1792,7 @@ async function buildArchPacmanPackage(arch, releaseTag, outDir, tmpBase, epochSe
     'pkgname = meridian-workbench',
     'pkgbase = meridian-workbench',
     `pkgver = ${pkgVer}-1`,
-    'pkgdesc = Local-first sovereign personal research, media, and messaging workbench powered by Electron 40+ and DeepSeek Harness',
+    'pkgdesc = Local-first workbench for personal information, media, and research powered by Electron 40+ and DeepSeek Harness',
     'url = https://github.com/Leoforever123/meridian-workbench',
     `builddate = ${epochSec}`,
     'packager = Meridian Release Builder <https://github.com/Leoforever123/meridian-workbench>',
@@ -1802,8 +1802,6 @@ async function buildArchPacmanPackage(arch, releaseTag, outDir, tmpBase, epochSe
     'depend = electron40',
     'depend = nodejs',
     'optdepend = poppler: PDF page-grounded academic paper digests (pdftotext)',
-    'optdepend = dbus: Passive OS session D-Bus desktop IM notification capture',
-    'optdepend = wl-clipboard: Wayland clipboard fallback for reply drafts',
     '',
   ].join('\n');
   fs.writeFileSync(path.join(pkgRoot, '.PKGINFO'), pkgInfo, { mode: 0o644 });

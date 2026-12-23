@@ -1,13 +1,10 @@
 import type { LedgerApi } from '../core/pipelines/actions.js';
 import type { MarkdownInput, QuestionInput, Citation } from './workbench.js';
 import type {
-  BridgeHealth,
   CopilotMessage,
   DiscoverySettings,
   DshStatusInfo,
   FeedItem,
-  MessagePlatform,
-  MessageRecord,
   PartitionId,
   SeedSyncReport,
   SessionSyncReport,
@@ -44,31 +41,9 @@ export interface StageStateSnapshotPayload {
 export interface DshUiProgressPayload {
   phase: 'starting' | 'thinking' | 'text' | 'completed' | 'fallback';
   snippet?: string;
-  scope?: 'digest' | 'copilot' | 'discovery' | 'message';
+  scope?: 'digest' | 'copilot' | 'discovery';
   targetId?: string;
 }
-
-export interface TelegramVaultStatusPayload {
-  configured: boolean;
-  mode: 'none' | 'bot' | 'mtproto';
-  keyringAvailable: boolean;
-  backend: string;
-  allowedChatId?: string | null;
-  botId?: string | null;
-}
-
-export type TelegramCredentialsInput =
-  | {
-      mode: 'bot';
-      botToken: string;
-      allowedChatId: string;
-    }
-  | {
-      mode: 'mtproto';
-      apiId: number;
-      apiHash: string;
-      sessionString: string;
-    };
 
 export type SeedSyncReportPayload = SeedSyncReport;
 
@@ -77,8 +52,6 @@ export interface BootstrapResponsePayload {
   unreadCounts: Record<PartitionId, number>;
   settings: WorkbenchSettings;
   discoverySettings: DiscoverySettings;
-  bridgeHealth: Record<MessagePlatform, BridgeHealth>;
-  telegramVault: TelegramVaultStatusPayload;
   dshStatus: DshStatusInfo;
 }
 
@@ -175,54 +148,6 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
     unreadCounts: Record<PartitionId, number>;
   }>;
   saveDiscoverySettings(settings: Partial<DiscoverySettings>): Promise<DiscoverySettings>;
-  listMessages(platform?: MessagePlatform): Promise<MessageRecord[]>;
-  markMessageRead(messageId: string): Promise<{
-    message: MessageRecord | null;
-    unreadCounts: Record<PartitionId, number>;
-  }>;
-  triageMessage(messageId: string, thread?: boolean): Promise<{
-    message: MessageRecord | null;
-    unreadCounts: Record<PartitionId, number>;
-  }>;
-  getBridgeHealth(): Promise<Record<MessagePlatform, BridgeHealth>>;
-  triggerDbusSelfTest(): Promise<{
-    dispatched: boolean;
-    method: 'gdbus' | 'notify-send' | 'none';
-    detail: string;
-  }>;
-  copyDraftAndFocus(
-    platform: MessagePlatform,
-    draftText: string,
-    messageId?: string
-  ): Promise<{
-    echo?: MessageRecord | null;
-    copied: boolean;
-    windowFocused: boolean;
-    toastMessage: string;
-  }>;
-  syncTelegramNow(): Promise<{
-    syncedChannels: number;
-    ingestedMessages: number;
-    errors: string[];
-  }>;
-  getTelegramVaultStatus(): Promise<TelegramVaultStatusPayload>;
-  saveTelegramVault(credentials: TelegramCredentialsInput): Promise<TelegramVaultStatusPayload>;
-  clearTelegramVault(): Promise<TelegramVaultStatusPayload>;
-  sendTelegramBotReply(payload: {
-    messageId: string;
-    expectedChatId: string;
-    text: string;
-  }): Promise<{ messageId: string; echo?: MessageRecord | null }>;
-  sendWhatsAppReply(
-    chatId: string,
-    text: string,
-    messageId: string
-  ): Promise<{
-    ok: true;
-    delivery: 'ws_transport_submitted' | 'http_remote_confirmed';
-    echo?: MessageRecord | null;
-    remoteConfirmed: boolean;
-  }>;
   getCopilotThread(
     contextKind: QuestionInput['contextKind'],
     contextId: string
@@ -253,10 +178,6 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
   closeEmbeddedStage(): Promise<StageStateSnapshotPayload>;
   openExternalSafe(url: string): Promise<{ opened: boolean }>;
   onDshProgress(listener: (payload: DshUiProgressPayload) => void): () => void;
-  onBridgeHealth(listener: (health: Record<MessagePlatform, BridgeHealth>) => void): () => void;
-  onIncomingMessage(
-    listener: (payload: { record: MessageRecord; unreadCounts?: Record<PartitionId, number> }) => void
-  ): () => void;
   onStageState(listener: (state: StageStateSnapshotPayload) => void): () => void;
   onGlobalShortcut(listener: (action: GlobalShortcutAction) => void): () => void;
 }
@@ -276,7 +197,6 @@ export interface SyncProgress {
 }
 
 export interface NativeApi {
-  syncWhatsAppNow(): Promise<number>;
   discoverSessionSubscriptions(
     platform: Provider,
     options?: { autoLogin?: boolean }

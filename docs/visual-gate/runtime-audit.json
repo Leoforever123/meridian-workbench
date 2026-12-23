@@ -1,30 +1,30 @@
 {
-  "generatedAt": "2026-12-15T05:40:52.584Z",
+  "generatedAt": "2026-12-23T12:02:02.010Z",
+  "version": "0.3.0",
+  "fonts": [
+    "loaded",
+    "loaded"
+  ],
   "electronVersion": "40.10.6",
   "chromeVersion": "144.0.7559.236",
   "nodeVersion": "24.15.0",
-  "dbusSelfTest": {
-    "dispatched": true,
-    "method": "gdbus",
-    "detail": "已通过 gdbus 向会话总线发送真实 Notify 调用并获通知守护进程确认"
-  },
   "pdfRuntime": {
-    "url": "meridian-pdf://local/f36f862ce22837ad7b01c93bfdc1a6b607f208179dc35b7641e1ef66f99265e4.pdf#page=1",
+    "url": "meridian-pdf://local/f36f862ce22837ad7b01c93bfdc1a6b607f208179dc35b7641e1ef66f99265e4.pdf#navpanes=0&view=FitH",
     "ephemeralCookieCount": 0,
     "rangeStatus": 206,
     "rangeHeaderEcho": "bytes 0-14/1145",
     "rangePrefix": "%PDF-1.4",
     "domEmbedSlotRect": {
-      "x": 528,
-      "y": 122,
-      "width": 572,
-      "height": 742
+      "x": 576,
+      "y": 105,
+      "width": 547,
+      "height": 759
     },
     "pdfViewDipBounds": {
-      "x": 528,
-      "y": 122,
-      "width": 572,
-      "height": 742
+      "x": 576,
+      "y": 105,
+      "width": 547,
+      "height": 759
     },
     "pdfPlacementMatchesSlot": true,
     "composedStageArtifact": "06c-dark-1440-composed-pdfium-stage.png",
@@ -74,7 +74,7 @@
       "notObscured": true
     },
     "scrolledSettingsInputFocusAudit": {
-      "activeId": "tg-bot-token-input",
+      "activeId": "setting-dsh-provider",
       "outlineWidth": "2px",
       "notObscured": true
     },
@@ -83,6 +83,8 @@
       "notObscured": true
     },
     "sourcesInitialFocusAudit": {
+      "urlInputHasLabel": true,
+      "urlPlaceholderColor": "rgb(166, 173, 188)",
       "activeId": "add-src-url",
       "outlineWidth": "2px",
       "notObscured": true
@@ -104,7 +106,7 @@
   "audioBarMetrics": {
     "mounted": true,
     "height": 56,
-    "width": 572
+    "width": 547
   },
   "paletteFocusAudit": {
     "activeTag": "INPUT",
@@ -117,10 +119,10 @@
   "sourcesModalAuditDark": {
     "rendererBufferIsUndefined": true,
     "filePickerIsButton": true,
-    "urlInputHasLabel": true,
     "opmlAreaHasLabel": true,
-    "urlPlaceholderColor": "rgb(142, 150, 166)",
-    "opmlPlaceholderColor": "rgb(142, 150, 166)",
+    "opmlPlaceholderColor": "rgb(166, 173, 188)",
+    "urlInputHasLabel": true,
+    "urlPlaceholderColor": "rgb(166, 173, 188)",
     "fileInputTriggeredByKeyboardEnter": true,
     "fileInputTriggeredByKeyboardSpace": true,
     "emptyImportRetainedInput": true,
@@ -129,7 +131,6 @@
     "opmlImportClearedOnKeyboardSubmit": true,
     "liveImportedOpmlPersisted": true
   },
-  "paperVaultPlaceholderOpened": true,
   "dark1440Audit": {
     "contextName": "dark-1440-main-stream",
     "theme": "dark",
@@ -150,11 +151,11 @@
         "found": true,
         "color": "rgb(240, 242, 247)",
         "effectiveBg": [
-          12,
-          13,
-          16
+          48,
+          34,
+          31
         ],
-        "contrast": 17.35,
+        "contrast": 13.64,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -162,13 +163,13 @@
         "selector": ".stream-card .stream-card-excerpt",
         "pseudo": null,
         "found": true,
-        "color": "rgb(184, 190, 203)",
+        "color": "rgb(166, 173, 188)",
         "effectiveBg": [
-          12,
-          13,
-          16
+          48,
+          34,
+          31
         ],
-        "contrast": 10.42,
+        "contrast": 6.79,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -176,13 +177,13 @@
         "selector": ".stream-card .stream-card-meta",
         "pseudo": null,
         "found": true,
-        "color": "rgb(142, 150, 166)",
+        "color": "rgb(184, 190, 203)",
         "effectiveBg": [
-          12,
-          13,
-          16
+          48,
+          34,
+          31
         ],
-        "contrast": 6.54,
+        "contrast": 8.2,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -190,13 +191,13 @@
         "selector": ".filter-pill:not(.active)",
         "pseudo": null,
         "found": true,
-        "color": "rgb(234, 179, 8)",
+        "color": "rgb(184, 190, 203)",
         "effectiveBg": [
           18,
           20,
           25
         ],
-        "contrast": 9.61,
+        "contrast": 9.88,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -206,11 +207,11 @@
         "found": true,
         "color": "rgb(229, 134, 86)",
         "effectiveBg": [
-          42,
-          28,
-          24
+          48,
+          34,
+          31
         ],
-        "contrast": 6.16,
+        "contrast": 5.73,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -218,13 +219,13 @@
         "selector": ".search-input",
         "pseudo": "::placeholder",
         "found": true,
-        "color": "rgb(142, 150, 166)",
+        "color": "rgb(166, 173, 188)",
         "effectiveBg": [
           8,
           9,
           12
         ],
-        "contrast": 6.7,
+        "contrast": 8.84,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -232,13 +233,13 @@
         "selector": ".copilot-textarea",
         "pseudo": "::placeholder",
         "found": true,
-        "color": "rgb(142, 150, 166)",
+        "color": "rgb(166, 173, 188)",
         "effectiveBg": [
           8,
           9,
           12
         ],
-        "contrast": 6.7,
+        "contrast": 8.84,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -246,13 +247,13 @@
         "selector": ".btn",
         "pseudo": null,
         "found": true,
-        "color": "rgb(184, 190, 203)",
+        "color": "rgb(12, 13, 16)",
         "effectiveBg": [
-          12,
-          13,
-          16
+          229,
+          134,
+          86
         ],
-        "contrast": 10.42,
+        "contrast": 7.29,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       }
     ],
@@ -261,25 +262,25 @@
         "label": "searchInputBorder",
         "selector": ".search-input",
         "found": true,
-        "borderColor": "rgb(107, 115, 133)",
+        "borderColor": "rgb(133, 141, 154)",
         "surroundingBg": [
-          12,
-          13,
-          16
+          18,
+          20,
+          25
         ],
-        "contrast": 4.09
+        "contrast": 5.5
       },
       {
         "label": "copilotTextareaBorder",
         "selector": ".copilot-textarea",
         "found": true,
-        "borderColor": "rgb(107, 115, 133)",
+        "borderColor": "rgb(133, 141, 154)",
         "surroundingBg": [
-          12,
-          13,
-          16
+          18,
+          20,
+          25
         ],
-        "contrast": 4.09
+        "contrast": 5.5
       }
     ]
   },
@@ -301,13 +302,13 @@
         "selector": ".palette-search-input",
         "pseudo": "::placeholder",
         "found": true,
-        "color": "rgb(142, 150, 166)",
+        "color": "rgb(166, 173, 188)",
         "effectiveBg": [
           8,
           9,
           12
         ],
-        "contrast": 6.7,
+        "contrast": 8.84,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -317,11 +318,11 @@
         "found": true,
         "color": "rgb(240, 242, 247)",
         "effectiveBg": [
-          52,
-          40,
-          39
+          48,
+          34,
+          31
         ],
-        "contrast": 12.64,
+        "contrast": 13.64,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       }
     ],
@@ -330,13 +331,13 @@
         "label": "paletteSearchBorder",
         "selector": ".palette-search-input",
         "found": true,
-        "borderColor": "rgb(107, 115, 133)",
+        "borderColor": "rgb(133, 141, 154)",
         "surroundingBg": [
           24,
           27,
           34
         ],
-        "contrast": 3.62
+        "contrast": 5.15
       }
     ]
   },
@@ -358,97 +359,47 @@
         "selector": "#add-src-url",
         "pseudo": "::placeholder",
         "found": true,
-        "color": "rgb(142, 150, 166)",
+        "color": "rgb(166, 173, 188)",
         "effectiveBg": [
           8,
           9,
           12
         ],
-        "contrast": 6.7,
-        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
-      },
-      {
-        "label": "sourcesOpmlPlaceholder",
-        "selector": "#opml-csv-textarea",
-        "pseudo": "::placeholder",
-        "found": true,
-        "color": "rgb(142, 150, 166)",
-        "effectiveBg": [
-          8,
-          9,
-          12
-        ],
-        "contrast": 6.7,
+        "contrast": 8.84,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
         "label": "standardButton",
-        "selector": "[aria-label=\"订阅源同步与导入管理\"] .btn",
+        "selector": "[data-testid=\"urlTab\"]",
         "pseudo": null,
         "found": true,
-        "color": "rgb(184, 190, 203)",
+        "color": "rgb(240, 242, 247)",
         "effectiveBg": [
-          24,
-          27,
-          34
+          8,
+          9,
+          12
         ],
-        "contrast": 9.24,
+        "contrast": 17.78,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       }
     ],
     "borderChecks": [
       {
-        "label": "sourcesKindSelectBorder",
-        "selector": "#add-src-kind",
-        "found": true,
-        "borderColor": "rgb(107, 115, 133)",
-        "surroundingBg": [
-          24,
-          27,
-          34
-        ],
-        "contrast": 3.62
-      },
-      {
         "label": "sourcesUrlInputBorder",
         "selector": "#add-src-url",
         "found": true,
-        "borderColor": "rgb(107, 115, 133)",
+        "borderColor": "rgb(133, 141, 154)",
         "surroundingBg": [
           24,
           27,
           34
         ],
-        "contrast": 3.62
-      },
-      {
-        "label": "sourcesFormatSelectBorder",
-        "selector": "#import-format-select",
-        "found": true,
-        "borderColor": "rgb(107, 115, 133)",
-        "surroundingBg": [
-          12,
-          13,
-          16
-        ],
-        "contrast": 4.09
-      },
-      {
-        "label": "sourcesOpmlTextareaBorder",
-        "selector": "#opml-csv-textarea",
-        "found": true,
-        "borderColor": "rgb(107, 115, 133)",
-        "surroundingBg": [
-          12,
-          13,
-          16
-        ],
-        "contrast": 4.09
+        "contrast": 5.15
       }
     ]
   },
   "darkSettingsInputAudit": {
-    "contextName": "dark-1440-settings-vault",
+    "contextName": "dark-1440-settings-assistant",
     "theme": "dark",
     "viewport": {
       "innerWidth": 1440,
@@ -461,58 +412,58 @@
     },
     "checks": [
       {
-        "label": "tgBotTokenPlaceholder",
-        "selector": "#tg-bot-token-input",
-        "pseudo": "::placeholder",
+        "label": "model",
+        "selector": "#setting-dsh-model",
+        "pseudo": null,
         "found": true,
-        "color": "rgb(142, 150, 166)",
+        "color": "rgb(240, 242, 247)",
         "effectiveBg": [
           8,
           9,
           12
         ],
-        "contrast": 6.7,
+        "contrast": 17.78,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
-        "label": "tgChatIdPlaceholder",
-        "selector": "#tg-chat-id-input",
-        "pseudo": "::placeholder",
+        "label": "provider",
+        "selector": "#setting-dsh-provider",
+        "pseudo": null,
         "found": true,
-        "color": "rgb(142, 150, 166)",
+        "color": "rgb(240, 242, 247)",
         "effectiveBg": [
           8,
           9,
           12
         ],
-        "contrast": 6.7,
+        "contrast": 17.78,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       }
     ],
     "borderChecks": [
       {
-        "label": "tgBotTokenBorder",
-        "selector": "#tg-bot-token-input",
+        "label": "modelBorder",
+        "selector": "#setting-dsh-model",
         "found": true,
-        "borderColor": "rgb(107, 115, 133)",
+        "borderColor": "rgb(133, 141, 154)",
         "surroundingBg": [
-          12,
-          13,
-          16
+          18,
+          20,
+          25
         ],
-        "contrast": 4.09
+        "contrast": 5.5
       },
       {
-        "label": "tgChatIdBorder",
-        "selector": "#tg-chat-id-input",
+        "label": "providerBorder",
+        "selector": "#setting-dsh-provider",
         "found": true,
-        "borderColor": "rgb(107, 115, 133)",
+        "borderColor": "rgb(133, 141, 154)",
         "surroundingBg": [
-          12,
-          13,
-          16
+          18,
+          20,
+          25
         ],
-        "contrast": 4.09
+        "contrast": 5.5
       }
     ]
   },
@@ -536,11 +487,11 @@
         "found": true,
         "color": "rgb(21, 22, 26)",
         "effectiveBg": [
-          245,
-          243,
-          237
+          252,
+          251,
+          248
         ],
-        "contrast": 16.29,
+        "contrast": 17.47,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -548,13 +499,13 @@
         "selector": ".stream-card .stream-card-excerpt",
         "pseudo": null,
         "found": true,
-        "color": "rgb(59, 63, 74)",
+        "color": "rgb(80, 86, 100)",
         "effectiveBg": [
-          245,
-          243,
-          237
+          252,
+          251,
+          248
         ],
-        "contrast": 9.48,
+        "contrast": 7.1,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -562,13 +513,13 @@
         "selector": ".stream-card .stream-card-meta",
         "pseudo": null,
         "found": true,
-        "color": "rgb(80, 86, 100)",
+        "color": "rgb(59, 63, 74)",
         "effectiveBg": [
-          245,
-          243,
-          237
+          252,
+          251,
+          248
         ],
-        "contrast": 6.63,
+        "contrast": 10.17,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -576,13 +527,13 @@
         "selector": ".filter-pill:not(.active)",
         "pseudo": null,
         "found": true,
-        "color": "rgb(133, 77, 14)",
+        "color": "rgb(59, 63, 74)",
         "effectiveBg": [
           252,
           251,
           248
         ],
-        "contrast": 6.62,
+        "contrast": 10.17,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -590,13 +541,13 @@
         "selector": ".filter-pill.active",
         "pseudo": null,
         "found": true,
-        "color": "rgb(169, 71, 27)",
+        "color": "rgb(148, 58, 20)",
         "effectiveBg": [
-          240,
-          226,
-          215
+          244,
+          231,
+          221
         ],
-        "contrast": 4.6,
+        "contrast": 6.03,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
@@ -632,13 +583,13 @@
         "selector": ".btn",
         "pseudo": null,
         "found": true,
-        "color": "rgb(59, 63, 74)",
+        "color": "rgb(255, 255, 255)",
         "effectiveBg": [
-          245,
-          243,
-          237
+          148,
+          58,
+          20
         ],
-        "contrast": 9.48,
+        "contrast": 7.31,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       }
     ],
@@ -647,30 +598,238 @@
         "label": "searchInputBorder",
         "selector": ".search-input",
         "found": true,
-        "borderColor": "rgb(114, 120, 135)",
+        "borderColor": "rgb(103, 109, 120)",
         "surroundingBg": [
-          245,
-          243,
-          237
+          252,
+          251,
+          248
         ],
-        "contrast": 3.98
+        "contrast": 5.03
       },
       {
         "label": "copilotTextareaBorder",
         "selector": ".copilot-textarea",
         "found": true,
-        "borderColor": "rgb(114, 120, 135)",
+        "borderColor": "rgb(103, 109, 120)",
         "surroundingBg": [
-          245,
-          243,
-          237
+          252,
+          251,
+          248
         ],
-        "contrast": 3.98
+        "contrast": 5.03
+      }
+    ]
+  },
+  "matchaAudit": {
+    "contextName": "matcha-1440",
+    "theme": "matcha",
+    "viewport": {
+      "innerWidth": 1440,
+      "innerHeight": 920
+    },
+    "overflow": {
+      "docScrollWidth": 1440,
+      "docClientWidth": 1440,
+      "hasHorizontalOverflow": false
+    },
+    "checks": [
+      {
+        "label": "streamCardTitle",
+        "selector": ".stream-card .stream-card-title",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(23, 41, 27)",
+        "effectiveBg": [
+          218,
+          231,
+          205
+        ],
+        "contrast": 11.9,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardExcerpt",
+        "selector": ".stream-card .stream-card-excerpt",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(65, 86, 62)",
+        "effectiveBg": [
+          218,
+          231,
+          205
+        ],
+        "contrast": 6.21,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "streamCardMeta",
+        "selector": ".stream-card .stream-card-meta",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(49, 70, 48)",
+        "effectiveBg": [
+          218,
+          231,
+          205
+        ],
+        "contrast": 7.95,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillInactive",
+        "selector": ".filter-pill:not(.active)",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(49, 70, 48)",
+        "effectiveBg": [
+          247,
+          250,
+          242
+        ],
+        "contrast": 9.72,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "filterPillActive",
+        "selector": ".filter-pill.active",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(49, 92, 42)",
+        "effectiveBg": [
+          218,
+          231,
+          205
+        ],
+        "contrast": 6.05,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "searchInputPlaceholder",
+        "selector": ".search-input",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(65, 86, 62)",
+        "effectiveBg": [
+          227,
+          235,
+          220
+        ],
+        "contrast": 6.54,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "copilotPromptPlaceholder",
+        "selector": ".copilot-textarea",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(65, 86, 62)",
+        "effectiveBg": [
+          227,
+          235,
+          220
+        ],
+        "contrast": 6.54,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      },
+      {
+        "label": "standardButton",
+        "selector": ".btn",
+        "pseudo": null,
+        "found": true,
+        "color": "rgb(255, 255, 255)",
+        "effectiveBg": [
+          49,
+          92,
+          42
+        ],
+        "contrast": 7.79,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      }
+    ],
+    "borderChecks": [
+      {
+        "label": "searchInputBorder",
+        "selector": ".search-input",
+        "found": true,
+        "borderColor": "rgb(96, 116, 92)",
+        "surroundingBg": [
+          247,
+          250,
+          242
+        ],
+        "contrast": 4.8
+      },
+      {
+        "label": "copilotTextareaBorder",
+        "selector": ".copilot-textarea",
+        "found": true,
+        "borderColor": "rgb(96, 116, 92)",
+        "surroundingBg": [
+          247,
+          250,
+          242
+        ],
+        "contrast": 4.8
+      }
+    ]
+  },
+  "darkBulkAudit": {
+    "contextName": "dark-opml",
+    "theme": "dark",
+    "viewport": {
+      "innerWidth": 1440,
+      "innerHeight": 920
+    },
+    "overflow": {
+      "docScrollWidth": 1440,
+      "docClientWidth": 1440,
+      "hasHorizontalOverflow": false
+    },
+    "checks": [
+      {
+        "label": "OPML",
+        "selector": "#opml-csv-textarea",
+        "pseudo": "::placeholder",
+        "found": true,
+        "color": "rgb(166, 173, 188)",
+        "effectiveBg": [
+          8,
+          9,
+          12
+        ],
+        "contrast": 8.84,
+        "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
+      }
+    ],
+    "borderChecks": [
+      {
+        "label": "format",
+        "selector": "#import-format-select",
+        "found": true,
+        "borderColor": "rgb(133, 141, 154)",
+        "surroundingBg": [
+          24,
+          27,
+          34
+        ],
+        "contrast": 5.15
+      },
+      {
+        "label": "OPML",
+        "selector": "#opml-csv-textarea",
+        "found": true,
+        "borderColor": "rgb(133, 141, 154)",
+        "surroundingBg": [
+          24,
+          27,
+          34
+        ],
+        "contrast": 5.15
       }
     ]
   },
   "paperSettingsInputAudit": {
-    "contextName": "paper-1440-settings-vault",
+    "contextName": "paper-1440-settings-assistant",
     "theme": "paper",
     "viewport": {
       "innerWidth": 1440,
@@ -683,73 +842,855 @@
     },
     "checks": [
       {
-        "label": "tgBotTokenPlaceholder",
-        "selector": "#tg-bot-token-input",
-        "pseudo": "::placeholder",
+        "label": "model",
+        "selector": "#setting-dsh-model",
+        "pseudo": null,
         "found": true,
-        "color": "rgb(80, 86, 100)",
+        "color": "rgb(21, 22, 26)",
         "effectiveBg": [
           235,
           232,
           223
         ],
-        "contrast": 6,
+        "contrast": 14.76,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
-        "label": "tgChatIdPlaceholder",
-        "selector": "#tg-chat-id-input",
-        "pseudo": "::placeholder",
+        "label": "provider",
+        "selector": "#setting-dsh-provider",
+        "pseudo": null,
         "found": true,
-        "color": "rgb(80, 86, 100)",
+        "color": "rgb(21, 22, 26)",
         "effectiveBg": [
           235,
           232,
           223
         ],
-        "contrast": 6,
+        "contrast": 14.76,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       },
       {
         "label": "primaryButton",
-        "selector": "[aria-label=\"工作台与隐私安全设置\"] .btn-primary",
+        "selector": "[data-testid=\"settings\"] .primary",
         "pseudo": null,
         "found": true,
         "color": "rgb(255, 255, 255)",
         "effectiveBg": [
-          169,
-          71,
-          27
+          148,
+          58,
+          20
         ],
-        "contrast": 5.83,
+        "contrast": 7.31,
         "fontFamily": "\"Plus Jakarta Sans Variable\", \"Noto Sans CJK SC\", system-ui, -apple-system, sans-serif"
       }
     ],
     "borderChecks": [
       {
-        "label": "tgBotTokenBorder",
-        "selector": "#tg-bot-token-input",
+        "label": "modelBorder",
+        "selector": "#setting-dsh-model",
         "found": true,
-        "borderColor": "rgb(114, 120, 135)",
+        "borderColor": "rgb(103, 109, 120)",
         "surroundingBg": [
-          245,
-          243,
-          237
+          252,
+          251,
+          248
         ],
-        "contrast": 3.98
+        "contrast": 5.03
       },
       {
-        "label": "tgChatIdBorder",
-        "selector": "#tg-chat-id-input",
+        "label": "providerBorder",
+        "selector": "#setting-dsh-provider",
         "found": true,
-        "borderColor": "rgb(114, 120, 135)",
+        "borderColor": "rgb(103, 109, 120)",
         "surroundingBg": [
-          245,
-          243,
-          237
+          252,
+          251,
+          248
         ],
-        "contrast": 3.98
+        "contrast": 5.03
       }
+    ]
+  },
+  "positions": {
+    "320": [
+      8,
+      10.5,
+      32,
+      30,
+      140,
+      9.5,
+      32,
+      32,
+      173,
+      9.5,
+      40,
+      32,
+      214,
+      9.5,
+      32,
+      32,
+      247,
+      9.5,
+      32,
+      32,
+      280,
+      9.5,
+      32,
+      32
+    ],
+    "720": [
+      8,
+      10.5,
+      32,
+      30,
+      496,
+      9.5,
+      40,
+      32,
+      540,
+      9.5,
+      40,
+      32,
+      584,
+      9.5,
+      40,
+      32,
+      628,
+      9.5,
+      40,
+      32,
+      672,
+      9.5,
+      40,
+      32
+    ],
+    "1280": [
+      14,
+      10.5,
+      32,
+      30,
+      878,
+      9.5,
+      100,
+      32,
+      982,
+      9.5,
+      40,
+      32,
+      1026,
+      9.5,
+      88,
+      32,
+      1118,
+      9.5,
+      36,
+      32,
+      1158,
+      9.5,
+      108,
+      32
+    ],
+    "1440": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-all": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-today": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-zh-CN-dark": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-zh-CN-paper": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-zh-CN-matcha": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-en-US-dark": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-en-US-paper": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-en-US-matcha": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-en-US": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-zh-CN": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-hub": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-assistant-true": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-video": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-video-stage": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-podcast": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-newsletter": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-paper": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-venue": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-pdf-stage": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-assistant-false": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1440-discovery": [
+      14,
+      10.5,
+      32,
+      30,
+      1004,
+      9.5,
+      108,
+      32,
+      1116,
+      9.5,
+      46,
+      32,
+      1166,
+      9.5,
+      98,
+      32,
+      1268,
+      9.5,
+      40,
+      32,
+      1312,
+      9.5,
+      114,
+      32
+    ],
+    "1280-newsletter": [
+      14,
+      10.5,
+      32,
+      30,
+      878,
+      9.5,
+      100,
+      32,
+      982,
+      9.5,
+      40,
+      32,
+      1026,
+      9.5,
+      88,
+      32,
+      1118,
+      9.5,
+      36,
+      32,
+      1158,
+      9.5,
+      108,
+      32
+    ],
+    "720-zoom": [
+      8,
+      10.5,
+      32,
+      30,
+      496,
+      9.5,
+      40,
+      32,
+      540,
+      9.5,
+      40,
+      32,
+      584,
+      9.5,
+      40,
+      32,
+      628,
+      9.5,
+      40,
+      32,
+      672,
+      9.5,
+      40,
+      32
+    ],
+    "720-discovery": [
+      8,
+      10.5,
+      32,
+      30,
+      496,
+      9.5,
+      40,
+      32,
+      540,
+      9.5,
+      40,
+      32,
+      584,
+      9.5,
+      40,
+      32,
+      628,
+      9.5,
+      40,
+      32,
+      672,
+      9.5,
+      40,
+      32
+    ],
+    "720-newsletter": [
+      8,
+      10.5,
+      32,
+      30,
+      496,
+      9.5,
+      40,
+      32,
+      540,
+      9.5,
+      40,
+      32,
+      584,
+      9.5,
+      40,
+      32,
+      628,
+      9.5,
+      40,
+      32,
+      672,
+      9.5,
+      40,
+      32
+    ],
+    "320-narrow": [
+      8,
+      10.5,
+      32,
+      30,
+      140,
+      9.5,
+      32,
+      32,
+      173,
+      9.5,
+      40,
+      32,
+      214,
+      9.5,
+      32,
+      32,
+      247,
+      9.5,
+      32,
+      32,
+      280,
+      9.5,
+      32,
+      32
     ]
   },
   "compact1280ClosedState": {
@@ -759,8 +1700,8 @@
   },
   "constrained860State": {
     "innerWidth": 860,
-    "railWidth": 56,
-    "streamWidth": 300,
+    "railWidth": null,
+    "streamWidth": 320,
     "hasHorizontalOverflow": false
   },
   "zoom200State": {
@@ -781,8 +1722,8 @@
     "toolbarFound": true,
     "toolbarOverflow": false,
     "tunerInsideScrollableList": true,
-    "streamListClientHeight": 311,
-    "streamListScrollHeight": 3506,
+    "streamListClientHeight": 329,
+    "streamListScrollHeight": 2564,
     "sliderCount": 3,
     "resultCount": 21,
     "allTunerControlsReachable": true,
@@ -796,14 +1737,14 @@
     "cardFitsViewport": true,
     "bodyHasHorizontalOverflow": false,
     "offendingControl": null,
-    "controlCount": 24
+    "controlCount": 10
   },
   "zoom200SettingsModalAudit": {
     "found": true,
     "cardFitsViewport": true,
     "bodyHasHorizontalOverflow": false,
     "offendingControl": null,
-    "controlCount": 10
+    "controlCount": 5
   },
   "reflow320State": {
     "innerWidthCssPx": 320,
@@ -818,151 +1759,199 @@
     "cardFitsViewport": true,
     "bodyHasHorizontalOverflow": false,
     "offendingControl": null,
-    "controlCount": 24
+    "controlCount": 10
   },
   "reflow320SettingsModalAudit": {
     "found": true,
     "cardFitsViewport": true,
     "bodyHasHorizontalOverflow": false,
     "offendingControl": null,
-    "controlCount": 10
+    "controlCount": 5
   },
   "screenshots": [
     {
+      "filename": "v0.3.0-zh-CN-dark.png",
+      "bytes": 239247,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "v0.3.0-zh-CN-paper.png",
+      "bytes": 238105,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "v0.3.0-zh-CN-matcha.png",
+      "bytes": 238375,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "v0.3.0-zh-CN-connect.png",
+      "bytes": 200463,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "v0.3.0-en-US-dark.png",
+      "bytes": 220831,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "v0.3.0-en-US-paper.png",
+      "bytes": 219670,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "v0.3.0-en-US-matcha.png",
+      "bytes": 220010,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "v0.3.0-en-US-connect.png",
+      "bytes": 183824,
+      "width": 1440,
+      "height": 920
+    },
+    {
       "filename": "01-dark-1440-all-stream.png",
-      "bytes": 284302,
+      "bytes": 247632,
+      "width": 1440,
+      "height": 920
+    },
+    {
+      "filename": "01b-matcha-today.png",
+      "bytes": 247420,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "02-dark-1440-videos-partition.png",
-      "bytes": 278071,
+      "bytes": 199571,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "03-dark-1440-podcast-audiobar.png",
-      "bytes": 337358,
+      "bytes": 194910,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "04-dark-1440-newsletter-gfm-katex.png",
-      "bytes": 317140,
+      "bytes": 201257,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "05-dark-1440-paper-grounded-digest.png",
-      "bytes": 336112,
+      "bytes": 246485,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "06-dark-1440-paper-pdfium-stage.png",
-      "bytes": 240193,
+      "bytes": 137159,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "06b-pdfium-ephemeral-child-view.png",
-      "bytes": 19357,
-      "width": 572,
-      "height": 742
+      "bytes": 17885,
+      "width": 547,
+      "height": 759
     },
     {
       "filename": "06c-dark-1440-composed-pdfium-stage.png",
-      "bytes": 253450,
+      "bytes": 153539,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "07-dark-1440-command-palette-occlusion.png",
-      "bytes": 243126,
+      "bytes": 125826,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "08-dark-1440-discovery-simplex.png",
-      "bytes": 255371,
-      "width": 1440,
-      "height": 920
-    },
-    {
-      "filename": "09-dark-1440-messages-bridge.png",
-      "bytes": 332303,
+      "bytes": 193852,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "10-dark-1440-sources-modal-a11y.png",
-      "bytes": 288709,
+      "bytes": 183284,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "11-paper-1440-editorial-papers.png",
-      "bytes": 343492,
+      "bytes": 251665,
       "width": 1440,
       "height": 920
     },
     {
-      "filename": "12-paper-1440-settings-vault.png",
-      "bytes": 325480,
+      "filename": "12-paper-1440-settings-assistant.png",
+      "bytes": 185077,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "13-paper-1280-compact-reader.png",
-      "bytes": 266364,
+      "bytes": 229948,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "14-dark-1280-copilot-drawer.png",
-      "bytes": 250605,
+      "bytes": 202461,
       "width": 1280,
       "height": 860
     },
     {
       "filename": "15-paper-860-icon-rail-reflow.png",
-      "bytes": 177812,
+      "bytes": 152466,
       "width": 860,
       "height": 720
     },
     {
       "filename": "16-dark-1440-zoom-200pct.png",
-      "bytes": 221035,
+      "bytes": 158409,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "17-paper-1440-discovery-zoom-200pct.png",
-      "bytes": 194542,
+      "bytes": 80191,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "17b-paper-1440-discovery-zoom-200pct-scrolled.png",
-      "bytes": 206844,
+      "bytes": 98074,
       "width": 1440,
       "height": 920
     },
     {
       "filename": "18-dark-320px-wcag-reflow.png",
-      "bytes": 77134,
+      "bytes": 106400,
       "width": 640,
       "height": 920
     },
     {
       "filename": "19-dark-320px-sources-modal-reflow.png",
-      "bytes": 79616,
+      "bytes": 84385,
       "width": 640,
       "height": 920
     },
     {
       "filename": "20-dark-320px-settings-modal-reflow.png",
-      "bytes": 104651,
+      "bytes": 77662,
       "width": 640,
       "height": 920
     }

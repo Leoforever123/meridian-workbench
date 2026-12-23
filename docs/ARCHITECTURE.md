@@ -1,15 +1,15 @@
-# Meridian Workbench (子午线个人工作台) — System Architecture Specification (v1.2)
+# Meridian Workbench 0.3.0 (子午线个人工作台) — System Architecture
 
 ## 1. Vision & Core Architectural Guarantees
 
-**Meridian Workbench** transforms fragmented Web2 passive feeds into a **local-first, user-sovereign ("Web2 → Web3") desktop research & triage workstation** built for **Arch / CachyOS Linux** (Wayland / Hyprland & X11).
+**Meridian Workbench** brings subscriptions, media playback and research into one local-first desktop application. Users decide what enters their daily reading queue, what to explore separately and which sources to use as evidence.
 
-1. **Data Sovereignty & Non-Destructive Ledger**: Subscriptions, purified Markdown articles, academic paper metadata & cached PDFs, transcripts, and unified messaging events live in a local SQLite database (`meridian.sqlite` in WAL + FTS5 mode). Unsubscribing from a source is a soft state transition (`subscribed = 0`) that never cascades or deletes starred items, notes, or AI digests.
+1. **Local ownership.** SQLite stores subscriptions, articles, paper metadata, transcripts, reading state and research history in `meridian.sqlite`. The database uses WAL and FTS5. Downloaded PDFs live in the local `pdfs/` directory. Unsubscribing sets `subscribed = 0` and preserves starred items and digests.
 2. **Algorithm Sovereignty**: Separates **Deterministic Subscriptions** (Bilibili, YouTube, WSJ Podcasts, Newsletters, **USENIX OSDI / NSDI** & **arXiv**) from a reproducible **Autonomous Discovery Engine** with explicit `[0, 1]` feature normalization, simplex-normalized user weights, and transparent DeepSeek Harness (`dsh`) rationale annotations.
 3. **Defense-in-Depth Trust & Privacy Boundaries**:
    - **Zero-tool analysis** runs DeepSeek Harness in an empty temporary directory with telemetry, session logging and persistence disabled. Meridian verifies the composed configuration and guards the model-facing tool registry at runtime. Any failed check triggers local extraction.
    - **Split Browser Partitions**: Authenticated media playback uses `persist:meridian-media` under a strict domain allowlist; academic PDF viewing uses an isolated, cookie-free ephemeral partition (`meridian-pdf-ephemeral`) plus a read-only `meridian-pdf://` custom protocol scoped solely to `MERIDIAN_DATA_DIR/pdfs/`.
-   - **OS-Only Passive IM Tap & Cloud Consent**: Linux WeChat 4.x and desktop IM capture relies exclusively on standard OS session D-Bus notification monitoring (`org.freedesktop.Notifications.Notify` method calls) without touching client binaries, memory, or network protocols. Cloud `dsh` processing of IM messages is gated behind an explicit user opt-in toggle (`imCloudAiConsent = false` by default, using 100% local deterministic extraction until enabled).
+   - **Cover translation** sends eligible titles and takeaways to Google Translate when enabled in Chinese mode. The worker caches translations locally. Users can disable translation in General & reading.
 
 ---
 
@@ -35,8 +35,6 @@
 │  │                       Main Coordinator & Security Guard                          │  │
 │  │  • Origin Allowlist Guard (`safeLoadURL`, `will-navigate`, `will-redirect`)      │  │
 │  │  • Session Subscription Sync (`api.bilibili.com` / `youtube.com` / `spotify.com`)│  │
-│  │  • Linux D-Bus `Notify` Monitor (`dbus-monitor`) + `safeStorage` Secret Store    │  │
-│  │  • Hardened Zero-Tool `dsh` Runner (`DSH_TELEMETRY_DISABLED=1`, empty `mkdtemp`) │  │
 │  └───────────────────────────────────────┬──────────────────────────────────────────┘  │
 │                                          │ Async Worker RPC                            │
 │  ┌───────────────────────────────────────▼──────────────────────────────────────────┐  │
@@ -45,6 +43,7 @@
 │  │  • DNS-Pinned SSRF-Safe HTTP Fetcher (RSS/Atom, USENIX, OpenAlex, arXiv, HN)     │  │
 │  │  • `linkedom` + `@mozilla/readability` + `turndown` + `pdftotext -layout`        │  │
 │  │  • Reproducible Discovery Scorer + Local Deterministic Extractive Summarizer     │  │
+│  │  • Hardened Zero-Tool `dsh` Runner (`DSH_TELEMETRY_DISABLED=1`, empty `mkdtemp`) │  │
 │  └──────────────────────────────────────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -87,9 +86,9 @@ Meridian runs `dsh --profile headless --patch meridian-safe.patch.yml --json --p
 - **Runtime enforcement** comes from `src/dsh-plugin/zero-tool-guard.mjs`. The guard denies execution and blocks registration, inclusion and dispatch. It requires an empty array from `definitions()` on 0.2 or `getAll()` on 0.3. Only the first internal `getAll()` probe may defer `ToolRegistryUnavailableError` while the native registry initializes. Public lookups, registry changes, readiness, and turn and step starts all remain strict. A violation exits with code 78.
 - **Model settings** enable credentials and authorization for the selected provider. Meridian sets `agent-default-model` to `deepseek-flash` or `deepseek-v4-pro`, with low reasoning effort for fast digests and high effort for deep paper critiques. The system prompt instructs the model to treat `<UNTRUSTED_CONTENT>` blocks as inert data.
 - **Bounded Context & Completion Validation**:
-  - Input payloads are sanitized, XML-delimiter-escaped, and truncated to bounded budgets (`<= 24,000` chars per item/paper extract; `<= 4,000` chars for opted-in IM batch).
+  - The worker sanitizes untrusted text, escapes prompt delimiters and limits each item or paper extract to 24,000 characters.
   - Output parser emits **step-committed NDJSON progress phases** (`turn_start` → `thinking` → `text` → `final`) to the UI and accepts a result **ONLY** when child exit code `=== 0` AND a `final` event arrives with `reason.kind === 'completed'`. Any non-zero exit, timeout (`45s`), `ACCOUNT_SIGN_IN_REQUIRED`, or `reason.kind === 'error'` transparently triggers the local deterministic extractive analyzer and badges the output `Local Extractive` (with actionable status reason).
-- **Local Retention**: Copilot Q&A threads stored in local SQLite `copilot_threads` retain all non-expired conversation turns within the 30-day rolling retention window by default (including lossless stable-epoch chronological merging across multi-alias duplicate-item schema migrations; migration `v18` completes all duplicate-alias reconciliations via pure stable chronological merging before classifying each final surviving equal-instant group as a whole, repairing only balanced `N`-assistant-then-`N`-user lexical offset inversions from historical `v14` merges while preserving all unbalanced, mixed-role, or same-role ambiguous equal-instant groups completely unchanged) and provide a 1-click **"Purge Local AI History"** action in Settings.
+- **Local retention.** Copilot stores turns in `copilot_threads` for a rolling 30 days. Duplicate-item reconciliation merges histories chronologically and preserves distinct turns with colliding IDs. Clearing history in Assistant settings cancels pending answers so they cannot recreate purged threads.
 
 ---
 
@@ -133,22 +132,13 @@ Operates strictly against verified provider origins inside `persist:meridian-med
 
 ---
 
-## 7. Arch / CachyOS Linux Messaging Bridge
+## 7. Versioned SQLite Schema (`src/core/schema.ts`)
 
-| Platform | Integration Mechanism | Capabilities | Safety & Operational Caveats |
-| :--- | :--- | :--- | :--- |
-| **WeChat (Linux 4.x)** | OS Session D-Bus `dbus-monitor --session` watching `org.freedesktop.Notifications` `Notify` **method calls** filtered by `app_name` (`wechat`, `WeChat`, `com.tencent.WeChat`) | Passive live preview capture + local/`dsh` (opt-in) summary + clipboard reply draft | **OS-Only Passive Tap** (touches no WeChat process, DB, or protocol). Requires unredacted desktop notification previews enabled in WeChat settings and session bus monitor access. |
-| **Telegram (纸飞机)** | Public channel web-feed adapter (`t.me/s/<channel>`) out-of-the-box + optional **GramJS (MTProto)** / Bot API adapter (`safeStorage`-encrypted credentials) | Read-only public channels immediately; bidirectional messaging once authenticated | Official MTProto client protocol; session token encrypted at rest via Electron `safeStorage` (OS keyring). |
-| **WhatsApp** | Passive D-Bus `Notify` capture by default (`WhatsApp`, `whatsapp-for-linux`, browser notifications) + optional local `whatsmeow` WebSocket sidecar (`127.0.0.1`, per-install `Bearer` token) | Passive capture default; manual single-chat reply when sidecar explicitly enabled | Optional sidecar uses unofficial multi-device Web protocol (medium account-restriction risk; disabled by default with explicit warning). |
+The SQL below shows the base tables. Migrations 19–22 add item and source memberships, Interest Hubs, localized syntheses, immutable briefings, packs and themes. Version 24 indexes Bilibili aliases. Slots 23 and 25 remain reserved so each database records the same migration sequence through v25. Meridian leaves obsolete tables in existing profiles untouched and omits them from new databases.
 
-- **Explicit Bridge Health States**: Every adapter reports one of `active`, `bus_unavailable`, `monitoring_denied`, `notifications_redacted` (detected when body matches generic placeholder like `"你收到了一条消息"` / `"[1条]"`), or `auth_required`.
-- **Wayland / Hyprland Focus & Clipboard Handoff**: Clicking **"Copy Draft & Switch to App"** writes the draft via Electron `clipboard.writeText` (backed by Wayland/`wl-copy`), then attempts `hyprctl dispatch focuswindow "class:^(wechat|WeChat|org.telegram.desktop|whatsapp.*)$"` when `HYPRLAND_INSTANCE_SIGNATURE` is active. Because Wayland `xdg-activation-v1` or window mismatch can deny focus transfer, Meridian checks `hyprctl` exit/output and displays an honest toast (`"草稿已复制到剪贴板 — 已唤起窗口"` vs `"草稿已复制到剪贴板 — 请按 Super+Tab 切回对应窗口粘贴"`).
+The worker merges stored settings with defaults and exposes only keys recognized by `WorkbenchSettingsSchema`. Saving a preference preserves unknown keys in the stored JSON. The IPC schema rejects unknown keys in new settings patches.
 
----
-
-## 8. Versioned SQLite Schema (`src/core/schema.ts`)
-
-The SQL below shows the base tables. Migrations 19–22 in `src/core/schema.ts` add item memberships, Interest Hubs, localized syntheses, immutable briefings, packs, themes and message generation locale. The source ID is the grouping and update key. Display names and venues never identify a subscription. Starred reads saved rows directly, including Discover and inactive sources. A reactivation replaces Hub membership in the same transaction as the source update. Deleting a Hub also removes its briefing snapshots.
+Hub membership uses source IDs. The stream and unread count derive from items attached to those sources. Starred includes saved items from Discover and inactive sources. Reactivating a source replaces its Hub membership in the same transaction. Deleting a Hub removes its briefing snapshots.
 
 Managed via `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` with `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`:
 
@@ -230,24 +220,6 @@ CREATE TRIGGER IF NOT EXISTS items_fts_au AFTER UPDATE OF title, author, summary
   VALUES (new.rowid, new.title, COALESCE(new.author, ''), new.summary_text, new.content_md);
 END;
 
-CREATE TABLE IF NOT EXISTS messages (
-  id TEXT PRIMARY KEY,
-  platform TEXT NOT NULL CHECK (platform IN ('wechat', 'telegram', 'whatsapp')),
-  bridge_type TEXT NOT NULL,
-  thread_name TEXT NOT NULL,
-  sender_name TEXT NOT NULL,
-  body TEXT NOT NULL,
-  is_redacted INTEGER NOT NULL DEFAULT 0,
-  received_at TEXT NOT NULL,
-  is_unread INTEGER NOT NULL DEFAULT 1,
-  priority TEXT NOT NULL DEFAULT 'normal',
-  ai_summary TEXT,
-  ai_draft_reply TEXT,
-  ai_provenance TEXT NOT NULL DEFAULT 'none',
-  dedupe_key TEXT NOT NULL UNIQUE,
-  meta_json TEXT NOT NULL DEFAULT '{}'
-);
-
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL,
@@ -267,8 +239,8 @@ CREATE TABLE IF NOT EXISTS copilot_threads (
 
 ---
 
-## 9. Verification Gates
+## 8. Verification Gates
 
-1. **Runtime and security checks** cover `node:sqlite` (WAL, FTS5 and triggers) in packaged Electron 40+, Cordis preflight, and offline headless turns with zero advertised tools and no session files. Adversarial RSS and IM tests check for sensitive file reads and outbound tool calls. DNS-pinned SSRF tests cover loopback, IPv4-mapped IPv6, RFC1918, link-local and redirect-rebinding targets.
+1. **Runtime and security checks** cover `node:sqlite` (WAL, FTS5 and triggers) in packaged Electron 40+, Cordis preflight, and offline headless turns with zero advertised tools and no session files. Adversarial RSS tests check for sensitive file reads and outbound tool calls. DNS-pinned SSRF tests cover loopback, IPv4-mapped IPv6, RFC1918, link-local and redirect-rebinding targets.
 2. **Data Integrity & Grounding Gate**: Verify duplicate-channel sync idempotency, soft-unsubscribe preservation of starred items, VTT/SRT timed vs untimed podcast provenance labeling, and `pdftotext` page-grounded OSDI/NSDI/arXiv digest extraction.
-3. **Linux Bridge & UI Craft Gate**: Verify D-Bus `Notify` method-call parser (including redacted preview & bus-denied handling), WCAG 2.1 AA contrast (`>= 4.5:1`), responsive layout at `1280px` and `1440px+`, focus-scoped CJK-IME-safe shortcuts, and multi-tab Electron visual screenshot verification.
+3. **Electron UI checks** cover contrast, responsive layouts, CJK input and shortcut handling, keyboard focus restoration, and screenshots of the reader, media player, PDF viewer and settings.

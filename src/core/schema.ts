@@ -1,6 +1,4 @@
 import { establishedBilibiliAid, indexBilibiliHistory } from './bilibili-identity.js';
-import { hasWhatsAppChatConflict, threadKey } from '../shared/messages.js';
-import type { MessagePlatform } from '../shared/types.js';
 import { DatabaseSync } from 'node:sqlite';
 
 export const MIN_ELECTRON_MAJOR = 40;
@@ -92,27 +90,6 @@ CREATE TRIGGER IF NOT EXISTS items_fts_au AFTER UPDATE OF title, author, summary
   INSERT INTO items_fts(rowid, title, author, summary_text, content_md)
   VALUES (new.rowid, new.title, COALESCE(new.author, ''), new.summary_text, new.content_md);
 END;
-
-CREATE TABLE IF NOT EXISTS messages (
-  id TEXT PRIMARY KEY,
-  platform TEXT NOT NULL CHECK (platform IN ('wechat', 'telegram', 'whatsapp')),
-  bridge_type TEXT NOT NULL,
-  thread_name TEXT NOT NULL,
-  sender_name TEXT NOT NULL,
-  body TEXT NOT NULL,
-  is_redacted INTEGER NOT NULL DEFAULT 0,
-  received_at TEXT NOT NULL,
-  is_unread INTEGER NOT NULL DEFAULT 1,
-  priority TEXT NOT NULL DEFAULT 'normal',
-  ai_summary TEXT,
-  ai_draft_reply TEXT,
-  ai_provenance TEXT NOT NULL DEFAULT 'none',
-  ai_model_id TEXT,
-  dedupe_key TEXT NOT NULL UNIQUE,
-  meta_json TEXT NOT NULL DEFAULT '{}'
-);
-
-CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at DESC);
 
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
@@ -1287,9 +1264,6 @@ function ensureAllAdditiveColumnsExist(db: DatabaseSync): void {
     ensureColumnExists(db, 'items', 'ai_model_id', 'TEXT');
     ensureColumnExists(db, 'items', 'ai_grounding_json', 'TEXT');
   }
-  if (tableExists('messages')) {
-    ensureColumnExists(db, 'messages', 'ai_model_id', 'TEXT');
-  }
   if (tableExists('copilot_threads')) {
     ensureColumnExists(
       db,
@@ -1480,27 +1454,6 @@ const phaseOneMigrations: Array<[number, (db: DatabaseSync) => void]> = [
         OR NEW.transcript_json IS NOT OLD.transcript_json OR NEW.url IS NOT OLD.url
         OR NEW.medium IS NOT OLD.medium OR NEW.published_at IS NOT OLD.published_at
       BEGIN UPDATE items SET revision=OLD.revision+1 WHERE id=NEW.id; END;
-      CREATE TABLE IF NOT EXISTS bridge_sources(
-        id TEXT PRIMARY KEY, platform TEXT NOT NULL, thread_name TEXT NOT NULL, UNIQUE(platform,thread_name));
-      CREATE TABLE IF NOT EXISTS hub_bridge_sources(
-        hub_id TEXT REFERENCES interest_hubs ON DELETE CASCADE,
-        bridge_source_id TEXT REFERENCES bridge_sources ON DELETE CASCADE,
-        PRIMARY KEY(hub_id,bridge_source_id));
-    `);
-      ensureColumnExists(
-        db,
-        'messages',
-        'bridge_source_id',
-        'TEXT REFERENCES bridge_sources(id) ON DELETE SET NULL'
-      );
-      db.exec(`
-      INSERT OR IGNORE INTO bridge_sources SELECT platform||':'||thread_name,platform,thread_name FROM messages;
-      UPDATE messages SET bridge_source_id=platform||':'||thread_name WHERE bridge_source_id IS NULL;
-      CREATE INDEX IF NOT EXISTS idx_messages_bridge ON messages(bridge_source_id,received_at DESC);
-      CREATE TRIGGER IF NOT EXISTS message_membership AFTER INSERT ON messages WHEN NEW.bridge_source_id IS NULL BEGIN
-        INSERT OR IGNORE INTO bridge_sources VALUES (NEW.platform||':'||NEW.thread_name,NEW.platform,NEW.thread_name);
-        UPDATE messages SET bridge_source_id=NEW.platform||':'||NEW.thread_name WHERE id=NEW.id;
-      END;
       INSERT OR IGNORE INTO interest_hubs(id,title,title_en,position) VALUES
         ('research','系统与 AI 科研','Systems & AI Research',0),
         ('frontier','开发者与开源前沿','Developer & Open-Source Frontier',1);
@@ -1538,7 +1491,6 @@ const phaseOneMigrations: Array<[number, (db: DatabaseSync) => void]> = [
   [
     22,
     (db) => {
-      ensureColumnExists(db, 'messages', 'ai_locale', 'TEXT');
       db.exec(`
         UPDATE sources SET title='影视飓风 · MediaStorm'
           WHERE platform='bilibili' AND title='影视飓风 · MediaStorm (B站大会员原画测试源)';
@@ -1546,107 +1498,8 @@ const phaseOneMigrations: Array<[number, (db: DatabaseSync) => void]> = [
       `);
     },
   ],
-  [
-    23,
-    (db) => {
-      // v19 made display names unique. Snapshot memberships before replacing
-      // the parent table (ON DELETE SET NULL / CASCADE), inside the migration.
-      db.exec(`
-        DROP TRIGGER IF EXISTS message_membership;
-        CREATE TEMP TABLE old_threads AS
-          SELECT id, bridge_source_id FROM messages;
-        CREATE TEMP TABLE old_hubs AS SELECT * FROM hub_bridge_sources;
-        CREATE INDEX old_hubs_source ON old_hubs(bridge_source_id);
-        DROP TABLE bridge_sources;
-        CREATE TABLE bridge_sources(
-          id TEXT PRIMARY KEY, platform TEXT NOT NULL, thread_name TEXT NOT NULL);
-      `);
-      const create = db.prepare(`INSERT INTO bridge_sources VALUES (?,?,?)
-        ON CONFLICT(id) DO UPDATE SET thread_name=excluded.thread_name`);
-      const assign = db.prepare('UPDATE messages SET bridge_source_id=? WHERE id=?');
-      const link = db.prepare(`INSERT OR IGNORE INTO hub_bridge_sources
-        SELECT hub_id, ? FROM old_hubs WHERE bridge_source_id=?`);
-      const rows = db.prepare(`SELECT m.id, m.platform, m.bridge_type, m.thread_name,
-        m.sender_name, m.meta_json, o.bridge_source_id FROM old_threads o
-        JOIN messages m ON m.id=o.id ORDER BY m.received_at, m.rowid`);
-      for (const row of rows.iterate()) {
-        const platform = row.platform as MessagePlatform;
-        const threadName = String(row.thread_name);
-        const old = row.bridge_source_id;
-        let meta = {};
-        try {
-          meta = JSON.parse(String(row.meta_json));
-        } catch {
-          /* legacy metadata */
-        }
-        const key = threadKey({
-          id: String(row.id),
-          platform,
-          threadName,
-          meta,
-          bridgeType: String(row.bridge_type),
-          senderName: String(row.sender_name),
-          bridgeSourceId: old && old !== platform + ':' + threadName ? String(old) : null,
-        });
-        create.run(key, platform, threadName);
-        assign.run(key, row.id);
-        link.run(key, old);
-      }
-      db.exec('DROP TABLE old_threads; DROP TABLE old_hubs;');
-    },
-  ],
-  [
-    24,
-    (db) => {
-      indexBilibiliHistory(db, mergeBilibiliItems);
-      // v23 did not include an endpoint or the alternate account field in
-      // WhatsApp thread keys. Never backfill either from today's settings.
-      rekeyWhatsAppThreads(db, false);
-    },
-  ],
-  // v24 could persist contradictory messages under one of the two verified chats.
-  [25, (db) => rekeyWhatsAppThreads(db, true)],
+  // Keep retired migration slots reserved. Existing tables and their data stay untouched.
+  [23, () => {}],
+  [24, (db) => indexBilibiliHistory(db, mergeBilibiliItems)],
+  [25, () => {}],
 ];
-
-function rekeyWhatsAppThreads(db: DatabaseSync, conflictsOnly: boolean) {
-  const filter = conflictsOnly
-    ? `meta_json LIKE '%"chatId"%' AND meta_json LIKE '%"remoteJid"%'`
-    : `bridge_type IN ('whatsmeow_sidecar','whatsapp_sidecar')
-       AND (meta_json LIKE '%"sidecarEndpoint"%' OR meta_json LIKE '%"whatsappAccount"%')`;
-  const rows = db.prepare(`SELECT id, thread_name, sender_name, bridge_type,
-    bridge_source_id, meta_json FROM messages WHERE platform='whatsapp'
-    AND ${filter} ORDER BY received_at, rowid`);
-  const create = db.prepare(`INSERT INTO bridge_sources VALUES (?,'whatsapp',?)
-    ON CONFLICT(id) DO UPDATE SET thread_name=excluded.thread_name`);
-  const assign = db.prepare('UPDATE messages SET bridge_source_id=? WHERE id=?');
-  const link = db.prepare(`INSERT OR IGNORE INTO hub_bridge_sources
-    SELECT hub_id, ? FROM hub_bridge_sources WHERE bridge_source_id=?`);
-  const oldKeys = new Set<string>();
-  for (const row of rows.all()) {
-    let meta;
-    try {
-      meta = JSON.parse(String(row.meta_json));
-    } catch {
-      continue;
-    }
-    const message = {
-      id: String(row.id),
-      platform: 'whatsapp' as const,
-      threadName: String(row.thread_name),
-      senderName: String(row.sender_name),
-      bridgeType: String(row.bridge_type),
-      bridgeSourceId: row.bridge_source_id ? String(row.bridge_source_id) : null,
-      meta,
-    };
-    if (conflictsOnly && !hasWhatsAppChatConflict(message)) continue;
-    const key = threadKey(message);
-    if (key === row.bridge_source_id) continue;
-    create.run(key, row.thread_name);
-    assign.run(key, row.id);
-    link.run(key, row.bridge_source_id);
-    if (row.bridge_source_id) oldKeys.add(String(row.bridge_source_id));
-  }
-  const removeEmpty = db.prepare(`DELETE FROM bridge_sources WHERE id=?
-    AND NOT EXISTS (SELECT 1 FROM messages WHERE bridge_source_id=bridge_sources.id)`);
-  for (const old of oldKeys) removeEmpty.run(old);
-}

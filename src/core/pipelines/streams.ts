@@ -134,19 +134,6 @@ export function queryStream(
     groups: [...groups.values()],
     total: counts.reduce((s, c) => s + Number(c.total), 0),
     unread: counts.reduce((s, c) => s + Number(c.unread), 0),
-    ...(query.scope.kind === 'hub'
-      ? {
-          messageUnread: Number(
-            ledger.db
-              .prepare(
-                `SELECT COUNT(*) AS n FROM messages m
-        JOIN hub_bridge_sources b ON b.bridge_source_id=m.bridge_source_id
-        WHERE b.hub_id=? AND m.is_unread=1`
-              )
-              .get(query.scope.hubId)?.n ?? 0
-          ),
-        }
-      : {}),
     nextCursor:
       rows.length > limit
         ? Buffer.from(JSON.stringify([last.published_at, last.id])).toString('base64url')

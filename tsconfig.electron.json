@@ -16,7 +16,6 @@
   "include": [
     "src/shared/**/*",
     "src/core/**/*",
-    "src/bridges/**/*",
     "src/electron/**/*"
   ]
 }

@@ -132,12 +132,6 @@ if [[ "$MODE" == "check" ]]; then
     echo "[Meridian] Optional poppler pdftotext: not found (paper digests will fall back to abstract-only until poppler is installed)"
   fi
 
-  if command -v dbus-monitor >/dev/null 2>&1; then
-    echo "[Meridian] Optional dbus-monitor: available ($(command -v dbus-monitor))"
-  else
-    echo "[Meridian] Optional dbus-monitor: not found (passive Desktop IM D-Bus bridge will stay disabled)"
-  fi
-
   CHECK_TMP="$(resolve_writable_tmp_dir || true)"
   ALLOW_MEM="0"
   if [[ -z "$CHECK_TMP" ]]; then
@@ -156,10 +150,6 @@ if [[ "$MODE" == "check" ]]; then
       theme: "dark",
       dshProvider: "deepseek-account",
       dshModel: "deepseek-flash",
-      imCloudAiConsent: false,
-      whatsappSidecarEnabled: false,
-      whatsappSidecarUrl: "http://127.0.0.1:18443",
-      telegramPublicChannels: [],
     });
     console.log("DSH_PREFLIGHT_STATUS", JSON.stringify(status));
   '

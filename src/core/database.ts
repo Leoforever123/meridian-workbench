@@ -1,6 +1,5 @@
 import { mediumPartition } from '../shared/reading.js';
 import { bilibiliIdentity, establishedBilibiliAid } from './bilibili-identity.js';
-import { threadKey } from '../shared/messages.js';
 import { seedPlugins } from './pipelines/plugins.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -19,8 +18,6 @@ import {
   type FulltextStatus,
   type ItemDigestGrounding,
   type ItemPartition,
-  type MessagePlatform,
-  type MessageRecord,
   type PaperPage,
   type PartitionId,
   type SourceKind,
@@ -30,7 +27,6 @@ import {
   type WorkbenchSettings,
   WorkbenchSettingsSchema,
 } from '../shared/types.js';
-import { validateWhatsAppSidecarUrl } from '../bridges/whatsapp-sidecar.js';
 import { isValidSingleDatabaseFilename } from '../shared/visual-gate-policy.js';
 import {
   initializeDatabaseSchema,
@@ -65,10 +61,6 @@ export const DEFAULT_WORKBENCH_SETTINGS: ResolvedSettings = {
   theme: 'dark',
   dshProvider: 'deepseek-account',
   dshModel: 'deepseek-flash',
-  imCloudAiConsent: false,
-  whatsappSidecarEnabled: false,
-  whatsappSidecarUrl: 'ws://127.0.0.1:29341/events',
-  telegramPublicChannels: ['durov', 'telegram'],
 };
 
 const COPILOT_RETENTION_DAYS = 30;
@@ -657,9 +649,6 @@ export class MeridianDatabase {
     } = {}
   ): FeedItem[] {
     this.maybeRunPeriodicMaintenance();
-    if (options.partition === 'messages') {
-      return [];
-    }
     const limit = Math.min(Math.max(options.limit ?? 150, 1), 500);
     const all =
       (!options.partition || options.partition === 'all') && !options.venue && !options.searchQuery;
@@ -969,216 +958,6 @@ export class MeridianDatabase {
     return this.getItemById(itemId);
   }
 
-  upsertMessage(input: {
-    platform: MessagePlatform;
-    bridgeType: string;
-    threadName: string;
-    senderName: string;
-    body: string;
-    isRedacted?: boolean;
-    receivedAt?: string;
-    priority?: 'normal' | 'high' | 'low';
-    dedupeKey?: string;
-    bridgeSourceId?: string | null;
-    isUnread?: boolean;
-    meta?: Record<string, unknown>;
-  }): { record: MessageRecord; inserted: boolean } {
-    if (!this.db.isTransaction) return this.transaction(() => this.upsertMessage(input));
-    const scope = threadKey(input);
-    const receivedAt = input.receivedAt ?? new Date().toISOString();
-    let dedupeKey =
-      input.dedupeKey ??
-      crypto
-        .createHash('sha256')
-        .update(`${scope}|${input.senderName}|${input.body}|${receivedAt.slice(0, 16)}`)
-        .digest('hex');
-
-    const lookup = this.db.prepare('SELECT rowid AS seq, * FROM messages WHERE dedupe_key = ?');
-    let existing = lookup.get(dedupeKey);
-    // Some transports issue message IDs unique only within a chat.
-    if (existing && existing.bridge_source_id !== threadKey({ ...input, id: String(existing.id) })) {
-      dedupeKey = JSON.stringify([scope, dedupeKey]);
-      existing = lookup.get(dedupeKey);
-    }
-    if (existing) {
-      return { record: this.mapMessageRow(existing), inserted: false };
-    }
-
-    const id = deterministicId('msg', dedupeKey);
-    // Conflicting WhatsApp events have a per-message thread, including on replay.
-    const sourceId = threadKey({ ...input, id });
-    this.db
-      .prepare(
-        `INSERT INTO bridge_sources(id,platform,thread_name) VALUES(?,?,?)
-      ON CONFLICT(id) DO UPDATE SET thread_name=excluded.thread_name`
-      )
-      .run(sourceId, input.platform, input.threadName);
-    this.db
-      .prepare(
-        `INSERT INTO messages (
-          id, platform, bridge_type, thread_name, sender_name, body,
-          is_redacted, received_at, is_unread, priority, dedupe_key, meta_json, bridge_source_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        id,
-        input.platform,
-        input.bridgeType,
-        input.threadName,
-        input.senderName,
-        input.body,
-        input.isRedacted ? 1 : 0,
-        receivedAt,
-        input.isUnread === false ? 0 : 1,
-        input.priority ?? 'normal',
-        dedupeKey,
-        JSON.stringify(input.meta ?? {}),
-        sourceId
-      );
-
-    const row = this.db
-      .prepare('SELECT rowid AS seq, * FROM messages WHERE id = ?')
-      .get(id) as Record<string, unknown>;
-    return { record: this.mapMessageRow(row), inserted: true };
-  }
-
-  recordOutgoingReply(
-    messageId: string,
-    body: string,
-    delivery: 'sent' | 'copied_to_client' | 'submitted'
-  ) {
-    const target = this.getMessageById(messageId);
-    if (!target || !body.trim()) throw Error('Missing conversation or reply');
-    return this.upsertMessage({
-      platform: target.platform,
-      bridgeType: 'local_reply',
-      bridgeSourceId: target.bridgeSourceId,
-      threadName: target.threadName,
-      senderName: this.locale === 'zh-CN' ? '我' : 'Me',
-      body,
-      isUnread: false,
-      dedupeKey: crypto.randomUUID(),
-      meta: {
-        direction: 'outgoing',
-        delivery,
-        isGroup: target.meta.isGroup === true,
-        ...Object.fromEntries(
-          [
-            'chatId',
-            'remoteJid',
-            'botId',
-            'accountId',
-            'whatsappAccount',
-            'sidecarEndpoint',
-          ].flatMap((field) => (target.meta[field] == null ? [] : [[field, target.meta[field]]]))
-        ),
-      },
-    }).record;
-  }
-
-  threadMessages(key: string, limit = 200, excludeRedacted = false) {
-    const rows = this.db
-      .prepare(
-        `SELECT rowid AS seq, * FROM messages WHERE bridge_source_id=? AND (?=0 OR is_redacted=0)
-      ORDER BY received_at DESC, rowid DESC LIMIT ?`
-      )
-      .all(key, Number(excludeRedacted), limit);
-    return rows.map((row) => this.mapMessageRow(row));
-  }
-
-  markThreadRead(key: string) {
-    this.db
-      .prepare('UPDATE messages SET is_unread=0 WHERE is_unread=1 AND bridge_source_id=?')
-      .run(key);
-    return this.getUnreadCounts();
-  }
-
-  listMessages(platform?: MessagePlatform): MessageRecord[] {
-    // Keep the recent timeline window, plus one preview for every older conversation.
-    // Count older unread rows in SQLite without shipping their bodies over IPC.
-    const rows = this.db
-      .prepare(
-        `
-      WITH recent AS (
-        SELECT rowid AS rid FROM messages WHERE (? IS NULL OR platform=?)
-        ORDER BY received_at DESC, rowid DESC LIMIT 200
-      ), previews AS (
-        SELECT (SELECT m.rowid FROM messages m WHERE m.bridge_source_id=b.id
-                ORDER BY received_at DESC, rowid DESC LIMIT 1) AS rid
-        FROM bridge_sources b WHERE (? IS NULL OR b.platform=?)
-      ), visible AS (SELECT rid FROM recent UNION SELECT rid FROM previews),
-      older AS (
-        SELECT bridge_source_id, COUNT(*) AS unread FROM messages
-        WHERE is_unread=1 AND rowid NOT IN (SELECT rid FROM visible WHERE rid IS NOT NULL)
-        GROUP BY bridge_source_id
-      )
-      SELECT m.rowid AS seq, m.*, older.unread FROM messages m
-      LEFT JOIN older USING(bridge_source_id)
-      WHERE m.rowid IN (SELECT rid FROM visible)
-      ORDER BY received_at DESC, m.rowid DESC
-    `
-      )
-      .all(platform ?? null, platform ?? null, platform ?? null, platform ?? null);
-    const counted = new Set<string>();
-    return rows.map((row) => {
-      const message = this.mapMessageRow(row);
-      if (row.unread && message.bridgeSourceId && !counted.has(message.bridgeSourceId)) {
-        message.earlierUnread = Number(row.unread);
-        counted.add(message.bridgeSourceId);
-      }
-      return message;
-    });
-  }
-
-  getMessageById(messageId: string): MessageRecord | null {
-    const row = this.db
-      .prepare('SELECT rowid AS seq, * FROM messages WHERE id = ?')
-      .get(messageId) as Record<string, unknown> | undefined;
-    return row ? this.mapMessageRow(row) : null;
-  }
-
-  deleteMessageById(messageId: string): boolean {
-    const res = this.db.prepare('DELETE FROM messages WHERE id = ?').run(messageId);
-    return Number(res.changes ?? 0) > 0;
-  }
-
-  markMessageRead(messageId: string): MessageRecord | null {
-    this.db.prepare('UPDATE messages SET is_unread = 0 WHERE id = ?').run(messageId);
-    const row = this.db
-      .prepare('SELECT rowid AS seq, * FROM messages WHERE id = ?')
-      .get(messageId) as Record<string, unknown> | undefined;
-    return row ? this.mapMessageRow(row) : null;
-  }
-
-  saveMessageTriage(
-    messageId: string,
-    aiSummary: string,
-    aiDraftReply: string,
-    provenance: AiProvenance,
-    modelId?: string | null,
-    locale = this.locale
-  ): MessageRecord | null {
-    const resolvedModelId =
-      modelId !== undefined
-        ? modelId
-        : provenance === 'local_extractive'
-          ? 'local-extractive'
-          : provenance === 'dsh_live'
-            ? this.getWorkbenchSettings().dshModel
-            : null;
-    this.db
-      .prepare(
-        `UPDATE messages
-         SET ai_summary = ?, ai_draft_reply = ?, ai_provenance = ?, ai_model_id = ?, ai_locale = ?, is_unread = 0
-         WHERE id = ?`
-      )
-      .run(aiSummary, aiDraftReply, provenance, resolvedModelId, locale, messageId);
-    const row = this.db
-      .prepare('SELECT rowid AS seq, * FROM messages WHERE id = ?')
-      .get(messageId) as Record<string, unknown> | undefined;
-    return row ? this.mapMessageRow(row) : null;
-  }
-
   getUnreadCounts(): Record<PartitionId, number> {
     const itemRows = this.db
       .prepare(
@@ -1197,7 +976,6 @@ export class MeridianDatabase {
       newsletter: 0,
       paper: 0,
       discovery: 0,
-      messages: 0,
     };
     for (const r of itemRows) {
       counts[r.partition] = Number(r.cnt);
@@ -1205,10 +983,6 @@ export class MeridianDatabase {
         counts.all += Number(r.unmuted);
       }
     }
-    const msgRow = this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM messages WHERE is_unread = 1')
-      .get() as { cnt: number };
-    counts.messages = Number(msgRow.cnt);
     return counts;
   }
 
@@ -1216,47 +990,24 @@ export class MeridianDatabase {
     return this.getWorkbenchSettings().locale ?? DEFAULT_WORKBENCH_SETTINGS.locale;
   }
 
-  getWorkbenchSettings(): WorkbenchSettings {
+  private storedWorkbenchSettings(): Record<string, unknown> {
     const row = this.db
       .prepare("SELECT value_json FROM app_settings WHERE key = 'workbench'")
       .get() as { value_json: string } | undefined;
-    const parsed = safeJsonParse<Partial<WorkbenchSettings>>(row?.value_json, {});
-    const merged = { ...DEFAULT_WORKBENCH_SETTINGS, ...parsed };
-    // Fail-closed reload validation on raw persisted URL (never normalizing `%2e%2e`, numeric IPs, or credentials!)
-    try {
-      const checked = validateWhatsAppSidecarUrl(merged.whatsappSidecarUrl);
-      merged.whatsappSidecarUrl = checked.protocol === 'ws:' ? checked.wsUrl : checked.httpBaseUrl;
-    } catch {
-      merged.whatsappSidecarUrl = DEFAULT_WORKBENCH_SETTINGS.whatsappSidecarUrl;
-      merged.whatsappSidecarEnabled = false;
-    }
-    return WorkbenchSettingsSchema.parse(merged);
+    return safeJsonParse<Record<string, unknown>>(row?.value_json, {});
+  }
+
+  getWorkbenchSettings(): ResolvedSettings {
+    // Zod strips unknown keys from legacy profiles before they reach the workbench.
+    return WorkbenchSettingsSchema.parse({
+      ...DEFAULT_WORKBENCH_SETTINGS,
+      ...this.storedWorkbenchSettings(),
+    });
   }
 
   saveWorkbenchSettings(patch: Partial<WorkbenchSettings>): ResolvedSettings {
-    const current = this.getWorkbenchSettings();
-    const candidateUrl =
-      patch.whatsappSidecarUrl !== undefined
-        ? patch.whatsappSidecarUrl
-        : current.whatsappSidecarUrl;
-
-    // Validate the ORIGINAL unnormalized endpoint BEFORE any URL normalization;
-    // reject invalid URLs (including `%2e%2e`, noncanonical numeric loopback, credentials, or non-127.0.0.1)
-    // without persisting raw input or silently converting it into an enabled endpoint!
-    let canonicalSidecarUrl = current.whatsappSidecarUrl;
-    if (
-      patch.whatsappSidecarUrl !== undefined ||
-      (patch.whatsappSidecarEnabled ?? current.whatsappSidecarEnabled) === true
-    ) {
-      const validated = validateWhatsAppSidecarUrl(candidateUrl);
-      canonicalSidecarUrl = validated.protocol === 'ws:' ? validated.wsUrl : validated.httpBaseUrl;
-    }
-
-    const next = WorkbenchSettingsSchema.parse({
-      ...current,
-      ...patch,
-      whatsappSidecarUrl: canonicalSidecarUrl,
-    });
+    const stored = this.storedWorkbenchSettings();
+    const next = WorkbenchSettingsSchema.parse({ ...DEFAULT_WORKBENCH_SETTINGS, ...stored, ...patch });
     this.db
       .prepare(
         `INSERT INTO app_settings(key, value_json, updated_at)
@@ -1265,7 +1016,7 @@ export class MeridianDatabase {
            value_json = excluded.value_json,
            updated_at = excluded.updated_at`
       )
-      .run(JSON.stringify(next));
+      .run(JSON.stringify({ ...stored, ...next }));
     // Invalidate even a cached batch across a rapid disable/re-enable cycle.
     if (next.locale !== 'zh-CN' || !next.autoTranslateCover) {
       const previous = this.coverTranslations;
@@ -1485,30 +1236,6 @@ export class MeridianDatabase {
       isRead: Number(row.is_read) === 1,
       isStarred: Number(row.is_starred) === 1,
       createdAt: String(row.created_at),
-    };
-  }
-
-  private mapMessageRow(row: Record<string, unknown>): MessageRecord {
-    return {
-      id: String(row.id),
-      platform: row.platform as MessagePlatform,
-      seq: Number(row.seq),
-      bridgeType: String(row.bridge_type),
-      bridgeSourceId: row.bridge_source_id ? String(row.bridge_source_id) : null,
-      threadName: String(row.thread_name),
-      senderName: String(row.sender_name),
-      body: String(row.body),
-      isRedacted: Number(row.is_redacted) === 1,
-      receivedAt: String(row.received_at),
-      isUnread: Number(row.is_unread) === 1,
-      priority: (row.priority as 'normal' | 'high' | 'low') ?? 'normal',
-      aiLocale: row.ai_locale === 'en-US' || row.ai_locale === 'zh-CN' ? row.ai_locale : undefined,
-      aiSummary: row.ai_summary ? String(row.ai_summary) : null,
-      aiDraftReply: row.ai_draft_reply ? String(row.ai_draft_reply) : null,
-      aiProvenance: (row.ai_provenance as AiProvenance) ?? 'none',
-      aiModelId: row.ai_model_id ? String(row.ai_model_id) : null,
-      dedupeKey: String(row.dedupe_key),
-      meta: safeJsonParse<Record<string, unknown>>(String(row.meta_json ?? '{}'), {}),
     };
   }
 }

@@ -1,7 +1,7 @@
 # Meridian Workbench — Design System Contract (`.interface-design/system.md`)
 
 ## Direction & Feel
-- **Persona & Context**: Morning desktop research & synthesis workstation for an Arch / CachyOS Linux systems researcher (OSDI/NSDI papers, WSJ podcasts, Bilibili/YouTube tech feeds, newsletters, and OS-level passive D-Bus IM triage).
+- **Persona & Context**: Morning desktop research & synthesis workstation for an Arch / CachyOS Linux systems researcher (OSDI/NSDI papers, WSJ podcasts, Bilibili/YouTube tech feeds, and newsletters).
 - **Aesthetic**: Swiss technical monograph meets Linear workbench precision — obsidian carbon (`#0c0d10`) default dark theme and archival cotton-paper (`#f5f3ed`) daytime reading theme, bundled variable display serif + geometric UI sans + local `CaskaydiaCove Nerd Font Mono` tabular numerals.
 - **Signature**: Algorithm Sovereignty Instrument (explicit `Topic-Guided` vs `Zero-Topic Serendipity` mode + simplex-normalized `Depth · Recency · Novelty` tabular sliders) & Dual-Mode Split Stage (`Editorial Reader` ⇄ isolated `WebContentsView` partitions `persist:meridian-media` / `meridian-pdf-ephemeral`) with explicit provenance pills (`DSH Live`, `Local Extractive`, `PDF Full-Text Grounded`, `Abstract-Only Preview`).
 

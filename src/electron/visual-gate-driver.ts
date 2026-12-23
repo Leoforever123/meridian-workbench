@@ -6,7 +6,6 @@ import {
   removeDisposableVisualGateFixtureFileSync,
   writeDisposableVisualGateFixtureFileSync,
 } from '../shared/visual-gate-policy.js';
-import type { BridgeManager } from '../bridges/bridge-manager.js';
 import type { LedgerWorkerClient } from '../core/ledger-client.js';
 import type { SourceRecord } from '../shared/types.js';
 import type { MediaViewsManager } from './media-views.js';
@@ -15,7 +14,6 @@ export interface VisualGateContext {
   win: BrowserWindow;
   mediaViews: MediaViewsManager;
   ledgerClient: LedgerWorkerClient;
-  bridgeManager: BridgeManager;
   dataDir: string;
   pdfCacheDir: string;
   outDir: string;
@@ -269,7 +267,7 @@ async function runContextStyleAudit(
 }
 
 export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> {
-  const { win, mediaViews, ledgerClient, bridgeManager, dataDir, pdfCacheDir, outDir } = ctx;
+  const { win, mediaViews, ledgerClient, dataDir, pdfCacheDir, outDir } = ctx;
   const durableUserDataRoots = [app.getPath('userData')];
   fs.mkdirSync(outDir, { recursive: true });
 
@@ -309,13 +307,6 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   });
 
   await ledgerClient.call('seedVisualGateFixtures', { localPdfPath, pdfSha });
-
-  // Trigger a live Linux D-Bus self-test notification so Messages has a real OS round-trip record too!
-  const dbusTest = await bridgeManager.triggerDbusSelfTest().catch((err: unknown) => ({
-    sent: false,
-    captured: false,
-    detail: String(err),
-  }));
 
   const click = async (selector: string) => {
     const found = await win.webContents.executeJavaScript(
@@ -365,6 +356,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     await checkBar('assistant-' + open);
   };
 
+  const version = app.getVersion();
   const screenshots: Array<{ filename: string; bytes: number; width: number; height: number }> = [];
 
   // Ensure 1440x920 desktop 4-zone geometry & Obsidian Dark
@@ -411,7 +403,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       await checkBar(locale + '-' + theme);
       if ((await evaluate('document.documentElement.lang')) !== locale)
         throw Error('Locale changed');
-      screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-${theme}.png`));
+      screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-${theme}.png`));
     }
     await testId('add');
     await testId('loginTab');
@@ -423,7 +415,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       )
         throw Error('Missing account controls: ' + provider);
     }
-    screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-connect.png`));
+    screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-connect.png`));
     await key('Escape');
     if (graphical) {
       for (const [w, h, zoom] of [
@@ -436,7 +428,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
         await checkBar(locale + '-' + w);
         if (await evaluate('document.documentElement.scrollWidth > innerWidth + 1'))
           throw Error('Window overflow');
-        screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-${w}-${zoom}x.png`));
+        screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-${w}-${zoom}x.png`));
       }
       win.setContentSize(1440, 920);
       win.webContents.setZoomFactor(1);
@@ -447,23 +439,23 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
           () => evaluate(`document.querySelectorAll('.stream-list [data-external-id]').length >= 2`),
           hub + ' starter items'
         );
-        screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-hub-${hub}.png`));
+        screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-hub-${hub}.png`));
         if (hub === 'research') {
           await click('.actions summary');
-          screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-quick-actions.png`));
+          screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-quick-actions.png`));
           await click('.actions summary');
           await testId('edit-hub');
-          screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-edit-hub.png`));
+          screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-edit-hub.png`));
           await key('Escape');
         }
       }
       await clickNavKey('today');
       await testId('add');
       await testId('manage');
-      screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-manage.png`));
+      screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-manage.png`));
       await key('Escape');
       await testId('open-packs');
-      screenshots.push(await capturePng(win, outDir, `v0.2.0-${locale}-packs.png`));
+      screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-packs.png`));
       await key('Escape');
     }
   }
@@ -474,7 +466,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     const exports = process.env.MERIDIAN_GATE_EXPORTS === '1';
     if (exports) {
       await ledgerClient.call('saveWorkbenchSettings', { settings: { notesDirectory: dataDir } });
-      const note = { title: 'Meridian v0.2.0', locale: 'en-US', markdown: '`values[1]`' };
+      const note = { title: `Meridian v${version}`, locale: 'en-US', markdown: '`values[1]`' };
       await evaluate(`window.meridian.copyMarkdown(${JSON.stringify(note)})`);
       const copied = clipboard.readText();
       const file = await evaluate(`window.meridian.archiveMarkdown(${JSON.stringify(note)})`);
@@ -571,7 +563,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       await testId('login-back');
     }
     const desktop = {
-      version: app.getVersion(),
+      version,
       electron: process.versions.electron,
       assets,
       stages,
@@ -842,7 +834,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   }
   const pdfVisibleAfterSources = mediaViews.getSnapshot().visible;
 
-  // Open Settings Modal (focusing trigger first for Gap 6 restoration check) -> focus `#setting-dsh-model` -> open nested Command Palette on top -> test mixed pointer+keyboard sync (`P1-26`) -> Escape restores `#setting-dsh-model` (`P1-24`) -> scroll to `#tg-bot-token-input` (`SC 2.4.11`) -> Escape restores `#rail-open-settings-btn`!
+  // Open Settings Modal (focusing trigger first for Gap 6 restoration check) -> focus `#setting-dsh-model` -> open nested Command Palette on top -> test mixed pointer+keyboard sync (`P1-26`) -> Escape restores `#setting-dsh-model` (`P1-24`) -> scroll to `#setting-dsh-provider` (`SC 2.4.11`) -> Escape restores `#rail-open-settings-btn`!
   await win.webContents.executeJavaScript(`
     (() => {
       const btn = document.getElementById('rail-open-settings-btn');
@@ -857,22 +849,20 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     await sleep(60);
   }
   const pdfVisibleDuringSettings = mediaViews.getSnapshot().visible;
-  await testId('bridges');
+  await testId('settings-assistant');
   const darkSettingsInputAudit = await runContextStyleAudit(
     win,
-    'dark-1440-settings-vault',
+    'dark-1440-settings-assistant',
     [
-      { label: 'tgBotTokenPlaceholder', selector: '#tg-bot-token-input', pseudo: '::placeholder' },
-      { label: 'tgChatIdPlaceholder', selector: '#tg-chat-id-input', pseudo: '::placeholder' },
+      { label: 'model', selector: '#setting-dsh-model' },
+      { label: 'provider', selector: '#setting-dsh-provider' },
     ],
     [
-      { label: 'tgBotTokenBorder', selector: '#tg-bot-token-input' },
-      { label: 'tgChatIdBorder', selector: '#tg-chat-id-input' },
+      { label: 'modelBorder', selector: '#setting-dsh-model' },
+      { label: 'providerBorder', selector: '#setting-dsh-provider' },
     ]
   );
 
-  // Focus `#setting-dsh-model` inside Settings BEFORE opening Command Palette (`P1-24`, Gap 6)
-  await testId('settings-assistant');
   const settingsDshModelBeforePalette = await win.webContents.executeJavaScript(`
     (() => {
       const sel = document.getElementById('setting-dsh-model');
@@ -932,11 +922,10 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     })()
   `);
 
-  // Scroll inside Settings to `#tg-bot-token-input`, focus it, and verify SC 2.4.11 `elementFromPoint` non-obscuration (`Gap 6`)
-  await testId('bridges');
+  // Scroll inside Settings to `#setting-dsh-provider`, focus it, and verify SC 2.4.11 `elementFromPoint` non-obscuration (`Gap 6`)
   const scrolledSettingsInputFocusAudit = await win.webContents.executeJavaScript(`
     (() => {
-      const inp = document.getElementById('tg-bot-token-input');
+      const inp = document.getElementById('setting-dsh-provider');
       if (!inp) return null;
       inp.scrollIntoView({ block: 'center' });
       inp.focus();
@@ -1038,10 +1027,6 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   // Autonomous Discovery partition
   await clickNavKey('discovery');
   screenshots.push(await capturePng(win, outDir, '08-dark-1440-discovery-simplex.png'));
-
-  // Linux Messaging Bridge inbox
-  await clickNavKey('messages');
-  screenshots.push(await capturePng(win, outDir, '09-dark-1440-messages-bridge.png'));
 
   // Sources & Import Modal: focus rail trigger (`Gap 6`), audit placeholder + SC 1.4.11 border contrast,
   // verify real keyboard `Enter`/`Space` file-picker activation + real CDP `DOM.setFileInputFiles` file selection + keyboard submission (`Gap 3`)!
@@ -1366,26 +1351,22 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     mainStreamBorderSpecs
   );
 
-  // Audit Settings Telegram Vault placeholders & SC 1.4.11 control borders in Archival Paper theme (`P1-28`)
   await click('#rail-open-settings-btn');
-  await testId('bridges');
-  const paperVaultPlaceholderAudit = await win.webContents.executeJavaScript(`
-    (() => Boolean(document.querySelector('#tg-bot-token-input') && document.querySelector('#tg-chat-id-input')))()
-  `);
+  await testId('settings-assistant');
   const paperSettingsInputAudit = await runContextStyleAudit(
     win,
-    'paper-1440-settings-vault',
+    'paper-1440-settings-assistant',
     [
-      { label: 'tgBotTokenPlaceholder', selector: '#tg-bot-token-input', pseudo: '::placeholder' },
-      { label: 'tgChatIdPlaceholder', selector: '#tg-chat-id-input', pseudo: '::placeholder' },
+      { label: 'model', selector: '#setting-dsh-model' },
+      { label: 'provider', selector: '#setting-dsh-provider' },
       { label: 'primaryButton', selector: '[data-testid="settings"] .primary' },
     ],
     [
-      { label: 'tgBotTokenBorder', selector: '#tg-bot-token-input' },
-      { label: 'tgChatIdBorder', selector: '#tg-chat-id-input' },
+      { label: 'modelBorder', selector: '#setting-dsh-model' },
+      { label: 'providerBorder', selector: '#setting-dsh-provider' },
     ]
   );
-  screenshots.push(await capturePng(win, outDir, '12-paper-1440-settings-vault.png'));
+  screenshots.push(await capturePng(win, outDir, '12-paper-1440-settings-assistant.png'));
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(220);
@@ -1719,12 +1700,11 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
 
   const report = {
     generatedAt: new Date().toISOString(),
-    version: app.getVersion(),
+    version,
     fonts: assets.fonts,
     electronVersion: process.versions.electron,
     chromeVersion: process.versions.chrome,
     nodeVersion: process.versions.node,
-    dbusSelfTest: dbusTest,
     pdfRuntime: {
       url: pdfStageSnapBeforeModal.currentUrl,
       ephemeralCookieCount: pdfSessionCookies.length,
@@ -1780,7 +1760,6 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       opmlImportClearedOnKeyboardSubmit,
       liveImportedOpmlPersisted,
     },
-    paperVaultPlaceholderOpened: Boolean(paperVaultPlaceholderAudit),
     dark1440Audit,
     darkPaletteAudit,
     darkSourcesInputAudit,
@@ -1959,7 +1938,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     !settingsDshModelBeforePalette?.notObscured ||
     settingsFocusAfterClosingNestedPalette?.activeId !== 'setting-dsh-model' ||
     !settingsFocusAfterClosingNestedPalette?.notObscured ||
-    scrolledSettingsInputFocusAudit?.activeId !== 'tg-bot-token-input' ||
+    scrolledSettingsInputFocusAudit?.activeId !== 'setting-dsh-provider' ||
     !scrolledSettingsInputFocusAudit?.notObscured ||
     railFocusAfterSettingsEscape?.activeId !== 'rail-open-settings-btn' ||
     !railFocusAfterSettingsEscape?.notObscured ||

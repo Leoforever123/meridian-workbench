@@ -9,7 +9,6 @@ import {
   FileText,
   Headphones,
   Layers,
-  MessageSquare,
   Orbit,
   PanelLeft,
   Pencil,
@@ -60,16 +59,12 @@ import {
   type Themes,
 } from './components/Research.js';
 import type {
+  DshUiProgressPayload,
   Provider,
   SessionStatus,
+  StageStateSnapshotPayload,
   SyncProgress,
-  WorkbenchApi,
 } from '../shared/ipc-contract.js';
-import type {
-  SessionSyncReport,
-  SessionDiscoveryReport,
-  SessionSelection,
-} from '../shared/types.js';
 import type {
   StreamScope,
   StreamQuery,
@@ -87,33 +82,27 @@ import {
   takeawayBody,
 } from '../shared/reading.js';
 import React from 'react';
-import type {
-  DshUiProgressPayload,
-  StageStateSnapshotPayload,
-  TelegramVaultStatusPayload,
-} from '../shared/ipc-contract.js';
-import type {
-  AmbiguousPodcastCandidate,
-  BridgeHealth,
-  CopilotMessage,
-  DiscoverySettings,
-  DshStatusInfo,
-  FeedItem,
-  MessagePlatform,
-  MessageRecord,
-  PartitionId,
-  SourceRecord,
-  SyncFailure,
-  WorkbenchSettings,
+import {
+  feedFailure,
+  PartitionSchema,
+  type AmbiguousPodcastCandidate,
+  type CopilotMessage,
+  type DiscoverySettings,
+  type DshStatusInfo,
+  type FeedItem,
+  type PartitionId,
+  type SessionDiscoveryReport,
+  type SessionSelection,
+  type SessionSyncReport,
+  type SourceRecord,
+  type SyncFailure,
+  type WorkbenchSettings,
 } from '../shared/types.js';
 import { usePaneResizers } from './components/PaneResizers.js';
 import { AssistantPane } from './components/CopilotPane.js';
 import { DiscoveryTuner } from './components/DiscoveryTuner.js';
 import { MarkdownArticle } from './components/MarkdownArticle.js';
-import { feedFailure } from '../shared/types.js';
-import { groupMessageThreads, threadKey, whatsAppMismatch } from '../shared/messages.js';
 import { Notifications } from './components/Notifications.js';
-import { MessagingInboxStage, ThreadRow, type ReplyDraft } from './components/MessagingInbox.js';
 import {
   CommandPaletteModal,
   type PaletteCommand,
@@ -133,10 +122,6 @@ const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   assistantWidth: null,
   dshProvider: 'deepseek-account',
   dshModel: 'deepseek-flash',
-  imCloudAiConsent: false,
-  whatsappSidecarEnabled: false,
-  whatsappSidecarUrl: 'http://127.0.0.1:18440',
-  telegramPublicChannels: ['telegram'],
 };
 
 const DEFAULT_DISCOVERY_SETTINGS: DiscoverySettings = {
@@ -148,42 +133,7 @@ const DEFAULT_DISCOVERY_SETTINGS: DiscoverySettings = {
   runDshFilter: false,
 };
 
-const DEFAULT_BRIDGE_HEALTH: Record<MessagePlatform, BridgeHealth> = {
-  wechat: {
-    platform: 'wechat',
-    bridgeType: 'dbus_passive',
-    state: 'active',
-    detail: '',
-    capturedCount: 0,
-    lastEventAt: null,
-  },
-  telegram: {
-    platform: 'telegram',
-    bridgeType: 'telegram_public_web',
-    state: 'active',
-    detail: '',
-    capturedCount: 0,
-    lastEventAt: null,
-  },
-  whatsapp: {
-    platform: 'whatsapp',
-    bridgeType: 'dbus_passive',
-    state: 'active',
-    detail: '',
-    capturedCount: 0,
-    lastEventAt: null,
-  },
-};
-
-const PARTITIONS = [
-  'all',
-  'video',
-  'podcast',
-  'newsletter',
-  'paper',
-  'discovery',
-  'messages',
-] as const;
+const PARTITIONS = PartitionSchema.options;
 const icons = {
   all: Layers,
   video: Tv,
@@ -191,7 +141,6 @@ const icons = {
   newsletter: BookOpen,
   paper: FileText,
   discovery: Compass,
-  messages: MessageSquare,
 };
 const venues = ['OSDI', 'NSDI', 'arXiv Systems', 'arXiv AI'];
 type OverlayLayerId =
@@ -216,8 +165,7 @@ type SyncRetryTarget =
   | { kind: 'syncAll' }
   | { kind: 'syncSources'; groupKey: string; sourceIds: string[] }
   | { kind: 'importPayload'; groupKey: string; format: 'opml' | 'youtube_csv'; content: string }
-  | { kind: 'sessionSync'; platform: 'bilibili' | 'youtube' | 'spotify' }
-  | { kind: 'telegram' };
+  | { kind: 'sessionSync'; platform: 'bilibili' | 'youtube' | 'spotify' };
 
 interface SyncDiagnosticGroup {
   key: string;
@@ -372,7 +320,6 @@ export const App: React.FC = () => {
     newsletter: 0,
     paper: 0,
     discovery: 0,
-    messages: 0,
   });
 
   const [settings, setSettings] = React.useState<WorkbenchSettings>(DEFAULT_WORKBENCH_SETTINGS);
@@ -388,16 +335,6 @@ export const App: React.FC = () => {
   >({});
   const activeSummarizingIdRef = React.useRef<string | null>(null);
   const activeCopilotReqKeyRef = React.useRef<string | null>(null);
-  const [bridgeHealth, setBridgeHealth] =
-    React.useState<Record<MessagePlatform, BridgeHealth>>(DEFAULT_BRIDGE_HEALTH);
-  const [telegramVault, setTelegramVault] = React.useState<TelegramVaultStatusPayload>({
-    configured: false,
-    mode: 'none',
-    keyringAvailable: false,
-    backend: 'unknown',
-    allowedChatId: null,
-    botId: null,
-  });
 
   // Sync freshness & per-operation generation-guarded diagnostic ledger (`P1-17`)
   const [lastSyncedAt, setLastSyncedAt] = React.useState<string | null>(null);
@@ -407,7 +344,6 @@ export const App: React.FC = () => {
   const [isNotificationsOpen, setNotificationsOpen] = React.useState(false);
   const [discovery, setDiscovery] = React.useState<SessionDiscoveryReport>();
   const discoveryEpoch = React.useRef(0);
-  const [settingsSection, setSettingsSection] = React.useState<'general' | 'bridges'>('general');
   const diagnosticGroupGenRef = React.useRef<Record<string, number>>({});
   const inFlightDiagnosticOpsRef = React.useRef<Record<string, number>>({});
 
@@ -527,16 +463,9 @@ export const App: React.FC = () => {
   const [starredOnly, setStarredOnly] = React.useState(false);
   const [paperVenueFilter, setPaperVenueFilter] = React.useState('all');
   const [includeFilteredDiscovery, setIncludeFilteredDiscovery] = React.useState(false);
-  const [messagePlatformFilter, setMessagePlatformFilter] = React.useState<MessagePlatform | 'all'>(
-    'all'
-  );
 
   const [items, setItems] = React.useState<FeedItem[]>([]);
   const [selectedItemId, setSelectedItemId] = React.useState<string | null>(null);
-  const [allMessages, setAllMessages] = React.useState<MessageRecord[]>([]);
-  const [selectedThreadKey, setSelectedThreadKey] = React.useState<string | null>(null);
-  const messageRevision = React.useRef(0);
-  const activeThread = React.useRef<string | null>(null);
   const [sources, setSources] = React.useState<SourceRecord[]>([]);
   const [ambiguousPodcasts, setAmbiguousPodcasts] = React.useState<AmbiguousPodcastCandidate[]>([]);
   function dismissCandidate(id: string) {
@@ -671,9 +600,6 @@ export const App: React.FC = () => {
   const [hubId, setHubId] = React.useState('');
   const [hubs, setHubs] = React.useState<InterestHub[]>([]),
     [counts, setCounts] = React.useState<Record<string, number>>({});
-  const [bridges, setBridges] = React.useState<
-    Awaited<ReturnType<WorkbenchApi['listBridgeSources']>>
-  >([]);
   const [plugins, setPlugins] = React.useState<Plugins>([]),
     [themes, setThemes] = React.useState<Themes>([]);
   const [revision, bump] = React.useReducer((n) => n + 1, 0);
@@ -715,7 +641,6 @@ export const App: React.FC = () => {
   }, [latestReports, syncDiagnosticGroups]);
   const [selection, select] = React.useState<FeedItem[]>([]);
   const lastChecked = React.useRef('');
-  const drafts = React.useRef(new Map<string, ReplyDraft>());
   const [folded, fold] = React.useState<string[]>([]);
   const [sourceGroup, pickSource] = React.useState<string>();
   const [sourceLabels, setSourceLabels] = React.useState<Record<string, string>>({});
@@ -765,8 +690,7 @@ export const App: React.FC = () => {
             ? t.today
             : t.all
         : t[activePartition]));
-  const [hubMessages, setHubMessages] = React.useState<MessageRecord[]>([]);
-  const isStream = activePartition !== 'discovery' && activePartition !== 'messages';
+  const isStream = activePartition !== 'discovery';
   // Locale only changes presentation. Keep the current cursor, folds and scroll container.
   const queryKey = JSON.stringify({
     activePartition,
@@ -776,21 +700,7 @@ export const App: React.FC = () => {
   });
   const [loadedQueryKey, setLoadedQueryKey] = React.useState<string>();
   const sameStream = loadedQueryKey === queryKey;
-  const [hubPending, setHubPending] = React.useState(false);
-  // Preserve a global result when opening the reader from the messages workspace.
-  const pendingCitation = React.useRef<FeedItem | null>(null);
   const catalogSeq = React.useRef(0);
-  const bridgeSeq = React.useRef(0);
-  const reloadBridges = React.useCallback(async () => {
-    if (!api.listBridgeSources) return;
-    const seq = ++bridgeSeq.current;
-    const next = await api.listBridgeSources();
-    if (seq === bridgeSeq.current) setBridges(next);
-  }, [api]);
-  React.useEffect(() => {
-    if (dialog === 'newHub' || dialog === 'edit')
-      void reloadBridges().catch(() => showToast(text.current.failed));
-  }, [dialog, reloadBridges, showToast]);
   const reloadCatalog = React.useCallback(async () => {
     const seq = ++catalogSeq.current;
     if (!api.listHubs) return;
@@ -798,7 +708,6 @@ export const App: React.FC = () => {
       api.listHubs(),
       api.listPlugins(),
       api.listThemes(),
-      reloadBridges(),
     ]);
     if (seq === catalogSeq.current) {
       setHubs(h);
@@ -806,7 +715,7 @@ export const App: React.FC = () => {
       setThemes(th);
       bump();
     }
-  }, [api, reloadBridges]);
+  }, [api]);
   React.useEffect(() => {
     if (!booting && !bootError) void reloadCatalog().catch(() => showToast(text.current.failed));
   }, [booting, bootError, sources, reloadCatalog, showToast]);
@@ -816,7 +725,7 @@ export const App: React.FC = () => {
       void Promise.all(
         hubs.map(async (h) => {
           const counts = await api.queryStream({ scope: { kind: 'hub', hubId: h.id }, limit: 1 });
-          return [h.id, counts.unread + (counts.messageUnread ?? 0)] as const;
+          return [h.id, counts.unread] as const;
         })
       )
         .then((values) => {
@@ -827,27 +736,6 @@ export const App: React.FC = () => {
       current = false;
     };
   }, [api, hubs, unreadCounts]);
-  React.useEffect(() => {
-    let current = true;
-    const load = !!hubId && !!api.listHubMessages && !starredOnly && !sourceGroup;
-    setHubPending(load);
-    setHubMessages([]);
-    if (load)
-      void api
-        .listHubMessages({ hubId, searchQuery: query.searchQuery, unreadOnly })
-        .then((list) => {
-          if (current) setHubMessages(list);
-        })
-        .catch(() => {
-          if (current) showToast(text.current.failed);
-        })
-        .finally(() => {
-          if (current) setHubPending(false);
-        });
-    return () => {
-      current = false;
-    };
-  }, [api, hubs, hubId, unreadCounts, query.searchQuery, unreadOnly, starredOnly, sourceGroup]);
   React.useEffect(() => {
     const off = api.onSessionStatus?.((v) => setSessions((s) => ({ ...s, [v.platform]: v })));
     const stop = api.onSyncProgress?.((p) => {
@@ -883,7 +771,6 @@ export const App: React.FC = () => {
     )
       setSelectedItemId(null);
     if (part !== activePartition) setDiscoveryEmpty(false);
-    if (part !== activePartition || id !== hubId) setHubMessages([]);
     setView(next);
     setHubId(id);
     setActivePartition(part);
@@ -891,7 +778,6 @@ export const App: React.FC = () => {
     setSearchQuery('');
     setUnreadOnly(false);
     setStarredOnly(next === 'starred');
-    setMessagePlatformFilter('all');
     pickSource(undefined);
     fold([]);
     read(false);
@@ -958,7 +844,6 @@ export const App: React.FC = () => {
       setDiscovery(undefined);
     }
     if (id === 'settings') {
-      setSettingsSection('general');
       setIsSettingsModalOpen(false);
     }
     if (id === 'copilot-drawer') setIsCopilotOpen(false);
@@ -1036,61 +921,25 @@ export const App: React.FC = () => {
     setIsDigestCollapsed(false);
   }, [selectedItem?.id]);
 
-  const threads = React.useMemo(() => groupMessageThreads(allMessages), [allMessages]);
-  // Filter conversations without dropping the surrounding messages from a match (P1-27).
-  const visibleThreads = React.useMemo(
-    () =>
-      threads.filter(
-        (thread) =>
-          (messagePlatformFilter === 'all' || thread.platform === messagePlatformFilter) &&
-          thread.messages.some((m) =>
-            [m.isRedacted ? '' : m.body, m.senderName, m.threadName]
-              .join(' ')
-              .toLowerCase()
-              .includes(searchQuery.trim().toLowerCase())
-          )
-      ),
-    [threads, messagePlatformFilter, searchQuery]
-  );
-  const selectedThread =
-    visibleThreads.find((thread) => thread.key === selectedThreadKey) ?? visibleThreads[0] ?? null;
-  const visibleThreadKey = selectedThread?.key ?? null;
-  React.useLayoutEffect(() => {
-    activeThread.current = visibleThreadKey;
-    // Commit even a filtered fallback before the composer can receive input.
-    if (activePartition === 'messages' && visibleThreadKey && visibleThreadKey !== selectedThreadKey)
-      setSelectedThreadKey(visibleThreadKey);
-  }, [activePartition, visibleThreadKey, selectedThreadKey]);
-  const selectedMessage =
-    selectedThread?.messages.findLast((m) => m.meta.direction !== 'outgoing') ??
-    selectedThread?.latestMessage;
-  const visibleMessages = React.useMemo(
-    () => visibleThreads.map((th) => th.latestMessage),
-    [visibleThreads]
-  );
-
   // Synchronously advance `stageNavSeqRef` BEFORE `useLayoutEffect(pushStageGeometry)` whenever
-  // the effective reader partition, active filter state (`messagePlatformFilter`, `unreadOnly`, `starredOnly`,
-  // `paperVenueFilter`, `includeFilteredDiscovery`), or effective selected entity changes (`P1-04`).
-  const effectiveReaderEntityKey =
-    activePartition === 'messages'
-      ? `messages:${messagePlatformFilter}:${selectedMessage?.id ?? ''}`
-      : `${activePartition}:${unreadOnly}:${starredOnly}:${
-          activePartition === 'paper' ? paperVenueFilter : ''
-        }:${activePartition === 'discovery' ? includeFilteredDiscovery : ''}:${
-          selectedItem?.id ?? ''
-        }`;
+  // the reader partition, filters, or selected item changes.
+  const effectiveReaderEntityKey = JSON.stringify([
+    activePartition,
+    unreadOnly,
+    starredOnly,
+    activePartition === 'paper' && paperVenueFilter,
+    activePartition === 'discovery' && includeFilteredDiscovery,
+    selectedItem?.id,
+  ]);
   const prevEffectiveReaderEntityKeyRef = React.useRef<string>(effectiveReaderEntityKey);
   if (prevEffectiveReaderEntityKeyRef.current !== effectiveReaderEntityKey) {
     prevEffectiveReaderEntityKeyRef.current = effectiveReaderEntityKey;
     stageNavSeqRef.current += 1;
   }
 
-  const effectiveCopilotItem = activePartition === 'messages' ? null : selectedItem;
   type Context = QuestionInput['contextKind'];
   const contexts: Context[] = [];
-  if (activePartition === 'messages' && selectedThread) contexts.push('conversation');
-  if (effectiveCopilotItem) contexts.push('item');
+  if (selectedItem) contexts.push('item');
   if (hubId) contexts.push('hub');
   if (venue) contexts.push('venue');
   if (selection.length) contexts.push('selection');
@@ -1100,17 +949,15 @@ export const App: React.FC = () => {
     : contexts[0];
   const selectionKey = JSON.stringify(selection.map((i) => i.id).sort());
   const activeCopilotContextId =
-    activeCopilotContextKind === 'conversation'
-      ? selectedThread!.key
-      : activeCopilotContextKind === 'item'
-        ? effectiveCopilotItem!.id
-        : activeCopilotContextKind === 'selection'
-          ? selectionId(selectionKey)
-          : activeCopilotContextKind === 'hub'
-            ? hubId
-            : activeCopilotContextKind === 'venue'
-              ? venue!
-              : 'global';
+    activeCopilotContextKind === 'item'
+      ? selectedItem!.id
+      : activeCopilotContextKind === 'selection'
+        ? selectionId(selectionKey)
+        : activeCopilotContextKind === 'hub'
+          ? hubId
+          : activeCopilotContextKind === 'venue'
+            ? venue!
+            : 'global';
   const activeCopilotKey = `${activeCopilotContextKind}:${activeCopilotContextId}`;
   const activeCopilotKeyRef = React.useRef(activeCopilotKey);
   activeCopilotKeyRef.current = activeCopilotKey;
@@ -1130,27 +977,9 @@ export const App: React.FC = () => {
       const current = () =>
         seq === listLoadSeqRef.current &&
         liveFiltersRef.current.queryKey === snap.queryKey &&
-        (part === 'messages' || liveFiltersRef.current.query.locale === q.locale);
+        liveFiltersRef.current.query.locale === q.locale;
       setLoadingPage(true);
       try {
-        if (part === 'messages') {
-          const revision = messageRevision.current;
-          const list = await api.listMessages();
-          if (current()) {
-            const changed = revision !== messageRevision.current;
-            const selected = activeThread.current;
-            setAllMessages((prev) => {
-              // Keep the open thread's loaded history and any live messages or
-              // successful replies that arrived while the snapshot was in flight.
-              const byId = new Map(list.map((m) => [m.id, m]));
-              for (const m of prev) {
-                if (changed || (threadKey(m) === selected && !byId.has(m.id))) byId.set(m.id, m);
-              }
-              return [...byId.values()];
-            });
-          }
-          return;
-        }
         let list: FeedItem[];
         if (part === 'discovery' || !api.queryStream) {
           list = await api.listItems({
@@ -1234,7 +1063,7 @@ export const App: React.FC = () => {
   React.useEffect(() => {
     const changed = previousPresentation.current !== presentation;
     previousPresentation.current = presentation;
-    if (!changed || booting || activePartition === 'messages') return;
+    if (!changed || booting) return;
     void reloadItems(undefined, sameStream ? items.length : 0);
     if (!sameStream || !selectedItem) return;
     let live = true;
@@ -1280,14 +1109,7 @@ export const App: React.FC = () => {
     attempted.current.clear();
   }, [queryKey, autoTranslate, isOnline]);
   React.useEffect(() => {
-    if (
-      !sameStream ||
-      !autoTranslate ||
-      !isOnline ||
-      !api.translateVisibleItems ||
-      activePartition === 'messages'
-    )
-      return;
+    if (!sameStream || !autoTranslate || !isOnline || !api.translateVisibleItems) return;
     const candidates = new Map<string, FeedItem>();
     for (const item of selectedItem ? [selectedItem, ...visibleCards] : visibleCards) {
       if (
@@ -1372,8 +1194,7 @@ export const App: React.FC = () => {
     if (!booting && !bootError) {
       navigationAnchor.current = null;
       setBatchStatus('');
-      link(pendingCitation.current);
-      pendingCitation.current = null;
+      link(null);
       fold([]);
       void reloadItems();
     }
@@ -1381,7 +1202,7 @@ export const App: React.FC = () => {
   React.useLayoutEffect(() => {
     const el = document.querySelector('.reader-scroll');
     if (el) el.scrollTop = 0;
-  }, [selectedItem?.id, selectedMessage?.id, activePartition]);
+  }, [selectedItem?.id, activePartition]);
   const runBootstrap = React.useCallback(
     async (forceSync = false) => {
       setBooting(true);
@@ -1394,8 +1215,6 @@ export const App: React.FC = () => {
         setIsCopilotOpen(boot.settings.assistantOpen ?? false);
         ready(true);
         setDiscoverySettings(boot.discoverySettings);
-        setBridgeHealth(boot.bridgeHealth);
-        setTelegramVault(boot.telegramVault);
         setDshStatus(boot.dshStatus);
         const srcList = await api.listSources(false);
         setSources(srcList);
@@ -1461,7 +1280,7 @@ export const App: React.FC = () => {
         setCopilotProgressByContext((prev) => ({ ...prev, [ctxKey]: p }));
         return;
       }
-      if (p.scope === 'discovery' || p.scope === 'message') {
+      if (p.scope === 'discovery') {
         return;
       }
       // Scoped fallback when an older mock omits `scope`/`targetId`: bind strictly to the active operation's pinned target
@@ -1473,18 +1292,6 @@ export const App: React.FC = () => {
         setCopilotProgressByContext((prev) => ({ ...prev, [ctxKey]: p }));
       }
     });
-    const unsubHealth = api.onBridgeHealth((h) => setBridgeHealth(h));
-    const unsubIncoming = api.onIncomingMessage((payload) => {
-      void reloadBridges().catch(() => showToast(text.current.failed));
-      if (payload.unreadCounts) {
-        setUnreadCounts(payload.unreadCounts);
-      }
-      messageRevision.current++;
-      setAllMessages((prev) => {
-        const filtered = prev.filter((m) => m.id !== payload.record.id);
-        return [payload.record, ...filtered];
-      });
-    });
     const unsubStage = api.onStageState((s) => {
       stageSnapshotRef.current = s;
       setStageSnapshot(s);
@@ -1494,11 +1301,9 @@ export const App: React.FC = () => {
       unsubDsh?.();
       unsubFeeds?.();
       unsubProgress();
-      unsubHealth();
-      unsubIncoming();
       unsubStage();
     };
-  }, [api, runBootstrap, reloadBridges, showToast]);
+  }, [api, runBootstrap, reloadItems, updateSyncDiagnosticGroup]);
 
   // Auto-load discovery candidates when visiting Discovery tab if empty (`P1-18` generation-guarded)
   const autoDiscoveryTriggeredRef = React.useRef(false);
@@ -1578,7 +1383,7 @@ export const App: React.FC = () => {
     const partitionMismatch = activePartition !== stageSession.ownerPartition;
     const itemMismatch =
       stageSession.ownerItemId !== null && selectedItem?.id !== stageSession.ownerItemId;
-    if (partitionMismatch || itemMismatch || activePartition === 'messages') {
+    if (partitionMismatch || itemMismatch) {
       stageNavSeqRef.current += 1;
       setStageSession({ mode: 'reader' });
       void api
@@ -1591,7 +1396,7 @@ export const App: React.FC = () => {
   // Sync `#stage-embed-slot` CSS coordinates -> Main DIP bounds + occlusion lock + navigationSeq (`P1-04`, `P1-05`, `P1-23`)
   const pushStageGeometry = React.useCallback(() => {
     const currentNavSeq = stageNavSeqRef.current;
-    if (stageSession.mode !== 'embed' || activePartition === 'messages') {
+    if (stageSession.mode !== 'embed') {
       void api
         .syncStageGeometry({
           rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
@@ -1651,7 +1456,6 @@ export const App: React.FC = () => {
     embedSlotEl,
     occlusionCount,
     selectedItemId,
-    selectedThreadKey,
     stageSession,
   ]);
 
@@ -1811,81 +1615,6 @@ export const App: React.FC = () => {
       }
     },
     [api, reloadItems]
-  );
-  const readingThreads = React.useRef(new Set<string>());
-  const markConversationRead = React.useCallback(
-    async (key: string) => {
-      if (readingThreads.current.has(key)) return;
-      readingThreads.current.add(key);
-      try {
-        if (api.markThreadRead) {
-          const result = await api.markThreadRead({ key });
-          setUnreadCounts(result.unreadCounts);
-          messageRevision.current++;
-          // Leave any live arrival outside both the request and its response
-          // unread so the visibility effect can acknowledge it separately.
-          const known = new Set(allMessages.filter((m) => threadKey(m) === key).map((m) => m.id));
-          setAllMessages((prev) => {
-            const readIds = new Set(result.messages.map((m) => m.id));
-            return [
-              ...result.messages,
-              ...prev
-                .filter((m) => !readIds.has(m.id))
-                .map((m) => (known.has(m.id) ? { ...m, isUnread: false, earlierUnread: 0 } : m)),
-            ];
-          });
-          bump();
-        } else {
-          for (const m of allMessages.filter((m) => threadKey(m) === key && m.isUnread)) {
-            const res = await api.markMessageRead(m.id);
-            setUnreadCounts(res.unreadCounts);
-            setAllMessages((prev) =>
-              prev.map((x) => (x.id === m.id ? { ...x, isUnread: false } : x))
-            );
-          }
-        }
-      } catch {
-        showToast(text.current.failed);
-      } finally {
-        readingThreads.current.delete(key);
-      }
-    },
-    [api, allMessages, showToast]
-  );
-  React.useEffect(() => {
-    if (activePartition !== 'messages' || (mobile && !reading) || !selectedThread?.unreadCount)
-      return;
-    const check = () => {
-      if (document.visibilityState === 'visible' && document.hasFocus())
-        void markConversationRead(selectedThread.key);
-    };
-    check();
-    window.addEventListener('focus', check);
-    document.addEventListener('visibilitychange', check);
-    return () => {
-      window.removeEventListener('focus', check);
-      document.removeEventListener('visibilitychange', check);
-    };
-  }, [activePartition, mobile, reading, selectedThread, markConversationRead]);
-
-  const handleSelectMessage = React.useCallback(
-    async (msg: MessageRecord | string) => {
-      const key = typeof msg === 'string' ? msg : threadKey(msg);
-      read(true);
-      const nextNavSeq = ++stageNavSeqRef.current;
-      setSelectedThreadKey(key);
-      void api
-        .syncStageGeometry({
-          rect: { x: 0, y: 0, width: 0, height: 0, visible: false },
-          stageMode: 'reader',
-          activeTarget: null,
-          occlusionCount,
-          navigationSeq: nextNavSeq,
-        })
-        .catch(() => undefined);
-      await markConversationRead(key);
-    },
-    [api, occlusionCount, markConversationRead]
   );
 
   const handleToggleStar = React.useCallback(
@@ -2265,47 +1994,6 @@ export const App: React.FC = () => {
     ]
   );
 
-  const handleSyncTelegram = React.useCallback(async () => {
-    const opGen = beginDiagnosticGroupOp('telegram');
-    beginSyncActivity();
-    try {
-      const res = await api.syncTelegramNow();
-      if (!isDiagnosticGroupCurrent('telegram', opGen)) {
-        return;
-      }
-      updateSyncDiagnosticGroup('telegram', res.errors, { kind: 'telegram' }, opGen);
-      try {
-        await reloadItems();
-      } catch {
-        // Keep committed Telegram diagnostic state intact
-      }
-      if (!isDiagnosticGroupCurrent('telegram', opGen)) {
-        return;
-      }
-      showToast(text.current.done);
-    } catch (err) {
-      if (!isDiagnosticGroupCurrent('telegram', opGen)) {
-        return;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      updateSyncDiagnosticGroup('telegram', [msg], { kind: 'telegram' }, opGen);
-      showToast(text.current.failed);
-    } finally {
-      endDiagnosticGroupOp('telegram');
-      endSyncActivity();
-    }
-  }, [
-    api,
-    beginDiagnosticGroupOp,
-    beginSyncActivity,
-    endDiagnosticGroupOp,
-    endSyncActivity,
-    isDiagnosticGroupCurrent,
-    reloadItems,
-    showToast,
-    updateSyncDiagnosticGroup,
-  ]);
-
   const handleSyncSpecificSources = React.useCallback(
     async (
       groupKey: string,
@@ -2666,15 +2354,6 @@ export const App: React.FC = () => {
           read(true);
           if (isCompactViewport) setIsCopilotOpen(false);
 
-          const targetPartition: PartitionId =
-            activePartitionRef.current === 'messages'
-              ? platform === 'spotify'
-                ? 'podcast'
-                : 'video'
-              : activePartitionRef.current;
-          if (activePartitionRef.current === 'messages') {
-            setActivePartition(targetPartition);
-          }
           const loginUrl =
             platform === 'bilibili'
               ? 'https://passport.bilibili.com/login'
@@ -2686,7 +2365,7 @@ export const App: React.FC = () => {
             target: 'media',
             url: loginUrl,
             ownerItemId: null,
-            ownerPartition: targetPartition,
+            ownerPartition: activePartitionRef.current,
             authProvider: platform,
             authSessionId: nextAuthSessionId,
           });
@@ -2870,9 +2549,7 @@ export const App: React.FC = () => {
                 : t.kind;
         if (executed.has(sig)) continue;
         executed.add(sig);
-        if (t.kind === 'telegram') {
-          void handleSyncTelegram();
-        } else if (t.kind === 'sessionSync') {
+        if (t.kind === 'sessionSync') {
           void handleSessionSync(t.platform);
         } else if (t.kind === 'syncSources') {
           void handleSyncSpecificSources(t.groupKey, t.sourceIds);
@@ -2890,7 +2567,6 @@ export const App: React.FC = () => {
       handleSessionSync,
       handleSyncAllSources,
       handleSyncSpecificSources,
-      handleSyncTelegram,
     ]
   );
 
@@ -2981,71 +2657,42 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (e.key >= '1' && e.key <= '7') {
-        const targetPart = PARTITIONS[Number(e.key) - 1];
-        if (targetPart) {
-          e.preventDefault();
-          navigate(targetPart);
-        }
+      const targetPart = e.key.length === 1 ? PARTITIONS[Number(e.key) - 1] : undefined;
+      if (targetPart) {
+        e.preventDefault();
+        navigate(targetPart);
         return;
       }
 
       if (e.key === 'j' || e.key === 'k') {
         e.preventDefault();
         const delta = e.key === 'j' ? 1 : -1;
-        if (activePartition === 'messages') {
-          if (visibleMessages.length === 0) return;
-          const curIdx = Math.max(
-            0,
-            visibleMessages.findIndex((m) => threadKey(m) === selectedThread?.key)
-          );
-          const next =
-            visibleMessages[Math.max(0, Math.min(visibleMessages.length - 1, curIdx + delta))];
-          if (next) {
-            void handleSelectMessage(next);
-            streamCardRefs.current.get(next.id)?.focus({ preventScroll: true });
-            streamCardRefs.current.get(next.id)?.scrollIntoView?.({ block: 'nearest' });
-          }
-        } else {
-          if (visibleCards.length === 0) return;
-          const curIdx = visibleCards.findIndex((it) => it.id === selectedItem?.id);
-          const anchor = navigationAnchor.current;
-          const resume = delta > 0 ? anchor?.next : anchor?.previous;
-          const next =
-            curIdx < 0 && anchor
-              ? visibleCards.find((i) => i.id === resume)
-              : visibleCards[Math.max(0, Math.min(visibleCards.length - 1, curIdx + delta))];
-          if (next) {
-            navigationAnchor.current = { id: next.id, direction: delta };
-            void handleSelectFeedItem(next);
-            streamCardRefs.current.get(next.id)?.focus({ preventScroll: true });
-            streamCardRefs.current.get(next.id)?.scrollIntoView?.({ block: 'nearest' });
-          }
+        if (visibleCards.length === 0) return;
+        const curIdx = visibleCards.findIndex((it) => it.id === selectedItem?.id);
+        const anchor = navigationAnchor.current;
+        const resume = delta > 0 ? anchor?.next : anchor?.previous;
+        const next =
+          curIdx < 0 && anchor
+            ? visibleCards.find((i) => i.id === resume)
+            : visibleCards[Math.max(0, Math.min(visibleCards.length - 1, curIdx + delta))];
+        if (next) {
+          navigationAnchor.current = { id: next.id, direction: delta };
+          void handleSelectFeedItem(next);
+          streamCardRefs.current.get(next.id)?.focus({ preventScroll: true });
+          streamCardRefs.current.get(next.id)?.scrollIntoView?.({ block: 'nearest' });
         }
         return;
       }
 
       if (e.key === 'a') {
         e.preventDefault();
-        if (activePartition === 'messages' && selectedMessage) {
-          void api
-            .triageMessage(selectedMessage.id)
-            .then((res) => {
-              if (res.message) {
-                setAllMessages((prev) =>
-                  prev.map((m) => (m.id === res.message!.id ? res.message! : m))
-                );
-              }
-              setUnreadCounts(res.unreadCounts);
-            })
-            .catch((err) => showToast(text.current.failed));
-        } else if (selectedItem) {
+        if (selectedItem) {
           void handleRunItemDigest(selectedItem);
         }
         return;
       }
 
-      if (e.key === 'b' && activePartition !== 'messages') {
+      if (e.key === 'b') {
         e.preventDefault();
         handleToggleStageMode();
         return;
@@ -3068,19 +2715,15 @@ export const App: React.FC = () => {
     handleSaveWorkbenchSettings,
     locale,
     handleSelectFeedItem,
-    handleSelectMessage,
     handleToggleStageMode,
     items,
     visibleCards,
     occlusionCount,
     selectedItem,
-    selectedMessage,
     showToast,
     stageSnapshot.embeddedFocused,
     isHtmlFullscreen,
     topmostOverlay,
-    visibleMessages,
-    selectedThread,
   ]);
 
   const isCurrentItemPdfExtracted =
@@ -3184,11 +2827,6 @@ export const App: React.FC = () => {
         : { customThemeId: id }
     );
   }
-  // The bridge catalogue is available before the first visit to Messages.
-  const conversations = new Map(
-    bridges.map((b) => [b.platform + ':' + b.id.trim().toLowerCase(), b.threadName])
-  );
-  for (const thread of threads) conversations.set(thread.key, thread.threadName);
   const paletteCommands: PaletteCommand[] = [
     ...PARTITIONS.map((part, i) => ({
       id: part,
@@ -3208,15 +2846,6 @@ export const App: React.FC = () => {
       label: t.sync + ' · ' + providers[id],
       hint: '',
       run: () => void handleSessionSync(id),
-    })),
-    ...Array.from(conversations, ([key, label]) => ({
-      id: 'thread-' + key,
-      label,
-      hint: t.messages,
-      run: () => {
-        navigate('messages');
-        void handleSelectMessage(key);
-      },
     })),
     { id: 'add', label: t.connect, hint: '', run: () => openAdd() },
     { id: 'settings', label: t.settings, hint: '', run: () => setIsSettingsModalOpen(true) },
@@ -3312,7 +2941,7 @@ export const App: React.FC = () => {
     navigationAnchor.current = null;
     const token = ++stageNavSeqRef.current;
     try {
-      const found = activePartition === 'messages' ? undefined : itemMap.get(id),
+      const found = itemMap.get(id),
         target = found ?? (await api.getItem(id));
       if (token !== stageNavSeqRef.current) return;
       if (!target) {
@@ -3321,10 +2950,7 @@ export const App: React.FC = () => {
       }
       if (copilotIsDrawer) setIsCopilotOpen(false);
       openDialog(null);
-      if (activePartition === 'messages') {
-        navigate('all');
-        pendingCitation.current = target;
-      } else if (!found) link(target);
+      if (!found) link(target);
       else {
         fold((keys) =>
           keys.filter((k) => !groups.find((g) => g.key === k)?.items.some((i) => i.id === id))
@@ -3506,7 +3132,7 @@ export const App: React.FC = () => {
           </button>
         ))}
         <h3>{t.streams}</h3>
-        {(['video', 'newsletter', 'podcast', 'paper', 'messages', 'discovery'] as const).map(
+        {(['video', 'newsletter', 'podcast', 'paper', 'discovery'] as const).map(
           (part) => {
             const Icon = icons[part];
             return (
@@ -3776,53 +3402,32 @@ export const App: React.FC = () => {
                   </label>
                 </div>
               )}
-              {activePartition === 'messages' ? (
-                <div className="pills">
-                  {(['all', 'wechat', 'telegram', 'whatsapp'] as const).map((p) => (
-                    <button
-                      key={p}
-                      className="filter-pill"
-                      aria-pressed={messagePlatformFilter === p}
-                      onClick={() => setMessagePlatformFilter(p)}
-                    >
-                      {p === 'all'
-                        ? t.any
-                        : p === 'wechat'
-                          ? t.wechat
-                          : p === 'telegram'
-                            ? 'Telegram'
-                            : 'WhatsApp'}
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <div className="pills" role="group" aria-label={t.filter}>
-                  {(['any', 'unread', 'star'] as const).map((f) => (
-                    <button
-                      key={f}
-                      data-testid={'filter-' + f}
-                      className={
-                        'filter-pill ' +
-                        ((starredOnly ? f === 'star' : unreadOnly ? f === 'unread' : f === 'any')
-                          ? 'active'
-                          : '')
-                      }
-                      aria-pressed={
-                        starredOnly ? f === 'star' : unreadOnly ? f === 'unread' : f === 'any'
-                      }
-                      onClick={() => {
-                        pickSource(undefined);
-                        setUnreadOnly(f === 'unread');
-                        setStarredOnly(f === 'star');
-                        if (view === 'starred' && f !== 'star') setView('all');
-                      }}
-                    >
-                      {t[f]}
-                    </button>
-                  ))}
-                  {!isOnline && <small>{t.offline}</small>}
-                </div>
-              )}
+              <div className="pills" role="group" aria-label={t.filter}>
+                {(['any', 'unread', 'star'] as const).map((f) => (
+                  <button
+                    key={f}
+                    data-testid={'filter-' + f}
+                    className={
+                      'filter-pill ' +
+                      ((starredOnly ? f === 'star' : unreadOnly ? f === 'unread' : f === 'any')
+                        ? 'active'
+                        : '')
+                    }
+                    aria-pressed={
+                      starredOnly ? f === 'star' : unreadOnly ? f === 'unread' : f === 'any'
+                    }
+                    onClick={() => {
+                      pickSource(undefined);
+                      setUnreadOnly(f === 'unread');
+                      setStarredOnly(f === 'star');
+                      if (view === 'starred' && f !== 'star') setView('all');
+                    }}
+                  >
+                    {t[f]}
+                  </button>
+                ))}
+                {!isOnline && <small>{t.offline}</small>}
+              </div>
               {activePartition === 'paper' && (
                 <div className="pills">
                   {['all', ...venues].map((v) => (
@@ -3922,19 +3527,6 @@ export const App: React.FC = () => {
                   </span>
                 </button>
               )}
-              {hub &&
-                hubMessages.map((m) => (
-                  <button
-                    key={m.id}
-                    className="stream-card"
-                    onClick={() => {
-                      navigate('messages');
-                      void handleSelectMessage(m);
-                    }}
-                  >
-                    {m.threadName} · {m.isRedacted ? t.redacted : m.body}
-                  </button>
-                ))}
               {activePartition === 'discovery' && (
                 <DiscoveryTuner
                   hubs={hubs}
@@ -3976,16 +3568,6 @@ export const App: React.FC = () => {
                 <button onClick={() => void runBootstrap()}>{t.retryLoad}</button>
               ) : booting || (loadingPage && (!sameStream || !items.length)) ? (
                 <p className="empty">{t.loading}</p>
-              ) : activePartition === 'messages' ? (
-                visibleThreads.map((thread) => (
-                  <ThreadRow
-                    key={thread.key}
-                    thread={thread}
-                    active={thread.key === selectedThread?.key}
-                    cardRef={cardRef(thread.latestMessage.id)}
-                    onSelect={() => void handleSelectMessage(thread.latestMessage)}
-                  />
-                ))
               ) : (
                 groups.map((g) => {
                   const closed = folded.includes(g.key);
@@ -4097,9 +3679,7 @@ export const App: React.FC = () => {
               {!bootError &&
                 !booting &&
                 !loadingPage &&
-                !hubPending &&
-                !hubMessages.length &&
-                (activePartition === 'messages' ? !visibleMessages.length : !items.length) && (
+                !items.length && (
                   <div className="empty">
                     {searchQuery || starredOnly || unreadOnly || sourceGroup ? (
                       <strong>{t.nothing}</strong>
@@ -4146,465 +3726,384 @@ export const App: React.FC = () => {
           {panes.splitter('list', handleSaveWorkbenchSettings)}
           {edge('left')}
           <main className="primary-stage">
-            {activePartition === 'messages' && (
+            <header className="stage-toolbar">
               <button className="back" onClick={mobileBack}>
                 <ArrowLeft />
                 {t.back}
               </button>
-            )}
-            {activePartition === 'messages' ? (
-              <MessagingInboxStage
-                drafts={drafts.current}
-                thread={selectedThread}
-                bridgeHealth={bridgeHealth}
-                settings={settings}
-                telegramVault={telegramVault}
-                onSync={async (platform) => {
-                  if (platform === 'telegram') return handleSyncTelegram();
-                  try {
-                    await api.syncWhatsAppNow();
-                    await reloadItems();
-                  } catch {
-                    fail();
-                  }
-                }}
-                onTriageMessage={async (id, thread) => {
-                  try {
-                    const { message, unreadCounts } = await api.triageMessage(id, thread);
-                    if (message)
-                      setAllMessages((prev) => prev.map((m) => (m.id === id ? message : m)));
-                    setUnreadCounts(unreadCounts);
-                    return message;
-                  } catch {
-                    fail();
-                    return null;
-                  }
-                }}
-                onReply={async (message, body, route, chatId) => {
-                  try {
-                    const result =
-                      route === 'copy'
-                        ? await api.copyDraftAndFocus(message.platform, body, message.id)
-                        : route === 'telegram'
-                          ? await api.sendTelegramBotReply({
-                              messageId: message.id,
-                              expectedChatId: chatId,
-                              text: body,
-                            })
-                          : await api.sendWhatsAppReply(chatId, body, message.id);
-                    if ('copied' in result && !result.copied) {
-                      fail();
-                      return false;
-                    }
-                    const echo = result.echo;
-                    if (echo) {
-                      messageRevision.current++;
-                      setAllMessages((prev) => [echo, ...prev.filter((m) => m.id !== echo.id)]);
-                    }
-                    showToast(
-                      echo === null
-                        ? text.current.echoFailed
-                        : route === 'copy'
-                          ? text.current.copied
-                          : 'remoteConfirmed' in result && !result.remoteConfirmed
-                            ? text.current.submitted
-                            : text.current.sent
-                    );
-                    return true;
-                  } catch (error) {
-                    if (route === 'whatsapp' && String(error).includes(whatsAppMismatch))
-                      showToast(text.current.whatsappMismatch);
-                    else fail();
-                    return false;
-                  }
-                }}
-                onOpenBridgeSettings={() => {
-                  setSettingsSection('bridges');
-                  setIsSettingsModalOpen(true);
-                }}
-              />
-            ) : (
-              <>
-                <header className="stage-toolbar">
-                  <button className="back" onClick={mobileBack}>
-                    <ArrowLeft />
+              {auth ? (
+                <>
+                  <SessionInfo
+                    platform={auth}
+                    status={sessions[auth]}
+                    progress={progress[auth]}
+                  />
+                  <button
+                    className="primary"
+                    data-testid="sync-login"
+                    disabled={isSyncing}
+                    onClick={() => void handleSessionSync(auth)}
+                  >
+                    {t.signed}
+                  </button>
+                  <button data-testid="login-back" onClick={handleCloseEmbeddedStage}>
                     {t.back}
                   </button>
-                  {auth ? (
-                    <>
-                      <SessionInfo
-                        platform={auth}
-                        status={sessions[auth]}
-                        progress={progress[auth]}
-                      />
+                </>
+              ) : (
+                selectedItem && (
+                  <>
+                    {(selectedItem.partition === 'video' ||
+                      (isPaper(selectedItem) && hasPdf(selectedItem))) && (
+                      <div
+                        role="tablist"
+                        className="stage-mode-tabs tabs"
+                        aria-label={t.stageMode}
+                        onKeyDown={(e) => {
+                          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
+                            return;
+                          e.preventDefault();
+                          const buttons = e.currentTarget.querySelectorAll('button');
+                          const next =
+                            e.key === 'Home'
+                              ? 0
+                              : e.key === 'End'
+                                ? 1
+                                : Number(e.target === buttons[0]);
+                          buttons[next].focus();
+                          buttons[next].click();
+                        }}
+                      >
+                        <button
+                          role="tab"
+                          aria-selected={stageSession.mode === 'reader'}
+                          tabIndex={stageSession.mode === 'reader' ? 0 : -1}
+                          data-testid="read"
+                          onClick={handleCloseEmbeddedStage}
+                        >
+                          {t.reader}
+                        </button>
+                        <button
+                          role="tab"
+                          aria-selected={stageSession.mode === 'embed'}
+                          tabIndex={stageSession.mode === 'embed' ? 0 : -1}
+                          data-testid="embed"
+                          onClick={() => {
+                            if (
+                              stageSession.mode !== 'embed' ||
+                              (playableVideo(selectedItem) &&
+                                needsVideoLoad(
+                                  selectedItem,
+                                  stageSession,
+                                  stageSnapshotRef.current.currentUrl
+                                ))
+                            )
+                              void handleOpenEmbeddedStage(selectedItem);
+                          }}
+                        >
+                          <Play />
+                          {isPaper(selectedItem)
+                            ? t.pdf
+                            : ['youtube', 'bilibili'].includes(selectedItem.platform)
+                              ? t.play
+                              : t.externalMedia}
+                        </button>
+                      </div>
+                    )}
+                    {selectedItem.partition === 'podcast' && hasPlayablePodcastAudio && (
+                      <button
+                        data-testid="play-audio"
+                        onClick={() => {
+                          setActivePodcastEpisode(selectedItem);
+                          setPodcastPlayToggleNonce((n) => n + 1);
+                        }}
+                      >
+                        <Play />
+                        {t.playAudio}
+                      </button>
+                    )}
+                    <button
+                      onClick={() => void handleRunItemDigest(selectedItem)}
+                      data-testid="digest"
+                      disabled={isSelectedItemSummarizing}
+                    >
+                      <Sparkles />
+                      {t.digest}
+                    </button>
+                    <button
+                      className="push"
+                      title={t.starToggle}
+                      data-testid="star-item"
+                      aria-label={t.starToggle}
+                      aria-pressed={selectedItem.isStarred}
+                      onClick={() => void handleToggleStar(selectedItem).catch(fail)}
+                    >
+                      <Star fill={selectedItem.isStarred ? 'currentColor' : 'none'} />
+                    </button>
+                    <button
+                      title={t.export}
+                      aria-label={t.export}
+                      data-testid="export-item"
+                      onClick={() =>
+                        share({
+                          title: selectedItem.title,
+                          markdown: [
+                            selectedItem.aiDigestMd,
+                            selectedItem.contentMd || selectedItem.summaryText,
+                          ]
+                            .filter(Boolean)
+                            .join('\n\n'),
+                          citations: [
+                            {
+                              itemId: selectedItem.id,
+                              title: selectedItem.title,
+                              url: selectedItem.url,
+                            },
+                          ],
+                        })
+                      }
+                    >
+                      <Download />
+                    </button>
+                    <button
+                      title={t.open}
+                      aria-label={t.open}
+                      onClick={() => void api.openExternalSafe(selectedItem.url)}
+                    >
+                      <ExternalLink />
+                    </button>
+                  </>
+                )
+              )}
+            </header>
+            {stageSession.mode === 'embed' ? (
+              <div
+                className="stage-embed-slot"
+                id="stage-embed-slot"
+                data-target={stageSession.target}
+                ref={setEmbedSlotEl}
+              >
+                {(shielding || stageSnapshot.isLoading) && (
+                  <span role="status" className="stage-status">
+                    {shielding ? t.resizing : t.loading}
+                  </span>
+                )}
+              </div>
+            ) : selectedItem ? (
+              <div className="reader-scroll" key={selectedItem.id}>
+                <article className="reading">
+                  <div className="byline">
+                    {byline(selectedItem, t)} · {timestamp(selectedItem.publishedAt, locale)}
+                  </div>
+                  <h2 className="monograph-title">{coverTitle(selectedItem)}</h2>
+                  {coverTitle(selectedItem) !== selectedItem.title && (
+                    <p className="original-title">{selectedItem.title}</p>
+                  )}
+                  <div className="provenance">
+                    {selectedItem.author &&
+                      selectedItem.author !== byline(selectedItem, t) &&
+                      selectedItem.author + ' · '}
+                    {selectedItem.fulltextStatus === 'abstract_only' ? t.abstract : t.full}
+                    {selectedItem.pagesCount > 0 &&
+                      ' · ' + selectedItem.pagesCount + ' ' + t.pages}{' '}
+                    · {new Date(selectedItem.publishedAt).toLocaleString(locale)}
+                  </div>
+                  <div className="takeaway">
+                    {coverTakeaway(selectedItem)}
+                    <small>
+                      {t.local} · {byline(selectedItem, t)}
+                    </small>
+                  </div>
+                  <div className="row actions">
+                    {playableVideo(selectedItem) && (
                       <button
                         className="primary"
-                        data-testid="sync-login"
-                        disabled={isSyncing}
-                        onClick={() => void handleSessionSync(auth)}
+                        data-testid="reader-play"
+                        onClick={() => void handleOpenEmbeddedStage(selectedItem)}
                       >
-                        {t.signed}
+                        <Play />
+                        {t.play}
                       </button>
-                      <button data-testid="login-back" onClick={handleCloseEmbeddedStage}>
-                        {t.back}
-                      </button>
-                    </>
-                  ) : (
-                    selectedItem && (
-                      <>
-                        {(selectedItem.partition === 'video' ||
-                          (isPaper(selectedItem) && hasPdf(selectedItem))) && (
-                          <div
-                            role="tablist"
-                            className="stage-mode-tabs tabs"
-                            aria-label={t.stageMode}
-                            onKeyDown={(e) => {
-                              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
-                                return;
-                              e.preventDefault();
-                              const buttons = e.currentTarget.querySelectorAll('button');
-                              const next =
-                                e.key === 'Home'
-                                  ? 0
-                                  : e.key === 'End'
-                                    ? 1
-                                    : Number(e.target === buttons[0]);
-                              buttons[next].focus();
-                              buttons[next].click();
-                            }}
-                          >
-                            <button
-                              role="tab"
-                              aria-selected={stageSession.mode === 'reader'}
-                              tabIndex={stageSession.mode === 'reader' ? 0 : -1}
-                              data-testid="read"
-                              onClick={handleCloseEmbeddedStage}
-                            >
-                              {t.reader}
-                            </button>
-                            <button
-                              role="tab"
-                              aria-selected={stageSession.mode === 'embed'}
-                              tabIndex={stageSession.mode === 'embed' ? 0 : -1}
-                              data-testid="embed"
-                              onClick={() => {
-                                if (
-                                  stageSession.mode !== 'embed' ||
-                                  (playableVideo(selectedItem) &&
-                                    needsVideoLoad(
-                                      selectedItem,
-                                      stageSession,
-                                      stageSnapshotRef.current.currentUrl
-                                    ))
-                                )
-                                  void handleOpenEmbeddedStage(selectedItem);
-                              }}
-                            >
-                              <Play />
-                              {isPaper(selectedItem)
-                                ? t.pdf
-                                : ['youtube', 'bilibili'].includes(selectedItem.platform)
-                                  ? t.play
-                                  : t.externalMedia}
-                            </button>
-                          </div>
-                        )}
-                        {selectedItem.partition === 'podcast' && hasPlayablePodcastAudio && (
-                          <button
-                            data-testid="play-audio"
-                            onClick={() => {
-                              setActivePodcastEpisode(selectedItem);
-                              setPodcastPlayToggleNonce((n) => n + 1);
-                            }}
-                          >
-                            <Play />
-                            {t.playAudio}
-                          </button>
-                        )}
-                        <button
-                          onClick={() => void handleRunItemDigest(selectedItem)}
-                          data-testid="digest"
-                          disabled={isSelectedItemSummarizing}
-                        >
-                          <Sparkles />
-                          {t.digest}
-                        </button>
-                        <button
-                          className="push"
-                          title={t.starToggle}
-                          data-testid="star-item"
-                          aria-label={t.starToggle}
-                          aria-pressed={selectedItem.isStarred}
-                          onClick={() => void handleToggleStar(selectedItem).catch(fail)}
-                        >
-                          <Star fill={selectedItem.isStarred ? 'currentColor' : 'none'} />
-                        </button>
-                        <button
-                          title={t.export}
-                          aria-label={t.export}
-                          data-testid="export-item"
-                          onClick={() =>
-                            share({
-                              title: selectedItem.title,
-                              markdown: [
-                                selectedItem.aiDigestMd,
-                                selectedItem.contentMd || selectedItem.summaryText,
-                              ]
-                                .filter(Boolean)
-                                .join('\n\n'),
-                              citations: [
-                                {
-                                  itemId: selectedItem.id,
-                                  title: selectedItem.title,
-                                  url: selectedItem.url,
-                                },
-                              ],
-                            })
-                          }
-                        >
-                          <Download />
-                        </button>
-                        <button
-                          title={t.open}
-                          aria-label={t.open}
-                          onClick={() => void api.openExternalSafe(selectedItem.url)}
-                        >
-                          <ExternalLink />
-                        </button>
-                      </>
-                    )
-                  )}
-                </header>
-                {stageSession.mode === 'embed' ? (
-                  <div
-                    className="stage-embed-slot"
-                    id="stage-embed-slot"
-                    data-target={stageSession.target}
-                    ref={setEmbedSlotEl}
-                  >
-                    {(shielding || stageSnapshot.isLoading) && (
-                      <span role="status" className="stage-status">
-                        {shielding ? t.resizing : t.loading}
-                      </span>
                     )}
-                  </div>
-                ) : selectedItem ? (
-                  <div className="reader-scroll" key={selectedItem.id}>
-                    <article className="reading">
-                      <div className="byline">
-                        {byline(selectedItem, t)} · {timestamp(selectedItem.publishedAt, locale)}
-                      </div>
-                      <h2 className="monograph-title">{coverTitle(selectedItem)}</h2>
-                      {coverTitle(selectedItem) !== selectedItem.title && (
-                        <p className="original-title">{selectedItem.title}</p>
-                      )}
-                      <div className="provenance">
-                        {selectedItem.author &&
-                          selectedItem.author !== byline(selectedItem, t) &&
-                          selectedItem.author + ' · '}
-                        {selectedItem.fulltextStatus === 'abstract_only' ? t.abstract : t.full}
-                        {selectedItem.pagesCount > 0 &&
-                          ' · ' + selectedItem.pagesCount + ' ' + t.pages}{' '}
-                        · {new Date(selectedItem.publishedAt).toLocaleString(locale)}
-                      </div>
-                      <div className="takeaway">
-                        {coverTakeaway(selectedItem)}
-                        <small>
-                          {t.local} · {byline(selectedItem, t)}
-                        </small>
-                      </div>
-                      <div className="row actions">
-                        {playableVideo(selectedItem) && (
+                    {isPaper(selectedItem) &&
+                      (hasPdf(selectedItem) ? (
+                        <>
                           <button
                             className="primary"
-                            data-testid="reader-play"
-                            onClick={() => void handleOpenEmbeddedStage(selectedItem)}
+                            data-testid="extract"
+                            disabled={isSelectedItemFetchingPdf || isSelectedItemSummarizing}
+                            onClick={() => void handleFetchPdfAndRunDigest(selectedItem)}
                           >
-                            <Play />
-                            {t.play}
+                            {t.extract}
                           </button>
-                        )}
-                        {isPaper(selectedItem) &&
-                          (hasPdf(selectedItem) ? (
-                            <>
-                              <button
-                                className="primary"
-                                data-testid="extract"
-                                disabled={isSelectedItemFetchingPdf || isSelectedItemSummarizing}
-                                onClick={() => void handleFetchPdfAndRunDigest(selectedItem)}
-                              >
-                                {t.extract}
-                              </button>
-                              <button
-                                data-testid="extract-only"
-                                disabled={isSelectedItemFetchingPdf}
-                                onClick={() => void handleFetchAndExtractPdf(selectedItem)}
-                              >
-                                {t.download}
-                              </button>
-                            </>
-                          ) : (
+                          <button
+                            data-testid="extract-only"
+                            disabled={isSelectedItemFetchingPdf}
+                            onClick={() => void handleFetchAndExtractPdf(selectedItem)}
+                          >
+                            {t.download}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          data-testid="conference"
+                          onClick={() => void api.openExternalSafe(selectedItem.url)}
+                        >
+                          {t.conference}
+                        </button>
+                      ))}
+                    {isGitHubRelease(selectedItem) && (
+                      <button
+                        data-testid="release-item"
+                        onClick={() =>
+                          domain('github-breaking-changes', t.releases, [selectedItem])
+                        }
+                      >
+                        {t.releases} · {t.item} 1
+                      </button>
+                    )}
+                    {actions.length > 0 && (
+                      <details>
+                        <summary>{t.actions}</summary>
+                        <div className="row">
+                          {actions.map((a) => (
                             <button
-                              data-testid="conference"
-                              onClick={() => void api.openExternalSafe(selectedItem.url)}
+                              key={a.id}
+                              data-testid={'action-' + a.id}
+                              onClick={() =>
+                                domain(
+                                  a.id,
+                                  a.title,
+                                  selection.length ? selection : [selectedItem]
+                                )
+                              }
                             >
-                              {t.conference}
+                              {a.title} ·{' '}
+                              {selection.length
+                                ? t.selection + ' ' + selection.length
+                                : t.item + ' 1'}
                             </button>
                           ))}
-                        {isGitHubRelease(selectedItem) && (
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                  {isSelectedItemSummarizing && (
+                    <div role="status">
+                      {t.thinking}{' '}
+                      {selectedItemDigestProgress?.snippet &&
+                        !/\p{Script=Han}/u.test(selectedItemDigestProgress.snippet) &&
+                        selectedItemDigestProgress.snippet}
+                    </div>
+                  )}
+                  {selectedItem.aiDigestMd && (
+                    <section className="digest-callout">
+                      <header className="row">
+                        <strong>
+                          {selectedItem.aiProvenance === 'dsh_live' ? t.live : t.local}
+                          {selectedItem.aiProvenance === 'dsh_live' &&
+                            selectedItem.aiModelId &&
+                            ' · ' +
+                              (selectedItem.aiModelId === 'deepseek-flash'
+                                ? 'V4.1-Flash'
+                                : 'V4-Pro')}
+                        </strong>
+                        {selectedItem.aiGrounding?.locale !== locale && (
                           <button
-                            data-testid="release-item"
-                            onClick={() =>
-                              domain('github-breaking-changes', t.releases, [selectedItem])
-                            }
+                            disabled={isSelectedItemSummarizing}
+                            onClick={() => void handleRunItemDigest(selectedItem)}
                           >
-                            {t.releases} · {t.item} 1
+                            {t.regenerate}
                           </button>
                         )}
-                        {actions.length > 0 && (
-                          <details>
-                            <summary>{t.actions}</summary>
-                            <div className="row">
-                              {actions.map((a) => (
-                                <button
-                                  key={a.id}
-                                  data-testid={'action-' + a.id}
-                                  onClick={() =>
-                                    domain(
-                                      a.id,
-                                      a.title,
-                                      selection.length ? selection : [selectedItem]
-                                    )
-                                  }
-                                >
-                                  {a.title} ·{' '}
-                                  {selection.length
-                                    ? t.selection + ' ' + selection.length
-                                    : t.item + ' 1'}
-                                </button>
-                              ))}
-                            </div>
-                          </details>
-                        )}
-                      </div>
-                      {isSelectedItemSummarizing && (
-                        <div role="status">
-                          {t.thinking}{' '}
-                          {selectedItemDigestProgress?.snippet &&
-                            !/\p{Script=Han}/u.test(selectedItemDigestProgress.snippet) &&
-                            selectedItemDigestProgress.snippet}
-                        </div>
+                        <button
+                          className="push"
+                          aria-expanded={!isDigestCollapsed}
+                          onClick={() => setIsDigestCollapsed(!isDigestCollapsed)}
+                        >
+                          {isDigestCollapsed ? t.expand : t.collapse}
+                        </button>
+                      </header>
+                      {isPaper(selectedItem) && (
+                        <small>
+                          {digestGroundingKind === 'stale_previous_pdf_revision'
+                            ? t.prior
+                            : digestGroundingKind === 'stale_abstract_before_pdf'
+                              ? t.before
+                              : hasKnownPageCoverage
+                                ? t.coverage
+                                    .replaceAll('{total}', String(effectiveNonBlankPages))
+                                    .replace('{used}', String(digestSuppliedPages)) +
+                                  (isLocalExtractiveSampling ? '' : t.sampling)
+                                : isCurrentItemPdfExtracted
+                                  ? t.unknown
+                                  : t.abstract}
+                        </small>
                       )}
-                      {selectedItem.aiDigestMd && (
-                        <section className="digest-callout">
-                          <header className="row">
-                            <strong>
-                              {selectedItem.aiProvenance === 'dsh_live' ? t.live : t.local}
-                              {selectedItem.aiProvenance === 'dsh_live' &&
-                                selectedItem.aiModelId &&
-                                ' · ' +
-                                  (selectedItem.aiModelId === 'deepseek-flash'
-                                    ? 'V4.1-Flash'
-                                    : 'V4-Pro')}
-                            </strong>
-                            {selectedItem.aiGrounding?.locale !== locale && (
-                              <button
-                                disabled={isSelectedItemSummarizing}
-                                onClick={() => void handleRunItemDigest(selectedItem)}
-                              >
-                                {t.regenerate}
-                              </button>
-                            )}
-                            <button
-                              className="push"
-                              aria-expanded={!isDigestCollapsed}
-                              onClick={() => setIsDigestCollapsed(!isDigestCollapsed)}
-                            >
-                              {isDigestCollapsed ? t.expand : t.collapse}
-                            </button>
-                          </header>
-                          {isPaper(selectedItem) && (
-                            <small>
-                              {digestGroundingKind === 'stale_previous_pdf_revision'
-                                ? t.prior
-                                : digestGroundingKind === 'stale_abstract_before_pdf'
-                                  ? t.before
-                                  : hasKnownPageCoverage
-                                    ? t.coverage
-                                        .replaceAll('{total}', String(effectiveNonBlankPages))
-                                        .replace('{used}', String(digestSuppliedPages)) +
-                                      (isLocalExtractiveSampling ? '' : t.sampling)
-                                    : isCurrentItemPdfExtracted
-                                      ? t.unknown
-                                      : t.abstract}
-                            </small>
-                          )}
-                          {!isDigestCollapsed && (
-                            <MarkdownArticle
-                              markdown={selectedItem.aiDigestMd}
-                              verifiedPdfPageCount={
-                                hasKnownPageCoverage ? selectedItem.pagesCount : 0
-                              }
-                              allowedPdfPages={verifiedAllowedPdfPages}
-                              onJumpToPdfPage={jump}
-                            />
-                          )}
-                        </section>
-                      )}
-                      {hasDistinctBody(selectedItem) && (
+                      {!isDigestCollapsed && (
                         <MarkdownArticle
-                          markdown={selectedItem.contentMd || selectedItem.summaryText}
+                          markdown={selectedItem.aiDigestMd}
+                          verifiedPdfPageCount={
+                            hasKnownPageCoverage ? selectedItem.pagesCount : 0
+                          }
+                          allowedPdfPages={verifiedAllowedPdfPages}
+                          onJumpToPdfPage={jump}
                         />
                       )}
-                      {selectedItem.transcript.length > 0 && (
-                        <section className="transcript-list">
-                          <h3>
-                            {selectedItem.transcriptKind === 'timed' ? t.transcript : t.guide}
-                          </h3>
-                          {selectedItem.transcript.map((s, i) => (
-                            <p key={i}>
-                              {hasPlayablePodcastAudio &&
-                                selectedItem.partition === 'podcast' &&
-                                s.startSec !== null && (
-                                  <button
-                                    className="transcript-seek-btn"
-                                    onClick={() => {
-                                      setActivePodcastEpisode(selectedItem);
-                                      setPodcastSeekRequest({
-                                        sec: s.startSec!,
-                                        nonce: Date.now(),
-                                      });
-                                    }}
-                                  >
-                                    {formatClockSeconds(s.startSec)}
-                                  </button>
-                                )}{' '}
-                              {s.speaker} {s.text}
-                            </p>
-                          ))}
-                        </section>
-                      )}
-                      {sources
-                        .filter((s) => s.id === selectedItem.sourceId)
-                        .map((s) => (
-                          <label className="source-setting" key={s.id}>
-                            <input
-                              type="checkbox"
-                              checked={!!s.muteFromAll}
-                              onChange={() => muteSource(s)}
-                            />
-                            {displaySource(s.title, t)} · {t.mute}
-                          </label>
-                        ))}
-                    </article>
-                  </div>
-                ) : (
-                  <div className="empty">
-                    <Orbit />
-                    <h2>{heading}</h2>
-                  </div>
-                )}
-              </>
+                    </section>
+                  )}
+                  {hasDistinctBody(selectedItem) && (
+                    <MarkdownArticle
+                      markdown={selectedItem.contentMd || selectedItem.summaryText}
+                    />
+                  )}
+                  {selectedItem.transcript.length > 0 && (
+                    <section className="transcript-list">
+                      <h3>
+                        {selectedItem.transcriptKind === 'timed' ? t.transcript : t.guide}
+                      </h3>
+                      {selectedItem.transcript.map((s, i) => (
+                        <p key={i}>
+                          {hasPlayablePodcastAudio &&
+                            selectedItem.partition === 'podcast' &&
+                            s.startSec !== null && (
+                              <button
+                                className="transcript-seek-btn"
+                                onClick={() => {
+                                  setActivePodcastEpisode(selectedItem);
+                                  setPodcastSeekRequest({
+                                    sec: s.startSec!,
+                                    nonce: Date.now(),
+                                  });
+                                }}
+                              >
+                                {formatClockSeconds(s.startSec)}
+                              </button>
+                            )}{' '}
+                          {s.speaker} {s.text}
+                        </p>
+                      ))}
+                    </section>
+                  )}
+                  {sources
+                    .filter((s) => s.id === selectedItem.sourceId)
+                    .map((s) => (
+                      <label className="source-setting" key={s.id}>
+                        <input
+                          type="checkbox"
+                          checked={!!s.muteFromAll}
+                          onChange={() => muteSource(s)}
+                        />
+                        {displaySource(s.title, t)} · {t.mute}
+                      </label>
+                    ))}
+                </article>
+              </div>
+            ) : (
+              <div className="empty">
+                <Orbit />
+                <h2>{heading}</h2>
+              </div>
             )}
             <PodcastAudioBar
               episode={activePodcastEpisode}
@@ -4627,7 +4126,7 @@ export const App: React.FC = () => {
             isDrawerMode={!isHtmlFullscreen && isCompactViewport}
             isTopmostOverlay={!isCompactViewport || topmostOverlay === 'copilot-drawer'}
             stackZIndex={getLayerZIndex('copilot-drawer')}
-            selectedItem={effectiveCopilotItem}
+            selectedItem={selectedItem}
             contextMode={activeCopilotContextKind}
             thread={displayedCopilotThread}
             dshStatus={dshStatus}
@@ -4739,7 +4238,6 @@ export const App: React.FC = () => {
               <HubForm
                 hubs={hubs}
                 sources={sources}
-                bridges={bridges}
                 hub={dialog === 'edit' ? hub : undefined}
                 done={(id) => {
                   openDialog(null);
@@ -5056,43 +4554,13 @@ export const App: React.FC = () => {
         />
 
         <SettingsModal
-          initialSection={settingsSection}
-          bridgeHealth={bridgeHealth}
-          onSelfTest={() =>
-            void api
-              .triggerDbusSelfTest()
-              .then((res) => showToast(res.dispatched ? text.current.done : text.current.failed))
-              .catch(fail)
-          }
           onChooseFolder={() => void chooseFolder().catch(fail)}
           isOpen={visible('settings')}
           isTopmost={topmostOverlay === 'settings'}
           stackZIndex={getLayerZIndex('settings')}
           settings={settings}
           dshStatus={dshStatus}
-          telegramVault={telegramVault}
           onSaveSettings={(patch) => handleSaveWorkbenchSettings(patch, true)}
-          onSaveTelegramVault={async (creds) => {
-            try {
-              const status = await api.saveTelegramVault(creds);
-              if (!status.configured || status.mode !== creds.mode) {
-                showToast(text.current.failed);
-                return false;
-              }
-              setTelegramVault(status);
-              showToast(text.current.done);
-              return true;
-            } catch {
-              showToast(text.current.failed);
-              return false;
-            }
-          }}
-          onClearTelegramVault={() => {
-            void api.clearTelegramVault().then((status) => {
-              setTelegramVault(status);
-              showToast(text.current.done);
-            });
-          }}
           onPurgeCopilotHistory={() => {
             copilotPurgeGenRef.current += 1;
             copilotAskSeqRef.current += 1;

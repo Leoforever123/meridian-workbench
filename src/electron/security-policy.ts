@@ -596,28 +596,6 @@ export function normalizeMediaStageUrl(rawUrl: string): string {
   return rawUrl;
 }
 
-const StrictTelegramCredentialsSchema = z.discriminatedUnion('mode', [
-  z
-    .object({
-      mode: z.literal('bot'),
-      botToken: z
-        .string()
-        .regex(/^\d{6,14}:[A-Za-z0-9_-]{30,64}$/, 'Invalid Telegram Bot API token format'),
-      allowedChatId: z
-        .string()
-        .regex(/^-?\d{4,20}$/, 'Invalid Telegram numeric chat_id'),
-    })
-    .strict(),
-  z
-    .object({
-      mode: z.literal('mtproto'),
-      apiId: z.number().int().positive(),
-      apiHash: z.string().regex(/^[0-9a-fA-F]{32}$/, 'Invalid 32-hex MTProto api_hash'),
-      sessionString: z.string().min(16).max(4096),
-    })
-    .strict(),
-]);
-
 const provider = z.enum(['bilibili', 'youtube', 'spotify']);
 const hubIds = z.array(z.string().trim().min(1).max(256)).max(1000).optional();
 const showId = z.string().regex(/^[A-Za-z0-9]{12,40}$/);
@@ -726,42 +704,6 @@ export const IpcSchemas = {
       settings: DiscoverySettingsSchema.partial().strict(),
     })
     .strict(),
-  listMessages: z
-    .object({
-      platform: z.enum(['wechat', 'telegram', 'whatsapp']).optional(),
-    })
-    .strict(),
-  triageMessage: z.object({
-    messageId: z.string().min(1).max(256),
-    thread: z.boolean().optional(),
-  }).strict(),
-  messageById: z.object({ messageId: z.string().min(1).max(256) }).strict(),
-  copyAndFocus: z
-    .object({
-      platform: z.enum(['wechat', 'telegram', 'whatsapp']),
-      messageId: z.string().min(1).max(256).optional(),
-      draftText: z.string().min(1).max(16_000),
-    })
-    .strict(),
-  saveTelegramVault: z
-    .object({
-      credentials: StrictTelegramCredentialsSchema,
-    })
-    .strict(),
-  sendTelegramBotReply: z
-    .object({
-      messageId: z.string().min(1).max(256),
-      expectedChatId: z.string().regex(/^-?\d{4,20}$/, 'Invalid verified Telegram chat_id'),
-      text: z.string().min(1).max(4096),
-    })
-    .strict(),
-  sendWhatsAppReply: z
-    .object({
-      messageId: z.string().min(1).max(256),
-      chatId: z.string().min(1).max(256),
-      text: z.string().min(1).max(4096),
-    })
-    .strict(),
   getCopilotThread: z
     .object({
       contextKind,
@@ -771,12 +713,7 @@ export const IpcSchemas = {
   askCopilot: questionInput,
   saveWorkbenchSettings: z
     .object({
-      settings: WorkbenchSettingsSchema.extend({
-        whatsappSidecarUrl: z.string().max(512),
-        telegramPublicChannels: z.array(z.string().max(128)).max(32),
-      })
-        .partial()
-        .strict(),
+      settings: WorkbenchSettingsSchema.partial().strict(),
     })
     .strict(),
   loadEmbeddedStage: z

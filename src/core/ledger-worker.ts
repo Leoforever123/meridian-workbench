@@ -1,5 +1,4 @@
 import { feedFailure, type SyncFailure } from '../shared/types.js';
-import { threadKey } from '../shared/messages.js';
 import { buildBilibiliFeedUrl } from './pipelines/bilibili.js';
 import { actions } from './pipelines/actions.js';
 import { type Upgrade, answerQuestion } from './pipelines/synthesis.js';
@@ -14,7 +13,6 @@ import type {
   CopilotMessage,
   DiscoverySettings,
   FeedItem,
-  MessagePlatform,
   PartitionId,
   WorkbenchSettings,
 } from '../shared/types.js';
@@ -33,7 +31,6 @@ import {
   executeZeroToolDshPrompt,
   getDshRuntimeStatus,
   summarizeFeedItemWithDsh,
-  triageMessageWithConsentGate,
 } from './dsh-runner.js';
 import {
   parseYouTubeHandleCandidate,
@@ -105,8 +102,6 @@ const maintenanceInterval = setInterval(
 );
 maintenanceInterval.unref();
 
-// Tracks all in-flight cloud IM operations so revoking `imCloudAiConsent` immediately aborts them!
-const activeImCloudAborters = new Set<AbortController>();
 // Tracks in-flight Copilot operations + purge generation so `purgeCopilotHistory` cancels & prevents recreation!
 const activeCopilotAborters = new Set<AbortController>();
 let copilotPurgeGeneration = 0;
@@ -173,15 +168,12 @@ function checkDsh() {
   return checking;
 }
 
-function upgradeFor(requestId: number, privateMessages = false): Upgrade | undefined {
+function upgradeFor(requestId: number): Upgrade | undefined {
   if (!health?.available || !health.zeroToolVerified || !health.accountReady) return undefined;
   const settings = db.getWorkbenchSettings();
-  const consent = privateMessages ? () => db.getWorkbenchSettings().imCloudAiConsent : undefined;
   return async (instruction, untrustedContent, signal) => {
     const result = await executeZeroToolDshPrompt({
       instruction,
-      beforeSpawnCheck: consent,
-      beforeAcceptCheck: consent,
       untrustedContent,
       signal,
       settings,
@@ -619,70 +611,6 @@ async function dispatch(
       return { items, settings, unreadCounts: db.getUnreadCounts() };
     }
 
-    case 'recordOutgoingReply':
-      return db.recordOutgoingReply(
-        String(params.messageId),
-        String(params.body),
-        params.delivery as 'sent' | 'copied_to_client' | 'submitted'
-      );
-
-    case 'ingestMessage': {
-      const res = db.upsertMessage(
-        params.message as Parameters<MeridianDatabase['upsertMessage']>[0]
-      );
-      return { ...res, unreadCounts: db.getUnreadCounts() };
-    }
-
-    case 'listMessages':
-      return db.listMessages(params.platform as MessagePlatform | undefined);
-
-    case 'getMessage':
-      return db.getMessageById(String(params.messageId));
-
-    case 'deleteMessage':
-      return {
-        deleted: db.deleteMessageById(String(params.messageId)),
-        unreadCounts: db.getUnreadCounts(),
-      };
-
-    case 'markMessageRead': {
-      const message = db.markMessageRead(String(params.messageId));
-      return { message, unreadCounts: db.getUnreadCounts() };
-    }
-
-    case 'triageMessage': {
-      const msgId = String(params.messageId);
-      const target = db.getMessageById(msgId);
-      if (!target) throw new Error(`Message not found: ${msgId}`);
-
-      const aborter = new AbortController();
-      activeImCloudAborters.add(aborter);
-      try {
-        const snapshotSettings = db.getWorkbenchSettings();
-        const triaged = await triageMessageWithConsentGate(target, snapshotSettings, {
-          conversation:
-            params.thread === true
-              ? db.threadMessages(threadKey(target), 12, true).reverse()
-              : undefined,
-          signal: aborter.signal,
-          isConsentStillGranted: () => db.getWorkbenchSettings().imCloudAiConsent === true,
-        });
-        const modelId =
-          triaged.provenance === 'dsh_live' ? snapshotSettings.dshModel : 'local-extractive';
-        const updated = db.saveMessageTriage(
-          msgId,
-          triaged.summary,
-          triaged.draftReply,
-          triaged.provenance,
-          modelId,
-          snapshotSettings.locale
-        );
-        return { message: updated, unreadCounts: db.getUnreadCounts() };
-      } finally {
-        activeImCloudAborters.delete(aborter);
-      }
-    }
-
     case 'getCopilotThread':
       return db.getCopilotMessages(String(params.contextKind), String(params.contextId));
 
@@ -695,7 +623,6 @@ async function dispatch(
       const startPurgeGen = copilotPurgeGeneration;
       const aborter = new AbortController();
       activeCopilotAborters.add(aborter);
-      if (contextKind === 'conversation') activeImCloudAborters.add(aborter);
 
       try {
         const settings = db.getWorkbenchSettings();
@@ -712,7 +639,7 @@ async function dispatch(
         const result = await answerQuestion(
           db,
           query,
-          item ? undefined : upgradeFor(requestId, contextKind === 'conversation'),
+          item ? undefined : upgradeFor(requestId),
           aborter.signal
         );
         const grounded = item
@@ -767,7 +694,6 @@ async function dispatch(
         };
       } finally {
         activeCopilotAborters.delete(aborter);
-        activeImCloudAborters.delete(aborter);
       }
     }
 
@@ -796,13 +722,6 @@ async function dispatch(
       if (before.dshModel !== saved.dshModel || before.dshProvider !== saved.dshProvider) {
         checking = undefined;
         health = undefined;
-      }
-      // Immediately cancel any in-flight cloud IM operations when consent is turned off!
-      if (!saved.imCloudAiConsent) {
-        for (const aborter of activeImCloudAborters) {
-          aborter.abort();
-        }
-        activeImCloudAborters.clear();
       }
       return saved;
     }
@@ -1017,7 +936,7 @@ async function dispatch(
         pdfUrl: 'https://arxiv.org/pdf/vg-fixture-2612.08192.pdf',
         author: 'S. Narayan, E. Kowalski',
         publishedAt: nowIso,
-        summaryText: 'Formal verification of Cordis microkernel plugin isolation when summarizing untrusted RSS, OPML, and D-Bus IM notifications.',
+        summaryText: 'Formal verification of Cordis microkernel plugin isolation when summarizing untrusted RSS feeds and research papers.',
         discovery: {
           mode: 'topic_guided',
           matchedTopics: ['Operating Systems', 'eBPF'],
@@ -1054,46 +973,11 @@ async function dispatch(
         });
       }
 
-      const wxIngested = db.upsertMessage({
-        platform: 'wechat',
-        bridgeType: 'dbus_passive',
-        threadName: 'OSDI 系统实验室群',
-        senderName: '林教授',
-        body: '早上好！刚把 OSDI 2026 eBPF 调度器的实验对比图发到邮件列表了，麻烦上午核对一下第 2 页的尾延迟曲线。',
-        isRedacted: false,
-        receivedAt: nowIso,
-        dedupeKey: 'wx:visual-gate:osdi-lab-1',
-        meta: { appName: 'wechat', desktopEntry: 'wechat' },
-      });
-      db.saveMessageTriage(
-        wxIngested.record.id,
-        '林教授提醒上午核对 OSDI 2026 eBPF 调度器论文第 2 页尾延迟对比曲线。',
-        '收到林老师，我已在 Meridian 工作台调出第 2 页实测数据，核对无误后马上同步给您！',
-        'local_extractive',
-        'local-extractive'
-      );
-
-      db.upsertMessage({
-        platform: 'telegram',
-        bridgeType: 'telegram_public_web',
-        threadName: '@archlinux_news',
-        senderName: 'Arch Linux Announcements',
-        body: 'Electron 40.10.6 & Linux 6.14 Wayland explicit-sync packages have landed in extra.',
-        isRedacted: false,
-        receivedAt: nowIso,
-        dedupeKey: 'tg:visual-gate:arch-1',
-        meta: { channelHandle: 'archlinux_news', postId: '4096' },
-      });
-
       return { ok: true, unreadCounts: db.getUnreadCounts() };
     }
 
     case 'shutdown':
       clearInterval(maintenanceInterval);
-      for (const aborter of activeImCloudAborters) {
-        aborter.abort();
-      }
-      activeImCloudAborters.clear();
       for (const aborter of activeCopilotAborters) {
         aborter.abort();
       }

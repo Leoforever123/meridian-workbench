@@ -7,7 +7,7 @@ import { connectors, previewSource, fetchPreview } from './registry.js';
 import { parseYouTubeTakeoutCsvWithStats } from './connectors.js';
 import { previewOpml } from './universal-feed.js';
 import { syncSingleSource } from './seeds.js';
-import { deleteHub, getHub, hubMessages, listHubs, reorderHubs, saveHub } from './hubs.js';
+import { deleteHub, getHub, listHubs, reorderHubs, saveHub } from './hubs.js';
 import { markGroupRead, queryStream } from './streams.js';
 import { listVenues } from './venues.js';
 import {
@@ -68,12 +68,6 @@ export const actions = {
       for (const id of new Set(sourceIds)) db.unsubscribeSource(id);
       return { unreadCounts: db.getUnreadCounts() };
     })
-  ),
-  markThreadRead: action(z.object({ key: z.string().min(1).max(4096) }).strict(), (db, { key }) =>
-    db.transaction(() => ({
-      unreadCounts: db.markThreadRead(key),
-      messages: db.threadMessages(key),
-    }))
   ),
   listConnectors: action(empty, () => Object.keys(connectors)),
   previewSource: action(source, async (db, p) => {
@@ -177,27 +171,11 @@ export const actions = {
     saveHub(db, patch, hubId)
   ),
   setHubSources: action(
-    hub.extend({ sourceIds: ids, bridgeSourceIds: ids.optional() }),
+    hub.extend({ sourceIds: ids }),
     (db, { hubId, ...patch }) => saveHub(db, patch, hubId)
   ),
   deleteHub: action(hub, (db, p) => deleteHub(db, p.hubId)),
   reorderHubs: action(z.object({ hubIds: ids }).strict(), (db, p) => reorderHubs(db, p.hubIds)),
-  listBridgeSources: action(
-    empty,
-    (db) =>
-      db.db
-        .prepare(
-          'SELECT id,platform,thread_name AS threadName FROM bridge_sources ORDER BY thread_name'
-        )
-        .all() as Array<{ id: string; platform: string; threadName: string }>
-  ),
-  listHubMessages: action(
-    hub.extend({
-      searchQuery: streamQuery.shape.searchQuery,
-      unreadOnly: streamQuery.shape.unreadOnly,
-    }),
-    (db, p) => hubMessages(db, p.hubId, p)
-  ),
   listVenues: action(empty, listVenues),
   translateVisibleItems: action(
     z.object({ itemIds: z.array(id).max(40), locale: LocaleSchema }).strict(),

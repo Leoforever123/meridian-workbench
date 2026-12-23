@@ -273,14 +273,14 @@ describe('Production graph', () => {
       '--out-dir',
       out,
       '--release-tag',
-      'v0.2.2',
+      'v0.3.0',
     ]);
     const artifact = (suffix: string) =>
       path.join(
         out,
         fs.readdirSync(out).find((name) => name.endsWith(suffix))!
       );
-    const bundle = 'meridian-workbench-v0.2.2-linux-' + arch;
+    const bundle = 'meridian-workbench-v0.3.0-linux-' + arch;
     run('bsdtar', [
       '-xf',
       artifact('.tar.gz'),
@@ -412,7 +412,7 @@ describe('Production graph', () => {
           '--electron-zip',
           eZip,
           '--release-tag',
-          'v0.2.2',
+          'v0.3.0',
           '--out-dir',
           outDir,
         ],

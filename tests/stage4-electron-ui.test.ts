@@ -21,7 +21,6 @@ import {
 } from '../src/core/pipelines/connectors.js';
 import { syncSingleSource } from '../src/core/pipelines/seeds.js';
 import {
-  IpcSchemas,
   LINUX_RAMFS_MAGIC,
   LINUX_TMPFS_MAGIC,
   canDeliverOutboundEventToMainWindow,
@@ -409,20 +408,6 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         isComposing: false,
       })
     ).toBe('toggle-copilot');
-
-    // Verified Telegram Bot reply schema requires messageId + expectedChatId + text (`P0-02`)
-    expect(() => IpcSchemas.sendTelegramBotReply.parse({ text: 'missing chat binding' })).toThrow();
-    expect(
-      IpcSchemas.sendTelegramBotReply.parse({
-        messageId: 'msg_123',
-        expectedChatId: '987654321',
-        text: 'verified reply',
-      })
-    ).toEqual({
-      messageId: 'msg_123',
-      expectedChatId: '987654321',
-      text: 'verified reply',
-    });
 
     expect(
       computeDipViewBounds(
@@ -919,7 +904,6 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
       'src/renderer/components/CopilotPane.tsx',
       'src/renderer/components/DiscoveryTuner.tsx',
       'src/renderer/components/MarkdownArticle.tsx',
-      'src/renderer/components/MessagingInbox.tsx',
       'src/renderer/components/Overlays.tsx',
       'src/renderer/components/PodcastAudioBar.tsx',
       'src/renderer/components/Research.tsx',
@@ -1268,23 +1252,6 @@ describe('Stage 4 — Electron 40 Security Boundaries, Session Sync & CSS AA Aud
         is_starred INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
         UNIQUE(platform, canonical_external_id)
-      );
-      CREATE TABLE messages (
-        id TEXT PRIMARY KEY,
-        platform TEXT NOT NULL,
-        bridge_type TEXT NOT NULL,
-        thread_name TEXT NOT NULL,
-        sender_name TEXT NOT NULL,
-        body TEXT NOT NULL,
-        is_redacted INTEGER NOT NULL DEFAULT 0,
-        received_at TEXT NOT NULL,
-        is_unread INTEGER NOT NULL DEFAULT 1,
-        priority TEXT NOT NULL DEFAULT 'normal',
-        ai_summary TEXT,
-        ai_draft_reply TEXT,
-        ai_provenance TEXT NOT NULL DEFAULT 'none',
-        dedupe_key TEXT NOT NULL UNIQUE,
-        meta_json TEXT NOT NULL DEFAULT '{}'
       );
     `);
     // Insert disabled legacy `podcast` record with historical `last_synced_at`, plus active `podcast_rss` record

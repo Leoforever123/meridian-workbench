@@ -1,4 +1,4 @@
-import type { FeedItem, Locale, MessageRecord, PaperPage } from '../shared/types.js';
+import type { FeedItem, Locale, PaperPage } from '../shared/types.js';
 import { validatePageCitations } from './pipelines/pdf-grounding.js';
 import { formatTranscriptTimestamp } from './pipelines/transcript.js';
 
@@ -148,54 +148,6 @@ export function generateLocalExtractiveItemDigest(
   locale: Locale = 'zh-CN'
 ): string {
   return generateLocalExtractiveItemDigestWithMeta(item, pages, locale).digestMd;
-}
-
-export function generateLocalExtractiveMessageTriage(
-  msg: MessageRecord,
-  locale: Locale = 'zh-CN'
-): {
-  summary: string;
-  draftReply: string;
-} {
-  const zh = locale === 'zh-CN';
-  if (msg.isRedacted) {
-    if (!zh)
-      return {
-        summary: 'The notification hides the message. Open the original app to read it.',
-        draftReply: 'I just saw the notification. I’ll get back to you soon.',
-      };
-    return {
-      summary:
-        '通知正文已被原客户端隐藏（仅捕获到新消息提醒），请切回原客户端查看详情或在系统通知设置中开启预览。',
-      draftReply: '收到，我刚看到提醒，稍后详细回复你。',
-    };
-  }
-
-  const body = msg.body.trim();
-  const isUrgent = /紧急|尽快|今天|deadline|meeting|会议|报错|审批|review|urgent|asap/i.test(body);
-  const isQuestion = /[?？]|能不能|可以吗|方便吗|什么时候|进度/.test(body);
-
-  const summary = zh
-    ? `${isUrgent ? '【高优先级待办】' : '【消息摘要】'}来自 ${msg.senderName}（${
-        msg.threadName
-      }）：${body.slice(0, 110)}${body.length > 110 ? '…' : ''}`
-    : `${isUrgent ? 'Priority' : 'Summary'} · ${msg.senderName} (${msg.threadName}) — ${body.slice(0, 110)}${body.length > 110 ? '…' : ''}`;
-
-  // Match the sender when the language is clear. Use the UI language for ambiguous text.
-  const replyZh = /\p{Script=Han}/u.test(body) || (zh && !/[a-z]{2,}/i.test(body));
-  const draftReply = !replyZh
-    ? isQuestion
-      ? 'Let me check the details and get back to you.'
-      : isUrgent
-        ? 'I’ll look into this now and keep you posted.'
-        : 'Thanks for the update. I’ll take a closer look.'
-    : isQuestion
-      ? `收到，关于「${body.slice(0, 24)}」我确认一下细节，稍后给你明确答复。`
-      : isUrgent
-        ? '已收到，我这边马上处理，有进展第一时间同步你。'
-        : '收到，感谢同步，我稍后仔细看一下。';
-
-  return { summary, draftReply };
 }
 
 export function generateLocalCopilotAnswer(

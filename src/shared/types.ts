@@ -7,11 +7,10 @@ export const PartitionSchema = z.enum([
   'newsletter',
   'paper',
   'discovery',
-  'messages',
 ]);
 export type PartitionId = z.infer<typeof PartitionSchema>;
 
-export type ItemPartition = Exclude<PartitionId, 'all' | 'messages'>;
+export type ItemPartition = Exclude<PartitionId, 'all'>;
 
 export const SourceKindSchema = z.enum(['video', 'podcast', 'newsletter', 'paper', 'discovery']);
 export type SourceKind = z.infer<typeof SourceKindSchema>;
@@ -133,50 +132,6 @@ export interface FeedItem {
   createdAt: string;
 }
 
-export type MessagePlatform = 'wechat' | 'telegram' | 'whatsapp';
-
-export type BridgeStatusState =
-  | 'active'
-  | 'bus_unavailable'
-  | 'monitoring_denied'
-  | 'notifications_redacted'
-  | 'auth_required'
-  | 'disabled';
-
-export interface BridgeHealth {
-  platform: MessagePlatform;
-  bridgeType: string;
-  state: BridgeStatusState;
-  detail: string;
-  capturedCount: number;
-  lastEventAt: string | null;
-}
-
-export interface MessageRecord {
-  /** SQLite insertion order for messages with the same receivedAt. */
-  seq?: number;
-  /** Additional unread messages outside the inbox preview window. */
-  earlierUnread?: number;
-  bridgeSourceId?: string | null;
-  id: string;
-  platform: MessagePlatform;
-  bridgeType: string;
-  threadName: string;
-  senderName: string;
-  body: string;
-  isRedacted: boolean;
-  receivedAt: string;
-  isUnread: boolean;
-  priority: 'normal' | 'high' | 'low';
-  aiLocale?: Locale;
-  aiSummary: string | null;
-  aiDraftReply: string | null;
-  aiProvenance: AiProvenance;
-  aiModelId?: string | null;
-  dedupeKey: string;
-  meta: Record<string, unknown>;
-}
-
 export const DiscoverySettingsSchema = z.object({
   mode: z.enum(['topic_guided', 'zero_topic_serendipity']),
   topics: z.array(z.string().trim().min(1).max(64)).max(16),
@@ -203,10 +158,6 @@ export const WorkbenchSettingsSchema = z.object({
   assistantWidth: z.number().int().min(280).max(540).nullable().default(null),
   dshProvider: z.enum(['deepseek-account', 'deepseek-official']),
   dshModel: z.enum(['deepseek-flash', 'deepseek-v4-pro']),
-  imCloudAiConsent: z.boolean(),
-  whatsappSidecarEnabled: z.boolean(),
-  whatsappSidecarUrl: z.string(),
-  telegramPublicChannels: z.array(z.string()),
 });
 export type WorkbenchSettings = z.input<typeof WorkbenchSettingsSchema>;
 

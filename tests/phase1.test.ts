@@ -203,7 +203,7 @@ describe('Ledger upgrades and membership', () => {
     }
   );
 
-  it('upgrades populated v18 in place, preserves FTS, pages, messages, settings, threads and starter edits', () => {
+  it('upgrades populated v18 in place, preserves FTS, pages, settings, threads and starter edits', () => {
     const raw = new DatabaseSync(path.join(dir, 'meridian.sqlite'));
     raw.exec(SCHEMA_V1_SQL);
     for (let v = 1; v <= 18; v++)
@@ -211,8 +211,6 @@ describe('Ledger upgrades and membership', () => {
     raw.exec(`INSERT INTO sources(id,kind,platform,canonical_handle,title,site_url) VALUES('s','paper','arxiv','arxiv','Lab','https://arxiv.org');
       INSERT INTO items(id,source_id,platform,canonical_external_id,partition,title,url,published_at,is_read,is_starred,pages_json,transcript_json)
       VALUES('i','s','arxiv','x','paper','Kernel','https://arxiv.org','2026-10-02',1,1,'[{"page":1,"text":"Preserved"}]','[{"startSec":0,"text":"Intro"}]');
-      INSERT INTO messages(id,platform,bridge_type,thread_name,sender_name,body,received_at,dedupe_key)
-        VALUES('m','telegram','public','Lab','Ada','hello','2026-10-02','m1');
       INSERT INTO app_settings(key,value_json) VALUES('workbench','{"theme":"paper"}');`);
     raw
       .prepare(
@@ -240,10 +238,6 @@ describe('Ledger upgrades and membership', () => {
       });
       upgraded.db.exec("UPDATE items SET title='Scheduler' WHERE id='i'");
       expect(upgraded.listItems({ searchQuery: 'Scheduler' })).toHaveLength(1);
-      expect(upgraded.getMessageById('m')).toMatchObject({
-        body: 'hello',
-        bridgeSourceId: 'telegram:public:::name:Lab',
-      });
       expect(upgraded.getCopilotMessages('item', 'i')[0].content).toBe('original');
       expect(upgraded.getWorkbenchSettings()).toMatchObject({
         theme: 'paper',
@@ -260,6 +254,80 @@ describe('Ledger upgrades and membership', () => {
       expect(listHubs(upgraded)).toMatchObject([{ title: 'Edited', sourceIds: [] }]);
     } finally {
       upgraded.close();
+    }
+  });
+
+  it('opens a populated v25 profile without exposing legacy settings or rewriting existing data', () => {
+    const original = new MeridianDatabase(dir);
+    const legacy = {
+      imCloudAiConsent: true,
+      whatsappSidecarEnabled: true,
+      whatsappSidecarUrl: 'obsolete endpoint',
+      telegramPublicChannels: ['legacy'],
+      unknownSetting: { future: true },
+    };
+    const tables = [
+      'schema_migrations',
+      'items',
+      'item_sources',
+      'sources',
+      'interest_hubs',
+      'hub_sources',
+      'plugins',
+      'themes',
+      'copilot_threads',
+      'messages',
+      'bridge_sources',
+      'hub_bridge_sources',
+    ];
+    const snapshot = (ledger: MeridianDatabase) =>
+      tables.map((table) => ledger.db.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all());
+    const settingsJson = (ledger: MeridianDatabase) =>
+      ledger.db.prepare("SELECT value_json FROM app_settings WHERE key='workbench'").get()?.value_json;
+    const saved = JSON.stringify({ ...legacy, locale: 'en-US', theme: 'paper' });
+    let before: ReturnType<typeof snapshot>;
+    try {
+      const migrations = original.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all();
+      expect(migrations.map((r) => r.version)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+      // These tables only exist in upgraded profiles. Fresh ledgers must not create them.
+      original.db.exec(`
+        CREATE TABLE messages(id TEXT PRIMARY KEY, body TEXT, is_unread INTEGER);
+        CREATE TABLE bridge_sources(id TEXT PRIMARY KEY);
+        CREATE TABLE hub_bridge_sources(hub_id TEXT REFERENCES interest_hubs, bridge_source_id TEXT REFERENCES bridge_sources);
+        INSERT INTO messages VALUES ('m','private',1);
+        INSERT INTO bridge_sources VALUES ('legacy');
+        INSERT INTO hub_bridge_sources VALUES ('research','legacy');
+        INSERT INTO sources(id,kind,platform,canonical_handle,title,site_url)
+          VALUES('s','paper','arxiv','arxiv','Lab','https://arxiv.org');
+        INSERT INTO items(id,source_id,platform,canonical_external_id,partition,title,url,published_at)
+          VALUES('i','s','arxiv','x','paper','Kernel','https://arxiv.org','2026-10-02');
+        INSERT INTO plugins(id,manifest_json,enabled) VALUES ('custom','{}',0);
+      `);
+      saveHub(original, { title: 'My Research', sourceIds: ['s'] }, 'research');
+      original.appendCopilotMessages('item', 'i', 'deepseek-flash', [
+        { id: 'q', role: 'user', content: 'Question', createdAt: new Date().toISOString() },
+      ]);
+      original.db.prepare("INSERT INTO app_settings(key,value_json) VALUES('workbench',?)").run(saved);
+      before = snapshot(original);
+    } finally {
+      original.close();
+    }
+    const reopened = new MeridianDatabase(dir);
+    try {
+      const settings = reopened.getWorkbenchSettings();
+      expect(settings).toMatchObject({ locale: 'en-US', theme: 'paper' });
+      for (const key of Object.keys(legacy)) expect(settings).not.toHaveProperty(key);
+      expect(settingsJson(reopened)).toBe(saved);
+      expect(reopened.getUnreadCounts()).toEqual({
+        all: 1, video: 0, podcast: 0, paper: 1, newsletter: 0, discovery: 0,
+      });
+      expect(queryStream(reopened, { scope: { kind: 'hub', hubId: 'research' } }).unread).toBe(1);
+      expect(reopened.saveWorkbenchSettings({ theme: 'matcha' })).not.toHaveProperty('unknownSetting');
+      expect(JSON.parse(String(settingsJson(reopened)))).toMatchObject({ ...legacy, theme: 'matcha' });
+      expect(snapshot(reopened)).toEqual(before);
+      expect(reopened.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally {
+      reopened.close();
     }
   });
 
@@ -561,21 +629,12 @@ describe('Bilingual evidence and actions', () => {
     }
   );
 
-  it('checks cross-source coverage, isolates bridge messages and rejects model references outside the evidence', async () => {
+  it('checks cross-source coverage and rejects model references outside the evidence', async () => {
     const a = source('One'),
       b = source('Two');
-    const m = db.upsertMessage({
-      platform: 'telegram',
-      bridgeType: 'public',
-      threadName: 'Lab',
-      senderName: 'Ada',
-      body: 'Private note',
-      dedupeKey: 'abc',
-    }).record;
     const h = saveHub(db, {
       title: 'Lab',
       sourceIds: [a.id, b.id],
-      bridgeSourceIds: [m.bridgeSourceId!],
     });
     const old = add('rare', a.id, { publishedAt: at(-9) });
     for (let i = 0; i < 60; i++) add('frequent' + i, b.id);
@@ -605,8 +664,8 @@ describe('Bilingual evidence and actions', () => {
         return 'Finding [1]';
       }
     );
-    expect(sent).not.toContain('Private note');
-    expect(response.markdown).toContain('Private note');
+    expect(sent).toContain('What changed?');
+    expect(response.markdown).toContain('Finding [1]');
     expect(response.citations.map((c) => c.itemId)).not.toContain(old.id);
     expect(validReferences('[0][1]', 2)).toBe(false);
     expect(validReferences('[2](https://example.org)', 2)).toBe(false);
@@ -893,30 +952,13 @@ describe('Phase 3 reading integrity', () => {
     }
   });
 
-  it('P1-07 localizes offline digests, message drafts and saved generation languages', async () => {
-    const {
-      generateLocalExtractiveItemDigest: digest,
-      generateLocalExtractiveMessageTriage: triage,
-    } = await import('../src/core/local-extractive.js');
+  it('P1-07 localizes offline digests and domain actions', async () => {
+    const { generateLocalExtractiveItemDigest: digest } = await import('../src/core/local-extractive.js');
     const item = add('study', source('A').id);
     for (const partition of ['video', 'podcast', 'paper', 'newsletter'] as const) {
       expect(digest({ ...item, partition }, [], 'en-US')).not.toMatch(/\p{Script=Han}/u);
       expect(digest({ ...item, partition }, [], 'zh-CN')).toMatch(/\p{Script=Han}/u);
     }
-    const msg = db.upsertMessage({
-      platform: 'telegram',
-      bridgeType: 'public',
-      threadName: 'Lab',
-      senderName: 'Ada',
-      body: 'Is it ready?',
-      dedupeKey: 'm',
-    }).record;
-    const en = triage(msg, 'en-US');
-    expect(en.draftReply).toContain('check');
-    expect(triage(msg, 'zh-CN').draftReply).toBe(en.draftReply);
-    expect(triage({ ...msg, body: '准备好了吗？' }, 'en-US').draftReply).toContain('收到');
-    db.saveMessageTriage(msg.id, en.summary, en.draftReply, 'local_extractive', null, 'en-US');
-    expect(db.getMessageById(msg.id)?.aiLocale).toBe('en-US');
     expect((await runDomainAction(db, 'academic:evaluate', [item.id], 'zh-CN')).markdown).toContain(
       '评估研究证据'
     );

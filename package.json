@@ -1,12 +1,13 @@
 {
   "name": "meridian-workbench",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "private": true,
-  "description": "Local-first sovereign personal research, media, and messaging workbench powered by Electron 40+ and DeepSeek Harness",
+  "description": "Local-first workbench for personal information, media, and research powered by Electron 40+ and DeepSeek Harness",
   "type": "module",
   "main": "dist-electron/electron/main.js",
   "scripts": {
     "build:renderer": "vite build",
+    "prebuild:electron": "node -e \"require('node:fs').rmSync('dist-electron', { recursive: true, force: true })\"",
     "build:electron": "tsc -p tsconfig.electron.json",
     "build": "npm run build:renderer && npm run build:electron",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json && tsc --noEmit -p tsconfig.test.json",

@@ -1,16 +1,9 @@
-import { validateWhatsAppSidecarUrl } from '../../shared/whatsapp-endpoint.js';
 import { getMeridianApi } from '../meridian-api.js';
 import { Segments } from './Segments.js';
 import { useStrings } from '../i18n/index.js';
 import { X, Search } from 'lucide-react';
 import React from 'react';
 import type {
-  TelegramCredentialsInput,
-  TelegramVaultStatusPayload,
-} from '../../shared/ipc-contract.js';
-import type {
-  BridgeHealth,
-  MessagePlatform,
   DshStatusInfo,
   FeedItem,
   WorkbenchSettings,
@@ -528,7 +521,7 @@ export function Dialog({
     </div>
   );
 }
-type SettingsSection = 'general' | 'assistant' | 'bridges';
+type SettingsSection = 'general' | 'assistant';
 function SettingRow({
   title,
   hint,
@@ -550,78 +543,42 @@ function SettingRow({
 }
 
 export interface SettingsModalProps {
-  initialSection: SettingsSection;
-  bridgeHealth: Record<MessagePlatform, BridgeHealth>;
-  onSelfTest: () => void;
   onChooseFolder: () => void;
   isOpen: boolean;
   isTopmost: boolean;
   stackZIndex: number;
   settings: WorkbenchSettings;
   dshStatus: DshStatusInfo | null;
-  telegramVault: TelegramVaultStatusPayload;
   onSaveSettings: (patch: Partial<WorkbenchSettings>) => Promise<boolean>;
-  onSaveTelegramVault: (creds: TelegramCredentialsInput) => Promise<boolean>;
-  onClearTelegramVault: () => void;
   onPurgeCopilotHistory: () => void;
   onClose: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChooseFolder,
-  initialSection,
-  bridgeHealth,
-  onSelfTest,
   isOpen,
   isTopmost,
   stackZIndex,
   settings,
   dshStatus,
-  telegramVault,
   onSaveSettings,
-  onSaveTelegramVault,
-  onClearTelegramVault,
   onPurgeCopilotHistory,
   onClose,
 }) => {
-  const [section, setSection] = React.useState<SettingsSection>(initialSection);
-  const [channelsText, setChannelsText] = React.useState('');
-  const [sidecarEnabled, setSidecarEnabled] = React.useState(false);
-  const [sidecarUrl, setSidecarUrl] = React.useState('');
-  const [vaultPending, setVaultPending] = React.useState(false);
-  const [vaultNotice, setVaultNotice] = React.useState(false);
-  const [botToken, setBotToken] = React.useState('');
-  const [allowedChatId, setAllowedChatId] = React.useState('');
-  const vaultDirty = !!botToken || allowedChatId !== (telegramVault.allowedChatId ?? '');
-  let invalidUrl = sidecarUrl.length > 512;
-  if (sidecarEnabled) {
-    try {
-      validateWhatsAppSidecarUrl(sidecarUrl);
-    } catch {
-      invalidUrl = true;
-    }
-  }
+  const [section, setSection] = React.useState<SettingsSection>('general');
   const t = useStrings();
   React.useEffect(() => {
     setConfirm('');
-    setSection(initialSection);
-    setVaultNotice(false);
-    setBotToken('');
-    if (!isOpen) return;
-    setChannelsText(settings.telegramPublicChannels.join('\n'));
-    setSidecarEnabled(settings.whatsappSidecarEnabled);
-    setSidecarUrl(settings.whatsappSidecarUrl);
-    setAllowedChatId(telegramVault.allowedChatId ?? '');
+    setSection('general');
   }, [isOpen]);
   const [confirm, setConfirm] = React.useState('');
   const ready = dshStatus?.available && dshStatus.zeroToolVerified && dshStatus.accountReady;
-  const health = bridgeHealth.wechat;
   return (
     <Dialog {...{ isOpen, isTopmost, stackZIndex, onClose }} title={t.settings} id="settings">
       <Segments
         label={t.settings}
         current={section}
-        options={(['general', 'assistant', 'bridges'] as const).map((id) => ({
+        options={(['general', 'assistant'] as const).map((id) => ({
           id,
           label: t[id],
           testId: id === 'assistant' ? 'settings-assistant' : id,
@@ -686,6 +643,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <label>
                 {t.provider}
                 <select
+                  id="setting-dsh-provider"
                   value={settings.dshProvider}
                   onChange={(e) =>
                     void onSaveSettings({
@@ -716,161 +674,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </section>
         </>
       )}
-      {section === 'bridges' && (
-        <>
-          <section className="inset-card settings-group">
-            <SettingRow title={t.cloud} hint={t.consentHint}>
-              <input
-                type="checkbox"
-                role="switch"
-                aria-label={t.cloud}
-                checked={settings.imCloudAiConsent}
-                onChange={(e) => void onSaveSettings({ imCloudAiConsent: e.target.checked })}
-              />
-            </SettingRow>
-            <SettingRow title={t.dbus + ' · D-Bus'}>
-              <div className="row">
-                <span className="tag">
-                  <i className={'status-dot ' + health.state} />
-                  {t[health.state]}
-                </span>
-                <button onClick={onSelfTest}>{t.test}</button>
-              </div>
-            </SettingRow>
-          </section>
-          <section className="inset-card stack">
-            <div className="row">
-              <strong>Telegram</strong>
-              <span className="tag push">
-                {telegramVault.keyringAvailable ? t.keyring : t.locked}
-              </span>
-            </div>
-            <label>
-              {t.channels}
-              <textarea value={channelsText} onChange={(e) => setChannelsText(e.target.value)} />
-            </label>
-            <div className="field-pair">
-              <label>
-                {t.botToken}
-                <input
-                  id="tg-bot-token-input"
-                  type="password"
-                  autoComplete="off"
-                  placeholder={t.botToken}
-                  disabled={vaultPending}
-                  value={botToken}
-                  onChange={(e) => setBotToken(e.target.value)}
-                />
-              </label>
-              <label>
-                {t.chatId}
-                <input
-                  id="tg-chat-id-input"
-                  placeholder={t.chatId}
-                  disabled={vaultPending}
-                  value={allowedChatId}
-                  onChange={(e) => setAllowedChatId(e.target.value)}
-                />
-              </label>
-            </div>
-            <div className="row">
-              {telegramVault.keyringAvailable && (
-                <button
-                  data-testid="save-vault"
-                  disabled={vaultPending || !botToken.trim() || !allowedChatId.trim()}
-                  onClick={async () => {
-                    setVaultPending(true);
-                    try {
-                      const ok = await onSaveTelegramVault({
-                        mode: 'bot',
-                        botToken: botToken.trim(),
-                        allowedChatId: allowedChatId.trim(),
-                      });
-                      if (ok) {
-                        setBotToken('');
-                        setAllowedChatId(allowedChatId.trim());
-                      }
-                      setVaultNotice(!ok);
-                    } finally {
-                      setVaultPending(false);
-                    }
-                  }}
-                >
-                  {t.vault}
-                </button>
-              )}
-              {vaultNotice && vaultDirty && <small role="alert">{t.pendingVault}</small>}
-              {telegramVault.configured && (
-                <button
-                  disabled={vaultPending}
-                  onClick={() => {
-                    if (confirm === 'vault') {
-                      onClearTelegramVault();
-                      setAllowedChatId('');
-                      setConfirm('');
-                    } else setConfirm('vault');
-                  }}
-                >
-                  {confirm === 'vault' ? t.confirmVault : t.clearVault}
-                </button>
-              )}
-            </div>
-          </section>
-          <section className="inset-card stack">
-            <SettingRow title={t.sidecar}>
-              <input
-                type="checkbox"
-                role="switch"
-                aria-label={t.sidecar}
-                checked={sidecarEnabled}
-                onChange={(e) => setSidecarEnabled(e.target.checked)}
-              />
-            </SettingRow>
-            {sidecarEnabled && (
-              <label>
-                {t.address}
-                <input
-                  placeholder="http://127.0.0.1"
-                  aria-invalid={invalidUrl}
-                  aria-describedby={invalidUrl ? 'sidecar-error' : undefined}
-                  value={sidecarUrl}
-                  onChange={(e) => setSidecarUrl(e.target.value)}
-                />
-                {invalidUrl && (
-                  <small role="alert" id="sidecar-error">
-                    {t.invalidSidecar}
-                  </small>
-                )}
-              </label>
-            )}
-          </section>
-        </>
-      )}
       <footer className="row action-footer">
-        <button
-          className="btn primary push"
-          disabled={vaultPending}
-          onClick={async () => {
-            if (vaultDirty || (sidecarEnabled && invalidUrl)) {
-              setSection('bridges');
-              setVaultNotice(vaultDirty);
-              return;
-            }
-            const patch: Partial<WorkbenchSettings> = {};
-            const channels = channelsText
-              .split(/[,\n]/)
-              .map((s) => s.trim())
-              .filter(Boolean);
-            if (JSON.stringify(channels) !== JSON.stringify(settings.telegramPublicChannels))
-              patch.telegramPublicChannels = channels;
-            if (sidecarEnabled !== settings.whatsappSidecarEnabled)
-              patch.whatsappSidecarEnabled = sidecarEnabled;
-            if (sidecarEnabled && sidecarUrl !== settings.whatsappSidecarUrl)
-              patch.whatsappSidecarUrl = sidecarUrl;
-            if (!Object.keys(patch).length || (await onSaveSettings(patch))) onClose();
-          }}
-        >
-          {t.saveChanges}
+        <button className="btn primary push" onClick={onClose}>
+          {t.close}
         </button>
       </footer>
     </Dialog>

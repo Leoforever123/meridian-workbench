@@ -3,10 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { Readable } from 'node:stream';
 import url from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { MessageRecord } from '../src/shared/types.js';
 
 interface MockSessionState {
   partition: string;
@@ -257,12 +255,6 @@ vi.mock('electron', () => {
     },
     protocol: {
       registerSchemesAsPrivileged: () => {},
-    },
-    safeStorage: {
-      isEncryptionAvailable: () => true,
-      getSelectedStorageBackend: () => 'kwallet6',
-      encryptString: (plain: string) => Buffer.from(`enc:${plain}`, 'utf8'),
-      decryptString: (buf: Buffer) => buf.toString('utf8').replace(/^enc:/, ''),
     },
     shell: {
       openExternal: async () => {},
@@ -2140,7 +2132,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     manager.destroy();
   }, 20_000);
 
-  it('exercises Main bootMeridianApp directly: rejects untrusted dev origin before loadURL, serves early IPC during pending loadFile, gates outbound push events, enforces verified Telegram Bot reply destination, and resets Bot offset on credential rotation (P0-01, P0-02, P1-02, P1-31)', async () => {
+  it('gates boot, early IPC and outbound events by origin and refreshes health on model changes', async () => {
     process.env.MERIDIAN_IMPORT_ONLY = '1';
     process.env.MERIDIAN_HEADLESS_TEST = '1';
 
@@ -2162,70 +2154,11 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     appExitCodes.length = 0;
     mainMod.resetMainStateForTesting();
 
-    // Prepare mock LedgerWorkerClient & BridgeManager so Main IPC handlers run fast & offline
-    const storedMessages = new Map<string, MessageRecord>();
-    storedMessages.set('msg_pub_1', {
-      id: 'msg_pub_1',
-      platform: 'telegram',
-      bridgeType: 'telegram_public_web',
-      threadName: '@telegram',
-      senderName: 'Telegram',
-      body: 'Public channel post',
-      isRedacted: false,
-      receivedAt: '2026-12-13T12:00:00.000Z',
-      isUnread: true,
-      priority: 'normal',
-      aiSummary: null,
-      aiDraftReply: null,
-      aiProvenance: 'none',
-      dedupeKey: 'tg:pub:1',
-      meta: { channelHandle: 'telegram', postId: '1' },
-    });
-    storedMessages.set('msg_botA_1', {
-      id: 'msg_botA_1',
-      platform: 'telegram',
-      bridgeType: 'telegram_bot_api',
-      threadName: 'Bot A Chat',
-      senderName: 'Leo',
-      body: 'Message on Bot A',
-      isRedacted: false,
-      receivedAt: '2026-12-13T12:05:00.000Z',
-      isUnread: true,
-      priority: 'normal',
-      aiSummary: null,
-      aiDraftReply: null,
-      aiProvenance: 'none',
-      dedupeKey: 'tg:bot:111111111:1001/1',
-      meta: { chatId: '1001', botId: '111111111' },
-    });
-    storedMessages.set('msg_botB_1', {
-      id: 'msg_botB_1',
-      platform: 'telegram',
-      bridgeType: 'telegram_bot_api',
-      threadName: 'Bot B Chat',
-      senderName: 'Leo',
-      body: 'Message on Bot B',
-      isRedacted: false,
-      receivedAt: '2026-12-13T12:06:00.000Z',
-      isUnread: true,
-      priority: 'normal',
-      aiSummary: null,
-      aiDraftReply: null,
-      aiProvenance: 'none',
-      dedupeKey: 'tg:bot:222222222:2002/1',
-      meta: { chatId: '2002', botId: '222222222' },
-    });
-
-    let whatsappSidecarEnabled = false;
     const readSettings = async () => ({
-              theme: 'dark',
-              dshProvider: 'deepseek-account',
-              dshModel: 'deepseek-flash',
-              imCloudAiConsent: false,
-              whatsappSidecarEnabled,
-              whatsappSidecarUrl: 'http://127.0.0.1:18440',
-              telegramPublicChannels: ['telegram'],
-            });
+      theme: 'dark',
+      dshProvider: 'deepseek-account',
+      dshModel: 'deepseek-flash',
+    });
     const healthChecks = vi.fn(() => new Promise<never>(() => {}));
     const networkSync = vi.fn(() => new Promise<never>(() => {}));
     const mockLedger = {
@@ -2237,172 +2170,13 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         if (method === 'saveWorkbenchSettings')
           return { ...(await readSettings()), ...(params.settings as object) };
         if (method === 'getSettings') return { workbench: await readSettings() };
-        if (method === 'recordOutgoingReply') {
-          const origin = storedMessages.get(String(params.messageId));
-          return {
-            threadName: origin?.threadName,
-            body: params.body,
-            isUnread: false,
-            meta: { direction: 'outgoing', delivery: params.delivery },
-          };
-        }
-        if (method === 'getMessage') {
-          return storedMessages.get(String(params.messageId)) ?? null;
-        }
-        if (method === 'deleteMessage') {
-          if (deleteMessageHook) {
-            await deleteMessageHook(String(params.messageId));
-          }
-          const mid = String(params.messageId);
-          deletedMessageIds.push(mid);
-          const existed = storedMessages.delete(mid);
-          return { deleted: existed };
-        }
-        if (method === 'ingestMessage') {
-          const m = params.message as Omit<MessageRecord, 'id' | 'isUnread' | 'priority' | 'aiSummary' | 'aiDraftReply' | 'aiProvenance'>;
-          const id = `ing_${storedMessages.size + 1}`;
-          const rec: MessageRecord = {
-            ...m,
-            id,
-            isUnread: true,
-            priority: 'normal',
-            aiSummary: null,
-            aiDraftReply: null,
-            aiProvenance: 'none',
-          };
-          storedMessages.set(id, rec);
-          if (ingestMessageHook) {
-            await ingestMessageHook(rec);
-          }
-          return { record: rec, inserted: true };
-        }
         return {};
       },
       shutdown: async () => {},
     };
 
-    const mockBridgeMgr = Object.assign(new EventEmitter(), {
-      whatsappSidecar: {
-        sendSingleChatManualReply: vi.fn(async () => ({ ok: true, remoteConfirmed: true })),
-      },
-      applySettings: vi.fn(),
-      start: async () => {},
-      stop: async () => {},
-      getHealthSnapshot: () => ({}),
-      syncTelegramChannelsNow: async () => ({ syncedChannels: 1, ingestedMessages: 0, errors: [] }),
-    });
-
-    const deletedMessageIds: string[] = [];
-    let ingestMessageHook: ((rec: MessageRecord) => Promise<void>) | null = null;
-    let deleteMessageHook: ((messageId: string) => Promise<void>) | null = null;
-    storedMessages.set('msg_botB_missing_botid', {
-      id: 'msg_botB_missing_botid',
-      platform: 'telegram',
-      bridgeType: 'telegram_bot_api',
-      threadName: 'Chat B',
-      senderName: 'Leo',
-      body: 'Missing botId metadata',
-      isRedacted: false,
-      receivedAt: '2026-12-13T12:00:00.000Z',
-      isUnread: true,
-      priority: 'normal',
-      aiSummary: null,
-      aiDraftReply: null,
-      aiProvenance: 'none',
-      dedupeKey: 'tg:bot:2002/missing-botid',
-      meta: { chatId: '2002' },
-    });
-
-    const recordedTelegramPaths: string[] = [];
     mainMod.configureMainTestOverrides({
       ledgerClient: mockLedger as never,
-      bridgeManager: mockBridgeMgr as never,
-      telegramBotFetchOpts: {
-        lookupImpl: (async () => [{ address: '149.154.167.220', family: 4 }]) as never,
-        requestImpl: ((opts: { path?: string; method?: string }, cb: (res: unknown) => void) => {
-          const reqPath = String(opts.path ?? '');
-          recordedTelegramPaths.push(reqPath);
-          let payload: unknown;
-          if (reqPath.includes('/sendMessage')) {
-            payload = { ok: true, result: { message_id: 77 } };
-          } else if (reqPath.includes('bot111111111')) {
-            payload = {
-              ok: true,
-              result: [
-                {
-                  update_id: 500,
-                  message: {
-                    message_id: 10,
-                    date: 1765000000,
-                    text: 'Hello Bot A',
-                    chat: { id: 1001, title: 'Chat A' },
-                    from: { first_name: 'Leo' },
-                  },
-                },
-              ],
-            };
-          } else if (reqPath.includes('bot555555555')) {
-            // Adversarial out-of-order batch `[8, 7]` (`P1-31`)
-            payload = {
-              ok: true,
-              result: [
-                {
-                  update_id: 8,
-                  message: {
-                    message_id: 80,
-                    date: 1765000200,
-                    text: 'Out-of-order Update 8',
-                    chat: { id: 2002, title: 'Chat B' },
-                    from: { first_name: 'Leo' },
-                  },
-                },
-                {
-                  update_id: 7,
-                  message: {
-                    message_id: 70,
-                    date: 1765000150,
-                    text: 'Out-of-order Update 7',
-                    chat: { id: 2002, title: 'Chat B' },
-                    from: { first_name: 'Leo' },
-                  },
-                },
-              ],
-            };
-          } else {
-            payload = {
-              ok: true,
-              result: [
-                {
-                  update_id: 7,
-                  message: {
-                    message_id: 1,
-                    date: 1765000100,
-                    text: 'Hello Bot B fresh offset',
-                    chat: { id: 2002, title: 'Chat B' },
-                    from: { first_name: 'Leo' },
-                  },
-                },
-              ],
-            };
-          }
-          return Object.assign(new EventEmitter(), {
-            write() {
-              return true;
-            },
-            destroy() {},
-            end() {
-              queueMicrotask(() =>
-                cb(
-                  Object.assign(Readable.from([Buffer.from(JSON.stringify(payload), 'utf8')]), {
-                    statusCode: 200,
-                    headers: { 'content-type': 'application/json' },
-                  })
-                )
-              );
-            },
-          });
-        }) as never,
-      },
     });
 
     // 2. Suspend `win.loadFile()` while invoking an early renderer IPC call (`P1-02`)
@@ -2451,305 +2225,21 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     const trustedEvent = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
     // Neither provider resolves in this fixture. Bootstrap still returns the local ledger.
     const snapshot = await ipcHandlers.get('meridian:bootstrap')!(trustedEvent, {});
-    expect(snapshot).toMatchObject({seedReport:{totalItems:2},dshStatus:{available:false}});
+    expect(snapshot).toMatchObject({ seedReport: { totalItems: 2 }, dshStatus: { available: false } });
     expect(healthChecks).toHaveBeenCalledTimes(1);
     expect(networkSync).toHaveBeenCalledTimes(1);
     const saveSettings = ipcHandlers.get('meridian:settings:saveWorkbench')!;
-    await saveSettings(trustedEvent,{settings:{theme:'matcha',locale:'en-US',density:'compact',groupBy:'timeline'}});
-    await saveSettings(trustedEvent,{settings:{telegramPublicChannels:['telegram'],dshModel:'deepseek-flash'}});
+    await expect(saveSettings(trustedEvent, { settings: { unknownSetting: true } })).rejects.toThrow();
+    await saveSettings(trustedEvent, {
+      settings: { theme: 'matcha', locale: 'en-US', density: 'compact', groupBy: 'timeline' },
+    });
+    await saveSettings(trustedEvent, { settings: { dshModel: 'deepseek-flash' } });
     expect(healthChecks).toHaveBeenCalledTimes(1);
-    expect(mockBridgeMgr.applySettings).not.toHaveBeenCalled();
-    await saveSettings(trustedEvent,{settings:{telegramPublicChannels:[],dshModel:'deepseek-v4-pro'}});
+    await saveSettings(trustedEvent, { settings: { dshModel: 'deepseek-v4-pro' } });
     expect(healthChecks).toHaveBeenCalledTimes(2);
-    expect(mockBridgeMgr.applySettings).toHaveBeenCalledTimes(1);
-    await expect(ipcHandlers.get('meridian:v2:queryStream')!(trustedEvent,{scope:{kind:'hub'}})).rejects.toThrow();
-
-    const saveVaultHandler = ipcHandlers.get('meridian:bridges:saveTelegramVault')!;
-    const syncTgHandler = ipcHandlers.get('meridian:bridges:syncTelegram')!;
-    const sendTgReplyHandler = ipcHandlers.get('meridian:bridges:sendTelegramBotReply')!;
-
-    const sendWhatsApp = ipcHandlers.get('meridian:bridges:sendWhatsAppReply')!;
-    const manualReply = mockBridgeMgr.whatsappSidecar.sendSingleChatManualReply;
-    const wa = { messageId: 'wa', chatId: 'chat', text: 'draft' };
-    const sidecarEndpoint = (await readSettings()).whatsappSidecarUrl;
-    const origin = {
-      ...storedMessages.get('msg_botA_1')!,
-      id: wa.messageId,
-      platform: 'whatsapp' as const,
-      bridgeType: 'whatsmeow_sidecar',
-    };
-    whatsappSidecarEnabled = true;
-    await expect(sendWhatsApp(trustedEvent, { chatId: 'chat', text: 'draft' })).rejects.toThrow();
-    for (const meta of [
-      { accountId: 'me', sidecarEndpoint },
-      { chatId: 'other', accountId: 'me', sidecarEndpoint },
-      { chatId: 'chat', sidecarEndpoint },
-      { chatId: 'chat', accountId: 'me' },
-      { chatId: 'chat', accountId: 'me', sidecarEndpoint: sidecarEndpoint + '/old' },
-    ]) {
-      storedMessages.set(wa.messageId, { ...origin, meta });
-      await expect(sendWhatsApp(trustedEvent, wa)).rejects.toThrow(/mismatch/);
-    }
-    expect(manualReply).not.toHaveBeenCalled();
-    storedMessages.set(wa.messageId, {
-      ...origin,
-      meta: { remoteJid: 'chat', whatsappAccount: 'me', sidecarEndpoint },
-    });
-    await sendWhatsApp(trustedEvent, wa);
-    expect(manualReply).toHaveBeenCalledExactlyOnceWith('chat', 'draft', {
-      accountId: 'me',
-      sidecarEndpoint,
-      configuredEndpoint: sidecarEndpoint,
-    });
-    storedMessages.delete(wa.messageId);
-    whatsappSidecarEnabled = false;
-
-    // 4. Configure Bot A (`111111111`, `allowedChatId: '1001'`) and poll twice (`P1-31`)
-    await saveVaultHandler(trustedEvent, {
-      credentials: {
-        mode: 'bot',
-        botToken: '111111111:AAHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
-        allowedChatId: '1001',
-      },
-    });
-    await syncTgHandler(trustedEvent, {});
-    await syncTgHandler(trustedEvent, {});
-    expect(recordedTelegramPaths[0]).toContain('bot111111111');
-    expect(recordedTelegramPaths[0]).toContain('offset=0');
-    expect(recordedTelegramPaths[1]).toContain('offset=501');
-
-    // Main-enforced `sendTelegramBotReply` rejects public channel post & mismatched chat (`P0-02`)
     await expect(
-      sendTgReplyHandler(trustedEvent, {
-        messageId: 'msg_pub_1',
-        expectedChatId: '1001',
-        text: 'Never send to public post',
-      })
-    ).rejects.toThrow(/公开频道/);
-    await expect(
-      sendTgReplyHandler(trustedEvent, {
-        messageId: 'msg_botA_1',
-        expectedChatId: '9999',
-        text: 'Mismatched chat',
-      })
-    ).rejects.toThrow(/不匹配/);
-
-    // Valid reply on Bot A succeeds
-    await expect(
-      sendTgReplyHandler(trustedEvent, {
-        messageId: 'msg_botA_1',
-        expectedChatId: '1001',
-        text: 'Verified reply on Bot A',
-      })
-    ).resolves.toMatchObject({
-      messageId: '77',
-      echo: {
-        body: 'Verified reply on Bot A',
-        isUnread: false,
-        meta: { direction: 'outgoing', delivery: 'sent' },
-      },
-    });
-
-    // 5. Rotate credentials to Bot B (`222222222`, `allowedChatId: '2002'`) -> offset MUST reset to 0 (`P1-31`)
-    // and old Bot A messages MUST no longer be replyable (`P0-02`)!
-    recordedTelegramPaths.length = 0;
-    await saveVaultHandler(trustedEvent, {
-      credentials: {
-        mode: 'bot',
-        botToken: '222222222:BBHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
-        allowedChatId: '2002',
-      },
-    });
-    const botBSync = (await syncTgHandler(trustedEvent, {})) as { ingestedMessages: number };
-    expect(recordedTelegramPaths[0]).toContain('bot222222222');
-    expect(recordedTelegramPaths[0]).toContain('offset=0');
-    expect(recordedTelegramPaths[0]).not.toContain('offset=501');
-    expect(botBSync.ingestedMessages).toBe(1);
-
-    await expect(
-      sendTgReplyHandler(trustedEvent, {
-        messageId: 'msg_botA_1',
-        expectedChatId: '1001',
-        text: 'Stale Bot A message after rotation',
-      })
-    ).rejects.toThrow(/不一致/);
-
-    await expect(
-      sendTgReplyHandler(trustedEvent, {
-        messageId: 'msg_botB_1',
-        expectedChatId: '2002',
-        text: 'Verified reply on Bot B',
-      })
-    ).resolves.toMatchObject({
-      messageId: '77',
-      echo: {
-        body: 'Verified reply on Bot B',
-        isUnread: false,
-        meta: { direction: 'outgoing', delivery: 'sent' },
-      },
-    });
-
-    // 6. `P0-02`: Bot API record with matching `chatId` ('2002') but MISSING `meta.botId` MUST BE REJECTED!
-    await expect(
-      sendTgReplyHandler(trustedEvent, {
-        messageId: 'msg_botB_missing_botid',
-        expectedChatId: '2002',
-        text: 'Missing botId must fail closed',
-      })
-    ).rejects.toThrow(/缺少已验证的 Bot 身份|不一致/);
-
-    // 7. `P1-31`: Clearing Telegram vault while `ingestMessage` is awaited MUST roll back the ledger row & suppress push events!
-    const clearVaultHandler = ipcHandlers.get('meridian:bridges:clearTelegramVault')!;
-    let enteredIngestResolve!: () => void;
-    const enteredIngest = new Promise<void>((r) => {
-      enteredIngestResolve = r;
-    });
-    let releaseIngest!: () => void;
-    ingestMessageHook = () => {
-      enteredIngestResolve();
-      return new Promise<void>((resolve) => {
-        releaseIngest = resolve;
-      });
-    };
-
-    const eventsBeforeStalePoll = win.webContents.sentEvents.filter(
-      (e) => e.channel === 'meridian:event:incomingMessage'
-    ).length;
-    const staleSyncPromise = syncTgHandler(trustedEvent, {}) as Promise<{
-      ingestedMessages: number;
-    }>;
-    await enteredIngest;
-
-    // Clear credentials while `ingestMessage` is mid-flight!
-    await clearVaultHandler(trustedEvent, {});
-    releaseIngest();
-    const staleSyncResult = await staleSyncPromise;
-    ingestMessageHook = null;
-
-    expect(staleSyncResult.ingestedMessages).toBe(0);
-    expect(deletedMessageIds.length).toBe(1);
-    const eventsAfterStalePoll = win.webContents.sentEvents.filter(
-      (e) => e.channel === 'meridian:event:incomingMessage'
-    ).length;
-    expect(eventsAfterStalePoll).toBe(eventsBeforeStalePoll);
-
-    // 8. `P1-31` Bug A: Transient `ingestMessage` failure MUST NOT advance Telegram offset!
-    recordedTelegramPaths.length = 0;
-    await saveVaultHandler(trustedEvent, {
-      credentials: {
-        mode: 'bot',
-        botToken: '333333333:CCHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
-        allowedChatId: '3003',
-      },
-    });
-    // Make Bot C (`333333333`) return an update for `chat.id = 3003` (`update_id = 88`) by intercepting `ingestMessage`
-    // Wait: let's re-use `bot222222222` (`allowedChatId: '2002'`) with a rotated token so `requestImpl` returns `update_id: 7, chat.id: 2002`!
-    await clearVaultHandler(trustedEvent, {});
-    await saveVaultHandler(trustedEvent, {
-      credentials: {
-        mode: 'bot',
-        botToken: '222222223:DDHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
-        allowedChatId: '2002',
-      },
-    });
-    recordedTelegramPaths.length = 0;
-    ingestMessageHook = async (rec) => {
-      storedMessages.delete(rec.id);
-      throw new Error('simulated SQLite write fault');
-    };
-    const failedWriteSync = (await syncTgHandler(trustedEvent, {})) as {
-      ingestedMessages: number;
-      errors: string[];
-    };
-    expect(failedWriteSync.ingestedMessages).toBe(0);
-    expect(failedWriteSync.errors.some((e) => e.includes('simulated SQLite write fault'))).toBe(
-      true
-    );
-    expect(recordedTelegramPaths[0]).toContain('offset=0');
-
-    // Subsequent poll after transient write failure MUST still request `offset=0` (NOT `offset=8`)!
-    ingestMessageHook = null;
-    const recoveredSync = (await syncTgHandler(trustedEvent, {})) as {
-      ingestedMessages: number;
-      errors: string[];
-    };
-    expect(recordedTelegramPaths[1]).toContain('offset=0');
-    expect(recoveredSync.ingestedMessages).toBe(1);
-    expect(recoveredSync.errors).toEqual([]);
-
-    // 9. `P1-31` Bug B: Failed `deleteMessage` rollback on mid-write credential clear MUST surface an explicit error!
-    await saveVaultHandler(trustedEvent, {
-      credentials: {
-        mode: 'bot',
-        botToken: '222222224:EEHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
-        allowedChatId: '2002',
-      },
-    });
-    let enteredFaultRollback!: () => void;
-    const faultRollbackEntered = new Promise<void>((r) => {
-      enteredFaultRollback = r;
-    });
-    let releaseFaultRollback!: () => void;
-    ingestMessageHook = () => {
-      enteredFaultRollback();
-      return new Promise<void>((resolve) => {
-        releaseFaultRollback = resolve;
-      });
-    };
-    deleteMessageHook = async () => {
-      throw new Error('simulated deleteMessage fault');
-    };
-    const rollbackFaultPromise = syncTgHandler(trustedEvent, {}) as Promise<{
-      ingestedMessages: number;
-      errors: string[];
-    }>;
-    await faultRollbackEntered;
-    await clearVaultHandler(trustedEvent, {});
-    releaseFaultRollback();
-    const rollbackFaultRes = await rollbackFaultPromise;
-    ingestMessageHook = null;
-    deleteMessageHook = null;
-
-    expect(rollbackFaultRes.ingestedMessages).toBe(0);
-    expect(
-      rollbackFaultRes.errors.some(
-        (e) => e.includes('回滚失败') && e.includes('simulated deleteMessage fault')
-      )
-    ).toBe(true);
-
-    // 10. `P1-31` Out-of-order batch `[8, 7]` where update 8 persists and update 7 rejects MUST NOT advance offset past 7!
-    await saveVaultHandler(trustedEvent, {
-      credentials: {
-        mode: 'bot',
-        botToken: '555555555:FFHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
-        allowedChatId: '2002',
-      },
-    });
-    recordedTelegramPaths.length = 0;
-    ingestMessageHook = async (rec) => {
-      if (rec.body === 'Out-of-order Update 7') {
-        storedMessages.delete(rec.id);
-        throw new Error('simulated update 7 write fault');
-      }
-    };
-    const outOfOrderFirst = (await syncTgHandler(trustedEvent, {})) as {
-      ingestedMessages: number;
-      errors: string[];
-    };
-    expect(outOfOrderFirst.ingestedMessages).toBe(1);
-    expect(outOfOrderFirst.errors.some((e) => e.includes('simulated update 7 write fault'))).toBe(
-      true
-    );
-    expect(recordedTelegramPaths[0]).toContain('offset=0');
-
-    // Next poll MUST still request `offset=0` (NOT `offset=9`!) so update 7 is recovered!
-    ingestMessageHook = null;
-    const outOfOrderSecond = (await syncTgHandler(trustedEvent, {})) as {
-      ingestedMessages: number;
-      errors: string[];
-    };
-    expect(recordedTelegramPaths[1]).toContain('offset=0');
-    expect(outOfOrderSecond.errors).toEqual([]);
+      ipcHandlers.get('meridian:v2:queryStream')!(trustedEvent, { scope: { kind: 'hub' } })
+    ).rejects.toThrow();
 
     // 11. Round-12 Visual-Gate Ledger Isolation: `resolveWorkbenchLedgerDataDir` NEVER opens durable `userData/ledger`
     // when `MERIDIAN_VISUAL_GATE_OUT_DIR` is set!
@@ -2906,7 +2396,6 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
         }
         mainMod.configureMainTestOverrides({
           ledgerClient: mockLedger as never,
-          bridgeManager: mockBridgeMgr as never,
         });
         await mainMod.bootMeridianApp();
         expect(createdWindows, envCase.label).toHaveLength(1);

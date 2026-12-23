@@ -6,17 +6,12 @@ import type {
   GlobalShortcutAction,
   WorkbenchApi,
   StageStateSnapshotPayload,
-  TelegramCredentialsInput,
-  TelegramVaultStatusPayload,
 } from '../shared/ipc-contract.js';
 import type {
-  BridgeHealth,
   CopilotMessage,
   DiscoverySettings,
   DshStatusInfo,
   FeedItem,
-  MessagePlatform,
-  MessageRecord,
   PartitionId,
   SessionSyncReport,
   SourceKind,
@@ -98,8 +93,6 @@ function subscribe<T>(channel: string, listener: (value: T) => void) {
 const meridianApi = Object.freeze<WorkbenchApi>({
   subscriptionSnapshot: () => ipcRenderer.invoke('meridian:v2:subscriptionSnapshot', {}),
   unsubscribeSources: (payload) => ipcRenderer.invoke('meridian:v2:unsubscribeSources', payload),
-  markThreadRead: (payload) => ipcRenderer.invoke('meridian:v2:markThreadRead', payload),
-  syncWhatsAppNow: () => ipcRenderer.invoke('meridian:bridges:syncWhatsApp', {}),
   listConnectors: () => ipcRenderer.invoke('meridian:v2:listConnectors', {}),
   previewSource: (payload) => ipcRenderer.invoke('meridian:v2:previewSource', payload),
   subscribeSource: (payload) => ipcRenderer.invoke('meridian:v2:subscribeSource', payload),
@@ -112,8 +105,6 @@ const meridianApi = Object.freeze<WorkbenchApi>({
   setHubSources: (payload) => ipcRenderer.invoke('meridian:v2:setHubSources', payload),
   deleteHub: (payload) => ipcRenderer.invoke('meridian:v2:deleteHub', payload),
   reorderHubs: (payload) => ipcRenderer.invoke('meridian:v2:reorderHubs', payload),
-  listBridgeSources: () => ipcRenderer.invoke('meridian:v2:listBridgeSources', {}),
-  listHubMessages: (payload) => ipcRenderer.invoke('meridian:v2:listHubMessages', payload),
   listVenues: () => ipcRenderer.invoke('meridian:v2:listVenues', {}),
   translateVisibleItems: (payload) => ipcRenderer.invoke('meridian:v2:translateVisibleItems', payload),
   queryStream: (payload) => ipcRenderer.invoke('meridian:v2:queryStream', payload),
@@ -291,90 +282,6 @@ const meridianApi = Object.freeze<WorkbenchApi>({
     return ipcRenderer.invoke('meridian:discovery:saveSettings', { settings });
   },
 
-  listMessages(platform?: MessagePlatform): Promise<MessageRecord[]> {
-    return ipcRenderer.invoke('meridian:messages:list', platform ? { platform } : {});
-  },
-
-  markMessageRead(messageId: string): Promise<{
-    message: MessageRecord | null;
-    unreadCounts: Record<PartitionId, number>;
-  }> {
-    return ipcRenderer.invoke('meridian:messages:markRead', { messageId });
-  },
-
-  triageMessage(messageId: string, thread?: boolean): Promise<{
-    message: MessageRecord | null;
-    unreadCounts: Record<PartitionId, number>;
-  }> {
-    return ipcRenderer.invoke('meridian:messages:triage', { messageId, ...(thread ? { thread } : {}) });
-  },
-
-  getBridgeHealth(): Promise<Record<MessagePlatform, BridgeHealth>> {
-    return ipcRenderer.invoke('meridian:bridges:health', {});
-  },
-
-  triggerDbusSelfTest(): Promise<{
-    dispatched: boolean;
-    method: 'gdbus' | 'notify-send' | 'none';
-    detail: string;
-  }> {
-    return ipcRenderer.invoke('meridian:bridges:selfTestDbus', {});
-  },
-
-  copyDraftAndFocus(
-    platform: MessagePlatform,
-    draftText: string,
-    messageId?: string
-  ): Promise<{
-    echo?: MessageRecord | null;
-    copied: boolean;
-    windowFocused: boolean;
-    toastMessage: string;
-  }> {
-    return ipcRenderer.invoke('meridian:bridges:copyAndFocus', { platform, draftText, messageId });
-  },
-
-  syncTelegramNow(): Promise<{
-    syncedChannels: number;
-    ingestedMessages: number;
-    errors: string[];
-  }> {
-    return ipcRenderer.invoke('meridian:bridges:syncTelegram', {});
-  },
-
-  getTelegramVaultStatus(): Promise<TelegramVaultStatusPayload> {
-    return ipcRenderer.invoke('meridian:bridges:telegramVaultStatus', {});
-  },
-
-  saveTelegramVault(credentials: TelegramCredentialsInput): Promise<TelegramVaultStatusPayload> {
-    return ipcRenderer.invoke('meridian:bridges:saveTelegramVault', { credentials });
-  },
-
-  clearTelegramVault(): Promise<TelegramVaultStatusPayload> {
-    return ipcRenderer.invoke('meridian:bridges:clearTelegramVault', {});
-  },
-
-  sendTelegramBotReply(payload: {
-    messageId: string;
-    expectedChatId: string;
-    text: string;
-  }): Promise<{ messageId: string; echo?: MessageRecord | null }> {
-    return ipcRenderer.invoke('meridian:bridges:sendTelegramBotReply', payload);
-  },
-
-  sendWhatsAppReply(
-    chatId: string,
-    text: string,
-    messageId: string
-  ): Promise<{
-    ok: true;
-    delivery: 'ws_transport_submitted' | 'http_remote_confirmed';
-    echo?: MessageRecord | null;
-    remoteConfirmed: boolean;
-  }> {
-    return ipcRenderer.invoke('meridian:bridges:sendWhatsAppReply', { chatId, text, messageId });
-  },
-
   getCopilotThread(
     contextKind: import('../shared/workbench.js').QuestionInput['contextKind'],
     contextId: string
@@ -443,36 +350,6 @@ const meridianApi = Object.freeze<WorkbenchApi>({
     ipcRenderer.on('meridian:event:dshProgress', wrapped);
     return () => {
       ipcRenderer.removeListener('meridian:event:dshProgress', wrapped);
-    };
-  },
-
-  onBridgeHealth(listener: (health: Record<MessagePlatform, BridgeHealth>) => void): () => void {
-    const wrapped = (
-      _event: Electron.IpcRendererEvent,
-      health: Record<MessagePlatform, BridgeHealth>
-    ) => {
-      if (!isTrustedWorkbenchDocumentLocation()) return;
-      listener(health);
-    };
-    ipcRenderer.on('meridian:event:bridgeHealth', wrapped);
-    return () => {
-      ipcRenderer.removeListener('meridian:event:bridgeHealth', wrapped);
-    };
-  },
-
-  onIncomingMessage(
-    listener: (payload: { record: MessageRecord; unreadCounts?: Record<PartitionId, number> }) => void
-  ): () => void {
-    const wrapped = (
-      _event: Electron.IpcRendererEvent,
-      payload: { record: MessageRecord; unreadCounts?: Record<PartitionId, number> }
-    ) => {
-      if (!isTrustedWorkbenchDocumentLocation()) return;
-      listener(payload);
-    };
-    ipcRenderer.on('meridian:event:incomingMessage', wrapped);
-    return () => {
-      ipcRenderer.removeListener('meridian:event:incomingMessage', wrapped);
     };
   },
 

@@ -9,7 +9,6 @@ export const hubInput = z
     titleEn: id.nullable().optional(),
     description: z.string().max(2000).optional(),
     sourceIds: ids.optional(),
-    bridgeSourceIds: z.array(z.string().min(1).max(4096)).max(1000).optional(),
   })
   .strict();
 export type HubInput = z.infer<typeof hubInput>;
@@ -17,7 +16,6 @@ export interface InterestHub extends HubInput {
   id: string;
   position: number;
   sourceIds: string[];
-  bridgeSourceIds: string[];
 }
 export const streamScope = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('all') }).strict(),
@@ -44,7 +42,6 @@ export const streamQuery = z
 export type StreamQuery = z.infer<typeof streamQuery>;
 export type StreamScope = StreamQuery['scope'];
 export interface StreamPage {
-  messageUnread?: number;
   sourceGroups?: string[];
   sourceLabels?: Record<string, string>;
   groups: Array<{ key: string; total: number; unread: number; items: FeedItem[] }>;
@@ -62,7 +59,7 @@ export const highlightQuery = streamQuery
   })
   .strict();
 export type HighlightQuery = z.infer<typeof highlightQuery>;
-export const contextKind = z.enum(['conversation', 'item', 'global', 'hub', 'venue', 'selection']);
+export const contextKind = z.enum(['item', 'global', 'hub', 'venue', 'selection']);
 export const questionInput = z
   .object({
     contextKind,

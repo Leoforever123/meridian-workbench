@@ -1,4 +1,3 @@
-import { whatsAppMismatch, whatsAppReplyTarget } from '../shared/messages.js';
 import { actions } from '../core/pipelines/actions.js';
 import { archiveMarkdown, noteName, renderMarkdown } from '../core/pipelines/notes.js';
 import { markdownInput } from '../shared/workbench.js';
@@ -15,28 +14,17 @@ import {
   dialog,
   ipcMain,
   protocol,
-  safeStorage,
   shell,
 } from 'electron';
 import type { z } from 'zod';
-import { BridgeManager } from '../bridges/bridge-manager.js';
-import {
-  TelegramCredentialVault,
-  pollTelegramBotUpdates,
-  sendTelegramBotReply,
-} from '../bridges/telegram-adapter.js';
 import type { UpsertSourceInput } from '../core/database.js';
 import type { DshProgressEvent } from '../core/dsh-runner.js';
 import { LedgerWorkerClient } from '../core/ledger-client.js';
 import { canonicalizeFeedHandleUrl } from '../core/pipelines/connectors.js';
 import { verifyRuntimeAndSqliteCapabilities } from '../core/schema.js';
-import type { TelegramVaultStatusPayload } from '../shared/ipc-contract.js';
 import type {
-  BridgeHealth,
   DiscoverySettings,
   DshStatusInfo,
-  MessagePlatform,
-  MessageRecord,
   PartitionId,
   SeedSyncReport,
   SourceRecord,
@@ -93,29 +81,13 @@ let trustedDevServerOrigin: string | undefined;
 let mainWindow: BrowserWindow | null = null;
 let mediaViews: MediaViewsManager | null = null;
 let ledgerClient: LedgerWorkerClient | null = null;
-let bridgeManager: BridgeManager | null = null;
-let telegramVault: TelegramCredentialVault | null = null;
-type TelegramBotFetchOverride = NonNullable<Parameters<typeof pollTelegramBotUpdates>[2]>;
-let telegramBotFetchOptsOverride: TelegramBotFetchOverride | undefined;
-
-// Scopes Telegram Bot polling offsets by `${botId}:${allowedChatId}` and invalidates stale polls on credential replacement (`P1-31`)
-let telegramVaultGeneration = 0;
-const telegramBotOffsetsByIdentity = new Map<string, number>();
 let isShuttingDown = false;
 
 export function configureMainTestOverrides(overrides: {
-  telegramBotFetchOpts?: TelegramBotFetchOverride;
   ledgerClient?: LedgerWorkerClient | null;
-  bridgeManager?: BridgeManager | null;
 }): void {
-  if (overrides.telegramBotFetchOpts !== undefined) {
-    telegramBotFetchOptsOverride = overrides.telegramBotFetchOpts;
-  }
   if (overrides.ledgerClient !== undefined) {
     ledgerClient = overrides.ledgerClient;
-  }
-  if (overrides.bridgeManager !== undefined) {
-    bridgeManager = overrides.bridgeManager;
   }
 }
 
@@ -124,11 +96,6 @@ export function resetMainStateForTesting(): void {
   mainWindow = null;
   mediaViews = null;
   ledgerClient = null;
-  bridgeManager = null;
-  telegramVault = null;
-  telegramBotFetchOptsOverride = undefined;
-  telegramVaultGeneration = 0;
-  telegramBotOffsetsByIdentity.clear();
   isShuttingDown = false;
   if (autoAllocatedVisualGateDir) {
     try {
@@ -138,16 +105,6 @@ export function resetMainStateForTesting(): void {
     }
     autoAllocatedVisualGateDir = null;
   }
-}
-
-function buildTelegramVaultPayload(vault: TelegramCredentialVault): TelegramVaultStatusPayload {
-  const base = vault.getStatus();
-  const dest = vault.getPublicDestinationInfo();
-  return {
-    ...base,
-    allowedChatId: dest.allowedChatId,
-    botId: dest.botId,
-  };
 }
 
 /**
@@ -363,8 +320,6 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
     }
     return {
       ...base,
-      bridgeHealth: bridgeManager!.getHealthSnapshot(),
-      telegramVault: buildTelegramVaultPayload(telegramVault!),
       dshStatus,
     };
   });
@@ -594,290 +549,6 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
   );
 
   registerVerifiedIpcHandler(
-    'meridian:messages:list',
-    IpcSchemas.listMessages,
-    async ({ platform }) => {
-      return requireLedger().call('listMessages', { platform });
-    }
-  );
-
-  registerVerifiedIpcHandler(
-    'meridian:messages:markRead',
-    IpcSchemas.messageById,
-    async ({ messageId }) => {
-      return requireLedger().call('markMessageRead', { messageId });
-    }
-  );
-
-  registerVerifiedIpcHandler(
-    'meridian:messages:triage',
-    IpcSchemas.triageMessage,
-    async (payload) => {
-      return requireLedger().call('triageMessage', payload);
-    }
-  );
-
-  registerVerifiedIpcHandler('meridian:bridges:health', IpcSchemas.empty, async () => {
-    return bridgeManager!.getHealthSnapshot();
-  });
-
-  registerVerifiedIpcHandler('meridian:bridges:selfTestDbus', IpcSchemas.empty, async () => {
-    return bridgeManager!.triggerDbusSelfTest();
-  });
-
-  // A successful transport must never be sent twice because local persistence failed.
-  async function echoReply(
-    messageId: string,
-    body: string,
-    delivery: 'copied_to_client' | 'sent' | 'submitted'
-  ) {
-    try {
-      const echo = await requireLedger().call<MessageRecord>('recordOutgoingReply', {
-        messageId,
-        body,
-        delivery,
-      });
-      return echo ? { echo } : {};
-    } catch {
-      return { echo: null };
-    }
-  }
-  registerVerifiedIpcHandler('meridian:bridges:syncWhatsApp', IpcSchemas.empty, () =>
-    bridgeManager!.pollWhatsAppSidecarOnce()
-  );
-  registerVerifiedIpcHandler(
-    'meridian:bridges:copyAndFocus',
-    IpcSchemas.copyAndFocus,
-    async ({ platform, draftText, messageId }) => {
-      if (
-        messageId &&
-        (await requireLedger().call<MessageRecord | null>('getMessage', { messageId }))
-          ?.platform !== platform
-      )
-        throw Error('Conversation mismatch');
-      const result = await bridgeManager!.copyDraftAndSwitchToApp(platform, draftText);
-      if (!messageId || !result.copied) return result;
-      return { ...result, ...(await echoReply(messageId, draftText, 'copied_to_client')) };
-    }
-  );
-
-  registerVerifiedIpcHandler('meridian:bridges:syncTelegram', IpcSchemas.empty, async () => {
-    const ledger = requireLedger();
-    const publicRes = await bridgeManager!.syncTelegramChannelsNow();
-    let botIngested = 0;
-    const errors = [...publicRes.errors];
-    const vaultPayload = buildTelegramVaultPayload(telegramVault!);
-    if (
-      vaultPayload.configured &&
-      vaultPayload.mode === 'bot' &&
-      vaultPayload.botId &&
-      vaultPayload.allowedChatId
-    ) {
-      const startGen = telegramVaultGeneration;
-      const identityKey = `${vaultPayload.botId}:${vaultPayload.allowedChatId}`;
-      const currentOffset = telegramBotOffsetsByIdentity.get(identityKey) ?? 0;
-      try {
-        const botPoll = await pollTelegramBotUpdates(
-          telegramVault!,
-          currentOffset,
-          telegramBotFetchOptsOverride
-        );
-        if (telegramVaultGeneration === startGen) {
-          let batchCompletedWithoutAbort = true;
-          let hasPriorUncommittedUpdate = false;
-          const sortedBotMessages = [...botPoll.messages].sort((a, b) => {
-            const ua =
-              typeof a.meta?.telegramUpdateId === 'number' &&
-              Number.isSafeInteger(a.meta.telegramUpdateId)
-                ? a.meta.telegramUpdateId
-                : Number.MAX_SAFE_INTEGER;
-            const ub =
-              typeof b.meta?.telegramUpdateId === 'number' &&
-              Number.isSafeInteger(b.meta.telegramUpdateId)
-                ? b.meta.telegramUpdateId
-                : Number.MAX_SAFE_INTEGER;
-            return ua - ub;
-          });
-          for (const msg of sortedBotMessages) {
-            if (telegramVaultGeneration !== startGen) {
-              batchCompletedWithoutAbort = false;
-              break;
-            }
-            let saved: {
-              record: MessageRecord;
-              inserted: boolean;
-              unreadCounts?: Record<PartitionId, number>;
-            };
-            try {
-              saved = await ledger.call<{
-                record: MessageRecord;
-                inserted: boolean;
-                unreadCounts?: Record<PartitionId, number>;
-              }>('ingestMessage', { message: msg });
-            } catch (ingErr) {
-              // Never advance offset beyond any uncommitted update (`P1-31`)
-              hasPriorUncommittedUpdate = true;
-              errors.push(ingErr instanceof Error ? ingErr.message : String(ingErr));
-              continue;
-            }
-            // Re-check vault generation AFTER awaited ledger write (`P1-31`):
-            // if credentials were cleared or replaced mid-write, roll back and never advance offset or publish stale push events!
-            if (telegramVaultGeneration !== startGen) {
-              batchCompletedWithoutAbort = false;
-              if (saved.inserted) {
-                let rolledBack = false;
-                let lastRollbackErr: unknown = null;
-                for (let attempt = 0; attempt < 2 && !rolledBack; attempt += 1) {
-                  try {
-                    await ledger.call('deleteMessage', { messageId: saved.record.id });
-                    rolledBack = true;
-                  } catch (rbErr) {
-                    lastRollbackErr = rbErr;
-                  }
-                }
-                if (!rolledBack) {
-                  errors.push(
-                    `Telegram 凭据变更回滚失败 (${saved.record.id}): ${
-                      lastRollbackErr instanceof Error
-                        ? lastRollbackErr.message
-                        : String(lastRollbackErr)
-                    }`
-                  );
-                }
-              }
-              break;
-            }
-
-            // Advance offset ONLY AFTER durable ledger persistence AND ONLY while no lower update failed (`P1-31`)
-            const msgUpdId =
-              typeof msg.meta?.telegramUpdateId === 'number' &&
-              Number.isSafeInteger(msg.meta.telegramUpdateId)
-                ? msg.meta.telegramUpdateId
-                : null;
-            if (!hasPriorUncommittedUpdate && msgUpdId !== null) {
-              const prevOff = telegramBotOffsetsByIdentity.get(identityKey) ?? currentOffset;
-              telegramBotOffsetsByIdentity.set(identityKey, Math.max(prevOff, msgUpdId + 1));
-            }
-            if (saved.inserted) {
-              botIngested += 1;
-              sendToMainWindow('meridian:event:incomingMessage', saved);
-            }
-          }
-          if (
-            !hasPriorUncommittedUpdate &&
-            batchCompletedWithoutAbort &&
-            telegramVaultGeneration === startGen
-          ) {
-            const prevOff = telegramBotOffsetsByIdentity.get(identityKey) ?? currentOffset;
-            telegramBotOffsetsByIdentity.set(identityKey, Math.max(prevOff, botPoll.nextOffset));
-          }
-        }
-      } catch (err) {
-        errors.push(err instanceof Error ? err.message : String(err));
-      }
-    }
-    return {
-      syncedChannels: publicRes.syncedChannels,
-      ingestedMessages: publicRes.ingestedMessages + botIngested,
-      errors,
-    };
-  });
-
-  registerVerifiedIpcHandler(
-    'meridian:bridges:telegramVaultStatus',
-    IpcSchemas.empty,
-    async () => {
-      return buildTelegramVaultPayload(telegramVault!);
-    }
-  );
-
-  registerVerifiedIpcHandler(
-    'meridian:bridges:saveTelegramVault',
-    IpcSchemas.saveTelegramVault,
-    async ({ credentials }) => {
-      telegramVaultGeneration += 1;
-      telegramBotOffsetsByIdentity.clear();
-      telegramVault!.saveCredentials(credentials);
-      return buildTelegramVaultPayload(telegramVault!);
-    }
-  );
-
-  registerVerifiedIpcHandler(
-    'meridian:bridges:clearTelegramVault',
-    IpcSchemas.empty,
-    async () => {
-      telegramVaultGeneration += 1;
-      telegramBotOffsetsByIdentity.clear();
-      telegramVault!.clearCredentials();
-      return buildTelegramVaultPayload(telegramVault!);
-    }
-  );
-
-  registerVerifiedIpcHandler(
-    'meridian:bridges:sendTelegramBotReply',
-    IpcSchemas.sendTelegramBotReply,
-    async ({ messageId, expectedChatId, text }) => {
-      // Enforce verified bot-originated message & chat destination binding in Main (`P0-02`)
-      const targetMsg = await requireLedger().call<MessageRecord | null>('getMessage', {
-        messageId,
-      });
-      if (!targetMsg || targetMsg.platform !== 'telegram') {
-        throw new Error('找不到目标 Telegram 消息记录，已拒绝发送');
-      }
-      if (targetMsg.bridgeType !== 'telegram_bot_api') {
-        throw new Error(
-          '公开频道或桌面通知消息无受验证 Bot 会话绑定，请使用「复制草稿并唤起客户端」'
-        );
-      }
-      const recordedChatId =
-        typeof targetMsg.meta?.chatId === 'string' ? targetMsg.meta.chatId : '';
-      if (!recordedChatId || recordedChatId !== expectedChatId) {
-        throw new Error('所选消息的会话 ID 与目标 Bot 会话不匹配，已拦截跨会话发送');
-      }
-      const currentDest = telegramVault!.getPublicDestinationInfo();
-      const recordedBotId =
-        typeof targetMsg.meta?.botId === 'string' ? targetMsg.meta.botId.trim() : '';
-      if (!recordedBotId || !currentDest.botId || recordedBotId !== currentDest.botId) {
-        throw new Error(
-          '所选消息缺少受验证 Bot ID 或与当前已配置 Bot 不一致，已拦截发送（请改用剪贴板复制草稿）'
-        );
-      }
-      const sent = await sendTelegramBotReply(telegramVault!, text, {
-        ...telegramBotFetchOptsOverride,
-        expectedChatId,
-      });
-      return { ...sent, ...(await echoReply(messageId, text, 'sent')) };
-    }
-  );
-
-  registerVerifiedIpcHandler(
-    'meridian:bridges:sendWhatsAppReply',
-    IpcSchemas.sendWhatsAppReply,
-    async ({ chatId, text, messageId }) => {
-      const message = await requireLedger().call<MessageRecord | null>('getMessage', { messageId });
-      const target = message && whatsAppReplyTarget(message);
-      if (!target || target.chatId !== chatId) throw Error(whatsAppMismatch);
-      const { workbench } = await requireLedger().call<{ workbench: WorkbenchSettings }>(
-        'getSettings'
-      );
-      if (
-        !workbench.whatsappSidecarEnabled ||
-        target.sidecarEndpoint !== workbench.whatsappSidecarUrl
-      )
-        throw Error(whatsAppMismatch);
-      const sent = await bridgeManager!.whatsappSidecar.sendSingleChatManualReply(chatId, text, {
-        accountId: target.accountId,
-        sidecarEndpoint: target.sidecarEndpoint,
-        configuredEndpoint: workbench.whatsappSidecarUrl,
-      });
-      return {
-        ...sent,
-        ...(await echoReply(messageId, text, sent.remoteConfirmed ? 'sent' : 'submitted')),
-      };
-    }
-  );
-
-  registerVerifiedIpcHandler(
     'meridian:copilot:getThread',
     IpcSchemas.getCopilotThread,
     async ({ contextKind, contextId }) => {
@@ -909,13 +580,6 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
       const saved = await requireLedger().call<WorkbenchSettings>('saveWorkbenchSettings', {
         settings,
       });
-      if (
-        before.whatsappSidecarEnabled !== saved.whatsappSidecarEnabled ||
-        before.whatsappSidecarUrl !== saved.whatsappSidecarUrl ||
-        JSON.stringify(before.telegramPublicChannels) !== JSON.stringify(saved.telegramPublicChannels)
-      ) {
-        await bridgeManager?.applySettings(saved);
-      }
       if (before.dshModel !== saved.dshModel || before.dshProvider !== saved.dshProvider) {
         dshSnapshot = undefined;
         backgroundHealth();
@@ -1150,11 +814,6 @@ export async function shutdownGracefully(): Promise<void> {
     // ignore view cleanup error
   }
   try {
-    await bridgeManager?.stop();
-  } catch {
-    // ignore bridge stop error
-  }
-  try {
     await ledgerClient?.shutdown();
   } catch {
     // ignore worker shutdown error
@@ -1234,60 +893,16 @@ export async function bootMeridianApp(): Promise<void> {
       durableUserDataDir: userDataDir,
     });
   }
-  telegramVault = new TelegramCredentialVault(dataDir, {
-    isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
-    getSelectedStorageBackend: () =>
-      typeof safeStorage.getSelectedStorageBackend === 'function'
-        ? safeStorage.getSelectedStorageBackend()
-        : 'unknown',
-    encryptString: (plain) => safeStorage.encryptString(plain),
-    decryptString: (cipher) => safeStorage.decryptString(cipher),
-  });
-
-  if (!bridgeManager) {
-    bridgeManager = new BridgeManager({
-      dataDir,
-      ledger: {
-        ingestMessage: (message) =>
-          ledgerClient!.call<{
-            record: MessageRecord;
-            inserted: boolean;
-            unreadCounts?: Record<PartitionId, number>;
-          }>('ingestMessage', { message }),
-        getWorkbenchSettings: async () => {
-          const res = await ledgerClient!.call<{ workbench: WorkbenchSettings }>('getSettings', {});
-          return res.workbench;
-        },
-      },
-      writeClipboard: (text) => {
-        clipboard.writeText(text);
-      },
-    });
-  }
-
-  bridgeManager.on('health', (health: Record<MessagePlatform, BridgeHealth>) => {
-    sendToMainWindow('meridian:event:bridgeHealth', health);
-  });
-  bridgeManager.on(
-    'message',
-    (ingested: { record: MessageRecord; unreadCounts?: Record<PartitionId, number> }) => {
-      sendToMainWindow('meridian:event:incomingMessage', ingested);
-    }
-  );
 
   registerAllIpcHandlers(activeVisualGateOutDir !== null);
   const offscreen = activeVisualGateOutDir !== null && process.env.MERIDIAN_GRAPHICAL_GATE !== '1';
   const win = await createWorkbenchWindow(pdfCacheDir, offscreen);
-  await bridgeManager.start().catch((err) => {
-    console.warn('[Meridian BridgeManager startup warning]', err);
-  });
 
   if (activeVisualGateOutDir !== null) {
     void runVisualGateSuite({
       win,
       mediaViews: mediaViews!,
       ledgerClient: ledgerClient!,
-      bridgeManager: bridgeManager!,
       dataDir,
       pdfCacheDir,
       outDir: activeVisualGateOutDir,

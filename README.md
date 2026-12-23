@@ -1,11 +1,11 @@
-# Meridian Workbench v0.2.2 · 子午线个人工作台
+# Meridian Workbench v0.3.0 · 子午线个人工作台
 
-Meridian is a local-first desktop reader for feeds, papers, video, podcasts and messages. Electron 40 runs the React interface and a SQLite ledger with WAL and FTS5. Summaries and research actions work offline with locally available text. DeepSeek Harness (DSH) is optional.
+Meridian is a local-first desktop workbench for managing your attention across feeds, papers, videos and podcasts. Choose your sources, group them by research interest and follow citations back to the original material. Your library and reading history live in SQLite. Summaries and research actions work offline with locally available text. DeepSeek Harness (DSH) is optional.
 
 ## Find your way around
 
 - **Today / 今天** opens with items published since local midnight. **All / 全部信息流** shows subscriptions across dates. **Starred / 已星标** keeps saved items from Discover and from muted or unsubscribed sources.
-- **Video, Articles, Audio, Papers & Docs, Messages, Discover** are separate streams. Papers & Docs includes OSDI, NSDI and arXiv venue filters. Discover lets you explore topics or request a broader mix.
+- **Video, Articles, Audio, Papers & Docs, Discover** are separate streams. Papers & Docs includes OSDI, NSDI and arXiv venue filters. Discover lets you explore topics or request a broader mix.
 - Switch between **By Date**, **By Source** and **Timeline**. Group counts show unread / total. **Mark read** applies to the entire filtered group, including later pages. Compact cards retain the publisher and time. Comfortable cards add a one-line takeaway.
 - Choose **Dark**, **Paper** or **Matcha** in the top bar. Use **中文 / EN** or `Alt+L` to switch language, including inside a dialog. Generated text retains its original language until you regenerate it. Source text stays in its original language.
 - In Chinese mode, **Auto-translate non-Chinese titles & takeaways** is on by default. Meridian sends eligible titles and one-line takeaways to Google Translate, including those used in Highlights. It caches translations in SQLite and keeps the original text available offline. Turn this off in Settings to stop sending text for translation.
@@ -35,7 +35,7 @@ The top bar bell groups sync issues by cause. Expand a group for examples or ret
 
 ### Interest Hubs and research tools
 
-Create an Interest with the **+** beside Interests. Give it a name and an optional English name. Combine feeds across media and select message threads. Hub unread counts include those threads. Private message text stays local in Hub answers.
+Create an Interest with the **+** beside Interests. Give it a name and an optional English name, then choose the sources to include. For example, a systems research Hub can bring together conference papers, release notes and lectures. Its unread count reflects the items in that collection.
 
 **A+B reading** pairs **Highlights** for Today, a Hub or a venue with a **one-line takeaway** per Comfortable card. Click a numbered citation to read its source. Use the search field or a source pill to narrow the evidence.
 
@@ -54,17 +54,11 @@ Copy Markdown, save a `.md` file or archive it to the notes folder set in Settin
 - Articles render Markdown, tables, code and math. External images load on demand.
 - Linked papers support PDF text extraction with Poppler, page-grounded summaries and a separate cookie-free PDF viewer. Papers without a PDF link open the conference page.
 
-## Messaging on Linux
+## Settings and local data
 
-Open a conversation to mark it read. Enter sends through a verified Telegram bot or enabled WhatsApp sidecar, or copies the draft and switches clients for passive notifications. Shift+Enter adds a new line. Copied replies still need to be pasted and sent in the client. **Settings → Messages & bridges** contains the notification test, account settings and cloud consent. The Assistant uses up to 20 recent messages from the selected conversation and excludes redacted notifications.
+**General & reading / 常规与阅读** controls cover translation, the notes folder and pane resets. **Assistant / AI 助手** shows whether DSH is available and lets you choose a provider and model or clear local assistant history.
 
-- **Unified local SQLite `messages` inbox (streaming event-driven bridge)**:
-  - **WeChat / Desktop IM Passive D-Bus Monitor**: Strictly **OS-only passive session D-Bus notification capture** (`dbus-monitor --session --binary` on `org.freedesktop.Notifications.Notify`) — **never** reads WeChat local SQLite databases, **never** inspects process memory, and **never** injects hooks. Includes 1-click reply draft copy (`wl-copy` / Electron clipboard), Hyprland window focus (`hyprctl dispatch focuswindow`), and an in-app live D-Bus self-test.
-  - **Telegram**: Public channel web/RSS feed ingestion plus an optional Bot API connector whose token is encrypted at rest via Chromium `safeStorage`.
-  - **WhatsApp**: Covered immediately by passive D-Bus notification capture, with an optional `127.0.0.1`-only loopback `whatsmeow` sidecar receiver.
-    - Direct replies require a saved incoming `chatId` or `remoteJid`, an account ID and the same configured sidecar URL. Legacy alerts without these details are copy-only.
-    - The sidecar must identify the account with `accountId` or `whatsappAccount` on incoming events or their authenticated envelope. WebSocket authentication frames must identify the active account. HTTP sidecars must support an authenticated, read-only `GET /status` under the configured base path returning `{"authenticated":true,"accountId":"…"}`. Each reply includes `accountId` alongside `chatId` and `text`. The sidecar must check that account again at dispatch and reject a changed session.
-  - **Privacy Gate**: `imCloudAiConsent` defaults to **`false`** — IM notifications stay local unless explicitly enabled in Settings, automatically using deterministic local extractive triage while off.
+Meridian 0.3.0 opens existing schema v25 libraries in place. Your subscriptions, saved items, Interest Hubs, installed packs and Copilot threads stay in the same database. The existing 30-day retention policy for assistant history still applies.
 
 ## Runtime & Isolation Design
 
@@ -78,7 +72,7 @@ Open a conversation to mark it read. Enter sends through a verified Telegram bot
 
 ```bash
 # Required runtime packages on Arch / CachyOS:
-sudo pacman -S nodejs npm electron40 poppler dbus wl-clipboard
+sudo pacman -S nodejs npm electron40 poppler
 
 # Optional: DeepSeek Harness CLI (@deepseek-ai/dsh) for live cloud AI digests & copilot
 # (If not installed or not signed in, Meridian automatically uses local extractive mode)
@@ -116,7 +110,7 @@ MERIDIAN_TMP_DIR=/dev/shm npm run test:electron-sqlite
 # Full Vitest regression suite
 MERIDIAN_TMP_DIR=/dev/shm npm test
 
-node scripts/verify-production-bundles.mjs
+node scripts/verify-production-bundles.mjs .
 
 # Offscreen Electron screenshots and contrast checks in a disposable profile
 MERIDIAN_TMP_DIR=/dev/shm npm run test:visual-gate
@@ -129,11 +123,11 @@ npm run package:release
 
 For the graphical X11 smoke test, set `MERIDIAN_GRAPHICAL_GATE=1` and `MERIDIAN_VISUAL_GATE_OUT_DIR` to a temporary capture directory, then run `node scripts/run-visual-gate.mjs`. Set `MERIDIAN_GATE_APP` to the extracted `resources/app` directory to test a staged build. Use a dedicated display for `MERIDIAN_GATE_EXPORTS=1`, which writes to its clipboard. `MERIDIAN_GATE_DIALOGS=1` also opens the folder and Save As dialogs for interaction. The test opens provider login pages without entering credentials.
 
-## Release packages for v0.2.2
+## Release packages for v0.3.0
 
 Arch and Debian packages install both `meridian` and `meridian-workbench`. On Wayland, the launchers select native Wayland and text input v3 unless you pass an explicit `--ozone-platform` option.
 
-The Linux x64 build produces `meridian-workbench-v0.2.2-linux-x64.tar.gz`, `meridian-workbench_0.2.2_amd64.deb` and `meridian-workbench-0.2.2-1-x86_64.pkg.tar.zst`. Other targets include `meridian-workbench-v0.2.2-darwin-arm64.dmg` and `meridian-workbench-v0.2.2-win32-x64.zip`.
+The Linux x64 build produces `meridian-workbench-v0.3.0-linux-x64.tar.gz`, `meridian-workbench_0.3.0_amd64.deb` and `meridian-workbench-0.3.0-1-x86_64.pkg.tar.zst`. Other targets include `meridian-workbench-v0.3.0-darwin-arm64.dmg` and `meridian-workbench-v0.3.0-win32-x64.zip`.
 
 Meridian Workbench ships zero native C++ Node addons (using Electron 40's built-in `node:sqlite`), enabling deterministic packaging across **Linux**, **macOS**, and **Windows**:
 

@@ -175,21 +175,18 @@ export function HubForm({
   hub,
   hubs,
   sources,
-  bridges,
   done,
 }: {
   hub?: InterestHub;
   hubs: InterestHub[];
   sources: SourceRecord[];
-  bridges: Result<'listBridgeSources'>;
   done: (id?: string) => void;
 }) {
   const api = getMeridianApi(),
     t = useStrings();
   const [title, name] = React.useState(hub?.title ?? ''),
     [titleEn, english] = React.useState(hub?.titleEn ?? ''),
-    [sourceIds, setSources] = React.useState(hub?.sourceIds ?? []),
-    [bridgeSourceIds, setBridges] = React.useState(hub?.bridgeSourceIds ?? []);
+    [sourceIds, setSources] = React.useState(hub?.sourceIds ?? []);
   const [confirm, setConfirm] = React.useState(false),
     [error, setError] = React.useState(false),
     [busy, setBusy] = React.useState(false);
@@ -213,7 +210,6 @@ export function HubForm({
         title: title.trim(),
         titleEn: titleEn.trim() || null,
         sourceIds,
-        bridgeSourceIds,
       };
       const saved = hub
         ? await api.updateHub({ ...input, hubId: hub.id })
@@ -262,16 +258,6 @@ export function HubForm({
         values={sourceIds}
         set={setSources}
       />
-      {!!bridges.length && (
-        <>
-          <h3>{t.messages}</h3>
-          <Checks
-            options={bridges.map((s) => ({ id: s.id, title: s.threadName }))}
-            values={bridgeSourceIds}
-            set={setBridges}
-          />
-        </>
-      )}
       {error && <span role="alert">{t.failed}</span>}
       <div className="row">
         {hub && (

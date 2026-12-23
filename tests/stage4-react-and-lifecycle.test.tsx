@@ -12,7 +12,6 @@ import * as network from '../src/core/ssrf-fetcher.js';
 import { archiveMarkdown,renderMarkdown } from '../src/core/pipelines/notes.js';
 import { dictionaries } from '../src/renderer/i18n/index.js';
 import { queryStream,markGroupRead } from '../src/core/pipelines/streams.js';
-import { TelegramCredentialVault } from '../src/bridges/telegram-adapter.js';
 import { usePaneResizers } from '../src/renderer/components/PaneResizers.js';
 import { DEFAULT_WORKBENCH_SETTINGS, MeridianDatabase } from '../src/core/database.js';
 import { LedgerWorkerClient } from '../src/core/ledger-client.js';
@@ -25,12 +24,9 @@ import type {
   StageStateSnapshotPayload,
 } from '../src/shared/ipc-contract.js';
 import type {
-  BridgeHealth,
   CopilotMessage,
   DiscoverySettings,
   FeedItem,
-  MessagePlatform,
-  MessageRecord,
   PartitionId,
   WorkbenchSettings,
 } from '../src/shared/types.js';
@@ -140,14 +136,10 @@ function dispatchDomKeyDown(
   return ev;
 }
 
-function createBaseMockBridge() {
-  const incomingListeners = new Set<
-    (p: { record: MessageRecord; unreadCounts?: Record<PartitionId, number> }) => void
-  >();
+function createMockWorkbenchApi() {
   const stageListeners = new Set<(s: StageStateSnapshotPayload) => void>();
   const shortcutListeners = new Set<(a: GlobalShortcutAction) => void>();
   const progressListeners = new Set<(p: DshUiProgressPayload) => void>();
-  const healthListeners = new Set<(h: Record<MessagePlatform, BridgeHealth>) => void>();
 
   let currentStage: StageStateSnapshotPayload = {
     activeTarget: null,
@@ -163,10 +155,6 @@ function createBaseMockBridge() {
     theme: 'dark',
     dshProvider: 'deepseek-account',
     dshModel: 'deepseek-flash',
-    imCloudAiConsent: false,
-    whatsappSidecarEnabled: false,
-    whatsappSidecarUrl: 'http://127.0.0.1:18440',
-    telegramPublicChannels: ['telegram'],
   };
 
   let discoverySettings: DiscoverySettings = {
@@ -194,7 +182,6 @@ function createBaseMockBridge() {
     paper: [],
     discovery: [],
   };
-  let messagesList: MessageRecord[] = [];
 
   const api: MeridianBridgeApi = {
     bootstrap: async () => ({
@@ -212,44 +199,9 @@ function createBaseMockBridge() {
         newsletter: 1,
         paper: 1,
         discovery: 0,
-        messages: 2,
       },
       settings,
       discoverySettings,
-      bridgeHealth: {
-        wechat: {
-          platform: 'wechat',
-          bridgeType: 'dbus_passive',
-          state: 'active',
-          detail: 'D-Bus active',
-          capturedCount: 1,
-          lastEventAt: null,
-        },
-        telegram: {
-          platform: 'telegram',
-          bridgeType: 'telegram_public_web',
-          state: 'active',
-          detail: 'TG active',
-          capturedCount: 1,
-          lastEventAt: null,
-        },
-        whatsapp: {
-          platform: 'whatsapp',
-          bridgeType: 'dbus_passive',
-          state: 'active',
-          detail: 'WA active',
-          capturedCount: 0,
-          lastEventAt: null,
-        },
-      },
-      telegramVault: {
-        configured: true,
-        mode: 'bot',
-        keyringAvailable: true,
-        backend: 'kwallet6',
-        allowedChatId: '987654321',
-        botId: '123456789',
-      },
       dshStatus: {
         available: true,
         version: '0.2.2-rc.5',
@@ -266,7 +218,7 @@ function createBaseMockBridge() {
     },
     unsubscribeSource: async () => ({
       ok: true,
-      unreadCounts: { all: 0, video: 0, podcast: 0, newsletter: 0, paper: 0, discovery: 0, messages: 0 },
+      unreadCounts: { all: 0, video: 0, podcast: 0, newsletter: 0, paper: 0, discovery: 0 },
     }),
     syncAllSources: async () => ({
       report: {
@@ -276,7 +228,7 @@ function createBaseMockBridge() {
         upsertedItems: 4,
         errors: ['bilibili: HTTP 412 rate limited'],
       },
-      unreadCounts: { all: 4, video: 1, podcast: 1, newsletter: 1, paper: 1, discovery: 0, messages: 0 },
+      unreadCounts: { all: 4, video: 1, podcast: 1, newsletter: 1, paper: 1, discovery: 0 },
     }),
     importOpmlOrCsv: async () => {
       throw new Error('Malformed OPML XML');
@@ -293,7 +245,7 @@ function createBaseMockBridge() {
     resolveAmbiguousPodcast: async () => ({
       syncRes: { sourceId: 'podcast', count: 1, error: null },
       source: {} as never,
-      unreadCounts: { all: 0, video: 0, podcast: 0, newsletter: 0, paper: 0, discovery: 0, messages: 0 },
+      unreadCounts: { all: 0, video: 0, podcast: 0, newsletter: 0, paper: 0, discovery: 0 },
     }),
     listItems: async (filter) => {
       const part = filter.partition ?? 'all';
@@ -306,7 +258,7 @@ function createBaseMockBridge() {
     getItem: async (id) => itemsByPartition.all.find((x) => x.id === id) ?? null,
     markItemRead: async (id) => ({
       item: itemsByPartition.all.find((x) => x.id === id) ?? null,
-      unreadCounts: { all: 2, video: 0, podcast: 1, newsletter: 1, paper: 0, discovery: 0, messages: 0 },
+      unreadCounts: { all: 2, video: 0, podcast: 1, newsletter: 1, paper: 0, discovery: 0 },
     }),
     toggleItemStar: async (id) => ({
       item: itemsByPartition.all.find((x) => x.id === id) ?? null,
@@ -329,49 +281,6 @@ function createBaseMockBridge() {
       discoverySettings = { ...discoverySettings, ...patch };
       return discoverySettings;
     },
-    listMessages: async () => messagesList,
-    markMessageRead: async (id) => ({
-      message: messagesList.find((m) => m.id === id) ?? null,
-      unreadCounts: { all: 0, video: 0, podcast: 0, newsletter: 0, paper: 0, discovery: 0, messages: 1 },
-    }),
-    triageMessage: async (id) => ({
-      message: messagesList.find((m) => m.id === id) ?? null,
-      unreadCounts: { all: 0, video: 0, podcast: 0, newsletter: 0, paper: 0, discovery: 0, messages: 0 },
-    }),
-    getBridgeHealth: async () => ({} as never),
-    triggerDbusSelfTest: async () => ({ dispatched: true, method: 'gdbus', detail: 'ok' }),
-    copyDraftAndFocus: async () => ({ copied: true, windowFocused: false, toastMessage: 'copied' }),
-    syncTelegramNow: async () => ({ syncedChannels: 1, ingestedMessages: 0, errors: [] }),
-    getTelegramVaultStatus: async () => ({
-      configured: true,
-      mode: 'bot',
-      keyringAvailable: true,
-      backend: 'kwallet6',
-      allowedChatId: '987654321',
-      botId: '123456789',
-    }),
-    saveTelegramVault: async () => ({
-      configured: true,
-      mode: 'bot',
-      keyringAvailable: true,
-      backend: 'kwallet6',
-      allowedChatId: '987654321',
-      botId: '123456789',
-    }),
-    clearTelegramVault: async () => ({
-      configured: false,
-      mode: 'none',
-      keyringAvailable: true,
-      backend: 'kwallet6',
-      allowedChatId: null,
-      botId: null,
-    }),
-    sendTelegramBotReply: async () => ({ messageId: '777' }),
-    sendWhatsAppReply: async () => ({
-      ok: true,
-      delivery: 'http_remote_confirmed',
-      remoteConfirmed: true,
-    }),
     getCopilotThread: async () => [],
     askCopilot: async () => ({ thread: [], provenance: 'local_extractive' }),
     purgeCopilotHistory: async () => ({ ok: true }),
@@ -449,14 +358,6 @@ function createBaseMockBridge() {
       progressListeners.add(l);
       return () => progressListeners.delete(l);
     },
-    onBridgeHealth: (l) => {
-      healthListeners.add(l);
-      return () => healthListeners.delete(l);
-    },
-    onIncomingMessage: (l) => {
-      incomingListeners.add(l);
-      return () => incomingListeners.delete(l);
-    },
     onStageState: (l) => {
       stageListeners.add(l);
       return () => stageListeners.delete(l);
@@ -470,12 +371,6 @@ function createBaseMockBridge() {
   return {
     api,
     itemsByPartition,
-    setMessages: (m: MessageRecord[]) => {
-      messagesList = m;
-    },
-    emitIncomingMessage: (record: MessageRecord) => {
-      for (const l of incomingListeners) l({ record });
-    },
     emitStageState: (patch: Partial<StageStateSnapshotPayload>) => {
       currentStage = { ...currentStage, ...patch };
       for (const l of stageListeners) l(currentStage);
@@ -522,7 +417,7 @@ function makeSampleFeedItem(overrides: Partial<FeedItem>): FeedItem {
   };
 }
 
-describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messaging & Worker Integration', () => {
+describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker Integration', () => {
   const cleanupDirs: string[] = [];
   let mountedRoot: Root | null = null;
 
@@ -552,7 +447,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
 
   async function phaseTwo(empty = false, filename = ':memory:') {
     const { win, document } = setupLinkedomGlobals(1440);
-    const mock = createBaseMockBridge(),
+    const mock = createMockWorkbenchApi(),
       { api } = mock;
     const dir = makeTempDir('meridian-ui-');
     cleanupDirs.push(dir);
@@ -689,178 +584,6 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       add,
     };
   }
-
-  // LinkeDOM uses React's legacy input polyfill. Dispatch through the mounted handler.
-  function pressComposerEnter(input: HTMLElement, mod: Record<string, unknown> = {}) {
-    return act(async () => {
-      const propsKey = Object.keys(input).find((k) => k.startsWith('__reactProps$'))!;
-      const props = (input as unknown as Record<string, { onKeyDown: (e: unknown) => void }>)[
-        propsKey
-      ];
-      props.onKeyDown({ key: 'Enter', nativeEvent: mod, preventDefault: vi.fn(), ...mod });
-    });
-  }
-
-  async function openWhatsAppInbox() {
-    const ui = await phaseTwo();
-    const { api, db, el, click, change } = ui;
-    api.listMessages = async () => db.listMessages();
-    await click(el('#rail-open-settings-btn'));
-    await click('bridges');
-    await change(el('[data-testid=settings] section:last-of-type input[role=switch]'), true);
-    await click(el('[data-testid=settings] footer button'));
-    const binding = {
-      accountId: 'me',
-      sidecarEndpoint: db.getWorkbenchSettings().whatsappSidecarUrl,
-    };
-    function receive(body: string, chatId?: string) {
-      return db.upsertMessage({
-        platform: 'whatsapp',
-        threadName: 'Sam',
-        senderName: 'Sam',
-        bridgeType: 'whatsmeow_sidecar',
-        body,
-        meta: { ...binding, chatId },
-      }).record;
-    }
-    return { ...ui, receive };
-  }
-
-  it('pins the filtered fallback composer before a live arrival can bring another draft to the top', async () => {
-    const { api, mock, db, receive, click, id, el, change } = await openWhatsAppInbox();
-    try {
-      const send = vi.spyOn(api, 'sendWhatsAppReply');
-      const a = receive('needle', 'a');
-      receive('unrelated', 'b');
-      await click('nav-messages');
-      await change(id('message-draft'), 'B draft');
-      await change(el('.search-input'), 'needle');
-      const composer = id('message-draft') as HTMLTextAreaElement;
-      composer.focus();
-      await change(composer, 'A draft');
-      await act(async () => mock.emitIncomingMessage(receive('needle too', 'b')));
-      expect(id('thread-' + a.bridgeSourceId).getAttribute('aria-pressed')).toBe('true');
-      expect(id('message-draft')).toBe(composer);
-      expect(composer.value).toBe('A draft');
-      await pressComposerEnter(composer);
-      expect(send).toHaveBeenCalledExactlyOnceWith('a', 'A draft', a.id);
-    } finally {
-      db.close();
-    }
-  });
-
-  it('keeps unidentified same-name WhatsApp alerts copy-only and scopes AI drafts to the incoming message', async () => {
-    const { api, mock, db, receive, click, id, el, change, document } = await openWhatsAppInbox();
-    try {
-      const send = vi.spyOn(api, 'sendWhatsAppReply');
-      const copy = vi.spyOn(api, 'copyDraftAndFocus');
-      api.triageMessage = async (msg) => ({
-        message: db.saveMessageTriage(msg, 'summary', 'draft for B', 'local_extractive'),
-        unreadCounts: db.getUnreadCounts(),
-      });
-      receive('first');
-      await click('nav-messages');
-      expect(document.querySelector('.chat-composer input')).toBeNull();
-      await change(id('message-draft'), 'draft for A');
-      const b = receive('second');
-      await act(async () => mock.emitIncomingMessage(b));
-      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('');
-      await click(el('.chat-composer button'));
-      expect(el('.chat-name small').textContent).toContain('WhatsApp · 本地桥接');
-      expect(id('reply-primary').textContent).toBe('复制并切回 WhatsApp');
-      await pressComposerEnter(id('message-draft'));
-      expect(copy).toHaveBeenCalledExactlyOnceWith('whatsapp', 'draft for B', b.id);
-      expect(send).not.toHaveBeenCalled();
-    } finally {
-      db.close();
-    }
-  });
-
-  it('0.2.2 pins a WhatsApp draft while live same-name chats and passive alerts arrive', async () => {
-    const { db, api, mock, click, id, el, change } = await phaseTwo();
-    try {
-      const receive = (chatId: string, body: string) =>
-        db.upsertMessage({
-          platform: 'whatsapp',
-          threadName: 'Sam',
-          senderName: 'Sam',
-          body,
-          bridgeType: chatId ? 'whatsmeow_sidecar' : 'dbus_passive',
-          meta: chatId ? { chatId, accountId: 'me', sidecarEndpoint: db.getWorkbenchSettings().whatsappSidecarUrl } : {},
-        }).record;
-      const first = receive('sam-1', 'One');
-      api.listMessages = async () => db.listMessages();
-      const send = vi.spyOn(api, 'sendWhatsAppReply');
-      await click(el('#rail-open-settings-btn'));
-      await click('bridges');
-      await change(el('[data-testid=settings] section:last-of-type input[role=switch]'), true);
-      await click(el('[data-testid=settings] footer button'));
-      await click('nav-messages');
-      await change(id('message-draft'), 'Personal reply');
-      const second = receive('sam-2', 'Two');
-      await act(async () => {
-        mock.emitIncomingMessage(second);
-        mock.emitIncomingMessage(receive('', 'Desktop'));
-        mock.emitIncomingMessage(receive('sam-1', 'Another message'));
-      });
-      await click('thread-' + second.bridgeSourceId);
-      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('');
-      await click('thread-' + first.bridgeSourceId);
-      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('Personal reply');
-      await click('reply-primary');
-      expect(send).toHaveBeenCalledWith('sam-1', 'Personal reply', first.id);
-    } finally {
-      db.close();
-    }
-  });
-
-  it('0.2.2 reads only a focused visible auto-selected, live or fallback thread and requests conversation triage', async () => {
-    const { db, api, mock, click, el, document, change, win } = await phaseTwo();
-    try {
-      let focused = true,
-        visible = true;
-      Object.defineProperties(document, {
-        visibilityState: { get: () => (visible ? 'visible' : 'hidden') },
-        hasFocus: { value: () => focused },
-      });
-      const receive = (name: string, body: string) =>
-        db.upsertMessage({
-          platform: 'wechat',
-          threadName: name,
-          senderName: name,
-          body,
-          bridgeType: 'dbus_passive',
-        }).record;
-      const other = receive('Other', 'outside');
-      const first = receive('Open', 'one');
-      api.listMessages = async () => db.listMessages();
-      const triage = vi.spyOn(api, 'triageMessage');
-      await click('nav-messages');
-      expect(db.getMessageById(first.id)?.isUnread).toBe(false);
-      expect(db.getMessageById(other.id)?.isUnread).toBe(true);
-      const live = receive('Open', 'two');
-      await act(async () => mock.emitIncomingMessage(live));
-      expect(db.getMessageById(live.id)?.isUnread).toBe(false);
-      await click(el('.chat-header button'));
-      expect(triage).toHaveBeenCalledWith(live.id, true);
-      visible = false;
-      await change(el('.search-input'), 'Other');
-      expect(db.getMessageById(other.id)?.isUnread).toBe(true);
-      focused = false;
-      visible = true;
-      await act(async () => {
-        document.dispatchEvent(new Event('visibilitychange'));
-      });
-      expect(db.getMessageById(other.id)?.isUnread).toBe(true);
-      focused = true;
-      await act(async () => {
-        win.dispatchEvent(new Event('focus'));
-      });
-      expect(db.getMessageById(other.id)?.isUnread).toBe(false);
-    } finally {
-      db.close();
-    }
-  });
 
   it('0.2.2 reconciles a lost bulk response and retries only still-subscribed sources', async () => {
     const { db, api, click, id, el, document } = await phaseTwo();
@@ -1148,62 +871,6 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
 
-  it('0.2.2 validates only an enabled WhatsApp URL and saves the changed settings alone', async () => {
-    const { db, api, click, el, change, document } = await phaseTwo();
-    try {
-      const save = vi.spyOn(api, 'saveWorkbenchSettings');
-      const previous = db.getWorkbenchSettings().whatsappSidecarUrl;
-      await click(el('#rail-open-settings-btn'));
-      await click('bridges');
-      const enabled = el('[data-testid=settings] section:last-of-type input[role=switch]');
-      await change(enabled, true);
-      await change(el('input[placeholder="http://127.0.0.1"]'), 'https://example.org');
-      const submit = el('[data-testid=settings] footer button');
-      await click(submit);
-      expect(el('#sidecar-error').textContent).toContain('127.0.0.1');
-      expect(save).not.toHaveBeenCalled();
-      await change(enabled, false);
-      await change(el('[data-testid=settings] textarea'), 'example');
-      await click(submit);
-      expect(save).toHaveBeenCalledWith({ telegramPublicChannels: ['example'] });
-      expect(db.getWorkbenchSettings().whatsappSidecarUrl).toBe(previous);
-      expect(document.querySelector('[data-testid=settings]')).toBeNull();
-    } finally {
-      db.close();
-    }
-  });
-
-  it('0.2.2 retains dirty Telegram credentials on pending or failed writes, clearing only after success', async () => {
-    const { db, api, click, id, el, change, document } = await phaseTwo();
-    try {
-      const pause = pauseRequest();
-      const save = vi.spyOn(api, 'saveTelegramVault').mockImplementationOnce(async () => {
-        await pause.pending;
-        throw Error('keyring unavailable');
-      });
-      await click(el('#rail-open-settings-btn'));
-      await click('bridges');
-      const token = '123456789:' + 'x'.repeat(32);
-      await change(el('#tg-bot-token-input'), token);
-      await click('general');
-      await click(el('[data-testid=settings] footer button'));
-      expect(el('[data-testid=settings] [role=alert]')).toBeTruthy();
-      const input = el('#tg-bot-token-input') as HTMLInputElement;
-      await click('save-vault');
-      expect(input.value).toBe(token);
-      expect((id('save-vault') as HTMLButtonElement).disabled).toBe(true);
-      await act(async () => pause.resume());
-      expect(input.value).toBe(token);
-      await click('save-vault');
-      expect(save).toHaveBeenCalledTimes(2);
-      expect(input.value).toBe('');
-      await click(el('[data-testid=settings] footer button'));
-      expect(document.querySelector('[data-testid=settings]')).toBeNull();
-    } finally {
-      db.close();
-    }
-  });
-
   it('0.2.2 traps focus on the outer visible summary until the disclosure opens', async () => {
     const { document } = setupLinkedomGlobals();
     const { useDialogFocusTrap } = await import('../src/renderer/components/Overlays.js');
@@ -1461,15 +1128,16 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       expect(el('.pack-card')).toBeTruthy();
       await key('Escape');
       await click(el('#rail-open-settings-btn'));
-      expect(id('settings').querySelectorAll('[role=tab]')).toHaveLength(3);
+      expect(Array.from(id('settings').querySelectorAll('[role=tab]'), (tab) => tab.textContent))
+        .toEqual(['常规与阅读', 'AI 助手']);
       expect(document.querySelector('#setting-dsh-model')).toBeNull();
       db.saveWorkbenchSettings({ streamWidth: 400 });
       await click('reset-panes');
       expect(db.getWorkbenchSettings().streamWidth).toBeNull();
       await click('settings-assistant');
       expect(el('#setting-dsh-model')).toBeTruthy();
-      await click('bridges');
-      expect(el('#tg-bot-token-input')).toBeTruthy();
+      expect(el('#setting-dsh-provider')).toBeTruthy();
+      await click('general');
       expect(document.querySelector('#setting-dsh-model')).toBeNull();
     } finally {
       db.close();
@@ -1508,155 +1176,9 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
 
-  it('labels Telegram by its inbound bridge independently of direct reply authorization', async () => {
-    const { db, api, click, id, el } = await phaseTwo();
-    try {
-      const cases = [
-        ['telegram_public_channel', '公开频道', 'Public channel'],
-        ['telegram_public_web', '公开频道', 'Public channel'],
-        ['telegram_bot_api', 'Bot 直发', 'Bot delivery'],
-        ['dbus_passive', '桌面通知', 'Desktop alerts'],
-      ].map(([bridgeType, zh, en]) => {
-        const message = db.upsertMessage({
-          platform: 'telegram',
-          threadName: '频道',
-          senderName: '频道',
-          bridgeType,
-          body: 'News',
-        }).record;
-        if (bridgeType !== 'telegram_public_channel')
-          db.recordOutgoingReply(message.id, 'Copied reply', 'copied_to_client');
-        return { thread: 'thread-' + message.bridgeSourceId, zh, en };
-      });
-      api.listMessages = async () => db.listMessages();
-      await click('nav-messages');
-      for (const lang of ['zh', 'en'] as const) {
-        if (lang === 'en') await click('language');
-        for (const test of cases) {
-          await click(test.thread);
-          expect(el('.chat-name small').textContent).toContain('Telegram · ' + test[lang]);
-          if (lang === 'en' && test.en === 'Public channel')
-            expect(el('.chat-name small').textContent).toMatch(/ · (1 message|2 messages)$/);
-          expect(id('reply-primary').textContent).toBe(
-            lang === 'zh' ? '复制并切回 Telegram' : 'Copy & focus Telegram'
-          );
-        }
-      }
-    } finally {
-      db.close();
-    }
-  });
-
-  it('0.2.2 renders one row per conversation, marks the thread read, guards IME, drafts, and persists a copied reply', async () => {
-    const { db, api, click, id, el, document, change } = await phaseTwo();
-    try {
-      const receive = (name: string, body: string, senderName = name) =>
-        db.upsertMessage({
-          platform: 'wechat',
-          threadName: name,
-          senderName,
-          body,
-          bridgeType: 'dbus_passive',
-        }).record;
-      const a = receive('爸爸', 'first');
-      receive('爸爸', 'second');
-      const group = receive('三人群', 'hello', '李四');
-      api.listMessages = async () => db.listMessages();
-      const copy = vi.fn(async (_platform: MessagePlatform, text: string, messageId?: string) => ({
-        copied: true,
-        windowFocused: true,
-        toastMessage: 'ok',
-        echo: db.recordOutgoingReply(messageId!, text, 'copied_to_client'),
-      }));
-      api.copyDraftAndFocus = copy;
-      api.triageMessage = async (msg) => ({
-        message: db.saveMessageTriage(msg, 'summary', 'draft text', 'local_extractive'),
-        unreadCounts: db.getUnreadCounts(),
-      });
-      await click('nav-messages');
-      expect(document.querySelectorAll('.thread-row')).toHaveLength(2);
-      const dm = id('thread-' + a.bridgeSourceId);
-      expect(dm.querySelector('.thread-avatar')?.textContent).toBe('爸');
-      expect(dm.querySelector('.thread-lines strong + .thread-platform')?.textContent).toBe('微信');
-      expect(document.querySelector('.thread-avatar small')).toBeNull();
-      expect(dm.textContent?.match(/爸爸/g)).toHaveLength(1);
-      expect(id('thread-' + group.bridgeSourceId).textContent).toContain('李四：hello');
-      await click(dm);
-      expect(id('reply-primary').textContent).toBe('复制并切回微信');
-      expect(el('.composer-box textarea')).toBe(id('message-draft'));
-      expect(el('.composer-box .draft-ai').textContent).toBe('AI 起草');
-      expect(db.getUnreadCounts().messages).toBe(1);
-      expect(document.querySelectorAll('.chat-entry')).toHaveLength(2);
-      expect(el('.chat-timeline').textContent).not.toContain('爸爸');
-      await click(el('.chat-composer button'));
-      const input = id('message-draft') as HTMLTextAreaElement;
-      expect(input.value).toBe('draft text');
-      expect(el('.chat-summary').textContent).toContain('summary');
-      await change(input, 'new draft');
-      const press = (mod?: Record<string, unknown>) => pressComposerEnter(input, mod);
-      for (const mod of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
-        await press(mod);
-        expect(copy).not.toHaveBeenCalled();
-      }
-      await press();
-      expect(copy).toHaveBeenCalledTimes(1);
-      expect(el('.chat-entry.outgoing').textContent).toContain('new draft');
-      expect(el('.chat-entry.outgoing').textContent).toContain('已复制待粘贴');
-      expect(db.getUnreadCounts().messages).toBe(1);
-      expect(input.value).toBe('');
-      await click('assistant-toggle');
-      expect(id('context-conversation').getAttribute('aria-selected')).toBe('true');
-      await click('bridge-settings');
-      expect(id('bridges').getAttribute('aria-selected')).toBe('true');
-    } finally {
-      db.close();
-    }
-  });
-
-  it('0.2.2 distinguishes sidecar submission from delivery and preserves a failed draft', async () => {
-    const { db, api, click, id, el, document, change } = await phaseTwo();
-    try {
-      const message = db.upsertMessage({
-        platform: 'whatsapp',
-        threadName: 'Alice',
-        senderName: 'Alice',
-        bridgeType: 'whatsapp_sidecar',
-        meta: { chatId: 'alice@local', accountId: 'me', sidecarEndpoint: db.getWorkbenchSettings().whatsappSidecarUrl },
-        body: 'Call?',
-      }).record;
-      api.listMessages = async () => db.listMessages();
-      const send = vi.fn<MeridianBridgeApi['sendWhatsAppReply']>()
-        .mockRejectedValueOnce(Error('Sidecar offline'))
-        .mockImplementation(async (_, body, messageId) => ({
-          ok: true,
-          delivery: 'ws_transport_submitted',
-          remoteConfirmed: false,
-          echo: db.recordOutgoingReply(messageId!, body, 'submitted'),
-        }));
-      api.sendWhatsAppReply = send;
-      await click(el('#rail-open-settings-btn'));
-      await click('bridges');
-      await change(el('[data-testid=settings] section:last-of-type input[role=switch]'), true);
-      await click(el('[data-testid=settings] footer button'));
-      await click('nav-messages');
-      await click(el('.thread-row'));
-      expect(document.querySelector('.chat-composer input')).toBeNull();
-      await change(id('message-draft'), 'Yes');
-      await click('reply-primary');
-      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('Yes');
-      expect(document.querySelector('.chat-entry.outgoing')).toBeNull();
-      await click('reply-primary');
-      expect(send).toHaveBeenLastCalledWith('alice@local', 'Yes', message.id);
-      expect(el('.chat-entry.outgoing').textContent).toContain('已提交，等待确认');
-      expect(db.listMessages().filter(m => m.meta.direction === 'outgoing')).toHaveLength(1);
-    } finally {
-      db.close();
-    }
-  });
-
   it('0.2.1 keeps video switches embedded, resets peeks on Escape and shields resizes and dialogs', async () => {
     const { win, document } = setupLinkedomGlobals(1440);
-    const h = createBaseMockBridge();
+    const h = createMockWorkbenchApi();
     const one = makeSampleFeedItem({ id: 'one' });
     const two = makeSampleFeedItem({
       id: 'two',
@@ -1885,32 +1407,6 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       }
     }
   );
-
-  it('0.2.1 accepts an in-flight Messages response after a language switch', async () => {
-    const { api, db, click, id } = await phaseTwo();
-    try {
-      const msg = db.upsertMessage({
-        platform: 'telegram',
-        bridgeType: 'public',
-        threadName: 'Lab',
-        senderName: 'Ada',
-        body: 'Still in my inbox',
-        dedupeKey: 'language',
-      }).record;
-      const gate = pauseRequest();
-      const list = vi.spyOn(api, 'listMessages').mockImplementation(async () => {
-        await gate.pending;
-        return [msg];
-      });
-      await click('nav-messages');
-      await click('language');
-      await act(async () => gate.resume());
-      expect(list).toHaveBeenCalledTimes(1);
-      expect(id('message-' + msg.id).textContent).toContain(msg.body);
-    } finally {
-      db.close();
-    }
-  });
 
   it('0.2.1 rejects a cover for a different source revision in the reader and the stream', async () => {
     const { api, db, first, el } = await phaseTwo();
@@ -2168,47 +1664,12 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
 
-  it('P2-R2-03 refreshes new and edit Hub thread choices, including arrivals while open', async () => {
-    const { db, mock, click, key, el, id, change } = await phaseTwo();
-    const receive = (threadName: string) =>
-      db.upsertMessage({
-        platform: 'telegram',
-        bridgeType: 'public',
-        threadName,
-        senderName: 'Ada',
-        body: 'Latest updates',
-        dedupeKey: threadName,
-      }).record;
+  it('P1-08 filters hub items and preserves the active hub on reselection', async () => {
+    const { db, document, click, change, el, id, api, add } = await phaseTwo();
     try {
-      receive('Before opening');
-      await click('new-hub');
-      expect(el('.modal-body').textContent).toContain('Before opening');
-      await change(id('hub-name'), 'Draft');
-      await act(async () => mock.emitIncomingMessage(receive('Live thread')));
-      expect(el('.modal-body').textContent).toContain('Live thread');
-      expect(id('hub-name').getAttribute('value')).toBe('Draft');
-      await key('Escape');
-      receive('Before editing');
-      await click('hub-research');
-      await click('edit-hub');
-      expect(el('.modal-body').textContent).toContain('Before editing');
-    } finally {
-      db.close();
-    }
-  });
-
-  it('P1-08 filters message-only hubs and preserves the active hub on reselection', async () => {
-    const { db, document, click, change, el, id, api } = await phaseTwo();
-    try {
-      const msg = db.upsertMessage({
-        platform: 'telegram',
-        bridgeType: 'public',
-        threadName: 'Lab',
-        senderName: 'Ada',
-        body: 'Helium experiment',
-        dedupeKey: 'abc',
-      }).record;
-      await api.updateHub!({ hubId: 'research', bridgeSourceIds: [msg.bridgeSourceId!] });
+      const { source } = add('Helium', 0, 7);
+      db.db.prepare("UPDATE items SET title='Helium experiment' WHERE source_id=?").run(source.id);
+      await api.updateHub!({ hubId: 'research', sourceIds: [source.id] });
       await click('add');
       await click('loginTab');
       api.syncSessionSubscriptions = async (platform) => ({
@@ -2565,7 +2026,6 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         'hub-research',
         'nav-paper',
         'venue-OSDI',
-        'nav-messages',
         'add',
         'loginTab',
         'bulkTab',
@@ -2667,7 +2127,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
 
-  it('searches beyond Today and opens a PDF document from Messages', async () => {
+  it('searches beyond Today and opens a PDF document from Video', async () => {
     const { win, db, first, click, el, id, change } = await phaseTwo();
     try {
       const document = db.upsertItem({
@@ -2681,7 +2141,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         pdfUrl: 'https://example.org/preprint.pdf',
         publishedAt: new Date(2026, 9, 12).toISOString(),
       });
-      await click('nav-messages');
+      await click('nav-video');
       await act(async () => {
         dispatchDomKeyDown(win, { key: 'k', ctrlKey: true });
       });
@@ -2813,7 +2273,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
   it('waits for native occlusion, remembers drawer decisions and keeps keyboard focus and independent drafts', async () => {
-    const { mock, document, db, api, click, el, id, key, change, first, second, win } =
+    const { document, db, api, click, el, id, key, change, first, second, win } =
       await phaseTwo();
     try {
       await click('assistant-toggle');
@@ -2862,31 +2322,6 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
       await click('theme');
       expect(document.querySelector('[data-testid="theme-menu"]')).toBeNull();
       api.setStageOcclusion = previous;
-      mock.setMessages(
-        ['A', 'B'].map((name): MessageRecord => ({
-          id: name,
-          threadName: name,
-          platform: 'wechat',
-          senderName: name,
-          bridgeType: 'dbus_passive',
-          body: 'Message ' + name,
-          receivedAt: new Date().toISOString(),
-          isRedacted: false,
-          isUnread: true,
-          priority: 'normal',
-          aiDraftReply: null,
-          aiSummary: null,
-          aiProvenance: 'none',
-          dedupeKey: name,
-          meta: {},
-        }))
-      );
-      await click('nav-messages');
-      await change(id('message-draft'), 'reply A');
-      await click('message-B');
-      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('');
-      await click('message-A');
-      expect((id('message-draft') as HTMLTextAreaElement).value).toBe('reply A');
     } finally {
       db.close();
     }
@@ -3154,7 +2589,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
   });
   it('mounts at 1280px compact viewport without blocking drawer (P2-01), supports empty-stream sign-in stage (P1-06), toggles native mode with b while unfocused (P1-23), and closes native stage on partition switch (P1-05)', async () => {
     const { win, document } = setupLinkedomGlobals(1280);
-    const harness = createBaseMockBridge();
+    const harness = createMockWorkbenchApi();
     const videoItem = makeSampleFeedItem({
       id: 'vid_1',
       partition: 'video',
@@ -3257,7 +2692,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
 
   it('prevents stale Discovery & Copilot responses from overwriting switched selections (P1-18), enforces nested overlay Escape/IME order & Command Palette focus sync (P1-24..P1-26)', async () => {
     const { win, document } = setupLinkedomGlobals(1440);
-    const harness = createBaseMockBridge();
+    const harness = createMockWorkbenchApi();
     const videoItem = makeSampleFeedItem({
       id: 'vid_ctx',
       partition: 'video',
@@ -3360,7 +2795,6 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
           newsletter: 0,
           paper: 0,
           discovery: 1,
-          messages: 0,
         },
       });
     });
@@ -3405,7 +2839,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     expect(document.querySelector('[data-testid="settings"]')).not.toBeNull();
   });
 
-  it('verifies provenance grounding after PDF extraction (P0-03, P1-20, P1-22), arXiv venue filters (P1-21), verified Telegram reply destination & filtered incoming messages (P0-02, P1-27), and worker Copilot purge cancellation (P1-19)', async () => {
+  it('verifies provenance grounding after PDF extraction (P0-03, P1-20, P1-22), arXiv venue filters (P1-21), and worker Copilot purge cancellation (P1-19)', async () => {
     const tmpDir = makeTempDir('meridian-stage4-int-');
     cleanupDirs.push(tmpDir);
 
@@ -3464,65 +2898,13 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     expect(db.listItems({ partition: 'paper', venue: 'arXiv AI' })).toHaveLength(1);
     db.close();
 
-    // Render in real `<App />` with `settings.dshModel = 'deepseek-v4-pro'` (`P1-20`, `P0-03`, `P1-22`, `P0-02`, `P1-27`)
+    // Render with the V4-Pro model selected after a previous Flash digest.
     const { win, document } = setupLinkedomGlobals(1440);
-    const harness = createBaseMockBridge();
+    const harness = createMockWorkbenchApi();
     await harness.api.saveWorkbenchSettings({ dshModel: 'deepseek-v4-pro' });
     harness.itemsByPartition.paper = [afterPdfItem];
     harness.itemsByPartition.all = [afterPdfItem];
 
-    const publicTgPost: MessageRecord = {
-      id: 'msg_tg_pub',
-      platform: 'telegram',
-      bridgeType: 'telegram_public_web',
-      threadName: '@telegram',
-      senderName: 'Telegram Public',
-      body: 'Public channel post without bot chat binding',
-      isRedacted: false,
-      receivedAt: '2026-12-13T12:00:00.000Z',
-      isUnread: true,
-      priority: 'normal',
-      aiSummary: null,
-      aiDraftReply: 'Draft reply',
-      aiProvenance: 'none',
-      dedupeKey: 'tg:pub:1',
-      meta: { channelHandle: 'telegram', postId: '1' },
-    };
-    const verifiedBotMsg: MessageRecord = {
-      id: 'msg_tg_bot',
-      platform: 'telegram',
-      bridgeType: 'telegram_bot_api',
-      threadName: 'Research Bot',
-      senderName: 'Leo',
-      body: 'Private bot message',
-      isRedacted: false,
-      receivedAt: '2026-12-13T11:00:00.000Z',
-      isUnread: true,
-      priority: 'normal',
-      aiSummary: null,
-      aiDraftReply: 'Bot reply',
-      aiProvenance: 'none',
-      dedupeKey: 'tg:bot:987654321/88',
-      meta: { chatId: '987654321', botId: '123456789' },
-    };
-    const wechatMsg: MessageRecord = {
-      id: 'msg_wx_1',
-      platform: 'wechat',
-      bridgeType: 'dbus_passive',
-      threadName: 'Systems Lab',
-      senderName: 'Colleague',
-      body: 'WeChat message',
-      isRedacted: false,
-      receivedAt: '2026-12-13T13:00:00.000Z',
-      isUnread: true,
-      priority: 'normal',
-      aiSummary: null,
-      aiDraftReply: null,
-      aiProvenance: 'none',
-      dedupeKey: 'wx:1',
-      meta: {},
-    };
-    harness.setMessages([wechatMsg, publicTgPost, verifiedBotMsg]);
     win.meridian = harness.api;
 
     const { App } = await import('../src/renderer/App.js');
@@ -3543,74 +2925,6 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     // 3. Stale abstract digest after PDF extraction is explicitly flagged & has ZERO PDF jump buttons (`P0-03`, `P1-22`)
     expect(document.body.textContent).toContain('生成于全文提取前');
     expect(document.querySelectorAll('.digest-callout .transcript-seek-btn')).toHaveLength(0);
-
-    // Switch to Messages (`7`):
-    await act(async () => {
-      dispatchDomKeyDown(win, { key: '7' });
-    });
-    // Select WeChat filter pill -> emit incoming Telegram message -> WeChat stream MUST NOT show Telegram (`P1-27`)
-    const wxFilterPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-      (b) => b.textContent === '微信'
-    )!;
-    await act(async () => {
-      wxFilterPill.click();
-    });
-    await act(async () => {
-      harness.emitIncomingMessage({
-        ...publicTgPost,
-        id: 'msg_tg_live_new',
-        body: 'LIVE TELEGRAM SHOULD NOT APPEAR IN WECHAT FILTER',
-        dedupeKey: 'tg:pub:999',
-      });
-    });
-    expect(document.querySelector('.stream-list')?.textContent).not.toContain(
-      'LIVE TELEGRAM SHOULD NOT APPEAR IN WECHAT FILTER'
-    );
-
-    // Switch filter to Telegram: select public channel post -> direct Bot send button MUST BE ABSENT (`P0-02`)!
-    const tgFilterPill = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill')).find(
-      (b) => b.textContent === 'Telegram'
-    )!;
-    await act(async () => {
-      tgFilterPill.click();
-    });
-    const pubCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
-      (b) => (b.textContent ?? '').includes('Public channel post')
-    )!;
-    await act(async () => {
-      pubCard.click();
-    });
-    expect(
-      document.querySelector('[data-testid=reply-primary]')?.getAttribute('title')
-    ).not.toContain('经已验证 Bot 发送至会话');
-
-    // Select verified Bot API message -> direct Bot send button IS rendered with destination chat_id!
-    const botCard = Array.from(document.querySelectorAll<HTMLButtonElement>('.stream-card')).find(
-      (b) => (b.textContent ?? '').includes('Private bot message')
-    )!;
-    await act(async () => {
-      botCard.click();
-    });
-    expect(document.querySelector('[data-testid=reply-primary]')?.getAttribute('title')).toBe(
-      '经已验证 Bot 发送至会话 987654321'
-    );
-
-    // Real TelegramCredentialVault public destination metadata check
-    const vault = new TelegramCredentialVault(path.join(tmpDir, 'vault'), {
-      isEncryptionAvailable: () => true,
-      getSelectedStorageBackend: () => 'kwallet6',
-      encryptString: (s) => Buffer.from(s, 'utf8'),
-      decryptString: (b) => b.toString('utf8'),
-    });
-    vault.saveCredentials({
-      mode: 'bot',
-      botToken: '123456789:AAHfiqksKZ8WmR2z9pL1xQvB4nM7cK0jT12',
-      allowedChatId: '987654321',
-    });
-    expect(vault.getPublicDestinationInfo()).toEqual({
-      allowedChatId: '987654321',
-      botId: '123456789',
-    });
 
     // Real LedgerWorkerClient verification of `purgeCopilotHistory` cancelling / discarding in-flight Copilot answers (`P1-19`)
     const prevDshBin = process.env.MERIDIAN_DSH_BIN;
@@ -3639,9 +2953,9 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
 
-  it('verifies Round-3 React regressions: isolated renderer bulk import without Buffer, PDF replacement provenance, AST citation anti-forgery, pending Copilot switch, stale filter closure, nested drawer focus, roving palette arrows, and missing botId guard (P0-R2-01, P0-02, P0-03, P1-18, P1-22, P1-24, P1-26, P1-30, P2-03, P2-05)', async () => {
+  it('verifies Round-3 React regressions: isolated renderer bulk import without Buffer, PDF replacement provenance, AST citation anti-forgery, pending Copilot switch, stale filter closure, nested drawer focus, and roving palette arrows (P0-R2-01, P0-03, P1-18, P1-22, P1-24, P1-26, P1-30, P2-03, P2-05)', async () => {
     const { win, document } = setupLinkedomGlobals(1280);
-    const harness = createBaseMockBridge();
+    const harness = createMockWorkbenchApi();
 
     const paperA = makeSampleFeedItem({
       id: 'paper_osdi_a',
@@ -3689,25 +3003,6 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     harness.itemsByPartition.paper = [paperA, paperB];
     harness.itemsByPartition.podcast = [invalidAudioPodcast];
 
-    const missingBotIdMsg: MessageRecord = {
-      id: 'msg_bot_missing_botid',
-      platform: 'telegram',
-      bridgeType: 'telegram_bot_api',
-      threadName: 'Private Chat',
-      senderName: 'Alice',
-      body: 'Message lacking botId metadata',
-      isRedacted: false,
-      receivedAt: '2026-12-13T14:00:00.000Z',
-      isUnread: true,
-      priority: 'normal',
-      aiSummary: null,
-      aiDraftReply: 'Draft',
-      aiProvenance: 'none',
-      dedupeKey: 'tg:bot:987654321/no-botid',
-      meta: { chatId: '987654321' },
-    };
-    harness.setMessages([missingBotIdMsg]);
-
     // Track Copilot thread requests so we can suspend Paper B's thread fetch (`P1-18`)
     let releasePaperBThread: ((msgs: CopilotMessage[]) => void) | null = null;
     harness.api.getCopilotThread = async (kind, id) => {
@@ -3743,7 +3038,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
           syncedOk: 0,
           syncFailed: 0,
           syncErrors: [],
-          unreadCounts: { all: 3, video: 0, podcast: 1, newsletter: 0, paper: 2, discovery: 0, messages: 1 },
+          unreadCounts: { all: 3, video: 0, podcast: 1, newsletter: 0, paper: 2, discovery: 0 },
         };
       }
       return {
@@ -3754,7 +3049,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         syncedOk: 1,
         syncFailed: 0,
         syncErrors: [],
-        unreadCounts: { all: 4, video: 1, podcast: 1, newsletter: 0, paper: 2, discovery: 0, messages: 1 },
+        unreadCounts: { all: 4, video: 1, podcast: 1, newsletter: 0, paper: 2, discovery: 0 },
       };
     };
 
@@ -3908,7 +3203,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
         releaseSyncAll = () =>
           resolve({
             report: { seededSources: 0, syncedSources: 2, totalItems: 3, upsertedItems: 1, errors: [] },
-            unreadCounts: { all: 3, video: 0, podcast: 1, newsletter: 0, paper: 2, discovery: 0, messages: 1 },
+            unreadCounts: { all: 3, video: 0, podcast: 1, newsletter: 0, paper: 2, discovery: 0 },
           });
       });
     const refreshBtn = document.querySelector<HTMLButtonElement>('#rail-sync-all-btn')!;
@@ -3935,15 +3230,6 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     });
     expect(document.body.textContent).toContain('Timed segment with non-public audio');
     expect(document.querySelectorAll('.transcript-list .transcript-seek-btn')).toHaveLength(0);
-
-    // 7. `P0-02`: Switch to Messages (`7`) -> `telegram_bot_api` record missing `meta.botId` MUST NOT enable direct Bot send!
-    await act(async () => {
-      dispatchDomKeyDown(win, { key: '7' });
-    });
-    expect(document.body.textContent).toContain('Message lacking botId metadata');
-    expect(
-      document.querySelector('[data-testid=reply-primary]')?.getAttribute('title')
-    ).not.toContain('经已验证 Bot 发送至会话');
 
     // 8. `P0-R2-01` & `P2-05`: Execute bulk OPML & CSV submissions with `globalThis.Buffer = undefined`!
     const savedBuffer = (globalThis as Record<string, unknown>).Buffer;
@@ -4018,7 +3304,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance, Messagin
     }
   });
 
-  it('verifies Round-4 end-to-end regressions: worker->SQLite->React 20-page blank-page digest provenance, obsolete stage rejection race, invalid Spotify surface preservation, per-diagnostic Telegram/session retry & clearing, item-scoped DSH progress, nested #setting-dsh-model focus restoration, pointer+keyboard palette sync, and combined PDF failure feedback (P0-03, P1-04, P1-05, P1-17, P1-18, P1-24, P1-26, P2-03)', async () => {
+  it('verifies Round-4 end-to-end regressions: worker->SQLite->React 20-page blank-page digest provenance, obsolete stage rejection race, invalid Spotify surface preservation, per-diagnostic session retry & clearing, item-scoped DSH progress, nested #setting-dsh-model focus restoration, pointer+keyboard palette sync, and combined PDF failure feedback (P0-03, P1-04, P1-05, P1-17, P1-18, P1-24, P1-26, P2-03)', async () => {
     const { win } = setupLinkedomGlobals(1440);
 
     // 1. `P0-03`: Real `LedgerWorkerClient` + SQLite + mock `MERIDIAN_DSH_BIN` subprocess on a 20-page PDF with page 19 blank
@@ -4140,7 +3426,7 @@ process.exit(0);
 
     // Now render `<App />` with `dshPersistedPaper` (EVEN injecting `[p. 18]` and `[p. 19]` into `aiDigestMd` to test AST citation defense-in-depth!),
     // a legacy unknown-coverage paper, and a blank-PDF paper
-    const harness = createBaseMockBridge();
+    const harness = createMockWorkbenchApi();
     const paperWithCraftedCitations: FeedItem = {
       ...dshPersistedPaper,
       aiDigestMd: 'Verified [p. 1], unsupplied [p. 18], and blank [p. 19].',
@@ -4392,7 +3678,7 @@ process.exit(0);
       document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')?.title
     ).toBe('1 条同步提示');
 
-    // 5. `P1-17`: Retry Spotify warning -> clean retry clears diagnostic banner; then Telegram error routes `重试同步` to `syncTelegramNow`
+    // A successful Spotify retry clears the diagnostic banner.
     const issuesPill = document.querySelector<HTMLButtonElement>(
       '[data-testid=notifications-bell]'
     )!;
@@ -4413,60 +3699,6 @@ process.exit(0);
         ?.querySelector('b')
     ).toBeNull();
 
-    let tgSyncCalls = 0;
-    let generalSyncCalls = 0;
-    harness.api.syncAllSources = async () => {
-      generalSyncCalls += 1;
-      return {
-        report: { seededSources: 0, syncedSources: 1, totalItems: 4, upsertedItems: 0, errors: [] },
-        unreadCounts: { all: 4, video: 1, podcast: 0, newsletter: 0, paper: 3, discovery: 0, messages: 0 },
-      };
-    };
-    harness.api.syncTelegramNow = async () => {
-      tgSyncCalls += 1;
-      return {
-        syncedChannels: 1,
-        ingestedMessages: 0,
-        errors: tgSyncCalls === 1 ? ['Telegram 频道连接超时'] : [],
-      };
-    };
-
-    await act(async () => {
-      dispatchDomKeyDown(win, { key: '7' });
-      await new Promise((r) => setTimeout(r, 15));
-    });
-    const tgSyncBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      (b.textContent ?? '').includes('同步 Telegram')
-    )!;
-    await act(async () => {
-      tgSyncBtn.click();
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    expect(tgSyncCalls).toBe(1);
-    expect(
-      document.querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')?.title
-    ).toBe('1 条同步提示');
-
-    const tgIssuesPill = document.querySelector<HTMLButtonElement>(
-      '[data-testid=notifications-bell]'
-    )!;
-    await act(async () => {
-      tgIssuesPill.click();
-    });
-    const tgRetryBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent === '全部重试'
-    )!;
-    await act(async () => {
-      tgRetryBtn.click();
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    expect(tgSyncCalls).toBe(2);
-    expect(generalSyncCalls).toBe(0);
-    expect(
-      document
-        .querySelector<HTMLButtonElement>('[data-testid=notifications-bell]')
-        ?.querySelector('b')
-    ).toBeNull();
 
     // 6. `P1-24` & `P1-26`: Open Settings -> focus `#setting-dsh-model` -> open Command Palette (`Ctrl+K`) -> mixed pointer hover on `#palette-opt-3` syncs DOM focus -> Escape restores `#setting-dsh-model`!
     const settingsBtn = document.querySelector<HTMLButtonElement>('#rail-open-settings-btn')!;
@@ -4624,7 +3856,7 @@ process.exit(0);
     }
 
     // 2. Mount React `<App />` at `1280px` and test `P0-03` B (count-only historical 8/8 rejected), `P1-04` A & B, `P1-17`, `P1-18`, and `P1-24`
-    const harness = createBaseMockBridge();
+    const harness = createMockWorkbenchApi();
     const countOnlyHistoricalPaper = makeSampleFeedItem({
       id: 'paper_count_only_8',
       partition: 'paper',
@@ -4891,7 +4123,7 @@ process.exit(0);
       syncAllCalled += 1;
       return {
         report: { seededSources: 0, syncedSources: 0, totalItems: 5, upsertedItems: 0, errors: [] },
-        unreadCounts: { all: 5, video: 1, podcast: 0, newsletter: 1, paper: 3, discovery: 0, messages: 0 },
+        unreadCounts: { all: 5, video: 1, podcast: 0, newsletter: 1, paper: 3, discovery: 0 },
       };
     };
     harness.api.syncSources = async (ids) => {
@@ -4901,7 +4133,7 @@ process.exit(0);
         syncFailed: 0,
         syncErrors: [],
         failedSourceIds: [],
-        unreadCounts: { all: 5, video: 1, podcast: 0, newsletter: 1, paper: 3, discovery: 0, messages: 0 },
+        unreadCounts: { all: 5, video: 1, podcast: 0, newsletter: 1, paper: 3, discovery: 0 },
       };
     };
     harness.api.previewSource = async () => ({
@@ -4931,7 +4163,7 @@ process.exit(0);
         createdAt: '2026-12-13T00:00:00.000Z',
       },
       syncRes: { sourceId: 'src_specific_retry_42', count: 0, error: 'HTTP 503' },
-      unreadCounts: { all: 5, video: 1, podcast: 0, newsletter: 1, paper: 3, discovery: 0, messages: 0 },
+      unreadCounts: { all: 5, video: 1, podcast: 0, newsletter: 1, paper: 3, discovery: 0 },
     });
 
     await act(async () => {
@@ -5288,7 +4520,7 @@ process.exit(0);
       createdAt: '2026-12-14T01:00:00.000Z',
     };
 
-    const harness = createBaseMockBridge();
+    const harness = createMockWorkbenchApi();
     harness.itemsByPartition.all = [groundedPaperAfterDigest, videoItem];
     harness.itemsByPartition.paper = [groundedPaperAfterDigest];
     harness.itemsByPartition.video = [videoItem];
@@ -5312,7 +4544,6 @@ process.exit(0);
             newsletter: 0,
             paper: 1,
             discovery: 0,
-            messages: 0,
           },
         };
       }
@@ -5328,7 +4559,6 @@ process.exit(0);
           newsletter: 0,
           paper: 1,
           discovery: 0,
-          messages: 0,
         },
       };
     };
@@ -5511,7 +4741,6 @@ process.exit(0);
         newsletter: 0,
         paper: 1,
         discovery: 0,
-        messages: 0,
       },
     });
 
@@ -6006,7 +5235,6 @@ process.exit(0);
         newsletter: 0,
         paper: 1,
         discovery: 0,
-        messages: 0,
       },
     });
     await act(async () => {
@@ -6076,7 +5304,6 @@ process.exit(0);
         newsletter: 0,
         paper: 1,
         discovery: 0,
-        messages: 0,
       },
     });
     harness.api.syncSessionSubscriptions = async (plat) => ({
@@ -6170,56 +5397,18 @@ process.exit(0);
     expect(railSyncBtn.disabled).toBe(false);
     expect(document.body.textContent).not.toContain('Stale Bilibili opGen 1 warning');
 
-    // `P1-04` Message platform filter transition in `messages` partition ALSO advances `navigationSeq`!
-    harness.setMessages([
-      {
-        id: 'msg_wx_1',
-        platform: 'wechat',
-        bridgeType: 'dbus_passive',
-        threadName: 'Arch Club',
-        senderName: 'WeChat Alice',
-        body: 'Hello from WeChat',
-        isRedacted: false,
-        receivedAt: '2026-12-14T06:00:00.000Z',
-        isUnread: true,
-        priority: 'normal',
-        aiSummary: null,
-        aiDraftReply: null,
-        aiProvenance: 'none',
-        dedupeKey: 'wx:1',
-        meta: {},
-      },
-      {
-        id: 'msg_tg_2',
-        platform: 'telegram',
-        bridgeType: 'telegram_public_web',
-        threadName: 'Systems Digest',
-        senderName: 'Telegram Bob',
-        body: 'Hello from Telegram',
-        isRedacted: false,
-        receivedAt: '2026-12-14T05:59:00.000Z',
-        isUnread: true,
-        priority: 'normal',
-        aiSummary: null,
-        aiDraftReply: null,
-        aiProvenance: 'none',
-        dedupeKey: 'tg:2',
-        meta: {},
-      },
-    ]);
+    // Changing a feed filter invalidates an in-flight login even if the selected item stays put.
     await act(async () => {
-      dispatchDomKeyDown(win, { key: '7' });
+      dispatchDomKeyDown(win, { key: '4' });
       await new Promise((r) => setTimeout(r, 25));
     });
-    const navSeqBeforeMsgFilter =
+    const navSeqBeforeFeedFilter =
       harness.geometryCalls[harness.geometryCalls.length - 1]?.navigationSeq ?? 0;
 
-    // 1) All messages -> WeChat (`msg_wx_1` RETAINED as `selectedMessage`) during deferred Bilibili auth:
-    //    MUST advance `navigationSeq` AND prevent delayed Bilibili login takeover (`P1-04` Round 9)!
-    let resolveSameMsgDeferredBili!: () => void;
+    let resolveDeferredLogin!: () => void;
     harness.api.syncSessionSubscriptions = () =>
       new Promise((resolve) => {
-        resolveSameMsgDeferredBili = () =>
+        resolveDeferredLogin = () =>
           resolve({
             platform: 'bilibili',
             authenticated: false,
@@ -6244,36 +5433,29 @@ process.exit(0);
       await new Promise((r) => setTimeout(r, 10));
     });
 
-    const wxFilterPill = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('.filter-pill')
-    ).find((b) => (b.textContent ?? '').trim() === '微信')!;
+    const unreadFilter = document.querySelector<HTMLButtonElement>('[data-testid="filter-unread"]')!;
     await act(async () => {
-      wxFilterPill.click();
+      unreadFilter.click();
       await new Promise((r) => setTimeout(r, 20));
     });
-    const navSeqAfterSameMsgFilter =
+    const navSeqAfterSameFeedFilter =
       harness.geometryCalls[harness.geometryCalls.length - 1]?.navigationSeq ?? 0;
-    expect(navSeqAfterSameMsgFilter).toBeGreaterThan(navSeqBeforeMsgFilter);
+    expect(navSeqAfterSameFeedFilter).toBeGreaterThan(navSeqBeforeFeedFilter);
 
     await act(async () => {
-      resolveSameMsgDeferredBili();
+      resolveDeferredLogin();
       await new Promise((r) => setTimeout(r, 20));
     });
-    // User MUST still be on `通信桥接` (`messages`), NOT hijacked into video embed stage!
     expect(document.getElementById('stage-embed-slot')).toBeNull();
-    expect(document.querySelector('.stream-head h1')?.textContent).toContain('消息');
-
-    // 2) WeChat -> Telegram filter change also advances `navigationSeq`!
-    const tgFilterPill = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('.filter-pill')
-    ).find((b) => (b.textContent ?? '').includes('Telegram'))!;
+    expect(unreadFilter.getAttribute('aria-pressed')).toBe('true');
+    const allFilter = document.querySelector<HTMLButtonElement>('[data-testid="filter-any"]')!;
     await act(async () => {
-      tgFilterPill.click();
+      allFilter.click();
       await new Promise((r) => setTimeout(r, 20));
     });
-    const navSeqAfterMsgFilter =
+    const navSeqAfterFeedFilter =
       harness.geometryCalls[harness.geometryCalls.length - 1]?.navigationSeq ?? 0;
-    expect(navSeqAfterMsgFilter).toBeGreaterThan(navSeqAfterSameMsgFilter);
+    expect(navSeqAfterFeedFilter).toBeGreaterThan(navSeqAfterSameFeedFilter);
 
     // 8. Round-9 `P1-17`:
     //    (a) Mixed diagnostic batch retry (`Spotify session failure` + `syncAll feed failure`):
@@ -6298,7 +5480,6 @@ process.exit(0);
           newsletter: 0,
           paper: 1,
           discovery: 0,
-          messages: 2,
         },
       };
     };
@@ -6398,7 +5579,6 @@ process.exit(0);
             newsletter: 0,
             paper: 1,
             discovery: 0,
-            messages: 2,
           },
         };
       }
@@ -6456,7 +5636,6 @@ process.exit(0);
         newsletter: 0,
         paper: 1,
         discovery: 0,
-        messages: 2,
       },
     });
     await act(async () => {
@@ -6483,7 +5662,6 @@ process.exit(0);
               newsletter: 0,
               paper: 1,
               discovery: 0,
-              messages: 2,
             },
           });
       });
@@ -6503,7 +5681,6 @@ process.exit(0);
         newsletter: 0,
         paper: 1,
         discovery: 0,
-        messages: 2,
       },
     });
 
@@ -6547,7 +5724,6 @@ process.exit(0);
           newsletter: 0,
           paper: 1,
           discovery: 0,
-          messages: 2,
         },
       };
     };
@@ -6575,7 +5751,6 @@ process.exit(0);
         newsletter: 0,
         paper: 1,
         discovery: 0,
-        messages: 2,
       },
     });
     if (findImportRetryBtn()) {
@@ -6635,7 +5810,6 @@ process.exit(0);
           newsletter: 0,
           paper: 1,
           discovery: 0,
-          messages: 2,
         },
       };
     };
@@ -6681,7 +5855,6 @@ process.exit(0);
         newsletter: 0,
         paper: 1,
         discovery: 0,
-        messages: 2,
       },
     });
     await act(async () => {

@@ -2,9 +2,9 @@
 
 ## 1. Intent & Domain Grounding
 
-- **Who is this human?** A computer systems researcher and engineer on Arch / CachyOS Linux (Wayland / Hyprland) starting their morning. Instead of losing an hour to algorithmic short-video feeds or juggling separate tabs for Bilibili, YouTube, WSJ Podcasts, Substack newsletters, **USENIX OSDI / NSDI** proceedings PDFs, and IM apps, they open **Meridian**: one calm, sovereign desktop workstation.
+- **Audience.** Researchers and engineers who follow papers, newsletters, video channels and podcasts from a Linux desktop.
 - **What must they accomplish?**
-  1. **Triage** morning updates across subscribed videos, podcasts, newsletters, top systems/AI papers, and passive Linux IM notifications in seconds.
+  1. **Review** new videos, podcasts, newsletters and systems or AI papers in one place.
   2. **Immerse** in cookie-persistent native video playback, VTT/Whisper-timed or show-note-guided podcast views, purified Markdown typography, or page-grounded original PDFs.
   3. **Synthesize & Steer** via step-streamed **DeepSeek Harness (`dsh`)** digests, context-pinned Copilot Q&A, and reproducible user-owned discovery weights.
 - **What should this feel like?** A **Swiss technical monograph (USENIX proceedings / Braun frequency instrument)** crossed with **Linear's desktop precision** — quiet obsidian carbon in dark mode, warm archival cotton paper in light mode, bundled variable editorial typography, tactile tabular numerals, and zero decorative noise.
@@ -13,7 +13,7 @@
 
 ## 2. Domain Exploration & Rejected Defaults
 
-- **Domain Vocabulary**: Sovereign ledger, frequency tuner, USENIX proceedings monograph, broadcast wire, persistent media stage, timestamp cue, passive D-Bus tap.
+- **Domain Vocabulary**: Sovereign ledger, frequency tuner, USENIX proceedings monograph, broadcast wire, persistent media stage, timestamp cue.
 - **Color World**:
   - *Obsidian Studio (Default Dark)*: Anodized carbon (`#0c0d10`), graphite card slate (`#121419`), elevated popover slate (`#181b22`), inset etched well (`#08090c`), titanium hairline (`rgba(255, 255, 255, 0.07)`), editorial vermilion-amber (`#e07a47`), verified sage (`#52b788`), crisp parchment ink (`#f0f2f7`).
   - *Archival Broadsheet (Daytime Reading Light)*: Unbleached cotton paper (`#f5f3ed`), warm sheet (`#fcfbf8`), crisp popover white (`#ffffff`), inset margin well (`#ebe8df`), ink hairline (`rgba(23, 24, 28, 0.09)`), burnt sienna mark (`#c85a28`), deep press ink (`#15161a`).
@@ -27,7 +27,7 @@
 
 ## 3. Spatial Architecture, Responsive Breakpoints & Native-View Geometry
 
-In v0.2.0 the sidebar starts with Today, All and Starred, followed by Interest Hubs and medium streams. Add & Connect, Packs & Themes and Settings stay in the footer. The stream column holds the active filters, Highlights, sticky unread / total headers and cards. The reader and optional Assistant share the remaining width. Dark, Paper and Matcha use the same layout.
+The sidebar starts with Today, All and Starred, followed by Interest Hubs and medium streams. Add & Connect, Packs & Themes and Settings stay in the footer. The stream column holds the active filters, Highlights, sticky unread / total headers and cards. The reader and optional Assistant share the remaining width. Dark, Paper and Matcha use the same layout.
 
 Dialogs open in the order requested. Only the top layer accepts focus. Native views remain hidden until the final overlay closes. `Alt+L` changes locale without closing a form or resetting pagination.
 
@@ -69,7 +69,7 @@ Every readable text tier—including tertiary metadata, timestamps, venue tags, 
 ### Explicit Provenance & Freshness Badges
 AI outputs and synced feeds never masquerade as one another; every digest, transcript, and connector header renders an explicit provenance pill:
 1. **`DSH Live · V4.1-Flash / V4-Pro`**: Produced by verified zero-tool `dsh` execution (`reason.kind === 'completed'`), accompanied by a concise AI-generated content disclaimer.
-2. **`Local Extractive`**: Produced locally without cloud LLM calls (default for IM until consent enabled, or fallback when `dsh` is unauthenticated/offline).
+2. **`Local Extractive`** uses locally available text when `dsh` is offline, unauthenticated or unavailable.
 3. **`PDF Full-Text Grounded` vs `Abstract-Only Preview`**: Distinguishes page-cited `pdftotext` paper analysis from metadata-only previews.
 4. **`Timed Transcript` vs `Untimed Show-Notes Guide`**: Distinguishes true VTT/SRT/Whisper audio-synced cues from untimed episode guides.
 5. **`Synced <time>` / `Cached · Offline` / `Auth Required`**: Actionable freshness and error guidance with 1-click retry or sign-in CTA.
@@ -91,10 +91,8 @@ AI outputs and synced feeds never masquerade as one another; every digest, trans
 5. **Autonomous Discovery (`自主推荐`)**:
    - Explicit mode segmented control: **`话题定向探索 (Topic-Guided)`** vs **`无预设破圈发现 (Zero-Topic Serendipity)`**.
    - Topic chip editor + 3 sliders (`学术深度 Depth`, `前沿时效 Recency`, `跨界破圈 Novelty`) displaying live normalized simplex weights (`Σ = 1.00`) + toggle to inspect `dsh`-filtered candidates and rejection reasons.
-6. **Messaging Bridge (`通信桥接 — Arch / CachyOS`)**:
-   - Platform tabs (`All`, `WeChat · D-Bus 被动监听`, `Telegram · MTProto/Channel`, `WhatsApp`) + live status banner (`active` / `bus_unavailable` / `monitoring_denied` / `notifications_redacted`).
-   - Explicit **`[允许将消息发送至云端 DSH 分析]`** privacy consent switch (off by default → uses `Local Extractive` summary & template reply; on → enables `dsh` triage).
-   - Includes **`[🔔 发送 Linux D-Bus 自检通知]`** button and **`[复制草稿并尝试唤起窗口]`** with honest Wayland/Hyprland clipboard fallback toast.
+
+Settings has two tabs. **General & reading** covers translation, the notes folder and pane widths. **Assistant** covers model and provider selection, runtime status and local history.
 
 ---
 
@@ -107,7 +105,7 @@ AI outputs and synced feeds never masquerade as one another; every digest, trans
   - `Ctrl+Shift+Escape`: Escape focus from embedded `WebContentsView` back to the active Workbench stream card.
 - **Workbench-Scoped Single-Key Shortcuts** (suppressed whenever `e.isComposing || e.keyCode === 229` for CJK IME, whenever `document.activeElement` is `<input>`, `<textarea>`, `<select>`, or `[contenteditable="true"]`, when an overlay modal is open, or when focus resides inside `WebContentsView`):
   - `j` / `k`: Step next / previous item in stream (`0ms` instant selection, scrolls into view).
-  - `1`–`7`: Switch among the 7 partitions (`All`, `Video`, `Audio`, `Articles`, `Papers & Docs`, `Discover`, `Messages`).
+  - Keys `1`–`6` select All, Video, Audio, Articles, Papers & Docs and Discover in order.
   - `a`: Trigger AI Digest on selected item.
   - `b`: Toggle Stage between `Editorial Reader` and `Native Browser / PDF`.
   - `Space` (when focus is not on a `<button>` or link): Play / pause persistent podcast player.
@@ -115,7 +113,7 @@ AI outputs and synced feeds never masquerade as one another; every digest, trans
 - **Focus Visibility**: Every interactive control displays a high-contrast `2px solid var(--accent-signal)` `:focus-visible` outline with `2px` offset.
 
 ### Motion Checklist
-- Zero animation on `j`/`k`, `1`–`7`, and `Ctrl+K` list filtering.
+- Zero animation on `j`/`k`, `1`–`6`, and `Ctrl+K` list filtering.
 - Explicit properties only (never `transition: all`): `transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1), opacity 140ms cubic-bezier(0.23, 1, 0.32, 1)`.
 - Tactile button press: `:active { transform: scale(0.97) }`.
 - Modal / drawer entrance: `opacity: 0; transform: scale(0.96)` → `opacity: 1; transform: scale(1)` (`160ms`).
