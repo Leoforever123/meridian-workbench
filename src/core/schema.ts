@@ -1509,4 +1509,22 @@ const phaseOneMigrations: Array<[number, (db: DatabaseSync) => void]> = [
       duration_sec REAL NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL
     )`)],
+  [27, (db) => db.exec(`
+    -- Replace v1's three-value CHECK in place. Keep rowids, FTS and item foreign keys intact.
+    ALTER TABLE items RENAME COLUMN ai_provenance TO legacy_ai_provenance;
+    ALTER TABLE items ADD COLUMN ai_provenance TEXT NOT NULL DEFAULT 'none';
+    UPDATE items SET ai_provenance = legacy_ai_provenance WHERE legacy_ai_provenance <> 'none';
+    ALTER TABLE items DROP COLUMN legacy_ai_provenance;
+    CREATE TABLE IF NOT EXISTS item_translations (
+      item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL,
+      target_locale TEXT NOT NULL,
+      blocks_json TEXT NOT NULL,
+      translated_md TEXT NOT NULL,
+      provenance TEXT NOT NULL,
+      model_id TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (item_id, revision, target_locale)
+    );
+  `)],
 ];

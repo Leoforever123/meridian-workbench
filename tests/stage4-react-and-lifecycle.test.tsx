@@ -185,6 +185,8 @@ function createMockWorkbenchApi() {
   };
 
   const api: MeridianBridgeApi = {
+    listEngines: async () => [],
+    translateFull: async () => { throw Error('No translation fixture'); },
     bootstrap: async () => ({
       seedReport: {
         seededSources: 12,
@@ -608,6 +610,80 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       add,
     };
   }
+
+  it('keeps Translate beside Summarize and swaps aligned, translated and original Markdown', async () => {
+    const { db, api, id, click, document, el } = await phaseTwo();
+    try {
+      const wait = pauseRequest();
+      const request = vi.spyOn(api, 'translateFull').mockImplementation(async ({ itemId }) => {
+        await wait.pending;
+        const result = {
+          itemId, revision: db.getItemById(itemId)!.revision!, targetLocale: 'zh-CN' as const,
+          provenance: 'codex' as const, modelId: 'test-model', updatedAt: new Date().toISOString(),
+          blocks: [
+            { index: 0, kind: 'paragraph' as const, source: 'Source paragraph', translated: '译文段落', translatable: true },
+            { index: 1, kind: 'code' as const, source: '~~~\nexample()\n~~~', translated: null, translatable: false },
+          ],
+          translatedMd: '译文段落\n\n~~~\nexample()\n~~~',
+        };
+        db.saveItemTranslation(result);
+        return result;
+      });
+      expect(id('digest').nextElementSibling).toBe(id('translate-full'));
+      expect(id('translate-full').textContent).toBe('翻译');
+      await click('translate-full');
+      expect(id('translating').textContent).toContain('翻译中');
+      await act(async () => wait.resume());
+      expect(id('digest').nextElementSibling).toBe(el('.translation-controls'));
+      expect(id('bilingual').getAttribute('aria-selected')).toBe('true');
+      expect(id('bilingual-body').textContent).toContain('Source paragraph译文段落');
+      expect(id('bilingual-body').querySelectorAll('pre')).toHaveLength(1);
+      expect(id('retranslate').title).toContain('Codex · test-model');
+      await click('translated');
+      expect(id('translated-body').textContent).toContain('译文段落');
+      expect(id('translated-body').textContent).not.toContain('Source paragraph');
+      expect(id('translated-body').querySelectorAll('pre')).toHaveLength(1);
+      await click('original');
+      expect(id('original').getAttribute('aria-selected')).toBe('true');
+      expect(document.querySelector('.reading')?.textContent).not.toContain('译文段落');
+      expect(request).toHaveBeenCalledTimes(1);
+      await click('retranslate');
+      expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ force: true }));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('refreshes engine cards, changes models and reflects the effective engine in the top bar', async () => {
+    const { db, api, id, el, click, document, change } = await phaseTwo();
+    try {
+      const refresh = vi.spyOn(api, 'listEngines').mockResolvedValue([{
+        id: 'codex', label: 'OpenAI Codex', installed: true, available: true, accountReady: true,
+        models: ['test-model'], binaryPath: '/usr/bin/codex', version: '1.2.3', detail: '',
+        capabilities: { zeroToolSandbox: false, harnessKind: 'cli-agent', supportsToolPlugins: false,
+          supportsModelOverride: true, supportsStreaming: false },
+      }]);
+      await click(el('#rail-open-settings-btn'));
+      await click('settings-assistant');
+      expect(document.querySelectorAll('.engine-grid button')).toHaveLength(6);
+      await click('refresh-engines');
+      expect(refresh).toHaveBeenCalledWith({ forceRefresh: true });
+      expect(id('engine-codex').textContent).toContain('已就绪');
+      expect(id('engine-badge').textContent).toBe('Codex');
+      await click('engine-codex');
+      expect(document.querySelector('#setting-dsh-provider')).toBeNull();
+      await change(el('#setting-ai-model'), 'test-model');
+      await change(id('translation-engine'), 'fast');
+      expect(db.getWorkbenchSettings()).toMatchObject({
+        aiEngine: 'codex', aiModel: 'test-model', translationEngine: 'fast',
+      });
+      await click('engine-dsh');
+      expect(db.getWorkbenchSettings().aiModel).toBeNull();
+      expect(el('#setting-dsh-provider')).toBeTruthy();
+    } finally {
+      db.close();
+    }
+  });
 
   it('0.2.2 reconciles a lost bulk response and retries only still-subscribed sources', async () => {
     const { db, api, click, id, el, document } = await phaseTwo();
@@ -3486,6 +3562,7 @@ process.exit(0);
     process.env.MERIDIAN_DSH_BIN = path.join(workerDataDir, 'missing-dsh');
     const fallbackWorker = new LedgerWorkerClient(workerEntry, workerDataDir);
     try {
+      await fallbackWorker.call('saveWorkbenchSettings', { settings: { aiEngine: 'dsh' } });
       const localRes = await fallbackWorker.call<{ item: FeedItem; fallbackReason?: string }>(
         'summarizeItem',
         { itemId: seededPaper.id }

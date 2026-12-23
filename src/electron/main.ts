@@ -517,6 +517,13 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
     }
   );
 
+  registerVerifiedIpcHandler('meridian:ai:listEngines', IpcSchemas.listEngines, payload =>
+    requireLedger().call('listEngines', payload)
+  );
+  registerVerifiedIpcHandler('meridian:items:translateFull', IpcSchemas.translateFull, payload =>
+    requireLedger().call('translateItemFullText', payload)
+  );
+
   registerVerifiedIpcHandler(
     'meridian:items:summarize',
     IpcSchemas.itemById,
@@ -581,7 +588,7 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
       const saved = await requireLedger().call<WorkbenchSettings>('saveWorkbenchSettings', {
         settings,
       });
-      if (before.dshModel !== saved.dshModel || before.dshProvider !== saved.dshProvider) {
+      if (before.dshModel !== saved.dshModel || before.dshProvider !== saved.dshProvider || before.aiModel !== saved.aiModel) {
         dshSnapshot = undefined;
         backgroundHealth();
       }

@@ -91,6 +91,7 @@ import {
   type DiscoverySettings,
   type DshStatusInfo,
   type FeedItem,
+  type FeedItemDetail,
   type PartitionId,
   type SessionDiscoveryReport,
   type SessionSelection,
@@ -102,6 +103,9 @@ import {
 import { usePaneResizers } from './components/PaneResizers.js';
 import { AssistantPane } from './components/CopilotPane.js';
 import { DiscoveryTuner } from './components/DiscoveryTuner.js';
+import { activeEngine, engineNames, provenanceLabel } from './ai.js';
+import type { AiEngineStatus } from '../core/ai/types.js';
+import { TranslationControls, TranslatedArticle, useReaderTranslation } from './components/ReaderTranslation.js';
 import { MarkdownArticle } from './components/MarkdownArticle.js';
 import { Notifications } from './components/Notifications.js';
 import {
@@ -122,6 +126,7 @@ const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   sidebarWidth: null,
   streamWidth: null,
   assistantWidth: null,
+  aiEngine: 'auto', aiModel: null, translationEngine: 'ai',
   dshProvider: 'deepseek-account',
   dshModel: 'deepseek-flash',
 };
@@ -313,6 +318,9 @@ export const App: React.FC = () => {
   const [discoverySettings, setDiscoverySettings] = React.useState<DiscoverySettings>(
     DEFAULT_DISCOVERY_SETTINGS
   );
+  const [engines, setEngines] = React.useState<AiEngineStatus[]>([]);
+  const [checkingEngines, setCheckingEngines] = React.useState(false);
+  const checkId = React.useRef(0);
   const [dshStatus, setDshStatus] = React.useState<DshStatusInfo | null>(null);
   const [digestProgressByItem, setDigestProgressByItem] = React.useState<
     Record<string, DshUiProgressPayload>
@@ -451,7 +459,7 @@ export const App: React.FC = () => {
   const [paperVenueFilter, setPaperVenueFilter] = React.useState('all');
   const [includeFilteredDiscovery, setIncludeFilteredDiscovery] = React.useState(false);
 
-  const [items, setItems] = React.useState<FeedItem[]>([]);
+  const [items, setItems] = React.useState<FeedItemDetail[]>([]);
   const [selectedItemId, setSelectedItemId] = React.useState<string | null>(null);
   const [sources, setSources] = React.useState<SourceRecord[]>([]);
   const [ambiguousPodcasts, setAmbiguousPodcasts] = React.useState<AmbiguousPodcastCandidate[]>([]);
@@ -559,6 +567,25 @@ export const App: React.FC = () => {
 
   const locale = settings.locale ?? 'zh-CN',
     t = dictionaries[locale];
+  const refreshEngines = React.useCallback(async (forceRefresh = false) => {
+    const id = ++checkId.current;
+    setCheckingEngines(true);
+    try {
+      const result = await api.listEngines({ forceRefresh });
+      if (id === checkId.current) setEngines(result);
+    } catch {
+      if (forceRefresh) showToast(text.current.failed);
+    } finally {
+      if (id === checkId.current) setCheckingEngines(false);
+    }
+  }, [api, showToast]);
+  React.useEffect(() => {
+    if (!booting) void refreshEngines();
+  }, [booting, refreshEngines, settings.aiEngine, settings.aiModel, settings.dshModel, settings.dshProvider]);
+  const activeId = activeEngine(settings, engines)?.id ??
+    (!engines.length && dshStatus?.accountReady && dshStatus.zeroToolVerified &&
+      ['auto', 'dsh'].includes(settings.aiEngine ?? 'auto') ? 'dsh' : undefined);
+  const engineBadge = activeId ? engineNames[activeId] : t.engineLocal;
   const diagnostics = React.useMemo(() => {
     const byId = new Map(sources.map((s) => [s.id, s]));
     const issues = syncDiagnosticGroups.flatMap((group) =>
@@ -641,7 +668,7 @@ export const App: React.FC = () => {
   const [page, setPage] = React.useState<StreamPage>();
   const [loadingPage, setLoadingPage] = React.useState(true);
 
-  const [linked, link] = React.useState<FeedItem | null>(null);
+  const [linked, link] = React.useState<FeedItemDetail | null>(null);
   const hub = hubs.find((h) => h.id === hubId);
   const venue = activePartition === 'paper' && paperVenueFilter !== 'all' ? paperVenueFilter : null;
   const scope: StreamScope = hubId
@@ -896,6 +923,7 @@ export const App: React.FC = () => {
                   translatedTakeaway: detail.translatedTakeaway ?? card.translatedTakeaway,
                   contentMd: detail.contentMd,
                   transcript: detail.transcript,
+                  fullTranslation: detail.fullTranslation,
                   detailLoaded: true,
                 }
               : card
@@ -1033,6 +1061,7 @@ export const App: React.FC = () => {
                     detailLoaded: true,
                     contentMd: item.contentMd,
                     transcript: item.transcript,
+                    fullTranslation: item.fullTranslation,
                   }
                 : updated;
             });
@@ -1069,6 +1098,7 @@ export const App: React.FC = () => {
             ? {
                 ...item,
                 takeaway: detail.takeaway ?? item.takeaway,
+                fullTranslation: detail.fullTranslation,
                 translatedTitle: detail.translatedTitle,
                 translatedTakeaway: detail.translatedTakeaway,
               }
@@ -2845,7 +2875,7 @@ export const App: React.FC = () => {
     : 0;
   const isLocalExtractiveSampling =
     currentGrounding?.samplingMode === 'local_extractive_3p' ||
-    selectedItem?.aiProvenance === 'local_extractive';
+    selectedItem?.aiProvenance === 'local_extractive' || selectedItem?.aiProvenance === 'local-extractive';
 
   const verifiedAllowedPdfPages: readonly number[] = React.useMemo(() => {
     if (!hasKnownPageCoverage || !Array.isArray(selectedItem?.aiGrounding?.suppliedPageNumbers)) {
@@ -2865,6 +2895,17 @@ export const App: React.FC = () => {
   const hasPlayablePodcastAudio = Boolean(
     selectedItem?.mediaUrl && parseStrictPublicHttpsUrl(selectedItem.mediaUrl)
   );
+
+  const readerTranslation = useReaderTranslation(selectedItem, locale, value => {
+    const apply = (item: FeedItemDetail) =>
+      item.id === value.itemId && (item.revision ?? 1) === value.revision
+        ? { ...item, fullTranslation: value } : item;
+    setItems(list => list.map(apply));
+    link(item => item && apply(item));
+  }, () => showToast(text.current.translationFailed), () => {
+    if (stageSession.mode === 'embed') handleCloseEmbeddedStage();
+  });
+  const translated = readerTranslation.mode !== 'original' && readerTranslation.translation;
 
   function hasDistinctBody(item: FeedItem) {
     const normalize = (text: string) =>
@@ -3373,12 +3414,12 @@ export const App: React.FC = () => {
               data-testid="assistant-toggle"
               aria-pressed={isCopilotOpen}
               aria-label={t.assistant}
-              title={t.assistant + ' (Ctrl+J)'}
+              title={t.assistant + ' · ' + engineBadge + ' (Ctrl+J)'}
               id="toolbar-toggle-copilot-btn"
               onClick={() => setIsCopilotOpen((v) => !v)}
             >
               <Sparkles />
-              <span>{t.assistant}</span>
+              <span data-testid="engine-badge">{engineBadge}</span>
             </button>
           </div>
         </header>
@@ -3892,6 +3933,7 @@ export const App: React.FC = () => {
                       <Sparkles />
                       {t.digest}
                     </button>
+                    <TranslationControls {...readerTranslation} />
                     <button
                       className="push"
                       title={t.starToggle}
@@ -4071,13 +4113,7 @@ export const App: React.FC = () => {
                     <section className="digest-callout">
                       <header className="row">
                         <strong>
-                          {selectedItem.aiProvenance === 'dsh_live' ? t.live : t.local}
-                          {selectedItem.aiProvenance === 'dsh_live' &&
-                            selectedItem.aiModelId &&
-                            ' · ' +
-                              (selectedItem.aiModelId === 'deepseek-flash'
-                                ? 'V4.1-Flash'
-                                : 'V4-Pro')}
+                          {provenanceLabel(selectedItem.aiProvenance, t, selectedItem.aiModelId)}
                         </strong>
                         {selectedItem.aiGrounding?.locale !== locale && (
                           <button
@@ -4123,12 +4159,14 @@ export const App: React.FC = () => {
                       )}
                     </section>
                   )}
-                  {hasDistinctBody(selectedItem) && (
+                  {translated ? (
+                    <TranslatedArticle translation={translated} mode={readerTranslation.mode} />
+                  ) : hasDistinctBody(selectedItem) && (
                     <MarkdownArticle
                       markdown={selectedItem.contentMd || selectedItem.summaryText}
                     />
                   )}
-                  {selectedItem.transcript.length > 0 && (
+                  {!translated && selectedItem.transcript.length > 0 && (
                     <section className="transcript-list">
                       <h3>
                         {selectedItem.transcriptKind === 'timed' ? t.transcript : t.guide}
@@ -4200,12 +4238,12 @@ export const App: React.FC = () => {
             selectedItem={selectedItem}
             contextMode={activeCopilotContextKind}
             thread={displayedCopilotThread}
-            dshStatus={dshStatus}
+            engine={activeId}
             dshProgress={activeCopilotProgress}
             settings={settings}
             isAsking={isActiveCopilotAsking}
             onChangeContextMode={setCopilotContextMode}
-            onChangeModel={(model) => void handleSaveWorkbenchSettings({ dshModel: model })}
+            onChangeModel={(model) => void handleSaveWorkbenchSettings({ dshModel: model, aiModel: null })}
             onAskQuestion={(question) => {
               const reqSeq = ++copilotAskSeqRef.current;
               const contextKind = activeCopilotContextKind;
@@ -4369,7 +4407,7 @@ export const App: React.FC = () => {
                   )}
                   <small>
                     {analysis.result.locale} · {analysis.result.citations.length} {t.sources} ·{' '}
-                    {analysis.result.provenance === 'dsh_live' ? t.live : t.local}
+                    {provenanceLabel(analysis.result.provenance, t, analysis.result.modelId)}
                   </small>
                   <button
                     className="push"
@@ -4630,7 +4668,9 @@ export const App: React.FC = () => {
           isTopmost={topmostOverlay === 'settings'}
           stackZIndex={getLayerZIndex('settings')}
           settings={settings}
-          dshStatus={dshStatus}
+          engines={engines}
+          checkingEngines={checkingEngines}
+          onRefresh={() => void refreshEngines(true)}
           onSaveSettings={(patch) => handleSaveWorkbenchSettings(patch, true)}
           onPurgeCopilotHistory={() => {
             copilotPurgeGenRef.current += 1;

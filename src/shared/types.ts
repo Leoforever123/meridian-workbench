@@ -21,7 +21,11 @@ export type FulltextStatus = z.infer<typeof FulltextStatusSchema>;
 export const TranscriptKindSchema = z.enum(['none', 'timed', 'untimed_guide']);
 export type TranscriptKind = z.infer<typeof TranscriptKindSchema>;
 
-export const AiProvenanceSchema = z.enum(['none', 'dsh_live', 'local_extractive']);
+export const AI_ENGINES = ['dsh', 'codex', 'claude', 'agy', 'gemini'] as const;
+export const AiProvenanceSchema = z.enum([
+  ...AI_ENGINES, 'fast-translate', 'local-extractive', 'none',
+  'dsh_live', 'local_extractive', 'dsh-v4-flash', 'dsh-v4-pro',
+]);
 export type AiProvenance = z.infer<typeof AiProvenanceSchema>;
 
 export const MediumSchema = z.enum(['video', 'article', 'audio', 'paper', 'document']);
@@ -75,6 +79,8 @@ export interface DiscoveryMeta {
     recency: number;
     novelty: number;
   };
+  provenance?: AiProvenance;
+  modelId?: string | null;
   dshVerdict: 'kept' | 'filtered_out' | 'not_run';
   dshRationale: string;
 }
@@ -86,7 +92,7 @@ export interface ItemDigestGrounding {
   nonBlankPagesCount?: number;
   suppliedPagesCount?: number;
   suppliedPageNumbers?: number[];
-  samplingMode?: 'dsh_14p_1700c' | 'local_extractive_3p' | 'none';
+  samplingMode?: 'ai_14p_1700c' | 'dsh_14p_1700c' | 'local_extractive_3p' | 'none';
   localPdfPath: string | null;
   generatedAt: string;
 }
@@ -99,6 +105,29 @@ export interface MediaProgressInput {
 
 export interface MediaProgress extends MediaProgressInput {
   updatedAt: string;
+}
+
+export interface TranslationBlock {
+  index: number;
+  kind: 'heading' | 'paragraph' | 'blockquote' | 'list' | 'code' | 'math' | 'hr';
+  source: string;
+  translated: string | null;
+  translatable: boolean;
+}
+
+export interface ItemFullTranslation {
+  itemId: string;
+  revision: number;
+  targetLocale: Locale;
+  blocks: TranslationBlock[];
+  translatedMd: string;
+  provenance: AiProvenance;
+  modelId: string | null;
+  updatedAt: string;
+}
+
+export interface FeedItemDetail extends FeedItem {
+  fullTranslation?: ItemFullTranslation;
 }
 
 export interface FeedItem {
@@ -169,6 +198,9 @@ export const WorkbenchSettingsSchema = z.object({
   sidebarWidth: z.number().int().min(176).max(340).nullable().default(null),
   streamWidth: z.number().int().min(260).max(620).nullable().default(null),
   assistantWidth: z.number().int().min(280).max(540).nullable().default(null),
+  aiEngine: z.enum(['auto', ...AI_ENGINES]).default('auto'),
+  aiModel: z.string().trim().min(1).max(160).regex(/^[\w][\w./:@+-]*$/).nullable().default(null),
+  translationEngine: z.enum(['ai', 'fast']).default('ai'),
   dshProvider: z.enum(['deepseek-account', 'deepseek-official']),
   dshModel: z.enum(['deepseek-flash', 'deepseek-v4-pro']),
 });
@@ -282,7 +314,7 @@ export interface CopilotMessage {
   role: 'user' | 'assistant';
   content: string;
   provenance?: AiProvenance;
-  modelId?: string;
+  modelId?: string | null;
   createdAt: string;
 }
 

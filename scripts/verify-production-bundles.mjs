@@ -48,6 +48,7 @@ const required = [
   'dist-electron/core/dsh-runner.js',
   'src/dsh-plugin/zero-tool-guard.mjs',
   'src/dsh-plugin/memory-session-data.mjs',
+  'src/dsh-plugin/allowed-tools.mjs',
 ];
 
 function literal(node) {

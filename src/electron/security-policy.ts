@@ -14,6 +14,7 @@ import { resolveSafeLocalPdfPath } from '../core/pipelines/pdf-grounding.js';
 import type { GlobalShortcutAction } from '../shared/ipc-contract.js';
 import {
   DiscoverySettingsSchema,
+  LocaleSchema,
   PartitionSchema,
   type SourceKind,
   SourceKindSchema,
@@ -686,6 +687,11 @@ export const IpcSchemas = {
       limit: z.number().int().min(1).max(300).optional(),
     })
     .strict(),
+  listEngines: z.object({ forceRefresh: z.boolean().optional() }).strict(),
+  translateFull: z.object({
+    itemId: z.string().trim().min(1).max(256),
+    targetLocale: LocaleSchema.optional(), force: z.boolean().optional(),
+  }).strict(),
   itemById: z.object({ itemId: z.string().min(1).max(256) }).strict(),
   markItemRead: z
     .object({

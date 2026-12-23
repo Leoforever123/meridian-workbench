@@ -1,10 +1,12 @@
+import type { AiEngineStatus, AiEngineSelection } from '../../core/ai/types.js';
+import { AI_ENGINES } from '../../shared/types.js';
+import { activeEngine, engineNames } from '../ai.js';
 import { getMeridianApi } from '../meridian-api.js';
 import { Segments } from './Segments.js';
 import { useStrings } from '../i18n/index.js';
-import { X, Search } from 'lucide-react';
+import { X, Search, RefreshCw, Check } from 'lucide-react';
 import React from 'react';
 import type {
-  DshStatusInfo,
   FeedItem,
   WorkbenchSettings,
 } from '../../shared/types.js';
@@ -548,7 +550,9 @@ export interface SettingsModalProps {
   isTopmost: boolean;
   stackZIndex: number;
   settings: WorkbenchSettings;
-  dshStatus: DshStatusInfo | null;
+  engines: AiEngineStatus[];
+  checkingEngines: boolean;
+  onRefresh: () => void;
   onSaveSettings: (patch: Partial<WorkbenchSettings>) => Promise<boolean>;
   onPurgeCopilotHistory: () => void;
   onClose: () => void;
@@ -560,7 +564,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isTopmost,
   stackZIndex,
   settings,
-  dshStatus,
+  engines, checkingEngines, onRefresh,
   onSaveSettings,
   onPurgeCopilotHistory,
   onClose,
@@ -572,7 +576,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setSection('general');
   }, [isOpen]);
   const [confirm, setConfirm] = React.useState('');
-  const ready = dshStatus?.available && dshStatus.zeroToolVerified && dshStatus.accountReady;
+
   return (
     <Dialog {...{ isOpen, isTopmost, stackZIndex, onClose }} title={t.settings} id="settings">
       <Segments
@@ -619,44 +623,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       )}
       {section === 'assistant' && (
         <>
-          <section className="inset-card stack">
-            <div className="row">
-              <i className={'status-dot ' + (ready ? 'active' : '')} />
-              {ready ? t.engineReady : t.engineLocal}
-            </div>
-            <div className="field-pair">
-              <label>
-                {t.model}
-                <select
-                  id="setting-dsh-model"
-                  value={settings.dshModel}
-                  onChange={(e) =>
-                    void onSaveSettings({
-                      dshModel: e.target.value as WorkbenchSettings['dshModel'],
-                    })
-                  }
-                >
-                  <option value="deepseek-flash">V4.1-Flash</option>
-                  <option value="deepseek-v4-pro">V4-Pro</option>
-                </select>
-              </label>
-              <label>
-                {t.provider}
-                <select
-                  id="setting-dsh-provider"
-                  value={settings.dshProvider}
-                  onChange={(e) =>
-                    void onSaveSettings({
-                      dshProvider: e.target.value as WorkbenchSettings['dshProvider'],
-                    })
-                  }
-                >
-                  <option value="deepseek-account">DeepSeek</option>
-                  <option value="deepseek-official">{t.official}</option>
-                </select>
-              </label>
-            </div>
-          </section>
+          <EngineSettings {...{ engines, checkingEngines, onRefresh, settings, onSaveSettings }} />
           <section className="inset-card settings-group">
             <SettingRow title={t.assistant}>
               <button
@@ -682,3 +649,179 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     </Dialog>
   );
 };
+
+function EngineSettings({
+  settings,
+  engines,
+  checkingEngines,
+  onRefresh,
+  onSaveSettings,
+}: Pick<
+  SettingsModalProps,
+  'settings' | 'engines' | 'checkingEngines' | 'onRefresh' | 'onSaveSettings'
+>) {
+  const t = useStrings();
+  const selected = settings.aiEngine ?? 'auto';
+  const active = activeEngine(settings, engines);
+  const current = selected === 'auto' ? (active?.id ?? 'dsh') : selected;
+  const presets =
+    engines.find((engine) => engine.id === current)?.models ??
+    (current === 'dsh' ? ['deepseek-flash', 'deepseek-v4-pro'] : []);
+  const model = settings.aiModel ?? (current === 'dsh' ? settings.dshModel : '');
+  const [custom, setCustom] = React.useState(false);
+  const [draft, setDraft] = React.useState(model);
+  React.useEffect(() => {
+    setCustom(false);
+    setDraft(model);
+  }, [current, selected, model]);
+  const showCustom = custom || (!!model && !presets.includes(model));
+  const select = (aiEngine: AiEngineSelection) => {
+    if (aiEngine !== selected) void onSaveSettings({ aiEngine, aiModel: null });
+  };
+  const valid = /^[\w][\w./:@+-]{0,159}$/.test(draft.trim());
+
+  return (
+    <section className="engine-settings stack" data-testid="engine-settings">
+      <div className="row">
+        <strong>{t.engines}</strong>
+        <button
+          className="push"
+          disabled={checkingEngines}
+          onClick={onRefresh}
+          data-testid="refresh-engines"
+        >
+          <RefreshCw />
+          {checkingEngines ? t.checkingEngines : t.checkEngines}
+        </button>
+      </div>
+      <div className="engine-grid" role="group" aria-label={t.engines}>
+        <button
+          data-testid="engine-auto"
+          aria-pressed={selected === 'auto'}
+          onClick={() => select('auto')}
+        >
+          <strong>{t.autoEngine}</strong>
+          <span className="tag">{active ? engineNames[active.id] : t.engineLocal}</span>
+          <small>{t.preferReady}</small>
+        </button>
+        {AI_ENGINES.map((id) => {
+          const engine = engines.find((e) => e.id === id);
+          const ready = engine?.available && engine.accountReady;
+          const status = !engine
+            ? checkingEngines
+              ? t.checkingEngines
+              : t.unavailableEngine
+            : !engine.installed
+              ? t.notInstalled
+              : ready
+                ? t.engineReady
+                : !engine.accountReady
+                  ? t.needLogin
+                  : t.unavailableEngine;
+          const name = engine?.label ?? (id === 'dsh' ? 'DeepSeek Harness' : engineNames[id]);
+          return (
+            <button
+              key={id}
+              data-testid={'engine-' + id}
+              aria-pressed={selected === id}
+              title={[engine?.binaryPath, engine?.detail].filter(Boolean).join('\n')}
+              onClick={() => select(id)}
+            >
+              <strong>{name}</strong>
+              <span className={ready ? 'tag ready' : 'tag'}>{status}</span>
+              <small>{id === 'dsh' ? t.cordisHost : t.cliQuota}</small>
+              <small title={engine?.version ?? ''}>
+                {engine?.version?.match(/\d+\.\d+(?:\.\d+)?/)?.[0] ?? engine?.version}
+              </small>
+            </button>
+          );
+        })}
+      </div>
+      <div className="field-pair">
+        <label>
+          {t.model} · {engineNames[current]}
+          <select
+            id={current === 'dsh' ? 'setting-dsh-model' : 'setting-ai-model'}
+            value={showCustom ? '__custom' : model}
+            onChange={(e) => {
+              const value = e.target.value;
+              if (value === '__custom') {
+                setCustom(true);
+                setDraft(settings.aiModel ?? '');
+                return;
+              }
+              setCustom(false);
+              void onSaveSettings(
+                current === 'dsh'
+                  ? { aiModel: null, dshModel: value as WorkbenchSettings['dshModel'] }
+                  : { aiModel: value || null }
+              );
+            }}
+          >
+            {current !== 'dsh' && <option value="">{t.defaultModel}</option>}
+            {presets.map((m) => (
+              <option key={m} value={m}>
+                {m === 'deepseek-flash' ? 'V4.1-Flash' : m === 'deepseek-v4-pro' ? 'V4-Pro' : m}
+              </option>
+            ))}
+            <option value="__custom">{t.customModel}</option>
+          </select>
+        </label>
+        {current === 'dsh' && (
+          <label>
+            {t.provider}
+            <select
+              id="setting-dsh-provider"
+              value={settings.dshProvider}
+              onChange={(e) =>
+                void onSaveSettings({
+                  dshProvider: e.target.value as WorkbenchSettings['dshProvider'],
+                })
+              }
+            >
+              <option value="deepseek-account">DeepSeek</option>
+              <option value="deepseek-official">{t.official}</option>
+            </select>
+          </label>
+        )}
+        {showCustom && (
+          <form
+            className="custom-model"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (valid) void onSaveSettings({ aiModel: draft.trim() });
+            }}
+          >
+            <label>
+              {t.customModel}
+              <input
+                maxLength={160}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                aria-invalid={!!draft && !valid}
+              />
+            </label>
+            <button className="primary" aria-label={t.save} disabled={!valid}>
+              <Check />
+            </button>
+          </form>
+        )}
+      </div>
+      <label>
+        {t.translationEngine}
+        <select
+          data-testid="translation-engine"
+          value={settings.translationEngine ?? 'ai'}
+          onChange={(e) =>
+            void onSaveSettings({ translationEngine: e.target.value === 'fast' ? 'fast' : 'ai' })
+          }
+        >
+          <option value="ai">{t.preferAi}</option>
+          <option value="fast">{t.fastTranslate}</option>
+        </select>
+      </label>
+      <small>{t.translationHint}</small>
+      <p className="engine-note">{t.engineHint}</p>
+    </section>
+  );
+}

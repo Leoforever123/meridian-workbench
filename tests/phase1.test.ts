@@ -224,7 +224,7 @@ describe('Ledger upgrades and membership', () => {
     raw.close();
     const upgraded = new MeridianDatabase(dir);
     try {
-      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(26);
+      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(27);
       expect(upgraded.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(upgraded.getItemPages('i')[0].text).toBe('Preserved');
       expect(upgraded.getItemById('i')?.transcript[0].text).toBe('Intro');
@@ -288,7 +288,7 @@ describe('Ledger upgrades and membership', () => {
     let before: ReturnType<typeof snapshot>;
     try {
       const migrations = original.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all();
-      expect(migrations.map((r) => r.version)).toEqual(Array.from({ length: 26 }, (_, i) => i + 1));
+      expect(migrations.map((r) => r.version)).toEqual(Array.from({ length: 27 }, (_, i) => i + 1));
       // These tables only exist in upgraded profiles. Fresh ledgers must not create them.
       original.db.exec(`
         CREATE TABLE messages(id TEXT PRIMARY KEY, body TEXT, is_unread INTEGER);
@@ -740,12 +740,12 @@ describe('Bilingual evidence and actions', () => {
       const item = add('watch', source('Video').id, { platform: 'youtube', partition: 'video' });
       if (upgrade) {
         db.db.exec(
-          'DROP TABLE media_playback_progress; DELETE FROM schema_migrations WHERE version=26'
+          'DROP TABLE media_playback_progress; DROP TABLE item_translations; DELETE FROM schema_migrations WHERE version>=26'
         );
         expect(db.db.prepare('SELECT MAX(version) v FROM schema_migrations').get()?.v).toBe(25);
         initializeDatabaseSchema(db.db, true);
       }
-      expect(db.db.prepare('SELECT MAX(version) v FROM schema_migrations').get()?.v).toBe(26);
+      expect(db.db.prepare('SELECT MAX(version) v FROM schema_migrations').get()?.v).toBe(27);
       const itemId = item.id;
       expect(db.getMediaProgress(itemId)).toBeNull();
       expect(db.getItemById(itemId)).toMatchObject({
@@ -809,8 +809,12 @@ describe('Bilingual evidence and actions', () => {
       { itemIds: [item.id], locale: 'zh-CN' },
       createTranslator(async () => Response.json([[['研究论文']]]))
     );
+    // Pin the offline fixture so a developer's installed CLI cannot consume quota.
+    ledger.saveWorkbenchSettings({ aiEngine: 'dsh' });
     ledger.close();
+    vi.stubEnv('MERIDIAN_DSH_BIN', path.join(dir, 'missing-dsh'));
     const worker = new LedgerWorkerClient(path.resolve('dist-electron/core/ledger-worker.js'), dir);
+    vi.unstubAllEnvs();
     try {
       const boot = await worker.call('bootstrap');
       expect(boot).toMatchObject({

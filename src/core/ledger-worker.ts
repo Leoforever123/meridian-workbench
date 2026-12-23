@@ -25,13 +25,11 @@ import {
   type UpsertItemInput,
   type UpsertSourceInput,
 } from './database.js';
-import {
-  askCopilotWithDsh,
-  type DshProgressEvent,
-  executeZeroToolDshPrompt,
-  getDshRuntimeStatus,
-  summarizeFeedItemWithDsh,
-} from './dsh-runner.js';
+import { type DshProgressEvent } from './dsh-runner.js';
+import { aiHarness } from './ai/registry.js';
+import { dshProvider } from './ai/providers/dsh.js';
+import { askCopilot, summarizeFeedItem } from './ai/tasks.js';
+import { parseMarkdownBlocks, translateItemFullText } from './pipelines/full-translate.js';
 import {
   parseYouTubeHandleCandidate,
   parseYouTubeTakeoutCsvWithStats,
@@ -150,37 +148,18 @@ async function syncSourcesBatched(
   return { syncedOk, syncFailed, syncErrors, failedSourceIds, succeededSourceIds, failures };
 }
 
-let health: Awaited<ReturnType<typeof getDshRuntimeStatus>> | undefined;
-let checking: Promise<NonNullable<typeof health>> | undefined;
-function checkDsh() {
-  const settings = db.getWorkbenchSettings();
-  if (!checking) {
-    const request = getDshRuntimeStatus(settings)
-      .then((status) => {
-        if (checking === request) health = status;
-        return status;
-      })
-      .finally(() => {
-        if (checking === request) checking = undefined;
-      });
-    checking = request;
-  }
-  return checking;
-}
+const execute = aiHarness.execute.bind(aiHarness);
 
 function upgradeFor(requestId: number): Upgrade | undefined {
-  if (!health?.available || !health.zeroToolVerified || !health.accountReady) return undefined;
-  const settings = db.getWorkbenchSettings();
+  // Screenshot runs must never spend the user's agent quota on fixture highlights.
+  if (resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR)) return undefined;
   return async (instruction, untrustedContent, signal) => {
-    const result = await executeZeroToolDshPrompt({
-      instruction,
-      untrustedContent,
-      signal,
-      settings,
-      timeoutMs: 30000,
+    const result = await execute({
+      taskKind: 'synthesis', instruction, untrustedContent, signal,
+      settings: db.getWorkbenchSettings(), timeoutMs: 30000,
       onProgress: (ev) => emitProgress(requestId, { ...ev, scope: 'copilot' }),
     });
-    return result.ok ? result.text : null;
+    return result.ok ? result : null;
   };
 }
 
@@ -495,11 +474,10 @@ async function dispatch(
           : item.fulltextStatus === 'markdown_full'
             ? 'markdown_full'
             : 'abstract_only';
-      const result = await summarizeFeedItemWithDsh(item, pages, settings, (ev) =>
+      const result = await summarizeFeedItem(execute, item, pages, settings, (ev) =>
         emitProgress(requestId, { ...ev, scope: 'digest', targetId: itemId })
       );
-      const modelId =
-        result.provenance === 'dsh_live' ? settings.dshModel : 'local-extractive';
+      const modelId = result.modelId;
       const updated = db.saveItemDigest(itemId, result.digestMd, result.provenance, modelId, {
         locale: settings.locale,
         fulltextStatus: effectiveStatus,
@@ -573,7 +551,8 @@ async function dispatch(
               } | summary=${it.summaryText.slice(0, 180)}`
           )
           .join('\n');
-        const filterRes = await executeZeroToolDshPrompt({
+        const filterRes = await execute({
+          taskKind: 'discovery',
           instruction:
             '你是用户的自主推荐过滤器。审查下方候选技术/学术条目，剔除标题党或低信息量内容，为保留项写一句≤28字的推荐依据，为剔除项写一句剔除原因。严格输出 JSON 数组：`[{"id":"...","verdict":"kept"|"filtered_out","rationale":"..."}]`。',
           untrustedContent: batchSummary,
@@ -598,6 +577,7 @@ async function dispatch(
                 if (found?.discovery && (v.verdict === 'kept' || v.verdict === 'filtered_out')) {
                   const nextDisc = {
                     ...found.discovery,
+                    provenance: filterRes.provenance, modelId: filterRes.modelId,
                     dshVerdict: v.verdict,
                     dshRationale: v.rationale?.trim() || found.discovery.dshRationale,
                   };
@@ -653,7 +633,7 @@ async function dispatch(
           aborter.signal
         );
         const grounded = item
-          ? await askCopilotWithDsh({
+          ? await askCopilot(execute, {
               item,
               question,
               pages: db.getItemPages(item.id),
@@ -668,7 +648,7 @@ async function dispatch(
                 }),
             })
           : undefined;
-        const res = grounded ?? { answer: result.markdown, provenance: result.provenance };
+        const res = grounded ?? { answer: result.markdown, provenance: result.provenance, modelId: result.modelId };
 
         // Never recreate purged Copilot threads if `purgeCopilotHistory` ran while analysis was in flight!
         if (aborter.signal.aborted || copilotPurgeGeneration !== startPurgeGen) {
@@ -688,17 +668,17 @@ async function dispatch(
           suppliedPages: grounded?.suppliedPages,
           citations: result.citations,
           provenance: res.provenance,
-          modelId: res.provenance === 'dsh_live' ? settings.dshModel : 'local-extractive',
+          modelId: res.modelId,
           createdAt: new Date().toISOString(),
         };
 
-        const thread = db.appendCopilotMessages(contextKind, contextId, settings.dshModel, [
+        const thread = db.appendCopilotMessages(contextKind, contextId, res.modelId ?? res.provenance, [
           userMsg,
           assistantMsg,
         ]);
         return {
           thread,
-          provenance: res.provenance,
+          provenance: res.provenance, modelId: res.modelId,
           citations: result.citations,
           fallbackReason: grounded?.fallbackReason,
         };
@@ -727,20 +707,32 @@ async function dispatch(
 
     case 'saveWorkbenchSettings': {
       const patch = (params.settings ?? {}) as Partial<WorkbenchSettings>;
-      const before = db.getWorkbenchSettings();
-      const saved = db.saveWorkbenchSettings(patch);
-      if (before.dshModel !== saved.dshModel || before.dshProvider !== saved.dshProvider) {
-        checking = undefined;
-        health = undefined;
-      }
-      return saved;
+      return db.saveWorkbenchSettings(patch);
     }
+
+    case 'listEngines':
+      return aiHarness.listEngineStatuses(db.getWorkbenchSettings(), { forceRefresh: params.forceRefresh === true });
+
+    case 'translateItemFullText':
+      return translateItemFullText(db, {
+        itemId: String(params.itemId),
+        targetLocale: params.targetLocale === 'en-US' || params.targetLocale === 'zh-CN' ? params.targetLocale : db.locale,
+        force: params.force === true,
+      });
 
     case 'saveDiscoverySettings':
       return db.saveDiscoverySettings(params.settings as Partial<DiscoverySettings>);
 
-    case 'getDshStatus':
-      return checkDsh();
+    case 'getDshStatus': {
+      const settings = db.getWorkbenchSettings();
+      const status = await aiHarness.getStatus(dshProvider, settings);
+      return {
+        available: status.available, version: status.version, zeroToolVerified: status.available,
+        provider: settings.dshProvider, model: ['dsh', 'auto'].includes(settings.aiEngine)
+          ? settings.aiModel ?? settings.dshModel : settings.dshModel,
+        accountReady: status.accountReady, detail: status.detail,
+      };
+    }
 
     case 'seedVisualGateFixtures': {
       if (resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR) === null) {
@@ -791,7 +783,7 @@ async function dispatch(
         return db.upsertItem(input);
       };
 
-      upsertVisualFixtureIfUnprotected({
+      const video = upsertVisualFixtureIfUnprotected({
         sourceId: seedIds.get('uid:25876945') ?? null,
         platform: 'bilibili',
         canonicalExternalId: 'vg-fixture:bili:BV1MeridianVisual01',
@@ -806,6 +798,8 @@ async function dispatch(
         contentMd:
           '## 视频技术要点\n\n- **零拷贝环形缓冲**：通过 `BPF_MAP_TYPE_RINGBUF` 降低内核态到用户态切换开销。\n- **视频画质**：保留登录状态后，可继续使用会员高清画质。',
       });
+
+      if (video) db.saveMediaProgress({ itemId: video.id, positionSec: 592, durationSec: 1480 });
 
       const wsjPod = upsertVisualFixtureIfUnprotected({
         sourceId: seedIds.get('rss:https://video-api.wsj.com/podcast/rss/wsj/the-journal') ?? null,
@@ -871,6 +865,25 @@ async function dispatch(
         ].join('\n'),
       });
       if (nlItem) {
+        const blocks = parseMarkdownBlocks(nlItem.contentMd);
+        for (const block of blocks) {
+          if (block.kind === 'heading') block.translated = '## 1. 自主设置推荐权重';
+          else if (block.source.startsWith('Unlike')) {
+            block.translated = '每条候选内容 $x$ 都按公开的公式评分。深度、时效与新颖度的权重之和为 1。';
+          } else if (block.translatable) {
+            block.translated = block.source.replace('Dimension', '维度').replace('Technical Depth', '技术深度')
+              .replace('Weight Symbol', '权重符号').replace('Signal Definition', '信号定义').replace('Verification', '验证方式')
+              .replace('Code, math & long-form structural density', '代码、公式与长文的结构密度')
+              .replace('Deterministic', '确定性计算').replace('Exponential half-life decay from publication', '按发布时间计算半衰期')
+              .replace('Timestamped', '时间戳').replace('Inverse overlap against existing subscriptions', '与已有订阅的差异程度')
+              .replace('FTS5 Lexical', 'FTS5 词汇匹配').replace('Recency', '时效').replace('Novelty', '新颖度');
+          }
+        }
+        db.saveItemTranslation({
+          itemId: nlItem.id, revision: nlItem.revision!, targetLocale: 'zh-CN', blocks,
+          translatedMd: blocks.map(b => b.translated ?? b.source).join('\n\n'),
+          provenance: 'fast-translate', modelId: null, updatedAt: nowIso,
+        });
         db.saveItemDigest(
           nlItem.id,
           '- **推荐偏好**：深度、时效与新颖度的权重合计为 100%。\n- **图片隐私**：点击后才会加载外部图片。',

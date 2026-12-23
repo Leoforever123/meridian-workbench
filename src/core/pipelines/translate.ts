@@ -36,10 +36,13 @@ export function unmaskProtectedTerms(text: string, tokens: Map<string, string>) 
 }
 
 const MAX_BYTES = 128 * 1024;
-async function requestTranslation(input: string, transport: Transport, signal: AbortSignal) {
+export async function requestTranslation(
+  input: string, transport: Transport, signal: AbortSignal, locale: Locale = 'zh-CN'
+) {
   const { masked, tokens } = maskProtectedTerms(input);
   const url =
-    'https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=' +
+    'https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=' +
+    (locale === 'en-US' ? 'en' : 'zh-CN') + '&dt=t&q=' +
     encodeURIComponent(masked);
   const res = await transport(url, {
     credentials: 'omit',

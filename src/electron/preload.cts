@@ -107,6 +107,8 @@ const meridianApi = Object.freeze<WorkbenchApi>({
   deleteHub: (payload) => ipcRenderer.invoke('meridian:v2:deleteHub', payload),
   reorderHubs: (payload) => ipcRenderer.invoke('meridian:v2:reorderHubs', payload),
   listVenues: () => ipcRenderer.invoke('meridian:v2:listVenues', {}),
+  listEngines: (payload = {}) => ipcRenderer.invoke('meridian:ai:listEngines', payload),
+  translateFull: (payload) => ipcRenderer.invoke('meridian:items:translateFull', payload),
   translateVisibleItems: (payload) => ipcRenderer.invoke('meridian:v2:translateVisibleItems', payload),
   queryStream: (payload) => ipcRenderer.invoke('meridian:v2:queryStream', payload),
   markGroupRead: (payload) => ipcRenderer.invoke('meridian:v2:markGroupRead', payload),

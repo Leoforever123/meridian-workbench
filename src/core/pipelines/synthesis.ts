@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { AiEngineId } from '../ai/types.js';
 import type { FeedItem, Locale } from '../../shared/types.js';
 import type { Analysis, Briefing, HighlightQuery, QuestionInput } from '../../shared/workbench.js';
 import type { MeridianDatabase } from '../database.js';
@@ -18,7 +19,7 @@ export type Upgrade = (
   instruction: string,
   content: string,
   signal?: AbortSignal
-) => Promise<string | null>;
+) => Promise<string | { text: string; provenance: AiEngineId; modelId: string | null } | null>;
 const label = (item: FeedItem, locale: Locale) =>
   cleanText(
     [item.venue, sourceName(item.sourceTitle || item.author || item.platform, locale)]
@@ -65,7 +66,7 @@ async function analyze(
     markdown: local,
     citations: references(items),
     locale,
-    provenance: 'local_extractive',
+    provenance: 'local_extractive', modelId: 'local-extractive',
   };
   if (!upgrade || !items.length) return result;
   const budget = Math.floor(18000 / items.length);
@@ -77,18 +78,23 @@ async function analyze(
       )
     )
     .join('\n');
-  const text = await upgrade(
+  const response = await upgrade(
     `Answer in ${locale}. ${instruction} Cite only provided evidence using [1][2] indices. No URLs, HTML or invented references.`,
     `${extra}\n${content}`,
     signal
   ).catch(() => null);
+  const text = typeof response === 'string' ? response : response?.text;
   if (
     text?.trim() &&
     validReferences(text, items.length) &&
     validate(text) &&
     !/<[^>]+>|https?:\/\//i.test(text)
   )
-    return { ...result, markdown: text.trim(), provenance: 'dsh_live' };
+    return {
+      ...result, markdown: text.trim(),
+      provenance: typeof response === 'string' ? 'dsh_live' : response!.provenance,
+      modelId: typeof response === 'string' ? null : response!.modelId,
+    };
   return result;
 }
 

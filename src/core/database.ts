@@ -15,6 +15,9 @@ import {
   type DiscoverySettings,
   DiscoverySettingsSchema,
   type FeedItem,
+  type FeedItemDetail,
+  type ItemFullTranslation,
+  type Locale,
   type MediaProgress,
   type MediaProgressInput,
   type FulltextStatus,
@@ -61,6 +64,9 @@ export const DEFAULT_WORKBENCH_SETTINGS: ResolvedSettings = {
   streamWidth: null,
   assistantWidth: null,
   theme: 'dark',
+  aiEngine: 'auto',
+  aiModel: null,
+  translationEngine: 'ai',
   dshProvider: 'deepseek-account',
   dshModel: 'deepseek-flash',
 };
@@ -662,7 +668,7 @@ export class MeridianDatabase {
       : null;
   }
 
-  getItemById(itemId: string, projection: 'full' | 'card' = 'full'): FeedItem | null {
+  getItemById(itemId: string, projection: 'full' | 'card' = 'full'): FeedItemDetail | null {
     const row = this.db
       .prepare(
         `SELECT ${CARD_COLUMNS}${projection === 'full' ? ', i.content_md, i.transcript_json' : ''}
@@ -673,7 +679,38 @@ export class MeridianDatabase {
          WHERE i.id = ?`
       )
       .get(itemId) as Record<string, unknown> | undefined;
-    return row ? this.mapItemRow(row) : null;
+    if (!row) return null;
+    const item: FeedItemDetail = this.mapItemRow(row);
+    if (projection === 'full') {
+      const cached = this.getItemTranslation(item.id, item.revision!, this.locale);
+      if (cached) item.fullTranslation = cached;
+    }
+    return item;
+  }
+
+  getItemTranslation(itemId: string, revision: number, targetLocale: Locale): ItemFullTranslation | undefined {
+    const row = this.db.prepare(
+      'SELECT * FROM item_translations WHERE item_id=? AND revision=? AND target_locale=?'
+    ).get(itemId, revision, targetLocale);
+    if (!row) return;
+    const blocks = safeJsonParse<ItemFullTranslation['blocks']>(String(row.blocks_json), []);
+    if (!Array.isArray(blocks) || !blocks.length) return;
+    return {
+      itemId, revision, targetLocale, blocks, translatedMd: String(row.translated_md),
+      provenance: row.provenance as AiProvenance,
+      modelId: row.model_id ? String(row.model_id) : null, updatedAt: String(row.updated_at),
+    };
+  }
+
+  saveItemTranslation(value: ItemFullTranslation) {
+    // Never attach a result to a changed or deleted item while a translation is in flight.
+    const saved = this.db.prepare(`
+      INSERT OR REPLACE INTO item_translations
+        (item_id, revision, target_locale, blocks_json, translated_md, provenance, model_id, updated_at)
+      SELECT id, revision, ?, ?, ?, ?, ?, ? FROM items WHERE id=? AND revision=?
+    `).run(value.targetLocale, JSON.stringify(value.blocks), value.translatedMd, value.provenance,
+      value.modelId, value.updatedAt, value.itemId, value.revision);
+    if (!saved.changes) throw new Error('Item changed during translation');
   }
 
   getItemPages(itemId: string): PaperPage[] {
@@ -901,10 +938,11 @@ export class MeridianDatabase {
     grounding?: ItemDigestGrounding | null
   ): FeedItem | null {
     const current = this.getItemById(itemId);
+    const local = provenance === 'local_extractive' || provenance === 'local-extractive';
     const resolvedModelId =
       modelId !== undefined
         ? modelId
-        : provenance === 'local_extractive'
+        : local
           ? 'local-extractive'
           : provenance === 'dsh_live'
             ? this.getWorkbenchSettings().dshModel
@@ -914,7 +952,7 @@ export class MeridianDatabase {
         ? this.getItemPages(itemId).filter((p) => p.text.trim().length > 0)
         : [];
     // Match actual sampling caps (`dsh_live` <= 14 non-blank pages, `local_extractive` <= 3 non-blank pages) (`P0-03`)
-    const suppliedCap = provenance === 'dsh_live' ? 14 : 3;
+    const suppliedCap = local ? 3 : 14;
     const defaultSuppliedPageNumbers = nonBlankPages.slice(0, suppliedCap).map((p) => p.page);
     const resolvedGrounding: ItemDigestGrounding | null =
       grounding !== undefined
@@ -931,8 +969,8 @@ export class MeridianDatabase {
                 current.fulltextStatus === 'pdf_extracted' ? defaultSuppliedPageNumbers : [],
               samplingMode:
                 current.fulltextStatus === 'pdf_extracted' && nonBlankPages.length > 0
-                  ? provenance === 'dsh_live'
-                    ? 'dsh_14p_1700c'
+                  ? !local
+                    ? 'ai_14p_1700c'
                     : 'local_extractive_3p'
                   : 'none',
               localPdfPath: current.localPdfPath,

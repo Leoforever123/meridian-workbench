@@ -638,7 +638,11 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   await click('[data-external-id="vg-fixture:bili:BV1MeridianVisual01"]');
   await testId('embed');
   await checkBar('video-stage');
+  await waitFor(() => evaluate("!!document.querySelector('.media-tab-select')"), 'warm video tab');
+  screenshots.push(await capturePng(win, outDir, '02a-embedded-video-tabs.png'));
   await testId('read');
+  await waitFor(() => evaluate(`!!document.querySelector('.reading .playback-progress') &&
+    !!document.querySelector('[data-testid="digest"] + [data-testid="translate-full"]')`), 'progress and translate action');
   screenshots.push(await capturePng(win, outDir, '02-dark-1440-videos-partition.png'));
 
   // Podcasts partition + open persistent 56px bottom PodcastAudioBar
@@ -661,6 +665,20 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   await click('[data-external-id="vg-fixture:nl:visual-gate-monograph"]');
   await sleep(260);
   screenshots.push(await capturePng(win, outDir, '04-dark-1440-newsletter-gfm-katex.png'));
+
+  await waitFor(() => evaluate(`!!document.querySelector('[data-testid="digest"] + .translation-controls')`),
+    'cached translation switcher');
+  for (const theme of ['dark', 'paper', 'matcha'] as const) {
+    if (theme !== 'dark') await setTheme(theme);
+    for (const mode of ['bilingual', 'translated']) {
+      await testId(mode);
+      await evaluate(`document.querySelector('[data-testid="${mode}-body"]').scrollIntoView({ block: 'start' })`);
+      await sleep(180);
+      screenshots.push(await capturePng(win, outDir, `04-reader-${theme}-${mode}.png`));
+    }
+  }
+  await setTheme('dark');
+  await testId('original');
 
   // Frontier Papers partition (venue pills + page-grounded [p. 1] digest)
   await clickNavKey('paper');
@@ -850,6 +868,10 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   }
   const pdfVisibleDuringSettings = mediaViews.getSnapshot().visible;
   await testId('settings-assistant');
+  await waitFor(() => evaluate("document.querySelectorAll('.engine-grid > button').length === 6"),
+    'automatic selection and five local engines');
+  screenshots.push(await capturePng(win, outDir, '06-ai-local-engines.png'));
+  await testId('engine-dsh');
   const darkSettingsInputAudit = await runContextStyleAudit(
     win,
     'dark-1440-settings-assistant',

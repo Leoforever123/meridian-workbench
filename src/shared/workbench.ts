@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { LocaleSchema, MediumSchema, type FeedItem, type Locale } from './types.js';
+import { LocaleSchema, MediumSchema, type AiProvenance, type FeedItem, type Locale } from './types.js';
 
 export const id = z.string().trim().min(1).max(256);
 export const ids = z.array(id).max(1000);
@@ -77,7 +77,8 @@ export interface Analysis {
   markdown: string;
   citations: Citation[];
   locale: Locale;
-  provenance: 'local_extractive' | 'dsh_live';
+  provenance: AiProvenance;
+  modelId?: string | null;
 }
 export interface Briefing extends Analysis {
   id: string;

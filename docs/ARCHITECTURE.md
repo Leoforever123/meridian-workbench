@@ -5,7 +5,7 @@
 **Meridian Workbench** brings subscriptions, media playback and research into one local-first desktop application. Users decide what enters their daily reading queue, what to explore separately and which sources to use as evidence.
 
 1. **Local ownership.** SQLite stores subscriptions, articles, paper metadata, transcripts, reading state and research history in `meridian.sqlite`. The database uses WAL and FTS5. Downloaded PDFs live in the local `pdfs/` directory. Unsubscribing sets `subscribed = 0` and preserves starred items and digests.
-2. **Algorithm Sovereignty**: Separates **Deterministic Subscriptions** (Bilibili, YouTube, WSJ Podcasts, Newsletters, **USENIX OSDI / NSDI** & **arXiv**) from a reproducible **Autonomous Discovery Engine** with explicit `[0, 1]` feature normalization, simplex-normalized user weights, and transparent DeepSeek Harness (`dsh`) rationale annotations.
+2. **Algorithm Sovereignty**: Separates **Deterministic Subscriptions** (Bilibili, YouTube, WSJ Podcasts, Newsletters, **USENIX OSDI / NSDI** & **arXiv**) from a reproducible **Autonomous Discovery Engine** with explicit `[0, 1]` feature normalization, simplex-normalized user weights, and rationale annotations from the selected AI engine.
 3. **Defense-in-Depth Trust & Privacy Boundaries**:
    - **Zero-tool analysis** runs DeepSeek Harness in an empty temporary directory with telemetry, session logging and persistence disabled. Meridian verifies the composed configuration and guards the model-facing tool registry at runtime. Any failed check triggers local extraction.
    - **Split Browser Partitions**: Authenticated media playback uses `persist:meridian-media` under a strict domain allowlist; academic PDF viewing uses an isolated, cookie-free ephemeral partition (`meridian-pdf-ephemeral`) plus a read-only `meridian-pdf://` custom protocol scoped solely to `MERIDIAN_DATA_DIR/pdfs/`.
@@ -43,7 +43,7 @@
 │  │  • DNS-Pinned SSRF-Safe HTTP Fetcher (RSS/Atom, USENIX, OpenAlex, arXiv, HN)     │  │
 │  │  • `linkedom` + `@mozilla/readability` + `turndown` + `pdftotext -layout`        │  │
 │  │  • Reproducible Discovery Scorer + Local Deterministic Extractive Summarizer     │  │
-│  │  • Hardened Zero-Tool `dsh` Runner (`DSH_TELEMETRY_DISABLED=1`, empty `mkdtemp`) │  │
+│  │  • AI harness registry · dsh/Cordis, Codex, Claude Code, agy and Gemini CLI     │  │
 │  └──────────────────────────────────────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -75,16 +75,48 @@
 
 ---
 
-## 4. Hardened DeepSeek Harness (`@deepseek-ai/dsh`) Contract
+### 3.3 Instant Warm Media Tab Pool
 
-### 4.1 Zero-tool headless analysis
+`MediaViewsManager` keeps up to five live media views by default. A matching item or video can reuse its loaded view. Activating a tab updates its recency, hides and pauses the previous player, and applies the current geometry and occlusion rules. The least recently used tab retires when the pool overflows. Closing the active tab selects the most recently used survivor. The PDF viewer stays separate.
 
-Meridian runs `dsh --profile headless --patch meridian-safe.patch.yml --json --permission-mode read-only --approval-policy never -` in an empty per-run directory. It sets `DSH_TELEMETRY_DISABLED=1`, removes SOCKS values from `ALL_PROXY` and `all_proxy`, and keeps the patch and I/O files outside the working directory.
+Playback samples update `media_playback_progress` and the renderer's progress bars. A cold load seeks only for positions of at least five seconds and more than ten seconds before the end. A player that is already seeking or has started beyond the initial seconds retains control.
+
+## 4. Modular AI harness
+
+### 4.1 Provider registry and execution policy
+
+The ledger worker holds one `AiHarnessRegistry` from `src/core/ai/registry.ts`. The same execution path serves digests, item and scoped Copilot questions, highlights refresh, comparisons, domain actions, Hub briefings, discovery filtering and reader translation. Existing prompt packs remain data. They cannot register executable modules. The renderer can list engines through `meridian:ai:listEngines` and save validated preferences. It cannot submit binaries, plugin policies, tool names or module paths.
+
+Automatic selection tries `dsh`, `codex`, `claude`, `agy`, then `gemini`, requiring both availability and account readiness. Manual selection pins the requested engine. The registry shares probes for 30 seconds and supports forced refresh. Account checks use local login markers or provider configuration and do not verify remote quota. Unavailable engines and failed completions leave the local extract or deterministic discovery score in place. Analysis results retain their actual provider and model. A null model means the CLI chose its configured default.
+
+All providers accept bounded, delimiter-escaped `<UNTRUSTED_CONTENT>` on stdin in an empty working directory. The CLI adapters inherit the user's agent configuration. Codex runs ephemeral read-only exec, disables approval prompts and prefers the final answer file over stdout. Claude runs print mode with an empty tool list and no session persistence. Antigravity and Gemini use sandboxed plan mode. These read-only modes can expose read tools. The capability flags distinguish them from the dsh zero-tool guard. Temporary prompts, output files and working directories are removed after completion, timeout or cancellation.
+
+### 4.2 Cordis extensions
+
+Only trusted code in the worker calls `registerHarnessPlugin()`. A registration declares a provider, an ID and optional YAML overlays, absolute module paths, allowed tool names or provider-specific tool definitions. Registration alone never changes a prompt. The caller explicitly attaches IDs and selects `read-only-plugins` or `trusted-plugins`. The first accepts only registrations marked read-only. The provider must advertise plugin support. For example, a worker extension can register a reviewed module and attach it to an action.
+
+```ts
+const unregister = aiHarness.registerHarnessPlugin({
+  id: 'library-search', provider: 'dsh', readOnly: true,
+  pluginModules: [absoluteModulePath], allowedTools: ['library_lookup'],
+});
+const result = await aiHarness.execute({
+  settings, taskKind: 'plugin', instruction, untrustedContent,
+  pluginIds: ['library-search'], policy: { mode: 'read-only-plugins' },
+});
+unregister();
+```
+
+The dsh adapter starts with the privacy and disabled-tool baseline. It appends repeatable `--patch` layers, inserts the modules and installs the `allowed-tools.mjs` dispatch guard. Modules are trusted code running inside dsh. The tool allowlist controls model calls and does not isolate module code. Ordinary requests default to `zero-tool` and reject plugin attachments.
+
+### 4.3 Zero-tool headless analysis
+
+Meridian runs `dsh --profile headless --patch meridian-base.patch.yml --json --permission-mode read-only --approval-policy never -` in an empty per-run directory. It sets `DSH_TELEMETRY_DISABLED=1`, removes SOCKS values from `ALL_PROXY` and `all_proxy`, and keeps the patch and I/O files outside the working directory.
 
 - **Configuration** comes from `buildZeroToolCordisPatchYaml()` in `src/core/dsh-runner.ts`. Each run checks the composed `--dump-config` tree against the 22 shared rows and requires at least one of `tool-working-directory` and `working-directory-context`. Each monitored row present must occur once with `disabled: true`, including `upstream-skills` when available. Every other `tool-*` and `mcp-*` row must also be disabled except `tool-executor-native`, `tool-executor-ptc`, `tool-registry-native` and `tool-registry-ptc`.
 - **Session privacy** requires disabling `session-log-deepseek`, `session-persistence-jsonl`, `session-checkpoint-policy`, `session-data-persisted` and `session-projection-cache` wherever present. The projection cache can write prompt text independently of JSONL. In 0.3, the agent loop still requires `sessionData`. Meridian supplies it through `src/dsh-plugin/memory-session-data.mjs`, which creates array-backed logs and refuses to reopen stored sessions.
 - **Runtime enforcement** comes from `src/dsh-plugin/zero-tool-guard.mjs`. The guard denies execution and blocks registration, inclusion and dispatch. It requires an empty array from `definitions()` on 0.2 or `getAll()` on 0.3. Only the first internal `getAll()` probe may defer `ToolRegistryUnavailableError` while the native registry initializes. Public lookups, registry changes, readiness, and turn and step starts all remain strict. A violation exits with code 78.
-- **Model settings** enable credentials and authorization for the selected provider. Meridian sets `agent-default-model` to `deepseek-flash` or `deepseek-v4-pro`, with low reasoning effort for fast digests and high effort for deep paper critiques. The system prompt instructs the model to treat `<UNTRUSTED_CONTENT>` blocks as inert data.
+- **Model settings** enable credentials and authorization for the selected provider. Meridian sets `agent-default-model` to the custom model or the saved `deepseek-flash` or `deepseek-v4-pro` preset, with low reasoning effort for fast digests and high effort for deep paper critiques. The system prompt instructs the model to treat `<UNTRUSTED_CONTENT>` blocks as inert data.
 - **Bounded Context & Completion Validation**:
   - The worker sanitizes untrusted text, escapes prompt delimiters and limits each item or paper extract to 24,000 characters.
   - Output parser emits **step-committed NDJSON progress phases** (`turn_start` → `thinking` → `text` → `final`) to the UI and accepts a result **ONLY** when child exit code `=== 0` AND a `final` event arrives with `reason.kind === 'completed'`. Any non-zero exit, timeout (`45s`), `ACCOUNT_SIGN_IN_REQUIRED`, or `reason.kind === 'error'` transparently triggers the local deterministic extractive analyzer and badges the output `Local Extractive` (with actionable status reason).
@@ -115,6 +147,12 @@ Operates strictly against verified provider origins inside `persist:meridian-med
 
 ---
 
+### 5.3 Full-text and bilingual translation
+
+`meridian:items:translateFull` accepts an item ID, optional target locale and optional force flag. The ledger derives the source from Markdown, the abstract, episode notes and transcript cues, or all extracted PDF pages. The reader and pipeline share remark's GFM and math syntax. Source offsets preserve the original Markdown. Only text runs are eligible for translation. Code, display math and thematic breaks remain single unpaired blocks.
+
+The AI path sends indexed JSON batches with protected formatting and terminology. The worker checks the indices, count, ordering and placeholders before reassembly. On failure it retries the document with the bounded Google Translate transport used by covers. Fast mode skips the agent. Failed or stale work is never committed. Changing engine preferences leaves existing translations available until the user selects retranslation.
+
 ## 6. Reproducible Autonomous Discovery Engine
 
 - **Explicit Mode Selection (No Implicit Threshold Flipping)**:
@@ -134,7 +172,7 @@ Operates strictly against verified provider origins inside `persist:meridian-med
 
 ## 7. Versioned SQLite Schema (`src/core/schema.ts`)
 
-The SQL below shows the base tables. Migrations 19–22 add item and source memberships, Interest Hubs, localized syntheses, immutable briefings, packs and themes. Version 24 indexes Bilibili aliases. Slots 23 and 25 remain reserved so each database records the same migration sequence through v25. Meridian leaves obsolete tables in existing profiles untouched and omits them from new databases.
+The SQL below shows the base tables. Migrations 19–22 add item and source memberships, Interest Hubs, localized syntheses, immutable briefings, packs and themes. Version 24 indexes Bilibili aliases. Slots 23 and 25 remain reserved. Version 26 adds playback progress. Version 27 replaces the original three-value digest provenance constraint while preserving prior values, including legacy dsh identifiers. It adds `item_translations` keyed by `(item_id, revision, target_locale)` with cascading deletion. The detail projection hydrates ordered blocks, translated Markdown, provenance, model and timestamp for the current locale. Stream cards omit these payloads. Meridian leaves obsolete tables in existing profiles untouched and omits them from new databases.
 
 The worker merges stored settings with defaults and exposes only keys recognized by `WorkbenchSettingsSchema`. Saving a preference preserves unknown keys in the stored JSON. The IPC schema rejects unknown keys in new settings patches.
 
@@ -190,8 +228,7 @@ CREATE TABLE IF NOT EXISTS items (
   metrics_json TEXT NOT NULL DEFAULT '{}',
   discovery_json TEXT,
   ai_digest_md TEXT,
-  ai_provenance TEXT NOT NULL DEFAULT 'none'
-    CHECK (ai_provenance IN ('none', 'dsh_live', 'local_extractive')),
+  ai_provenance TEXT NOT NULL DEFAULT 'none',
   is_read INTEGER NOT NULL DEFAULT 0,
   is_starred INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -243,4 +280,4 @@ CREATE TABLE IF NOT EXISTS copilot_threads (
 
 1. **Runtime and security checks** cover `node:sqlite` (WAL, FTS5 and triggers) in packaged Electron 40+, Cordis preflight, and offline headless turns with zero advertised tools and no session files. Adversarial RSS tests check for sensitive file reads and outbound tool calls. DNS-pinned SSRF tests cover loopback, IPv4-mapped IPv6, RFC1918, link-local and redirect-rebinding targets.
 2. **Data Integrity & Grounding Gate**: Verify duplicate-channel sync idempotency, soft-unsubscribe preservation of starred items, VTT/SRT timed vs untimed podcast provenance labeling, and `pdftotext` page-grounded OSDI/NSDI/arXiv digest extraction.
-3. **Electron UI checks** cover contrast, responsive layouts, CJK input and shortcut handling, keyboard focus restoration, and screenshots of the reader, media player, PDF viewer and settings.
+3. **Electron UI checks** cover contrast, responsive layouts, CJK input and shortcut handling, keyboard focus restoration, bilingual and translated reading, warm video tabs, playback progress, the PDF viewer and all five engine cards.

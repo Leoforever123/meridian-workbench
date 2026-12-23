@@ -1,3 +1,5 @@
+import type { AiEngineId } from '../../core/ai/types.js';
+import { engineNames, provenanceLabel } from '../ai.js';
 import { useStrings } from '../i18n/index.js';
 import type { QuestionInput } from '../../shared/workbench.js';
 import { X, Sparkles } from 'lucide-react';
@@ -5,7 +7,6 @@ import React from 'react';
 import type { DshUiProgressPayload } from '../../shared/ipc-contract.js';
 import type {
   CopilotMessage,
-  DshStatusInfo,
   FeedItem,
   WorkbenchSettings,
 } from '../../shared/types.js';
@@ -26,7 +27,7 @@ export interface CopilotPaneProps {
   selectedItem: FeedItem | null;
   contextMode: QuestionInput['contextKind'];
   thread: CopilotMessage[];
-  dshStatus: DshStatusInfo | null;
+  engine?: AiEngineId;
   dshProgress: DshUiProgressPayload | null;
   settings: WorkbenchSettings;
   isAsking: boolean;
@@ -49,7 +50,7 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
   selectedItem,
   contextMode,
   thread,
-  dshStatus,
+  engine,
   dshProgress,
   settings,
   isAsking,
@@ -99,7 +100,7 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
       <header className="row">
         <Sparkles size={16} />
         <strong>{t.assistant}</strong>
-        <span className="muted">{dshStatus?.accountReady ? t.ready : t.local}</span>
+        <span className="muted">{engine ? engineNames[engine] : t.engineLocal}</span>
         <button className="push" aria-label={t.close} onClick={onClose}>
           <X />
         </button>
@@ -145,7 +146,7 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
                 m.content
               ) : (
                 <>
-                  <small>{m.provenance === 'dsh_live' ? t.live : t.local}</small>
+                  <small>{provenanceLabel(m.provenance, t, m.modelId)}</small>
                   {prompt?.role === 'user' && m.locale !== settings.locale && (
                     <button
                       disabled={isAsking}
@@ -205,14 +206,14 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
           }}
         />
         <div className="row">
-          <select
+          {engine === 'dsh' && !settings.aiModel ? <select
             aria-label={t.model}
             value={settings.dshModel}
             onChange={(e) => onChangeModel(e.target.value as WorkbenchSettings['dshModel'])}
           >
             <option value="deepseek-flash">V4.1-Flash</option>
             <option value="deepseek-v4-pro">V4-Pro</option>
-          </select>
+          </select> : engine && <small>{settings.aiModel ?? t.defaultModel}</small>}
           <button disabled={isAsking || !draft.trim()} className="push primary">
             {draft && failed[contextKey] === draft ? t.retryAsk : t.send}
           </button>

@@ -1,3 +1,5 @@
+import type { AiEngineStatus } from '../core/ai/types.js';
+import type { AiProvenance, FeedItemDetail, ItemFullTranslation, Locale } from './types.js';
 import type { LedgerApi } from '../core/pipelines/actions.js';
 import type { MarkdownInput, QuestionInput, Citation } from './workbench.js';
 import type {
@@ -146,7 +148,9 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
     searchQuery?: string;
     limit?: number;
   }): Promise<FeedItem[]>;
-  getItem(itemId: string): Promise<FeedItem | null>;
+  getItem(itemId: string): Promise<FeedItemDetail | null>;
+  listEngines(payload?: { forceRefresh?: boolean }): Promise<AiEngineStatus[]>;
+  translateFull(payload: { itemId: string; targetLocale?: Locale; force?: boolean }): Promise<ItemFullTranslation>;
   markItemRead(
     itemId: string,
     isRead?: boolean
@@ -181,7 +185,8 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
   askCopilot(payload: QuestionInput): Promise<{
     citations?: Citation[];
     thread: CopilotMessage[];
-    provenance: 'none' | 'dsh_live' | 'local_extractive';
+    provenance: AiProvenance;
+    modelId?: string | null;
     fallbackReason?: string;
   }>;
   purgeCopilotHistory(): Promise<{ ok: boolean }>;

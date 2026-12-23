@@ -73,6 +73,7 @@ function fixture() {
   put('dist-electron/core/dsh-runner.js', "import {spawn} from 'node:child_process'");
   put('src/dsh-plugin/zero-tool-guard.mjs', 'export function apply() {}');
   put('src/dsh-plugin/memory-session-data.mjs', 'export function apply() {}');
+  put('src/dsh-plugin/allowed-tools.mjs', 'export function apply() {}');
   put(
     'dist/index.html',
     '<script type="module" src="./app.js"></script><link rel="stylesheet" href="./app.css">'
@@ -126,6 +127,7 @@ describe('Production graph', () => {
       'dist-electron/electron/late.mjs',
       'src/dsh-plugin/zero-tool-guard.mjs',
       'src/dsh-plugin/memory-session-data.mjs',
+      'src/dsh-plugin/allowed-tools.mjs',
     ])
       fs.unlinkSync(path.join(root, file));
     put('dist/chunk.js', 'const =');
@@ -142,6 +144,7 @@ describe('Production graph', () => {
       'late.mjs',
       'zero-tool-guard',
       'memory-session-data',
+      'allowed-tools',
       'syntax error',
       'missing.cjs',
       'not-found.cjs',

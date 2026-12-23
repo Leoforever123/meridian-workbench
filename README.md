@@ -1,6 +1,6 @@
 # Meridian Workbench v0.3.0 · 子午线个人工作台
 
-Meridian is a local-first desktop workbench for managing your attention across feeds, papers, videos and podcasts. Choose your sources, group them by research interest and follow citations back to the original material. Your library and reading history live in SQLite. Summaries and research actions work offline with locally available text. DeepSeek Harness (DSH) is optional.
+Meridian is a local-first desktop workbench for managing your attention across feeds, papers, videos and podcasts. Choose your sources, group them by research interest and follow citations back to the original material. Your library and reading history live in SQLite. Summaries and research actions work offline with locally available text. For AI work, Meridian can use DeepSeek Harness (dsh), OpenAI Codex, Claude Code, Antigravity or Gemini CLI.
 
 ## Find your way around
 
@@ -52,18 +52,25 @@ Copy Markdown, save a `.md` file or archive it to the notes folder set in Settin
 
 - Bilibili and YouTube use the embedded player. In fullscreen, use the left edge to show the stream and the right edge to show the Assistant. Press `Esc` to return to the embedded view. Direct video enclosures open externally over public HTTPS. Audio enclosures use the persistent player. Timed transcripts support seeking.
 - Articles render Markdown, tables, code and math. External images load on demand.
+- Select **Translate / 翻译** beside **Summarize / 生成摘要** to translate the available text into the interface language (Simplified Chinese or English). This includes articles, abstracts, extracted papers, video notes, podcast descriptions and transcripts. Switch between **Original / 原文**, **Bilingual / 双语对照** and **Translated / 译文**. Code and display math appear once. Hover over the refresh icon to see the engine and click it to regenerate.
+- The **Instant Warm Media Tab Pool** keeps up to five video tabs ready to resume. Switching pauses the hidden player. Returning to a warm tab reuses its view. Meridian records playback position in SQLite and shows a progress bar on the card and in the reader.
 - Linked papers support PDF text extraction with Poppler, page-grounded summaries and a separate cookie-free PDF viewer. Papers without a PDF link open the conference page.
 
 ## Settings and local data
 
-**General & reading / 常规与阅读** controls cover translation, the notes folder and pane resets. **Assistant / AI 助手** shows whether DSH is available and lets you choose a provider and model or clear local assistant history.
+**General & reading / 常规与阅读** controls automatic cover translation, the notes folder and pane resets. **Assistant / AI 助手** shows version and login indicators for each engine. Sign in using your preferred CLI, then choose **Check again / 重新检测**. Auto selects the first ready engine in the order **dsh → Codex → Claude → agy → Gemini**. Select a card to pin one engine. Choose a preset, enter a custom model ID, or keep the agent's configured default. dsh retains its own provider and model preferences.
 
-Meridian 0.3.0 opens existing schema v25 libraries in place. Your subscriptions, saved items, Interest Hubs, installed packs and Copilot threads stay in the same database. The existing 30-day retention policy for assistant history still applies.
+Meridian starts the installed binaries with their existing account configuration and quota. If a CLI is configured with an API key or a custom provider, that provider's billing applies. The CLI may send prompts and source text to its service. To override binary discovery, set `MERIDIAN_DSH_BIN`, `MERIDIAN_CODEX_BIN`, `MERIDIAN_CLAUDE_BIN`, `MERIDIAN_AGY_BIN` or `MERIDIAN_GEMINI_BIN`. On Arch, Meridian prefers `/usr/bin/codex` and then `~/.local/bin/codex-original` ahead of the TUI wrapper.
+
+**Full-text translation** defaults to the active AI engine. Choosing fast translation, an unavailable agent, or an invalid AI response sends prose to Google Translate. This explicit reader action is independent of the automatic cover setting. A completed translation reopens from SQLite for the same item revision and language. Failed retries leave the previous copy intact.
+
+Meridian 0.3.0 upgrades existing libraries in place to schema v27. Your subscriptions, saved items, Interest Hubs, installed packs and Copilot threads stay in the same database. The existing 30-day retention policy for assistant history still applies.
 
 ## Runtime & Isolation Design
 
 - **Renderer & Preload Configuration**: All Electron `BrowserWindow` and `WebContentsView` instances run with `sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, navigation/popup allowlists, and origin-checked IPC push channels.
-- **Zero-tool analysis** runs DeepSeek Harness 0.2.x or 0.3.x in an empty temporary workspace. Meridian checks the composed Cordis configuration before each prompt, disables session logging and persistence, and requires an empty tool registry throughout the run. If a check fails or credentials are unavailable, Meridian uses local extractive summarization (`local_extractive`).
+- **Zero-tool analysis** runs DeepSeek Harness 0.2.x or 0.3.x in an empty temporary workspace. Meridian checks the composed Cordis configuration before each prompt, disables session logging and persistence, and requires an empty tool registry throughout the run. Ordinary dsh tasks always use this guard. Trusted worker code can register Cordis patches and modules for separate, explicitly selected plugin actions.
+- **CLI agents** run in empty temporary directories with prompts on standard input. Claude disables tools. Codex uses a read-only sandbox, while agy and Gemini use sandboxed plan mode. Read-only agents may still have read tools. When no selected engine is ready or a task fails, summaries and research actions use deterministic local extraction.
 - **Public-IP-Pinned Outbound Fetches**: Feed, transcript, and PDF fetches resolve DNS upfront, filter private/loopback/link-local ranges on every redirect hop, and bind sockets to the resolved public IP.
 
 ---
@@ -74,8 +81,8 @@ Meridian 0.3.0 opens existing schema v25 libraries in place. Your subscriptions,
 # Required runtime packages on Arch / CachyOS:
 sudo pacman -S nodejs npm electron40 poppler
 
-# Optional: DeepSeek Harness CLI (@deepseek-ai/dsh) for live cloud AI digests & copilot
-# (If not installed or not signed in, Meridian automatically uses local extractive mode)
+# Optionally install and sign in to one or more agents
+# dsh (@deepseek-ai/dsh), codex, claude, agy, gemini
 ```
 
 ---
