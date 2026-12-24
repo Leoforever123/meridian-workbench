@@ -11,6 +11,8 @@ import type {
   WorkbenchSettings,
 } from '../../shared/types.js';
 
+import { isGitHubRelease, isPaper } from '../../shared/reading.js';
+import type { Plugins } from './Research.js';
 import { MarkdownArticle } from './MarkdownArticle.js';
 import { useDialogFocusTrap } from './Overlays.js';
 
@@ -28,12 +30,16 @@ export interface CopilotPaneProps {
   contextMode: QuestionInput['contextKind'];
   thread: CopilotMessage[];
   engine?: AiEngineId;
+  defaultModel?: string | null;
+  plugins: Plugins;
+  selection: FeedItem[];
+  visibleCards: FeedItem[];
   dshProgress: DshUiProgressPayload | null;
   settings: WorkbenchSettings;
   isAsking: boolean;
   onChangeContextMode: (mode: QuestionInput['contextKind']) => void;
   onChangeModel: (model: WorkbenchSettings['dshModel']) => void;
-  onAskQuestion: (question: string) => Promise<boolean>;
+  onAskQuestion: (question: string, hubItemIds?: string[]) => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -51,6 +57,10 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
   contextMode,
   thread,
   engine,
+  defaultModel,
+  plugins,
+  selection,
+  visibleCards,
   dshProgress,
   settings,
   isAsking,
@@ -78,6 +88,25 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
     return null;
   }
 
+  const scopeItems =
+    contextMode === 'selection' ? selection :
+    contextMode === 'hub' ? visibleCards :
+    contextMode === 'item' && selectedItem ? [selectedItem] : [];
+  const academic = contextMode === 'venue' || scopeItems.some(isPaper);
+  const isDeveloperItem = (item: FeedItem) => isGitHubRelease(item) || item.platform === 'github';
+  const developer = scopeItems.some(isDeveloperItem);
+  const actions = plugins.flatMap(({ enabled, manifest }) => {
+    if (!enabled || (contextMode === 'item' && !selectedItem)) return [];
+    if (manifest.id === 'academic' && !academic) return [];
+    if (manifest.id === 'developer' && !developer) return [];
+    return manifest.actions.map((action) => {
+      const id = manifest.id + ':' + action.id;
+      if (id === 'academic:evaluate') return { id, title: t.evaluate, prompt: t.evaluatePrompt };
+      if (id === 'developer:upgrade') return { id, title: t.upgrade, prompt: t.upgradePrompt };
+      return { ...action, id };
+    });
+  });
+
   const submit = () => {
     if (draft.trim() && !isAsking) {
       void onAskQuestion(draft.trim()).then((ok) => {
@@ -100,7 +129,7 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
       <header className="row">
         <Sparkles size={16} />
         <strong>{t.assistant}</strong>
-        <span className="muted">{engine ? engineNames[engine] : t.engineLocal}</span>
+        <span className="muted" data-testid="engine-badge">{engine ? engineNames[engine] : t.engineLocal}</span>
         <button className="push" aria-label={t.close} onClick={onClose}>
           <X />
         </button>
@@ -130,6 +159,24 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
               onClick={() => onAskQuestion(prompt)}
             >
               {prompt}
+            </button>
+          ))}
+          {actions.map((a) => (
+            <button
+              key={a.id}
+              className="filter-pill"
+              data-testid={'action-' + a.id}
+              disabled={isAsking}
+              onClick={() => {
+                const match = a.id === 'academic:evaluate' ? isPaper :
+                  a.id === 'developer:upgrade' ? isDeveloperItem : undefined;
+                const ids = contextMode === 'hub' && match
+                  ? visibleCards.filter(match).slice(0, 50).map((item) => item.id)
+                  : undefined;
+                void onAskQuestion(a.prompt, ids);
+              }}
+            >
+              {a.title}
             </button>
           ))}
         </div>
@@ -213,7 +260,7 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
           >
             <option value="deepseek-flash">V4.1-Flash</option>
             <option value="deepseek-v4-pro">V4-Pro</option>
-          </select> : engine && <small>{settings.aiModel ?? t.defaultModel}</small>}
+          </select> : engine && <small>{settings.aiModel ?? defaultModel ?? t.defaultModel}</small>}
           <button disabled={isAsking || !draft.trim()} className="push primary">
             {draft && failed[contextKey] === draft ? t.retryAsk : t.send}
           </button>

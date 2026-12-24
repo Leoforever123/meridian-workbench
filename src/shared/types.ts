@@ -207,6 +207,17 @@ export const WorkbenchSettingsSchema = z.object({
 });
 export type WorkbenchSettings = z.input<typeof WorkbenchSettingsSchema>;
 
+// Older settings may pair Auto with a model chosen for a different provider.
+export function modelOverride(
+  settings: WorkbenchSettings,
+  engine: (typeof AI_ENGINES)[number] | undefined,
+  models: readonly string[] = []
+) {
+  const { aiEngine = 'auto', aiModel } = settings;
+  if (!aiModel || !engine) return null;
+  return aiEngine === engine || (aiEngine === 'auto' && models.includes(aiModel)) ? aiModel : null;
+}
+
 export type ResolvedSettings = z.output<typeof WorkbenchSettingsSchema>;
 
 export interface AmbiguousPodcastCandidate {

@@ -42,6 +42,7 @@ export interface AiEngineStatus {
   available: boolean;
   capabilities: AiHarnessCapabilities;
   models: readonly string[];
+  defaultModel?: string | null;
   detail: string;
 }
 

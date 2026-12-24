@@ -1,6 +1,6 @@
 {
   "name": "meridian-workbench",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "Local-first workbench for personal information, media, and research powered by Electron 40+ and DeepSeek Harness",
   "type": "module",

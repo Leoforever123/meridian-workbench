@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { untrustedQuestion } from '../ai/process.js';
 import type { AiEngineId } from '../ai/types.js';
 import type { FeedItem, Locale } from '../../shared/types.js';
 import type { Analysis, Briefing, HighlightQuery, QuestionInput } from '../../shared/workbench.js';
@@ -441,7 +442,7 @@ export function runDomainAction(
     upgrade,
     undefined,
     undefined,
-    plugin?.prompt
+    plugin?.prompt ? untrustedQuestion(plugin.prompt) : undefined
   );
 }
 
@@ -457,7 +458,12 @@ export async function answerQuestion(
     (t) => !/^(what|with|from|the|are|is|and|how|why|does|about|compare|this|for)$/.test(t)
   );
   let items: FeedItem[];
-  if (kind === 'selection' || kind === 'item') {
+  if (kind === 'hub' && q.itemIds) {
+    // Restrict visible-card actions to current members, even if a source was just removed.
+    const member = db.db.prepare(`SELECT 1 FROM subscribed_items a
+      JOIN hub_sources h ON h.source_id=a.source_id WHERE h.hub_id=? AND a.item_id=?`);
+    items = selectItems(db, q.itemIds.filter((itemId) => member.get(id, itemId)));
+  } else if (kind === 'selection' || kind === 'item') {
     items = selectItems(db, kind === 'item' ? [id] : (q.itemIds ?? []));
   } else {
     const scope: import('../../shared/workbench.js').StreamScope =
@@ -478,7 +484,8 @@ export async function answerQuestion(
     return terms.filter((w) => text.includes(w)).length;
   };
   const focus = terms.length ? new RegExp(terms.slice(0, 8).join('|'), 'iu') : undefined;
-  const ranked = items.sort((a, b) => score(b) - score(a)).slice(0, kind === 'selection' ? 50 : 12);
+  const limit = kind === 'selection' || (kind === 'hub' && q.itemIds) ? 50 : 12;
+  const ranked = items.sort((a, b) => score(b) - score(a)).slice(0, limit);
   const zh = locale === 'zh-CN';
   const local = ranked.length
     ? [
@@ -505,6 +512,6 @@ export async function answerQuestion(
     upgrade,
     undefined,
     signal,
-    `${history}\nQuestion: ${q.question}`
+    `${untrustedQuestion(q.question)}\n\n${history}`
   );
 }

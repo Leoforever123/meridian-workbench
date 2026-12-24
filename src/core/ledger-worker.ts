@@ -1,4 +1,4 @@
-import { feedFailure, type SyncFailure } from '../shared/types.js';
+import { feedFailure, modelOverride, type SyncFailure } from '../shared/types.js';
 import { buildBilibiliFeedUrl } from './pipelines/bilibili.js';
 import { actions } from './pipelines/actions.js';
 import { type Upgrade, answerQuestion } from './pipelines/synthesis.js';
@@ -773,8 +773,8 @@ async function dispatch(
       const status = await trackAi(() => aiHarness.getStatus(dshProvider, settings));
       return {
         available: status.available, version: status.version, zeroToolVerified: status.available,
-        provider: settings.dshProvider, model: ['dsh', 'auto'].includes(settings.aiEngine)
-          ? settings.aiModel ?? settings.dshModel : settings.dshModel,
+        provider: settings.dshProvider,
+        model: modelOverride(settings, 'dsh', status.models) ?? settings.dshModel,
         accountReady: status.accountReady, detail: status.detail,
       };
     }
@@ -875,6 +875,19 @@ async function dispatch(
           'deepseek-flash'
         );
       }
+
+      upsertVisualFixtureIfUnprotected({
+        sourceId: null,
+        platform: 'github',
+        canonicalExternalId: 'vg-fixture:github:release',
+        partition: 'newsletter',
+        metrics: { kind: 'releases' },
+        title: 'MeridianFS 2.0 · Snapshot migration',
+        url: 'https://github.com/meridian-lab/meridianfs/releases/tag/v2.0.0',
+        author: 'Meridian Lab',
+        publishedAt: new Date(Date.now() - 60_000).toISOString(),
+        summaryText: 'Version 2 removes the legacy index. Export snapshots before upgrading.',
+      });
 
       const nlItem = upsertVisualFixtureIfUnprotected({
         sourceId: seedIds.get('rss:https://blog.bytebytego.com/feed') ?? null,

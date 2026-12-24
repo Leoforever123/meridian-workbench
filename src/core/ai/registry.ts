@@ -1,4 +1,4 @@
-import { AI_ENGINES, READ_ONLY_CLI_ENGINES, type WorkbenchSettings } from '../../shared/types.js';
+import { AI_ENGINES, READ_ONLY_CLI_ENGINES, modelOverride, type WorkbenchSettings } from '../../shared/types.js';
 import type {
   AiEngineId,
   AiEngineStatus,
@@ -175,8 +175,15 @@ export class AiHarnessRegistry {
             allowedTools: policy.allowedTools ?? plugins.flatMap((p) => p.allowedTools ?? []),
           }
         : { mode: policy.mode };
-      const modelId = settings.aiModel ?? (provider.id === 'dsh' ? settings.dshModel : null);
-      return await provider.execute({ ...request, policy: effective, plugins, modelId });
+      const models = settings.aiModel && (settings.aiEngine ?? 'auto') === 'auto'
+        ? (await this.getStatus(provider, selection)).models
+        : undefined;
+      request.signal?.throwIfAborted();
+      const aiModel = modelOverride(settings, provider.id, models);
+      const modelId = aiModel ?? (provider.id === 'dsh' ? settings.dshModel : null);
+      return await provider.execute({
+        ...request, settings: { ...settings, aiModel }, policy: effective, plugins, modelId,
+      });
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : 'AI request failed' };
     }

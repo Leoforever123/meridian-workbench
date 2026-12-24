@@ -4,6 +4,7 @@ import {
   resolveDshBinary,
   resolveExecutableOnDisk,
 } from '../../dsh-runner.js';
+import { modelOverride } from '../../../shared/types.js';
 import type { AiHarnessProvider } from '../types.js';
 
 export const dshProvider: AiHarnessProvider = {
@@ -24,10 +25,7 @@ export const dshProvider: AiHarnessProvider = {
     const status = binaryPath
       ? await getDshRuntimeStatus({
           dshProvider: settings.dshProvider,
-          dshModel:
-            settings.aiEngine && !['dsh', 'auto'].includes(settings.aiEngine)
-              ? settings.dshModel
-              : (settings.aiModel ?? settings.dshModel),
+          dshModel: modelOverride(settings, 'dsh', this.defaultModels) ?? settings.dshModel,
         }, signal)
       : null;
     return {
@@ -40,6 +38,7 @@ export const dshProvider: AiHarnessProvider = {
       available: !!status?.zeroToolVerified && status.available,
       capabilities: this.capabilities,
       models: this.defaultModels,
+      defaultModel: settings.dshModel,
       detail: status?.detail ?? 'Not installed',
     };
   },

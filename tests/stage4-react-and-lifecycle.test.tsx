@@ -577,7 +577,9 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     const id = (name: string) => el('[data-testid="' + name + '"]');
     const click = async (target: string | HTMLElement) =>
       act(async () => {
-        (typeof target === 'string' ? id(target) : target).click();
+        if (typeof target !== 'string') target.click();
+        else if (target.startsWith('#')) el(target).click();
+        else id(target).click();
       });
     const key = async (key: string) =>
       act(async () => {
@@ -654,12 +656,212 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     }
   });
 
-  it('refreshes engine cards, changes models and reflects the effective engine in the top bar', async () => {
+  it('keeps three stable toolbar controls and opens every Settings destination from the palette', async () => {
+    const { db, document, win, el, id, click, key, change } = await phaseTwo();
+    try {
+      expect(Array.from(el('.fixed-controls').children, (el) => el.getAttribute('data-testid')))
+        .toEqual(['language', 'notifications-bell', 'assistant-toggle']);
+      expect(Array.from(document.querySelectorAll('.left-rail footer button'), (b) => b.id))
+        .toEqual(['rail-open-sources-btn', 'rail-open-settings-btn']);
+      expect(document.querySelector('[data-testid=add],[data-testid=theme],[data-testid=open-packs]')).toBeNull();
+      expect(id('assistant-toggle').textContent).toBe('AI 助手');
+      await click('language');
+      expect(id('assistant-toggle').textContent).toBe('Assistant');
+      await act(async () => { dispatchDomKeyDown(win, { key: 'k', ctrlKey: true }); });
+      const search = el('#palette-search-field');
+      await change(search, 'Assistant');
+      expect(id('cmd-assistant').getAttribute('aria-selected')).toBe('true');
+      expect(id('cmd-settings-assistant').getAttribute('aria-selected')).toBe('false');
+      expect(search.getAttribute('aria-activedescendant')).toBe(id('cmd-assistant').id);
+      await click(el('[role=option][aria-selected=true]'));
+      expect(id('assistant-toggle').getAttribute('aria-pressed')).toBe('true');
+      await click('assistant-toggle');
+      await click('sidebar');
+      expect(document.querySelector('.left-rail')).toBeNull();
+      for (const [command, target] of [
+        ['settings', 'settings-general'], ['settings-appearance', 'settings-appearance'],
+        ['settings-assistant', 'settings-assistant'], ['settings-extensions', 'settings-extensions'],
+        ['add', 'wizard-urlTab'],
+      ]) {
+        await act(async () => { dispatchDomKeyDown(win, { key: 'k', ctrlKey: true }); });
+        await click('cmd-' + command);
+        expect(id(target).getAttribute('aria-selected')).toBe('true');
+        expect(document.activeElement).toBe(id(target));
+        await key('Escape');
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('moves a single tab stop through both grouped rails and keeps the active pane labelled', async () => {
+    const { db, document, click, el, id, key, win } = await phaseTwo();
+    try {
+      for (const [dialog, trigger, sections] of [
+        ['settings', '#rail-open-settings-btn', ['general', 'appearance', 'assistant', 'extensions']],
+        ['wizard', '#rail-open-sources-btn', ['urlTab', 'loginTab', 'bulkTab', 'manage']],
+      ] as const) {
+        await click(trigger);
+        const nav = el('.tree-nav');
+        expect(nav.getAttribute('aria-orientation')).toBe('vertical');
+        expect(nav.querySelectorAll('.tree-group')).toHaveLength(2);
+        expect(nav.querySelectorAll('[role=tab]')).toHaveLength(4);
+        expect(id(dialog).querySelector('.segments, .action-footer')).toBeNull();
+        const check = (index: number) => {
+          const tab = id(dialog + '-' + sections[index]);
+          expect(document.activeElement).toBe(tab);
+          expect(tab.getAttribute('aria-selected')).toBe('true');
+          expect(nav.querySelectorAll('[tabindex="0"]')).toHaveLength(1);
+          expect(el('.tree-pane').getAttribute('aria-labelledby')).toBe(tab.id);
+          expect(el('.tree-pane h3').textContent).toBeTruthy();
+        };
+        check(0);
+        for (const [code, next] of [
+          ['ArrowUp', 3], ['ArrowDown', 0], ['ArrowDown', 1], ['ArrowDown', 2],
+          ['End', 3], ['Home', 0],
+        ] as const) {
+          await act(async () => { dispatchDomKeyDown(document.activeElement!, { key: code }); });
+          check(next);
+        }
+        if (dialog === 'wizard')
+          expect(el('#wizard-manage .count-chip').textContent).toBe(String(db.listSources().length));
+        for (const width of [480, 320, 1440]) {
+          await act(async () => {
+            Object.assign(win, { innerWidth: width });
+            win.dispatchEvent(new Event('resize'));
+          });
+          expect(nav.getAttribute('aria-orientation')).toBe(width <= 700 ? 'horizontal' : 'vertical');
+        }
+        await key('Escape');
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('scopes plugin prompts to evidence, submits into the conversation and guards pending requests', async () => {
+    const { db, document, api, first, second, click, change, id, el } = await phaseTwo();
+    const academic = 'action-academic:evaluate';
+    const developer = 'action-developer:upgrade';
+    const check = (...expected: string[]) => {
+      expect(Array.from(document.querySelectorAll('.quick-prompt-grid [data-testid]'),
+        (button) => button.getAttribute('data-testid'))).toEqual(expected);
+      expect(document.querySelector('.reading .actions details, .reading .actions:empty, [data-testid=reader-play], [data-testid=release-item], [data-testid=extract-only]')).toBeNull();
+    };
+    try {
+      const wait = pauseRequest();
+      const ask = vi.spyOn(api, 'askCopilot').mockImplementation(async (input) => {
+        await wait.pending;
+        return { provenance: 'local_extractive', thread: [
+          { id: 'q', role: 'user', content: input.question, createdAt: '2026-10-12' },
+          { id: 'a', role: 'assistant', content: 'Answer [1]', createdAt: '2026-10-12',
+            citations: [{ itemId: first.item.id, title: first.item.title, url: first.item.url }] },
+        ] };
+      });
+      await click('assistant-toggle');
+      check(developer);
+      expect(id(developer).textContent).toBe('升级检查清单');
+      await click(developer);
+      expect(ask).toHaveBeenCalledWith(expect.objectContaining({
+        contextKind: 'item', contextId: first.item.id, question: dictionaries['zh-CN'].upgradePrompt,
+      }));
+      expect((id(developer) as HTMLButtonElement).disabled).toBe(true);
+      await click(developer);
+      expect(ask).toHaveBeenCalledTimes(1);
+      await act(async () => wait.resume());
+      expect(el('.chat-bubble.user').textContent).toBe(dictionaries['zh-CN'].upgradePrompt);
+      expect(el('.assistant-body [data-testid=cite-1]')).toBeTruthy();
+      await click('context-global');
+      check();
+      await click('context-item');
+      await click('item-' + second.item.id);
+      check();
+      await change(id('select-' + first.item.id), true);
+      await click('context-selection');
+      check(developer);
+      const [paper] = db.listItems({ partition: 'paper' });
+      await click('nav-all');
+      await change(id('select-' + paper.id), true);
+      await click('context-selection');
+      check(academic, developer);
+      await change(id('select-' + first.item.id), false);
+      check(academic);
+      actions.updateHub.run(db, { hubId: 'research', sourceIds: [first.source.id, paper.sourceId!] });
+      await click('hub-research');
+      await click('context-hub');
+      check(academic, developer);
+      await click(academic);
+      expect(ask).toHaveBeenLastCalledWith(expect.objectContaining({
+        contextKind: 'hub', contextId: 'research',
+        itemIds: db.listItems({ partition: 'paper' }).map((item) => item.id),
+      }));
+      await change(el('.search-input'), first.item.title);
+      check(developer);
+      await click(developer);
+      expect(ask).toHaveBeenLastCalledWith(expect.objectContaining({
+        contextKind: 'hub', contextId: 'research', itemIds: [first.item.id],
+      }));
+      await click('nav-paper');
+      await click('venue-OSDI');
+      await click('context-venue');
+      check(academic);
+      await click('context-item');
+      check(academic);
+      await click('language');
+      expect(id(academic).textContent).toBe('Research evidence');
+      await click(academic);
+      expect(ask).toHaveBeenLastCalledWith(expect.objectContaining({
+        contextKind: 'item', locale: 'en-US', question: dictionaries['en-US'].evaluatePrompt,
+      }));
+      await click('context-global');
+      check();
+      db.upsertItem({ ...first.item, sourceId: null, platform: 'youtube', medium: 'video',
+        partition: 'video', canonicalExternalId: 'movie', url: 'https://www.youtube.com/watch?v=bbbbbbbbbbb' });
+      await click('nav-video');
+      expect(id('embed')).toBeTruthy();
+      check();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('withdraws item actions and prevents stale submissions until the new stream loads', async () => {
+    const { db, api, click, change, document, el, id } = await phaseTwo();
+    const wait = pauseRequest();
+    try {
+      await click('assistant-toggle');
+      const ask = vi.spyOn(api, 'askCopilot');
+      await change(el('#copilot-prompt-textarea'), 'Explain this release');
+      expect(id('action-developer:upgrade')).toBeTruthy();
+      const query = api.queryStream;
+      api.queryStream = async (input) => {
+        await wait.pending;
+        return query(input);
+      };
+      await click('nav-paper');
+      expect(document.querySelector('[data-testid=context-item], [data-testid="action-developer:upgrade"]')).toBeNull();
+      expect((el('#copilot-prompt-textarea') as HTMLTextAreaElement).value).toBe('');
+      await act(async () => {
+        el('.copilot-pane form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
+      expect(ask).not.toHaveBeenCalled();
+      await act(async () => wait.resume());
+      await click('action-academic:evaluate');
+      expect(ask).toHaveBeenLastCalledWith(expect.objectContaining({
+        contextKind: 'item', contextId: db.listItems({ partition: 'paper' })[0].id,
+      }));
+    } finally {
+      wait.resume();
+      db.close();
+    }
+  });
+
+  it('refreshes engine cards, changes models and shows the effective engine and configured default in Assistant', async () => {
     const { db, api, id, el, click, document, change } = await phaseTwo();
     try {
       const refresh = vi.spyOn(api, 'listEngines').mockResolvedValue([{
         id: 'codex', label: 'OpenAI Codex', installed: true, available: true, accountReady: true,
-        models: ['test-model'], binaryPath: '/usr/bin/codex', version: '1.2.3', detail: '',
+        models: ['configured', 'test-model'], defaultModel: 'configured', binaryPath: '/usr/bin/codex', version: '1.2.3', detail: '',
         capabilities: { zeroToolSandbox: false, harnessKind: 'cli-agent', supportsToolPlugins: false,
           supportsModelOverride: true, supportsStreaming: false },
       }]);
@@ -673,14 +875,30 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         expect(id('engine-' + engine).textContent).toContain('只读沙箱 · CLI 额度');
       for (const engine of ['dsh', 'claude'])
         expect(id('engine-' + engine).textContent).toContain('零工具沙箱');
-      expect(id('engine-badge').textContent).toBe('Codex');
-      await click('engine-codex');
+      expect(id('assistant-toggle').textContent).toBe('AI 助手');
+      expect(id('assistant-toggle').title).toBe('AI 助手 · Codex (Ctrl+J)');
+      expect(el('#setting-ai-model option').textContent).toBe('使用引擎默认模型 (configured)');
+      await click(el('.settings .modal-header button'));
+      await click('assistant-toggle');
+      expect(el('.copilot-pane header [data-testid=engine-badge]').textContent).toBe('Codex');
+      expect(el('.copilot-pane form small').textContent).toBe('configured');
+      await click('#rail-open-settings-btn');
+      await click('settings-assistant');
+      expect(id('engine-auto').getAttribute('aria-pressed')).toBe('true');
       expect(document.querySelector('#setting-dsh-provider')).toBeNull();
       await change(el('#setting-ai-model'), 'test-model');
+      expect(el('.copilot-pane form small').textContent).toBe('test-model');
       await change(id('translation-engine'), 'fast');
       expect(db.getWorkbenchSettings()).toMatchObject({
         aiEngine: 'codex', aiModel: 'test-model', translationEngine: 'fast',
       });
+      await click('engine-auto');
+      await change(el('#setting-ai-model'), '@custom');
+      await change(el('.custom-model input'), 'my-custom-model');
+      await act(async () => {
+        el('.custom-model').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
+      expect(db.getWorkbenchSettings()).toMatchObject({ aiEngine: 'codex', aiModel: 'my-custom-model' });
       await click('engine-dsh');
       expect(db.getWorkbenchSettings().aiModel).toBeNull();
       expect(el('#setting-dsh-provider')).toBeTruthy();
@@ -701,8 +919,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
           db.unsubscribeSource(sourceIds[0]);
           throw Error('response lost');
         });
-      await click('add');
-      await click('manage');
+      await click('#rail-open-sources-btn');
+      await click('wizard-manage');
       await click(el('.filter-row .push'));
       stream.mockClear();
       await click('batch-unsubscribe');
@@ -773,8 +991,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         unreadCounts: db.getUnreadCounts(),
       }));
       api.syncSources = retry;
-      await click('add');
-      await click('loginTab');
+      await click('#rail-open-sources-btn');
+      await click('wizard-loginTab');
       const importNext = async () => {
         await click('sync-bilibili');
         await click('import-selected');
@@ -815,8 +1033,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         warnings: ['HTTP 429'],
         ambiguous: [],
       });
-      await click('add');
-      await click('loginTab');
+      await click('#rail-open-sources-btn');
+      await click('wizard-loginTab');
       await click('sync-bilibili');
       expect(id('notifications-bell').textContent).toBe('2');
       await act(async () => {
@@ -850,8 +1068,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       await click('notifications-bell');
       await click(el('.notifications header button:nth-of-type(2)'));
       await key('Escape');
-      await click('add');
-      await click('loginTab');
+      await click('#rail-open-sources-btn');
+      await click('wizard-loginTab');
       expect(document.querySelector('[data-testid=retry-feeds-bilibili]')).toBeNull();
       expect(id('wizard').textContent).not.toContain('HTTP 429');
     } finally {
@@ -899,8 +1117,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         unreadCounts: db.getUnreadCounts(),
       }));
       api.syncSources = retry;
-      await click('add');
-      await click('loginTab');
+      await click('#rail-open-sources-btn');
+      await click('wizard-loginTab');
       await click('sync-bilibili');
       await click('import-selected');
       expect(id('wizard').querySelectorAll('.diagnostic')).toHaveLength(1);
@@ -953,8 +1171,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         ],
       });
       const resolve = vi.spyOn(api, 'resolveAmbiguousPodcast').mockRejectedValue(Error('offline'));
-      await click('add');
-      await click('loginTab');
+      await click('#rail-open-sources-btn');
+      await click('wizard-loginTab');
       await click('sync-spotify');
       await click('resolve-podcast');
       expect(document.querySelector('[data-testid=wizard] [role=alert]')).toBeTruthy();
@@ -1105,8 +1323,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         unreadCounts: db.getUnreadCounts(),
       }));
       api.importOpmlOrCsv = submit;
-      await click('add');
-      await click('bulkTab');
+      await click('#rail-open-sources-btn');
+      await click('wizard-bulkTab');
       await change(el('#import-format-select'), 'youtube_csv');
       await change(
         el('#opml-csv-textarea'),
@@ -1131,7 +1349,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
   });
 
   it('0.2.2 reads after login, filters the picker, selects just one creator and a Hub and defaults small lists safely', async () => {
-    const { db, api, click, el, id, change, document } = await phaseTwo();
+    const { db, api, click, el, id, change, document, win } = await phaseTwo();
     try {
       const legacy = vi.spyOn(api, 'syncSessionSubscriptions');
       const candidates = Array.from({ length: 12 }, (_, i) => ({
@@ -1168,12 +1386,12 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         unreadCounts: db.getUnreadCounts(),
       }));
       api.importSelectedSessionSubscriptions = selected;
-      await click('add');
+      await click('#rail-open-sources-btn');
       expect((id('detect') as HTMLButtonElement).disabled).toBe(true);
       await change(el('#add-src-url'), 'uid:1100');
       expect((id('detect') as HTMLButtonElement).disabled).toBe(false);
-      await click('loginTab');
-      expect(document.activeElement).toBe(id('loginTab'));
+      await click('wizard-loginTab');
+      expect(document.activeElement).toBe(id('wizard-loginTab'));
       expect(id('login-bilibili').classList.contains('primary')).toBe(true);
       expect(id('sync-bilibili').classList.contains('secondary')).toBe(true);
       expect(document.querySelectorAll('.login-shortcuts button')).toHaveLength(4);
@@ -1191,8 +1409,17 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       expect(document.querySelectorAll('.choice-row')).toHaveLength(1);
       await click(el('.filter-row .push'));
       await click(el('.picker .choice-list + .row button'));
-      await click('manage');
-      await click('loginTab');
+      await click('wizard-manage');
+      await click('wizard-loginTab');
+      const command = async (name: string) => {
+        await act(async () => { dispatchDomKeyDown(win, { key: 'k', ctrlKey: true }); });
+        await click('cmd-' + name);
+      };
+      await command('settings');
+      expect(id('wizard').getAttribute('aria-hidden')).toBe('true');
+      await command('add');
+      expect(id('wizard').getAttribute('aria-hidden')).toBeNull();
+      expect(id('wizard').contains(document.activeElement)).toBe(true);
       expect(id('import-selected').textContent).toContain('(1)');
       expect(el('.picker .choice-list + .row button').getAttribute('aria-pressed')).toBe('true');
       await click('import-selected');
@@ -1216,25 +1443,35 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     try {
       const unsubscribe = vi.spyOn(api, 'unsubscribeSources');
       const before = db.listSources();
-      await click('add');
-      await click('manage');
+      await click('#rail-open-sources-btn');
+      await click('wizard-manage');
       await change(el('.list-search input'), 'Alpha');
       await click(el('.filter-row .push'));
       await click('batch-unsubscribe');
       expect(unsubscribe).toHaveBeenCalledTimes(1);
       expect(db.listSources()).toEqual(before.filter((s) => s.title !== 'Alpha'));
       await key('Escape');
-      await click('open-packs');
+      await click('#rail-open-settings-btn');
+      await click('settings-appearance');
       expect(document.querySelectorAll('.theme-card')).toHaveLength(3);
       expect(id('preview-theme-matcha').querySelectorAll('i')).toHaveLength(3);
       await click('preview-theme-matcha');
+      await click(el('.pack-import summary'));
+      await change(id('manifest'), JSON.stringify({
+        id: 'ink', name: 'Ink', tokens: { '--bg-canvas': '#101010' },
+      }));
+      await click('preview-pack');
+      await click('install-pack');
+      expect(id('preview-theme-ink')).toBeTruthy();
       expect(id('preview-theme-matcha').getAttribute('aria-pressed')).toBe('true');
-      await click('extensions');
+      await click('settings-extensions');
       expect(el('.pack-card')).toBeTruthy();
+      expect(id('pack-theme-ink')).toBeTruthy();
+      expect(id('download-research')).toBeTruthy();
       await key('Escape');
       await click(el('#rail-open-settings-btn'));
       expect(Array.from(id('settings').querySelectorAll('[role=tab]'), (tab) => tab.textContent))
-        .toEqual(['常规与阅读', 'AI 助手']);
+        .toEqual(['常规与阅读', '外观与主题', 'AI 助手与引擎', '扩展与信息包']);
       expect(document.querySelector('#setting-dsh-model')).toBeNull();
       db.saveWorkbenchSettings({ streamWidth: 400 });
       await click('reset-panes');
@@ -1242,9 +1479,40 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       await click('settings-assistant');
       expect(el('#setting-dsh-model')).toBeTruthy();
       expect(el('#setting-dsh-provider')).toBeTruthy();
-      await click('general');
+      await click('settings-general');
       expect(document.querySelector('#setting-dsh-model')).toBeNull();
     } finally {
+      db.close();
+    }
+  });
+
+  it('preserves the pack draft, preview, pending subscription and result across Settings sections', async () => {
+    const { db, api, click, id, el, change } = await phaseTwo();
+    const wait = pauseRequest();
+    try {
+      const subscribe = vi.spyOn(api, 'subscribeSource').mockImplementation(async () => {
+        await wait.pending;
+        throw Error('offline');
+      });
+      await click('#rail-open-settings-btn');
+      await click('settings-extensions');
+      const draft = JSON.stringify({ id: 'draft', name: 'Draft', version: '1.0.0' });
+      await change(id('manifest'), draft);
+      await click('preview-pack');
+      await click(el('[data-testid=pack-developer] .primary'));
+      await click('settings-appearance');
+      expect((id('manifest') as HTMLTextAreaElement).value).toBe(draft);
+      expect((id('install-pack') as HTMLButtonElement).disabled).toBe(true);
+      await click('settings-general');
+      await click('settings-extensions');
+      expect((el('[data-testid=pack-developer] .primary') as HTMLButtonElement).disabled).toBe(true);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      await act(async () => wait.resume());
+      expect((id('install-pack') as HTMLButtonElement).disabled).toBe(false);
+      await click('settings-appearance');
+      expect(el('.tree-pane [role=status]').textContent).toContain('2');
+    } finally {
+      wait.resume();
       db.close();
     }
   });
@@ -1260,8 +1528,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         sourcesCount: 'sources',
         actionsCount: 'actions',
       });
-      await click('open-packs');
-      await click('extensions');
+      await click('#rail-open-settings-btn');
+      await click('settings-extensions');
       const card = () => id('pack-developer');
       expect(card().querySelector('small')?.textContent).toBe('2 个订阅源 · 1 个快捷操作');
       expect(card().querySelector('.pack-enabled')?.textContent).toBe('已启用');
@@ -1273,8 +1541,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       expect(card().querySelector('.primary, .pack-enabled')).toBeNull();
       await key('Escape');
       await click('language');
-      await click('open-packs');
-      await click('extensions');
+      await click('#rail-open-settings-btn');
+      await click('settings-extensions');
       expect(card().querySelector('small')?.textContent).toBe('2 sources · 1 action');
     } finally {
       db.close();
@@ -1296,7 +1564,9 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     mountedRoot = createRoot(document.getElementById('root')!);
     await act(async () => mountedRoot!.render(<App />));
     const button = (id: string) => document.querySelector<HTMLButtonElement>('[data-testid=' + id + ']');
-    for (const id of ['reader-play', 'add', 'loginTab', 'login-youtube'])
+    await act(async () => button('embed')!.click());
+    await act(async () => document.getElementById('rail-open-sources-btn')!.click());
+    for (const id of ['wizard-loginTab', 'login-youtube'])
       await act(async () => button(id)!.click());
     expect(button('login-youtube')).toBeNull();
     expect(button('login-back')).toBeTruthy();
@@ -1323,7 +1593,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     await act(async () => mountedRoot!.render(<App />));
     const button = (id: string) => document.querySelector<HTMLButtonElement>('[data-testid=' + id + ']')!;
     const click = (id: string) => act(async () => button(id).click());
-    await click('reader-play');
+    await click('embed');
     await click('item-two');
     const { tabs } = await load.mock.results[1].value as StageStateSnapshotPayload;
     const other = { ...tabs[0], id: 'outside', itemId: 'outside' };
@@ -1383,7 +1653,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     const { App } = await import('../src/renderer/App.js');
     mountedRoot = createRoot(document.getElementById('root')!);
     await act(async () => mountedRoot!.render(<App />));
-    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid=reader-play]')!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid=embed]')!.click());
     const { tabs } = await load.mock.results[0].value as StageStateSnapshotPayload;
     const popup = { ...tabs[0], id: 'popup', itemId: 'B', url: 'https://www.youtube.com/watch?v=bbbbbbbbbbb' };
     const wait = pauseRequest();
@@ -1453,7 +1723,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     const click = (selector: string) => act(async () => el(selector).click());
     expect(el('.reading .playback-progress').getAttribute('aria-valuenow')).toBe('5');
     expect(el('[data-testid=item-one] .playback-progress > span').style.width).toBe('10%');
-    await click('[data-testid=reader-play]');
+    await click('[data-testid=embed]');
     await click('[data-testid=item-two]');
     expect(document.querySelectorAll('.media-tab')).toHaveLength(2);
     expect(el('.media-strip').nextElementSibling?.id).toBe('stage-embed-slot');
@@ -1509,7 +1779,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         dispatchDomKeyDown(win, { key, ctrlKey });
       });
     expect(el('.stage-mode-tabs').getAttribute('role')).toBe('tablist');
-    await click('[data-testid=reader-play]');
+    await click('[data-testid=embed]');
     const navigateInsidePlayer = (currentUrl: string) =>
       act(async () => h.emitStageState({ currentUrl }));
     await navigateInsidePlayer('https://youtu.be/dQw4w9WgXcQ?t=60');
@@ -1546,7 +1816,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     await key('Escape');
     expect(h.geometryCalls.at(-1)?.occlusionCount).toBe(0);
     for (const trigger of [
-      '[data-testid=add]',
+      '#rail-open-sources-btn',
       '[data-testid=notifications-bell]',
       '#rail-open-settings-btn',
       '[data-testid=new-hub]',
@@ -1910,8 +2180,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         canonicalHandle: 'rss:' + record.feedUrl,
         feedUrl: record.feedUrl,
       });
-      await click('open-packs');
-      await click('extensions');
+      await click('#rail-open-settings-btn');
+      await click('settings-extensions');
       await click(el('.pack-import summary'));
       await change(id('manifest'), JSON.stringify(pack));
       await click('preview-pack');
@@ -1955,8 +2225,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       await act(async () => {
         for (const listener of feedListeners) listener({ platform: 'feeds', phase: 'completed' });
       });
-      await click('add');
-      await click('manage');
+      await click('#rail-open-sources-btn');
+      await click('wizard-manage');
       for (const host of ['one.org', 'two.org'])
         expect(id('wizard').textContent).toContain('News · ' + host);
       await key('Escape');
@@ -1974,8 +2244,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       const { source } = add('Helium', 0, 7);
       db.db.prepare("UPDATE items SET title='Helium experiment' WHERE source_id=?").run(source.id);
       await api.updateHub!({ hubId: 'research', sourceIds: [source.id] });
-      await click('add');
-      await click('loginTab');
+      await click('#rail-open-sources-btn');
+      await click('wizard-loginTab');
       api.syncSessionSubscriptions = async (platform) => ({
         platform,
         authenticated: true,
@@ -2072,8 +2342,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         await click('nav-' + kind);
         await click('embed');
         expect(document.getElementById('stage-embed-slot')).toBeTruthy();
-        await click('add');
-        await click('loginTab');
+        await click('#rail-open-sources-btn');
+        await click('wizard-loginTab');
         await click('login-youtube');
         await key('Escape');
         expect(id('read').getAttribute('aria-selected')).toBe(String(kind === 'video'));
@@ -2105,8 +2375,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         failedSourceIds: [],
         unreadCounts: db.getUnreadCounts(),
       }));
-      await click('add');
-      await click('loginTab');
+      await click('#rail-open-sources-btn');
+      await click('wizard-loginTab');
       await click('sync-youtube');
       expect(id('wizard').textContent).toContain('2 imported, 2 failed');
       expect(id('wizard').textContent).toContain('HTTP 429');
@@ -2165,8 +2435,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
   it('P1-07 / P1-10 regenerates result language and scopes batch extraction to PDF links', async () => {
     const { db, click, id, key, first, win, api } = await phaseTwo();
     try {
-      await click('action-academic:evaluate');
-      expect(id('result').textContent).toContain('评估研究证据');
+      await click('releases');
+      expect(id('result').textContent).toContain(dictionaries['zh-CN'].releases);
       await act(async () => {
         dispatchDomKeyDown(win, { key: 'l', altKey: true });
       });
@@ -2175,7 +2445,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
           (b) => b.textContent === 'Regenerate in English'
         )!
       );
-      expect(id('result').textContent).toContain('Research evidence');
+      expect(id('result').textContent).toContain(dictionaries['en-US'].releases);
       await key('Escape');
       const pdf = db.upsertItem({
         ...first.item,
@@ -2224,13 +2494,20 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         dispatchDomKeyDown(win, { key: 'l', altKey: true });
       });
       expect((el('#add-src-url') as HTMLInputElement).value).toBe('example.org');
-      await click('bulkTab');
+      await click('wizard-bulkTab');
       await change(el('#import-format-select'), 'youtube_csv');
-      await click('loginTab');
+      await click('wizard-loginTab');
       await click(
         Array.from(id('wizard').querySelectorAll('button')).find((b) => b.textContent === 'OPML')!
       );
       expect((el('#import-format-select') as HTMLSelectElement).value).toBe('opml');
+      await click(el('.wizard .tree-pane > button:last-child'));
+      expect(id('settings-extensions').getAttribute('aria-selected')).toBe('true');
+      expect(id('settings').getAttribute('aria-hidden')).toBeNull();
+      expect(document.activeElement).toBe(id('settings-extensions'));
+      await key('Escape');
+      expect(id('wizard-bulkTab').getAttribute('aria-selected')).toBe('true');
+      expect(id('wizard').contains(document.activeElement)).toBe(true);
     } finally {
       db.close();
     }
@@ -2330,9 +2607,9 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         'hub-research',
         'nav-paper',
         'venue-OSDI',
-        'add',
-        'loginTab',
-        'bulkTab',
+        '#rail-open-sources-btn',
+        'wizard-loginTab',
+        'wizard-bulkTab',
       ]) {
         await click(target);
         expect(document.body.textContent, target).not.toMatch(/\p{Script=Han}/u);
@@ -2526,10 +2803,49 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     }
   });
 
-  it('gates PDF actions, runs domain prompts and applies only enabled themes and custom actions', async () => {
-    const { document, db, click, el, id, key, change } = await phaseTwo();
+  it('recovers an extracted paper once when the local PDF is gone and respects later navigation', async () => {
+    const { db, api, click } = await phaseTwo();
+    const wait = pauseRequest();
     try {
-      await click('release-item');
+      const paper = db.upsertItem({
+        sourceId: null, partition: 'paper', platform: 'rss', canonicalExternalId: 'missing-paper',
+        url: 'https://example.org/p', title: 'Missing paper', pdfUrl: 'https://example.org/p.pdf',
+        publishedAt: new Date().toISOString(),
+      });
+      const file = 'b'.repeat(64) + '.pdf';
+      db.savePaperExtraction(paper.id, '/cache/' + file, [{ page: 1, text: 'Evidence' }]);
+      const load = vi.spyOn(api, 'loadEmbeddedStage').mockRejectedValueOnce(Error('Missing PDF'));
+      const recover = vi.spyOn(api, 'fetchAndExtractPaperPdf');
+      await click('nav-paper');
+      await click('item-' + paper.id);
+      await click('embed');
+      expect(load).toHaveBeenNthCalledWith(1, 'pdf', 'meridian-pdf://local/' + file);
+      expect(recover).toHaveBeenCalledExactlyOnceWith(paper.id);
+      expect(load).toHaveBeenNthCalledWith(2, 'pdf', 'meridian-pdf://local/' + 'a'.repeat(64) + '.pdf');
+      await click('nav-all');
+      await click('nav-paper');
+      await click('item-' + paper.id);
+      load.mockRejectedValueOnce(Error('Missing PDF'));
+      recover.mockImplementationOnce(async () => {
+        await wait.pending;
+        return { item: null, sha256: 'a'.repeat(64), pagesCount: 1,
+          meridianPdfUrl: 'meridian-pdf://local/' + 'a'.repeat(64) + '.pdf' };
+      });
+      await click('embed');
+      expect(recover).toHaveBeenCalledTimes(2);
+      await click('nav-all');
+      await act(async () => wait.resume());
+      expect(load).toHaveBeenCalledTimes(3);
+    } finally {
+      wait.resume();
+      db.close();
+    }
+  });
+
+  it('gates PDF actions, runs domain prompts and applies only enabled themes and custom actions', async () => {
+    const { document, db, api, click, el, id, key, change } = await phaseTwo();
+    try {
+      await click('releases');
       expect(id('result').textContent).toContain('GitHub');
       await key('Escape');
       await click('nav-paper');
@@ -2539,11 +2855,11 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       await click('methods');
       expect(id('result').textContent).toContain('研究方法');
       await key('Escape');
-      await click('theme');
-      await click('theme-matcha');
+      await click('#rail-open-settings-btn');
+      await click('settings-appearance');
+      await click('preview-theme-matcha');
       expect(document.documentElement.getAttribute('data-theme')).toBe('matcha');
-      await click('open-packs');
-      await click('extensions');
+      await click('settings-extensions');
       await click(el('.pack-import summary'));
       await change(
         id('manifest'),
@@ -2558,15 +2874,17 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       await click('preview-pack');
       await click('install-pack');
       expect(id('pack-forest')).toBeTruthy();
-      await key('Escape');
-      await click('theme');
-      await click('theme-leaf');
+      await click('settings-appearance');
+      await click('preview-theme-leaf');
       expect(document.documentElement.style.getPropertyValue('--bg-canvas')).toBe('#abc');
-      await click('action-forest:note');
-      expect(id('result').textContent).toContain('Note');
       await key('Escape');
-      await click('open-packs');
-      await click('extensions');
+      const ask = vi.spyOn(api, 'askCopilot');
+      await click('assistant-toggle');
+      await click('action-forest:note');
+      expect(ask).toHaveBeenCalledWith(expect.objectContaining({ question: 'Compare kernel' }));
+      expect(document.querySelector('[data-testid=result]')).toBeNull();
+      await click('#rail-open-settings-btn');
+      await click('settings-extensions');
       await click(el('[data-testid=pack-forest] button'));
       expect(document.querySelector('[data-testid="action-forest:note"]')).toBeNull();
       expect(db.getWorkbenchSettings().customThemeId).toBeNull();
@@ -2617,14 +2935,14 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
               })
             : undefined,
       });
-      await click('add');
+      await click('#rail-open-sources-btn');
       expect(document.querySelector('[data-testid="wizard"]')).toBeNull();
       await act(async () => unlock());
       expect(id('wizard')).toBeTruthy();
       await key('Escape');
       api.setStageOcclusion = () => null;
-      await click('theme');
-      expect(document.querySelector('[data-testid="theme-menu"]')).toBeNull();
+      await click('#rail-open-settings-btn');
+      expect(document.querySelector('[data-testid="settings"]')).toBeNull();
       api.setStageOcclusion = previous;
     } finally {
       db.close();
@@ -2679,8 +2997,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
             feedUrl,
             siteUrl,
           });
-        await click('add');
-        await click('loginTab');
+        await click('#rail-open-sources-btn');
+        await click('wizard-loginTab');
         await click('sync-spotify');
         await click('resolve-podcast');
         expect(id('wizard').textContent).toContain('HTTP 503');
@@ -2761,8 +3079,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
               ]
             : [],
       });
-      await click('add');
-      await click('loginTab');
+      await click('#rail-open-sources-btn');
+      await click('wizard-loginTab');
       expect(id('wizard').textContent).toContain('检测到登录记录');
       expect(id('login-bilibili').classList.contains('secondary')).toBe(true);
       expect(id('sync-bilibili').classList.contains('primary')).toBe(true);
@@ -2792,8 +3110,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       expect(feeds).toEqual(['https://example.org/feed']);
       expect(id('wizard').textContent).not.toContain('确认播客订阅源');
       await key('Escape');
-      await click('add');
-      expect(id('urlTab').getAttribute('aria-selected')).toBe('true');
+      await click('#rail-open-sources-btn');
+      expect(id('wizard-urlTab').getAttribute('aria-selected')).toBe('true');
       await key('Escape');
     } finally {
       db.close();
@@ -2828,7 +3146,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       ).toBe('uid:123456');
       expect(normalizeAddress('@alice', true)).toBe('https://www.youtube.com/@alice');
       expect(normalizeAddress('example.org/rss', false)).toBe('https://example.org/rss');
-      await click('add');
+      await click('#rail-open-sources-btn');
       const address = el('#add-src-url') as HTMLInputElement;
       const submit = () =>
         act(async () => {
@@ -2876,7 +3194,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
           unreadCounts: db.getUnreadCounts(),
         };
       };
-      await click('bulkTab');
+      await click('wizard-bulkTab');
       await change(
         el('#opml-csv-textarea'),
         '<opml version="2.0"><body><outline text="A" xmlUrl="https://example.org/alpha"/><outline text="B" xmlUrl="https://example.org/bravo"/></body></opml>'
@@ -2983,7 +3301,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       openImportBtn!.click();
     });
 
-    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="loginTab"]')!.click());
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="wizard-loginTab"]')!.click());
     const syncBiliBtn = document.querySelector<HTMLButtonElement>('[data-testid="sync-bilibili"]')!;
     expect(syncBiliBtn).toBeDefined();
     await act(async () => {
@@ -3453,24 +3771,14 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         meridianPdfUrl: `meridian-pdf://local/${'b'.repeat(64)}.pdf`,
       };
     };
-    const extractBtn = document.querySelector<HTMLButtonElement>('[data-testid="extract-only"]')!;
-    if (extractBtn) {
+    expect(document.querySelector('[data-testid=extract], [data-testid=extract-only], .reading .actions')).toBeNull();
+    // Trigger update directly via re-fetching PDF if already extracted
+    const res = await harness.api.fetchAndExtractPaperPdf(paperA.id);
+    expect(res.item?.localPdfPath).toBe('/tmp/pdf-rev-b.pdf');
+    // Reload through the venue filter to pick up the external PDF replacement.
+    for (const venue of ['OSDI', 'all']) {
       await act(async () => {
-        extractBtn.click();
-      });
-    } else {
-      // Trigger update directly via re-fetching PDF if already extracted
-      const res = await harness.api.fetchAndExtractPaperPdf(paperA.id);
-      expect(res.item?.localPdfPath).toBe('/tmp/pdf-rev-b.pdf');
-      // Force reload via venue toggle All -> OSDI -> All
-      const filterPills = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill'));
-      const osdiPill = filterPills.find((b) => b.textContent === 'OSDI')!;
-      const allPill = filterPills.find((b) => b.textContent === '全部论文')!;
-      await act(async () => {
-        osdiPill.click();
-      });
-      await act(async () => {
-        allPill.click();
+        document.querySelector<HTMLButtonElement>('[data-testid="venue-' + venue + '"]')!.click();
       });
     }
     expect(document.body.textContent).toContain('生成于旧版 PDF 快照');
@@ -3540,11 +3848,11 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     const savedBuffer = (globalThis as Record<string, unknown>).Buffer;
     (globalThis as Record<string, unknown>).Buffer = undefined;
     try {
-      const openSourcesBtn = document.querySelector<HTMLButtonElement>('[data-testid="add"]')!;
+      const openSourcesBtn = document.querySelector<HTMLButtonElement>('#rail-open-sources-btn')!;
       await act(async () => {
         openSourcesBtn.click();
       });
-    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="wizard-bulkTab"]')!.click());
 
       const setTextareaValue = async (val: string) => {
         const ta = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
@@ -5059,7 +5367,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
-    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="wizard-bulkTab"]')!.click());
     const opmlTextarea = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
     const taPropsKey = Object.keys(opmlTextarea).find((k) => k.startsWith('__reactProps$'))!;
     await act(async () => {
@@ -5299,7 +5607,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
-    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="wizard-bulkTab"]')!.click());
     const opmlTa2 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
     const opmlTa2Key = Object.keys(opmlTa2).find((k) => k.startsWith('__reactProps$'))!;
     await act(async () => {
@@ -5551,7 +5859,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
-    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="wizard-bulkTab"]')!.click());
     const opmlTa3 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
     const opmlTa3Key = Object.keys(opmlTa3).find((k) => k.startsWith('__reactProps$'))!;
     await act(async () => {
@@ -5825,7 +6133,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
-    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="wizard-bulkTab"]')!.click());
     const opmlTa4 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
     const opmlTa4Key = Object.keys(opmlTa4).find((k) => k.startsWith('__reactProps$'))!;
     await act(async () => {
@@ -5898,7 +6206,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
-    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="wizard-bulkTab"]')!.click());
     const opmlTa5 = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
     const opmlTa5Key = Object.keys(opmlTa5).find((k) => k.startsWith('__reactProps$'))!;
     await act(async () => {
@@ -6078,7 +6386,7 @@ process.exit(0);
       openSourcesBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
-    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="bulkTab"]')!.click());
+    await act(async()=>document.querySelector<HTMLButtonElement>('[data-testid="wizard-bulkTab"]')!.click());
     for (let idx = 1; idx <= 9; idx += 1) {
       const ta = document.getElementById('opml-csv-textarea') as HTMLTextAreaElement;
       const taKey = Object.keys(ta).find((k) => k.startsWith('__reactProps$'))!;

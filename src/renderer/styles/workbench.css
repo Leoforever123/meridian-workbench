@@ -554,6 +554,7 @@ time,
   color: var(--ink-tertiary);
 }
 .search-input {
+  min-width: 0;
   height: 32px;
   padding: 4px 62px 4px 34px;
 }
@@ -566,7 +567,7 @@ time,
 .fixed-controls {
   justify-self: end;
   display: grid;
-  grid-template-columns: 108px 46px 98px 40px 114px;
+  grid-template-columns: 46px 40px 114px;
   gap: 4px;
 }
 .fixed-controls > button {
@@ -986,23 +987,15 @@ button.warning,
   padding: 10px 14px;
 }
 .domain-actions button,
-.actions button:not(.primary),
-.actions summary {
+.actions button:not(.primary) {
   background: var(--bg-surface-2);
   border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   font-size: 12px;
   overflow-wrap: anywhere;
 }
-.actions summary {
-  padding: 5px 8px;
-}
-.actions details[open] summary {
-  margin-bottom: 6px;
-}
 .domain-actions button:enabled:hover,
-.actions button:not(.primary):enabled:hover,
-.actions summary:hover {
+.actions button:not(.primary):enabled:hover {
   border-color: var(--accent-signal-text);
   background: var(--accent-signal-soft);
   color: var(--ink-primary);
@@ -1069,6 +1062,10 @@ summary {
   margin: 18px 0;
 }
 .quick-prompt-grid button,
+.copilot-pane form small {
+  overflow-wrap: anywhere;
+}
+.quick-prompt-grid button,
 .source-row button:not(.primary),
 .modal-body > button:not(.primary) {
   background: var(--bg-inset);
@@ -1130,13 +1127,8 @@ summary {
   border-radius: 50%;
   border: 1px solid var(--border-control);
 }
-.theme-menu,
 .export {
   width: min(310px, 92vw);
-}
-.theme-menu .modal-body button[aria-pressed='true'] {
-  color: var(--accent-signal-text);
-  background: var(--accent-signal-soft);
 }
 .rail-dialog .left-rail {
   overflow: visible;
@@ -1172,7 +1164,7 @@ summary {
 }
 @media (max-width: 1280px) {
   .fixed-controls {
-    grid-template-columns: 100px 40px 88px 36px 108px;
+    grid-template-columns: 44px 36px 108px;
   }
   .topbar {
     grid-template-columns: 1fr minmax(190px, 27vw) auto;
@@ -1180,10 +1172,7 @@ summary {
 }
 @media (max-width: 979px) {
   .fixed-controls {
-    grid-template-columns: repeat(5, 40px);
-  }
-  .fixed-controls > button span {
-    display: none;
+    grid-template-columns: 44px 36px 106px;
   }
   .topbar {
     grid-template-columns: 1fr minmax(155px, 30vw) auto;
@@ -1209,6 +1198,10 @@ summary {
   .current {
     display: none;
   }
+  .fixed-controls {
+    grid-template-columns: 42px 34px 104px;
+    gap: 2px;
+  }
   .topbar {
     grid-template-columns: 32px minmax(0, 1fr) auto;
   }
@@ -1225,8 +1218,13 @@ summary {
 }
 @media (max-width: 480px) {
   .fixed-controls {
-    grid-template-columns: 32px 40px 32px 32px 32px;
-    gap: 1px;
+    grid-template-columns: 38px 32px 76px;
+  }
+  .fixed-controls > button {
+    padding-inline: 4px;
+  }
+  #toolbar-toggle-copilot-btn svg {
+    display: none;
   }
   .modal-body {
     padding: 12px;

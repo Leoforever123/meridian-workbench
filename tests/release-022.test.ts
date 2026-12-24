@@ -813,6 +813,6 @@ it('navigates to the visible extension export before downloading the research pa
     'utf8'
   );
   expect(driver).toMatch(
-    /testId\('extensions'\)[\s\S]*click\('\.pack-import > summary'\)[\s\S]*testId\('download-research'\)/
+    /testId\('settings-extensions'\)[\s\S]*click\('\.pack-import > summary'\)[\s\S]*testId\('download-research'\)/
   );
 });

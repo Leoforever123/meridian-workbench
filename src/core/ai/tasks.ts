@@ -15,7 +15,7 @@ import { formatTranscriptTimestamp } from '../pipelines/transcript.js';
 
 import type { AiHarnessRegistry } from './registry.js';
 import type { AiExecutionRequest, AiExecutionResult, AiProgressEvent } from './types.js';
-import { MAX_ITEM_CONTEXT_CHARS, sanitizeUntrustedPayload } from './process.js';
+import { MAX_ITEM_CONTEXT_CHARS, sanitizeUntrustedPayload, untrustedQuestion } from './process.js';
 
 type Execute = (request: AiExecutionRequest) => Promise<AiExecutionResult>;
 
@@ -315,7 +315,8 @@ export async function askCopilot(
             ),
         ].join('\n')
       : 'No specific item is currently pinned and the local ledger has no synced items yet.';
-  const historyPreamble = historyBlock ? `Recent Conversation:\n${historyBlock}\n\n---\n\n` : '';
+  const preamble = untrustedQuestion(options.question) + '\n\n' +
+    (historyBlock ? `Recent Conversation:\n${historyBlock}\n\n---\n\n` : '');
   let copilotSuppliedPageNumbers: number[] = [];
   let fullUntrustedPayload: string;
 
@@ -327,7 +328,7 @@ export async function askCopilot(
       {
         maxContextChars: MAX_ITEM_CONTEXT_CHARS,
         perPageSliceChars: 1500,
-        preamble: historyPreamble,
+        preamble,
         includeSummaryInHeader: true,
       }
     );
@@ -347,14 +348,11 @@ export async function askCopilot(
             : options.item.contentMd,
         ].join('\n\n')
       : globalLedgerSummary;
-    fullUntrustedPayload = `${historyPreamble}${itemContext}`;
+    fullUntrustedPayload = `${preamble}${itemContext}`;
   }
 
   const res = await execute({
-    instruction: `Use ${options.settings.locale ?? 'zh-CN'} for the answer. 你是 Meridian 个人研究工作台的 AI 副驾驶。结合下方当前选中内容或全局订阅账本摘要，直接、严谨地回答用户问题：「${options.question.slice(
-      0,
-      1000
-    )}」。如果引用了已提取的 PDF 页面，请用 [p. N] 标注真实页码（仅限输入中实际出现的页码）。`,
+    instruction: `Use ${options.settings.locale ?? 'zh-CN'} for the answer. 你是 Meridian 个人研究工作台的 AI 副驾驶。结合下方当前选中内容或全局订阅账本摘要，直接、严谨地回答用户问题。如果引用了已提取的 PDF 页面，请用 [p. N] 标注真实页码（仅限输入中实际出现的页码）。`,
     untrustedContent: fullUntrustedPayload,
     settings: options.settings,
     reasoningEffort:

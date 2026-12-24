@@ -27,7 +27,7 @@
 
 ## 3. Spatial Architecture, Responsive Breakpoints & Native-View Geometry
 
-The sidebar starts with Today, All and Starred, followed by Interest Hubs and medium streams. Add & Connect, Packs & Themes and Settings stay in the footer. The stream column holds the active filters, Highlights, sticky unread / total headers and cards. The reader and optional Assistant share the remaining width. Dark, Paper and Matcha use the same layout.
+The sidebar starts with Today, All and Starred, followed by Interest Hubs and medium streams. The footer contains Add & Connect and Settings. The top right holds the language switch, notification bell and Assistant toggle. The active engine appears in the toggle tooltip and the Assistant header. The stream column holds the active filters, Highlights, sticky unread / total headers and cards. The reader and optional Assistant share the remaining width. Dark, Paper and Matcha use the same layout.
 
 Dialogs open in the order requested. Only the top layer accepts focus. Native views remain hidden until the final overlay closes. `Alt+L` changes locale without closing a form or resetting pagination.
 
@@ -87,12 +87,16 @@ AI outputs and synced feeds never masquerade as one another; every digest, trans
    - Editorial serif title (`--text-2xl`, `text-wrap: balance`), `68ch` reading column, collapsible `dsh` TL;DR callout, purified GFM Markdown + KaTeX math.
 4. **Academic Frontier Papers (`OSDI` · `NSDI` · `arXiv`)**:
    - Venue filter pills (`All`, `OSDI`, `NSDI`, `arXiv Systems`, `arXiv AI`).
-   - Shows venue/year badge, authors, citation count (`tabular-nums`), grounding pill (`PDF Full-Text Grounded` with `[p. N]` citations vs `Abstract-Only Preview`), **`[⚡ DSH 深度拆解]`**, **`[📥 下载并提取全文 PDF]`**, and **`[📄 内嵌阅读原版 PDF]`** (mounted in cookie-free `meridian-pdf-ephemeral` via `meridian-pdf://`).
+   - The toolbar opens PDFs in the cookie-free viewer and runs summaries. The reader offers one extraction and analysis action until text is available. When a paper has no PDF link, the reader offers the conference page.
 5. **Autonomous Discovery (`自主推荐`)**:
    - Explicit mode segmented control: **`话题定向探索 (Topic-Guided)`** vs **`无预设破圈发现 (Zero-Topic Serendipity)`**.
    - Topic chip editor + 3 sliders (`学术深度 Depth`, `前沿时效 Recency`, `跨界破圈 Novelty`) displaying live normalized simplex weights (`Σ = 1.00`) + toggle to inspect `dsh`-filtered candidates and rejection reasons.
 
-Settings has two tabs. **General & reading** covers translation, the notes folder and pane widths. **Assistant** covers model and provider selection, runtime status and local history.
+Settings and Add & Connect share an 860 × 620 px dialog capped at 92vw and 84vh. The navigation rail and content scroll independently. At 700 CSS pixels or narrower the rail becomes a horizontal strip. Arrow keys, Home and End move focus and activate sections.
+
+Settings groups **General & reading** and **Appearance & themes** under Workbench. Capabilities contains **Assistant engines** and **Extensions & packs**. The command palette opens Settings, its three specialized sections or Add & Connect.
+
+Enabled pack prompts appear in the Assistant. Research evidence applies to papers and venues. Upgrade checklist applies to GitHub items. Selections and Hubs use their selected or visible items to determine which prompts apply. Global scope excludes both built-in prompts.
 
 ---
 
@@ -101,7 +105,7 @@ Settings has two tabs. **General & reading** covers translation, the notes folde
 ### Keyboard Routing Contract (IME & Embedded-View Safe)
 - **Global Shortcuts** (handled in Main `before-input-event` + Renderer):
   - `Ctrl+K`: Toggle Command Palette (focus-trapped, `aria-modal="true"`).
-  - `Ctrl+J`: Toggle the Assistant pane / drawer (`aria-expanded`).
+  - `Ctrl+J`: Toggle the Assistant pane / drawer (`aria-pressed`).
   - `Ctrl+Shift+Escape`: Escape focus from embedded `WebContentsView` back to the active Workbench stream card.
 - **Workbench-Scoped Single-Key Shortcuts** (suppressed whenever `e.isComposing || e.keyCode === 229` for CJK IME, whenever `document.activeElement` is `<input>`, `<textarea>`, `<select>`, or `[contenteditable="true"]`, when an overlay modal is open, or when focus resides inside `WebContentsView`):
   - `j` / `k`: Step next / previous item in stream (`0ms` instant selection, scrolls into view).

@@ -1,5 +1,4 @@
 import React from 'react';
-import { Segments } from './Segments.js';
 import { Check, ChevronDown, RefreshCw, Download, ArrowUp, ArrowDown } from 'lucide-react';
 import {
   Language,
@@ -19,6 +18,7 @@ import type {
 } from '../../shared/workbench.js';
 import type { WorkbenchApi } from '../../shared/ipc-contract.js';
 import { getMeridianApi } from '../meridian-api.js';
+import type { SettingsSection } from './Overlays.js';
 import { Checks, FilePicker } from './SubscriptionWizard.js';
 import { MarkdownArticle } from './MarkdownArticle.js';
 type Result<K extends keyof WorkbenchApi> = Awaited<ReturnType<NonNullable<WorkbenchApi[K]>>>;
@@ -281,7 +281,7 @@ export function HubForm({
     </>
   );
 }
-export function themeOptions(themes: Themes, t: Strings) {
+function themeOptions(themes: Themes, t: Strings) {
   return [
     { id: 'dark', name: t.dark },
     { id: 'paper', name: t.paperTheme },
@@ -289,10 +289,8 @@ export function themeOptions(themes: Themes, t: Strings) {
     ...themes.filter((h) => h.id !== 'matcha'),
   ];
 }
-export function actionLabel(id: string, title: string, t: Strings) {
-  return id === 'academic:evaluate' ? t.evaluate : id === 'developer:upgrade' ? t.upgrade : title;
-}
 export function Packs({
+  tab,
   hubs,
   plugins,
   themes,
@@ -301,6 +299,7 @@ export function Packs({
   reload,
 }: {
   hubs: InterestHub[];
+  tab: SettingsSection;
   plugins: Plugins;
   themes: Themes;
   settings: WorkbenchSettings;
@@ -310,7 +309,6 @@ export function Packs({
   const api = getMeridianApi(),
     t = useStrings(),
     locale = React.useContext(Language);
-  const [tab, setTab] = React.useState<'appearance' | 'extensions'>('appearance');
   const [raw, write] = React.useState(''),
     [preview, show] = React.useState<Result<'previewPlugin'>>(),
     [busy, wait] = React.useState(false),
@@ -395,21 +393,11 @@ export function Packs({
         errors.join(' · ')
     );
   }
+  // Stay mounted throughout Settings so a pending subscription and JSON draft survive navigation.
+  if (tab !== 'appearance' && tab !== 'extensions') return null;
   const themesTab = tab === 'appearance';
   return (
     <>
-      <Segments
-        label={t.packs}
-        current={tab}
-        options={[
-          { id: 'appearance', label: t.appearance },
-          { id: 'extensions', label: t.extensions },
-        ]}
-        change={(id) => {
-          setTab(id);
-          notify('');
-        }}
-      />
       {themesTab ? (
         <div className="theme-grid">
           {themeOptions(themes, t).map((v) => {
@@ -503,7 +491,7 @@ export function Packs({
         </>
       )}
       {status && <p role="status">{status}</p>}
-      <details className="inset-card pack-import" key={tab}>
+      <details className="inset-card pack-import">
         <summary>{themesTab ? t.themeJson : t.packJson + ' (meridian-plugin.json)'}</summary>
         <div className="stack">
           <FilePicker accept=".json" max={1000000} onRead={input} />

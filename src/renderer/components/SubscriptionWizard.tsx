@@ -17,7 +17,7 @@ import type { InterestHub } from '../../shared/workbench.js';
 import { SubscriptionPicker, SubscriptionManager, useSelection } from './SubscriptionLists.js';
 import { sessionEntries } from '../i18n/index.js';
 import { SessionWarnings } from './Notifications.js';
-import { Segments } from './Segments.js';
+import { Rss, LogIn, FileInput, ListChecks } from 'lucide-react';
 import {
   useStrings,
   Language,
@@ -28,7 +28,7 @@ import {
   syncTotals,
 } from '../i18n/index.js';
 import { getMeridianApi } from '../meridian-api.js';
-import { Dialog } from './Overlays.js';
+import { TreeDialog } from './Overlays.js';
 
 export const providers = { bilibili: 'Bilibili', youtube: 'YouTube', spotify: 'Spotify' };
 export const platforms = Object.keys(providers) as Provider[];
@@ -239,7 +239,7 @@ interface Props {
   onResolveAmbiguous: (id: string, option: AmbiguousPodcastCandidate['options'][number]) => void;
   onDismissAmbiguous: (id: string) => void;
   onValidationError: (msg: string) => void;
-  packs: React.ReactNode;
+  onOpenPacks: () => void;
 }
 export function SubscriptionWizard(p: Props) {
   const api = getMeridianApi(),
@@ -350,19 +350,22 @@ export function SubscriptionWizard(p: Props) {
     if (p.isOpen) setTab(p.returnToLogin || p.discovery ? 'loginTab' : 'urlTab');
   }, [p.isOpen, p.returnToLogin, p.discovery]);
   return (
-    <Dialog {...p} title={t.connect} id="wizard">
-      <Segments
-        label={t.connect}
-        current={tab}
-        options={(['urlTab', 'loginTab', 'bulkTab', 'manage'] as const).map((id) => ({
-          id,
-          label: t[id] + (id === 'manage' ? ' (' + p.sources.length + ')' : ''),
-        }))}
-        change={(id) => {
-          setTab(id);
-          setError(false);
-        }}
-      />
+    <TreeDialog<Tab>
+      {...p}
+      title={t.connect}
+      id="wizard"
+      current={tab}
+      tabs={[
+        { group: t.addSources, id: 'urlTab', label: t.urlTab, shortLabel: t.urlShort, icon: Rss },
+        { id: 'loginTab', label: t.loginTab, shortLabel: t.loginShort, icon: LogIn },
+        { id: 'bulkTab', label: t.bulkTab, shortLabel: t.bulkShort, icon: FileInput },
+        { group: t.manageSources, id: 'manage', label: t.manage, shortLabel: t.manageShort, icon: ListChecks, count: p.sources.length },
+      ]}
+      change={(id) => {
+        setTab(id);
+        setError(false);
+      }}
+    >
       {tab === 'manage' && <SubscriptionManager {...p} busy={busy} />}
       {tab === 'urlTab' && (
         <>
@@ -697,13 +700,10 @@ export function SubscriptionWizard(p: Props) {
                 ? t.preview
                 : t.import}
           </button>
-          <details className="inset-card">
-            <summary>{t.packs}</summary>
-            {p.packs}
-          </details>
+          <button onClick={p.onOpenPacks}>{t.extensions}</button>
         </>
       )}
       {error && <p role="alert">{t[error]}</p>}
-    </Dialog>
+    </TreeDialog>
   );
 }

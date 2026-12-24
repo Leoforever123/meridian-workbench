@@ -20,8 +20,6 @@ import {
   Sparkles,
   Star,
   Tv,
-  Palette,
-  Package,
   Hash,
   Rows3,
 } from 'lucide-react';
@@ -53,8 +51,6 @@ import {
   HighlightsCard,
   HubForm,
   Packs,
-  themeOptions,
-  actionLabel,
   type Plugins,
   type Themes,
 } from './components/Research.js';
@@ -79,12 +75,14 @@ import {
   briefingRange,
   videoIdentity,
   isGitHubRelease,
+  isPaper,
   needsChineseTranslation,
   takeawayBody,
 } from '../shared/reading.js';
 import React from 'react';
 import {
   feedFailure,
+  modelOverride,
   PartitionSchema,
   type AmbiguousPodcastCandidate,
   type CopilotMessage,
@@ -111,6 +109,7 @@ import { Notifications } from './components/Notifications.js';
 import {
   CommandPaletteModal,
   type PaletteCommand,
+  type SettingsSection,
   SettingsModal,
   Dialog,
 } from './components/Overlays.js';
@@ -277,9 +276,6 @@ function needsVideoLoad(item: FeedItem, stage: StageSession, currentUrl: string 
   );
 }
 
-function isPaper(item: FeedItem) {
-  return item.partition === 'paper' || item.medium === 'document' || item.medium === 'paper';
-}
 function resolveEmbeddedPdfTargetUrl(item: FeedItem, pageNumber?: number): string | null {
   const fragment = pageNumber && pageNumber >= 1 ? `#page=${Math.floor(pageNumber)}` : '';
   if (item.localPdfPath) {
@@ -539,7 +535,7 @@ export const App: React.FC = () => {
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = React.useState(false);
   const [returnToLogin, setReturnToLogin] = React.useState(false);
   const [isSourcesModalOpen, setIsSourcesModalOpen] = React.useState(false);
-  const [isSettingsModalOpen, setIsSettingsModalOpen] = React.useState(false);
+  const [settingsSection, openSettings] = React.useState<SettingsSection>();
   const [overlayOrder, setOverlayOrder] = React.useState<OverlayLayerId[]>([]);
 
   // Monotonic generation counters preventing stale async overwrites (`P1-04`, `P1-18`, `P1-19`)
@@ -595,7 +591,8 @@ export const App: React.FC = () => {
   React.useEffect(() => {
     if (!booting) void refreshEngines();
   }, [booting, refreshEngines, settings.aiEngine, settings.aiModel, settings.dshModel, settings.dshProvider]);
-  const activeId = activeEngine(settings, engines)?.id ??
+  const activeEngineObj = activeEngine(settings, engines);
+  const activeId = activeEngineObj?.id ??
     (!engines.length && dshStatus?.accountReady && dshStatus.zeroToolVerified &&
       ['auto', 'dsh'].includes(settings.aiEngine ?? 'auto') ? 'dsh' : undefined);
   const engineBadge = activeId ? engineNames[activeId] : t.engineLocal;
@@ -641,7 +638,7 @@ export const App: React.FC = () => {
     [sideOpen, showSide] = React.useState(false),
     [reading, read] = React.useState(false);
   const [dialog, openDialog] = React.useState<
-    'theme' | 'packs' | 'edit' | 'newHub' | 'history' | 'result' | null
+    'edit' | 'newHub' | 'history' | 'result' | null
   >(null);
   const [note, share] = React.useState<MarkdownInput | null>(null);
   const [history, setHistory] = React.useState<Briefing[]>([]);
@@ -834,7 +831,7 @@ export const App: React.FC = () => {
   if (sideOpen && mobile) activeLayers.push('side');
   if (isNotificationsOpen) activeLayers.push('notifications');
   if (isSourcesModalOpen) activeLayers.push('sources');
-  if (isSettingsModalOpen) activeLayers.push('settings');
+  if (settingsSection) activeLayers.push('settings');
   if (dialog) activeLayers.push('dialog');
   if (note) activeLayers.push('export');
   if (isCommandPaletteOpen) activeLayers.push('palette');
@@ -877,7 +874,7 @@ export const App: React.FC = () => {
       setDiscovery(undefined);
     }
     if (id === 'settings') {
-      setIsSettingsModalOpen(false);
+      openSettings(undefined);
     }
     if (id === 'copilot-drawer') setIsCopilotOpen(false);
     if (id === 'side') showSide(false);
@@ -976,7 +973,10 @@ export const App: React.FC = () => {
   const canActOnItem = React.useCallback((id: string) =>
     pendingTab.current !== stageNavSeqRef.current && selectedItemIdLiveRef.current === id &&
     ownsItem(stageSessionRef.current, stageSnapshotRef.current, id), []);
-  const effectiveCopilotItem = selectedItem && canActOnItem(selectedItem.id) ? selectedItem : null;
+  const itemActionsDisabled = !sameStream || pendingTabSeq === stageNavSeqRef.current ||
+    !selectedItem || !ownsItem(stageSession, stageSnapshot, selectedItem.id);
+  const effectiveCopilotItem = !itemActionsDisabled && selectedItem && canActOnItem(selectedItem.id)
+    ? selectedItem : null;
 
   type Context = QuestionInput['contextKind'];
   const contexts: Context[] = [];
@@ -1206,9 +1206,6 @@ export const App: React.FC = () => {
     }
     return true;
   }, [beginTabChange, endTabChange, selectMediaOwner]);
-
-  const itemActionsDisabled = pendingTabSeq === stageNavSeqRef.current ||
-    !selectedItem || !ownsItem(stageSession, stageSnapshot, selectedItem.id);
 
   const groups = !sameStream
     ? []
@@ -1871,47 +1868,48 @@ export const App: React.FC = () => {
             await api.openExternalSafe(item.url);
             return;
           }
-          let targetPdfUrl = resolveEmbeddedPdfTargetUrl(item, pdfPage);
-          if (!targetPdfUrl || (!item.localPdfPath && item.pdfUrl)) {
-            const fetched = await handleFetchAndExtractPdf(item);
-            if (
-              navSeq !== stageNavSeqRef.current ||
-              activePartitionRef.current !== expectedPartition ||
-              selectedItemIdLiveRef.current !== item.id
-            ) {
+          const current = () =>
+            navSeq === stageNavSeqRef.current &&
+            activePartitionRef.current === expectedPartition &&
+            selectedItemIdLiveRef.current === item.id;
+          if (!current()) return;
+          const openPdf = async (url: string) => {
+            setStageSession({
+              mode: 'embed',
+              target: 'pdf',
+              url,
+              ownerItemId: item.id,
+              ownerPartition: expectedPartition,
+              authProvider: null,
+              authSessionId: null,
+            });
+            const snap = await api.loadEmbeddedStage('pdf', url);
+            if (current()) acceptStageSnapshot(snap);
+          };
+          const target = resolveEmbeddedPdfTargetUrl(item, pdfPage);
+          if (target?.startsWith('meridian-pdf://')) {
+            try {
+              await openPdf(target);
               return;
-            }
-            if (fetched) {
-              const frag = pdfPage && pdfPage >= 1 ? `#page=${Math.floor(pdfPage)}` : '';
-              targetPdfUrl = `${fetched.meridianPdfUrl}${frag}`;
+            } catch (error) {
+              // Main verifies the cached file at admission. Recover a missing copy once.
+              if (!current()) return;
+              if (item.fulltextStatus !== 'pdf_extracted' || !item.pdfUrl ||
+                  !parseStrictPublicHttpsUrl(item.pdfUrl)) throw error;
             }
           }
-          if (
-            navSeq !== stageNavSeqRef.current ||
-            activePartitionRef.current !== expectedPartition ||
-            selectedItemIdLiveRef.current !== item.id
-          ) {
-            return;
-          }
-          if (!targetPdfUrl) {
+          const fetched = await handleFetchAndExtractPdf(item);
+          if (!current()) return;
+          if (fetched) {
+            const frag = pdfPage && pdfPage >= 1 ? `#page=${Math.floor(pdfPage)}` : '';
+            await openPdf(fetched.meridianPdfUrl + frag);
+          } else if (target?.startsWith('https://')) {
+            await openPdf(target);
+          } else {
+            setStageSession({ mode: 'reader' });
             showToast(text.current.failed);
             await api.openExternalSafe(item.url);
-            return;
           }
-          setStageSession({
-            mode: 'embed',
-            target: 'pdf',
-            url: targetPdfUrl,
-            ownerItemId: item.id,
-            ownerPartition: expectedPartition,
-            authProvider: null,
-            authSessionId: null,
-          });
-          const snap = await api.loadEmbeddedStage('pdf', targetPdfUrl);
-          if (navSeq !== stageNavSeqRef.current) {
-            return;
-          }
-          acceptStageSnapshot(snap);
           return;
         }
 
@@ -2982,6 +2980,15 @@ export const App: React.FC = () => {
         : { customThemeId: id }
     );
   }
+  function raiseOverlay(id: OverlayLayerId) {
+    setOverlayOrder((layers) => layers.includes(id)
+      ? [...layers.filter((layer) => layer !== id), id]
+      : layers);
+  }
+  function showSettings(section: SettingsSection) {
+    if (settingsSection) raiseOverlay('settings');
+    openSettings(section);
+  }
   const paletteCommands: PaletteCommand[] = [
     ...PARTITIONS.map((part, i) => ({
       id: part,
@@ -3003,12 +3010,22 @@ export const App: React.FC = () => {
       run: () => void handleSessionSync(id),
     })),
     { id: 'add', label: t.connect, hint: '', run: () => openAdd() },
-    { id: 'settings', label: t.settings, hint: '', run: () => setIsSettingsModalOpen(true) },
+    { id: 'settings', label: t.settings, hint: '', run: () => showSettings('general') },
+    ...(['appearance', 'assistant', 'extensions'] as const).map((section) => ({
+      id: 'settings-' + section,
+      label: section === 'assistant' ? t.engines : t[section],
+      hint: t.settings,
+      run: () => showSettings(section),
+    })),
     { id: 'assistant', label: t.assistant, hint: 'Ctrl+J', run: () => setIsCopilotOpen((v) => !v) },
     { id: 'refresh', label: t.syncAll, hint: '', run: () => void handleSyncAllSources() },
   ];
   const openAdd = () => {
     showSide(false);
+    if (isSourcesModalOpen) {
+      raiseOverlay('sources');
+      return;
+    }
     setReturnToLogin(false);
     setDiscovery(undefined);
     setIsSourcesModalOpen(true);
@@ -3163,14 +3180,6 @@ export const App: React.FC = () => {
     ' ' +
     Math.min(n, 50) +
     (n > 50 ? ' / ' + n : '');
-  const actions = plugins
-    .filter((p) => p.enabled)
-    .flatMap(({ manifest: m }) =>
-      m.actions.map((a) => ({
-        id: m.id + ':' + a.id,
-        title: actionLabel(m.id + ':' + a.id, a.title, t),
-      }))
-    );
   const methodItems = (selection.length ? selection : visibleCards).filter(isPaper);
   const devItems = (selection.length ? selection : visibleCards).filter(isGitHubRelease);
   const pdfItems = methodItems.filter((i) => i.pdfUrl || /\.pdf(?:[?#]|$)/i.test(i.url));
@@ -3228,8 +3237,9 @@ export const App: React.FC = () => {
       )}
     </div>
   );
-  const packs = (
+  const renderPacks = (tab: SettingsSection) => (
     <Packs
+      tab={tab}
       {...{ hubs, plugins, themes, settings, switchTheme }}
       reload={async () => {
         setSources(await api.listSources(false));
@@ -3237,8 +3247,6 @@ export const App: React.FC = () => {
       }}
     />
   );
-  const themeList = themeOptions(themes, t);
-  const themeId = settings.customThemeId ?? settings.theme;
   const rail = (
     <nav className="left-rail" aria-label={t.streams}>
       <div className="rail-body">
@@ -3312,23 +3320,12 @@ export const App: React.FC = () => {
           {t.connect}
         </button>
         <button
-          className="rail-nav-btn"
-          data-testid="open-packs"
-          onClick={() => {
-            showSide(false);
-            openDialog('packs');
-          }}
-        >
-          <Package />
-          {t.packs}
-        </button>
-        <button
           id="rail-open-settings-btn"
           className="rail-nav-btn"
           title={t.settings}
           onClick={() => {
             showSide(false);
-            setIsSettingsModalOpen(true);
+            openSettings('general');
           }}
         >
           <Settings />
@@ -3400,7 +3397,7 @@ export const App: React.FC = () => {
               maxLength={256}
               type="search"
               className="search-input"
-              placeholder={t.search}
+              placeholder={mobile ? t.searchShort : t.search}
               aria-label={t.search}
               value={searchQuery}
               onChange={(e) => {
@@ -3415,16 +3412,6 @@ export const App: React.FC = () => {
           </div>
           <div className="fixed-controls">
             <button
-              data-testid="add"
-              aria-label={t.add}
-              title={t.add}
-              className="primary btn"
-              onClick={openAdd}
-            >
-              <Plus />
-              <span>{t.add}</span>
-            </button>
-            <button
               data-testid="language"
               aria-label={t.language}
               onClick={() => {
@@ -3435,18 +3422,6 @@ export const App: React.FC = () => {
               }}
             >
               {t.languageName}
-            </button>
-            <button
-              data-testid="theme"
-              aria-label={t.theme}
-              title={t.theme}
-              onClick={() => openDialog('theme')}
-            >
-              <Palette />
-              <span>
-                {themeList.find((v) => v.id === themeId)?.name ??
-                  t[settings.theme === 'paper' ? 'paperTheme' : settings.theme]}
-              </span>
             </button>
             <Notifications
               {...layer('notifications')}
@@ -3472,7 +3447,7 @@ export const App: React.FC = () => {
               onClick={() => setIsCopilotOpen((v) => !v)}
             >
               <Sparkles />
-              <span data-testid="engine-badge">{engineBadge}</span>
+              <span>{t.assistant}</span>
             </button>
           </div>
         </header>
@@ -4083,20 +4058,10 @@ export const App: React.FC = () => {
                       {t.local} · {byline(selectedItem, t)}
                     </small>
                   </div>
-                  <div className="row actions">
-                    {playableVideo(selectedItem) && (
-                      <button
-                        className="primary"
-                        data-testid="reader-play"
-                        onClick={() => void handleOpenEmbeddedStage(selectedItem)}
-                      >
-                        <Play />
-                        {t.play}
-                      </button>
-                    )}
-                    {isPaper(selectedItem) &&
-                      (hasPdf(selectedItem) ? (
-                        <>
+                  {isPaper(selectedItem) &&
+                    (!hasPdf(selectedItem) || selectedItem.fulltextStatus !== 'pdf_extracted') && (
+                      <div className="row actions">
+                        {hasPdf(selectedItem) ? (
                           <button
                             className="primary"
                             data-testid="extract"
@@ -4105,58 +4070,16 @@ export const App: React.FC = () => {
                           >
                             {t.extract}
                           </button>
+                        ) : (
                           <button
-                            data-testid="extract-only"
-                            disabled={isSelectedItemFetchingPdf}
-                            onClick={() => void handleFetchAndExtractPdf(selectedItem)}
+                            data-testid="conference"
+                            onClick={() => void api.openExternalSafe(selectedItem.url)}
                           >
-                            {t.download}
+                            {t.conference}
                           </button>
-                        </>
-                      ) : (
-                        <button
-                          data-testid="conference"
-                          onClick={() => void api.openExternalSafe(selectedItem.url)}
-                        >
-                          {t.conference}
-                        </button>
-                      ))}
-                    {isGitHubRelease(selectedItem) && (
-                      <button
-                        data-testid="release-item"
-                        onClick={() =>
-                          domain('github-breaking-changes', t.releases, [selectedItem])
-                        }
-                      >
-                        {t.releases} · {t.item} 1
-                      </button>
+                        )}
+                      </div>
                     )}
-                    {actions.length > 0 && (
-                      <details>
-                        <summary>{t.actions}</summary>
-                        <div className="row">
-                          {actions.map((a) => (
-                            <button
-                              key={a.id}
-                              data-testid={'action-' + a.id}
-                              onClick={() =>
-                                domain(
-                                  a.id,
-                                  a.title,
-                                  selection.length ? selection : [selectedItem]
-                                )
-                              }
-                            >
-                              {a.title} ·{' '}
-                              {selection.length
-                                ? t.selection + ' ' + selection.length
-                                : t.item + ' 1'}
-                            </button>
-                          ))}
-                        </div>
-                      </details>
-                    )}
-                  </div>
                   {isSelectedItemSummarizing && (
                     <div role="status">
                       {t.thinking}{' '}
@@ -4295,15 +4218,23 @@ export const App: React.FC = () => {
             contextMode={activeCopilotContextKind}
             thread={displayedCopilotThread}
             engine={activeId}
+            defaultModel={activeEngineObj?.defaultModel}
+            plugins={plugins}
+            selection={selection}
+            visibleCards={visibleCards}
             dshProgress={activeCopilotProgress}
-            settings={settings}
+            settings={{ ...settings, aiModel: modelOverride(settings, activeId, activeEngineObj?.models) }}
             isAsking={isActiveCopilotAsking}
             onChangeContextMode={setCopilotContextMode}
-            onChangeModel={(model) => void handleSaveWorkbenchSettings({ dshModel: model, aiModel: null })}
-            onAskQuestion={(question) => {
+            onChangeModel={(model) =>
+              void handleSaveWorkbenchSettings({ aiEngine: 'dsh', dshModel: model, aiModel: null })
+            }
+            onAskQuestion={(question, hubItemIds) => {
               const contextKind = activeCopilotContextKind;
               const contextId = activeCopilotContextId;
-              if (contextKind === 'item' && !canActOnItem(contextId)) return Promise.resolve(false);
+              if (isActiveCopilotAsking || activeCopilotKeyRef.current !== activeCopilotKey ||
+                  (contextKind === 'item' && (itemActionsDisabled || !canActOnItem(contextId))))
+                return Promise.resolve(false);
               const reqSeq = ++copilotAskSeqRef.current;
               const expectedKey = `${contextKind}:${contextId}`;
               const expectedPurgeGen = copilotPurgeGenRef.current;
@@ -4325,7 +4256,7 @@ export const App: React.FC = () => {
                   contextId,
                   question,
                   locale,
-                  itemIds: contextKind === 'selection' ? selection.map((i) => i.id) : undefined,
+                  itemIds: contextKind === 'selection' ? selection.map((i) => i.id) : hubItemIds,
                 })
                 .then((res) => {
                   if (expectedPurgeGen === copilotPurgeGenRef.current) {
@@ -4374,7 +4305,7 @@ export const App: React.FC = () => {
         {dialog && (
           <Dialog
             {...layer('dialog')}
-            id={dialog === 'theme' ? 'theme-menu' : dialog}
+            id={dialog}
             title={
               dialog === 'result'
                 ? analysis
@@ -4385,21 +4316,6 @@ export const App: React.FC = () => {
                 : t[dialog]
             }
           >
-            {dialog === 'packs' && packs}
-            {dialog === 'theme' &&
-              themeList.map((v) => (
-                <button
-                  key={v.id}
-                  data-testid={'theme-' + v.id}
-                  aria-pressed={themeId === v.id}
-                  onClick={() => {
-                    switchTheme(v.id);
-                    openDialog(null);
-                  }}
-                >
-                  {v.name}
-                </button>
-              ))}
             {(dialog === 'edit' || dialog === 'newHub') && (
               <HubForm
                 hubs={hubs}
@@ -4539,7 +4455,7 @@ export const App: React.FC = () => {
           sessions={sessions}
           reports={reports}
           progress={progress}
-          packs={packs}
+          onOpenPacks={() => showSettings('extensions')}
           onMute={muteSource}
           isOpen={visible('sources')}
           isTopmost={topmostOverlay === 'sources'}
@@ -4720,6 +4636,9 @@ export const App: React.FC = () => {
         />
 
         <SettingsModal
+          initialSection={settingsSection}
+          onSectionChange={openSettings}
+          renderPacks={renderPacks}
           onChooseFolder={() => void chooseFolder().catch(fail)}
           isOpen={visible('settings')}
           isTopmost={topmostOverlay === 'settings'}

@@ -134,17 +134,110 @@
   color: var(--ink-secondary);
 }
 /* Reusable dialog surfaces */
-.modal-card.wizard {
-  width: min(740px, 92vw);
+.modal-card:is(.wizard, .settings) {
+  width: min(860px, 92vw);
+  height: min(620px, 84vh);
+  max-height: 84vh;
 }
-.modal-card.settings {
-  width: min(720px, 92vw);
+.tree-modal-shell {
+  display: flex;
+  flex: 1;
+  min-height: 0;
 }
-.modal-card.packs {
-  width: min(680px, 92vw);
+.tree-nav {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 204px;
+  gap: 4px;
+  overflow-y: auto;
+  padding: 16px 10px;
+  background: var(--bg-surface-1);
+  border-right: 1px solid var(--border-subtle);
 }
-:is(.wizard, .settings, .packs) .modal-body {
-  scroll-padding-block: 60px;
+.tree-group {
+  margin: 18px 10px 4px;
+  color: var(--ink-tertiary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.tree-group:first-child {
+  margin-top: 4px;
+}
+.tree-nav [role='tab'] {
+  outline: none;
+  flex: none;
+  min-height: 38px;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  text-align: left;
+}
+.tree-nav [aria-selected='true'] {
+  background: var(--accent-signal-soft);
+  color: var(--accent-signal-text);
+  font-weight: 650;
+  box-shadow: inset 3px 0 var(--accent-signal-text);
+}
+.tree-nav [role='tab']:focus-visible {
+  outline: 2px solid var(--ink-secondary);
+  outline-offset: 1px;
+  box-shadow: none;
+}
+.tree-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  padding: 20px 24px;
+  gap: 16px;
+  scroll-padding-block: 16px 64px;
+}
+.tree-pane > header {
+  min-height: 32px;
+}
+.tree-pane > header h3 {
+  font-size: 16px;
+}
+.tree-pane :is(select, input, textarea, .custom-model) {
+  min-width: 0;
+}
+@media (max-width: 700px) {
+  .tree-modal-shell {
+    flex-direction: column;
+  }
+  .tree-nav {
+    flex: none;
+    flex-direction: row;
+    padding: 8px;
+    scroll-padding-inline: 8px;
+    overflow-x: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .tree-group {
+    display: none;
+  }
+  .tree-nav [role='tab'] {
+    flex-grow: 1;
+    justify-content: center;
+    gap: 4px;
+    min-height: 34px;
+    padding: 6px;
+    white-space: nowrap;
+  }
+  .tree-nav .count-chip {
+    margin: 0;
+    padding-inline: 5px;
+  }
+  .tree-nav [aria-selected='true'] {
+    box-shadow: inset 0 -2px var(--accent-signal-text);
+  }
+  .tree-pane {
+    padding: 12px 16px;
+    gap: 12px;
+  }
 }
 .segments {
   display: flex;
@@ -425,8 +518,8 @@ button.secondary:enabled:hover,
 }
 .setting-row input[role='switch'] {
   appearance: none;
-  width: 38px;
-  height: 22px;
+  width: 40px;
+  height: 24px;
   border-radius: 16px;
   padding: 2px;
   background: var(--bg-inset);
@@ -435,8 +528,8 @@ button.secondary:enabled:hover,
 .setting-row input[role='switch']::after {
   content: '';
   display: block;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   background: var(--ink-secondary);
 }
@@ -492,7 +585,7 @@ button.secondary:enabled:hover,
   }
   .platform-card,
   .field-pair {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .platform-card > .row {
     justify-content: flex-start;
@@ -502,7 +595,24 @@ button.secondary:enabled:hover,
   .steps li {
     gap: 4px;
     font-size: 12px;
-    flex-wrap: wrap;
+  }
+  .steps {
+    justify-content: space-between;
+    align-items: flex-start;
+  }
+  .steps li {
+    flex: 1;
+    flex-direction: column;
+    text-align: center;
+  }
+  .steps li:not(:last-child)::after {
+    content: none;
+  }
+  .wizard .action-footer {
+    position: static;
+  }
+  .wizard .choice-list {
+    max-height: none;
   }
   .choice-row.source-row {
     flex-wrap: wrap;
@@ -518,6 +628,9 @@ button.secondary:enabled:hover,
 }
 
 /* Keep engine selection, login state and model choice visually distinct. */
+.engine-settings .field-pair:has(> :only-child) {
+  grid-template-columns: minmax(0, 1fr);
+}
 .engine-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 268px), 1fr));

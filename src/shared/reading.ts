@@ -17,6 +17,10 @@ export function isPrerollDuration(observed: number, expected: number) {
   return expected >= MIN_FEATURE_SEC && observed < expected / 2 && observed <= MAX_PREROLL_SEC;
 }
 
+export function isPaper(item: FeedItem) {
+  return item.partition === 'paper' || item.medium === 'document' || item.medium === 'paper';
+}
+
 export function isGitHubRelease(item: FeedItem) {
   return (
     item.platform === 'github' &&

@@ -4,13 +4,25 @@ import path from 'node:path';
 import { framePrompt, resolveExecutableOnDisk, runProcessCapture } from '../process.js';
 import type { AiEngineId, AiHarnessProvider } from '../types.js';
 
+interface Catalog {
+  defaultModel?: string | null;
+  models: unknown[];
+  configured?: boolean;
+}
+
+type Probe = (args: string[]) => Promise<string>;
+
+export function modelName(value: unknown): string | null {
+  return typeof value === 'string' && /^[\w][\w./:@+-]{0,159}$/.test(value) ? value : null;
+}
+
 interface CliSpec {
   id: Exclude<AiEngineId, 'dsh'>;
   label: string;
   candidates: string[];
   credentials: string[];
   keys?: string[];
-  configured?: (home: string) => boolean;
+  discover: (home: string, probe?: Probe) => Catalog | Promise<Catalog>;
   models: string[];
   args: (model: string | null, output: string) => string[];
 }
@@ -60,23 +72,34 @@ export function cliProvider(spec: CliSpec): AiHarnessProvider {
     async getStatus(_settings, signal) {
       const binaryPath = this.resolveBinary();
       const home = process.env.HOME || os.homedir();
-      const accountReady =
-        spec.credentials.some((file) => fs.existsSync(path.join(home, file))) ||
-        !!spec.keys?.some((key) => process.env[key]?.trim()) ||
-        !!spec.configured?.(home);
-      const version =
-        binaryPath &&
-        (await isolated(async (cwd, captureDir) => {
-          const result = await runProcessCapture(binaryPath, ['--version'], {
+      const probe: Probe = async (args) => {
+        if (!binaryPath || signal?.aborted) return '';
+        return isolated(async (cwd, captureDir) => {
+          const result = await runProcessCapture(binaryPath, args, {
             cwd,
             captureDir,
             env: process.env,
-            timeoutMs: 5000,
             signal,
+            timeoutMs: 5000,
+            maxCaptureBytes: 256 * 1024,
           });
-          if (result.code !== 0) return null;
-          return result.stdout.trim().split('\n')[0]?.slice(0, 100) || null;
-        }).catch(() => null));
+          return result.code === 0 && result.stdoutCleanlyEnded ? result.stdout : '';
+        }).catch(() => '');
+      };
+      const version = (await probe(['--version'])).trim().split('\n', 1)[0].slice(0, 100) || null;
+      const catalog = await spec.discover(home, version ? probe : undefined);
+      const defaultModel = modelName(catalog.defaultModel);
+      const models = new Set<string>();
+      if (defaultModel) models.add(defaultModel);
+      for (const candidate of catalog.models) {
+        const name = modelName(candidate);
+        if (name) models.add(name);
+        if (models.size >= 256) break;
+      }
+      const accountReady =
+        spec.credentials.some((file) => fs.existsSync(path.join(home, file))) ||
+        !!spec.keys?.some((key) => process.env[key]?.trim()) ||
+        !!catalog.configured;
       return {
         id,
         label,
@@ -86,7 +109,8 @@ export function cliProvider(spec: CliSpec): AiHarnessProvider {
         version,
         available: !!version && accountReady,
         capabilities: this.capabilities,
-        models: spec.models,
+        defaultModel,
+        models: models.size ? [...models] : spec.models,
         detail: !binaryPath
           ? 'Not installed'
           : !version

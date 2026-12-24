@@ -1,10 +1,9 @@
 import type { AiEngineStatus, AiEngineSelection } from '../../core/ai/types.js';
-import { AI_ENGINES } from '../../shared/types.js';
+import { AI_ENGINES, modelOverride } from '../../shared/types.js';
 import { activeEngine, engineNames } from '../ai.js';
 import { getMeridianApi } from '../meridian-api.js';
-import { Segments } from './Segments.js';
 import { useStrings } from '../i18n/index.js';
-import { X, Search, RefreshCw, Check } from 'lucide-react';
+import { X, Search, RefreshCw, Check, BookOpen, Palette, Package, Sparkles, type LucideIcon } from 'lucide-react';
 import React from 'react';
 import type {
   FeedItem,
@@ -154,6 +153,16 @@ export function useDialogFocusTrap(
     if (!isOpen || !isTopmost) {
       return;
     }
+    // A palette command can raise an already-mounted dialog. Keep focus restoration
+    // in the same order as the visible layers, retaining the original outer trigger.
+    const index = overlayFocusStack.findIndex((layer) => layer.token === tokenRef.current);
+    if (index >= 0 && index < overlayFocusStack.length - 1) {
+      const [raised] = overlayFocusStack.splice(index, 1);
+      overlayFocusStack[index].trigger = raised.trigger;
+      raised.trigger = null;
+      overlayFocusStack.push(raised);
+      needsInitialAutoFocusRef.current = autoFocusFirst;
+    }
     if (needsInitialAutoFocusRef.current) {
       needsInitialAutoFocusRef.current = false;
       queueMicrotask(() => {
@@ -263,9 +272,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     };
   }, [q, isOpen]);
   if (!isOpen) return null;
-  const matchedCommands = commands.filter(
-    (c) => !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q)
-  );
+  const matchedCommands = commands
+    .filter((c) => !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q))
+    .sort((a, b) => Number(b.label.toLowerCase() === q) - Number(a.label.toLowerCase() === q));
   const localItems = q
     ? items
         .filter(
@@ -489,8 +498,9 @@ export function Dialog({
   onClose,
   title,
   id,
+  bodyClassName = 'modal-body',
   children,
-}: DialogProps & { title: string; id: string; children: React.ReactNode }) {
+}: DialogProps & { title: string; id: string; bodyClassName?: string; children: React.ReactNode }) {
   const ref = React.useRef<HTMLDivElement>(null),
     t = useStrings();
   useDialogFocusTrap(isOpen, isTopmost, ref);
@@ -518,12 +528,116 @@ export function Dialog({
             <X />
           </button>
         </header>
-        <div className="modal-body">{children}</div>
+        <div className={bodyClassName}>{children}</div>
       </div>
     </div>
   );
 }
-type SettingsSection = 'general' | 'assistant';
+interface TreeTab<T> {
+  id: T;
+  label: string;
+  shortLabel: string;
+  icon: LucideIcon;
+  group?: string;
+  count?: number;
+}
+
+export function TreeDialog<T extends string>({
+  id, title, tabs, current, change, children, headerAction, ...dialog
+}: DialogProps & {
+  id: string;
+  title: string;
+  tabs: TreeTab<T>[];
+  current: T;
+  change: (id: T) => void;
+  children: React.ReactNode;
+  headerAction?: React.ReactNode;
+}) {
+  const nav = React.useRef<HTMLDivElement>(null);
+  const pane = React.useRef<HTMLElement>(null);
+  React.useLayoutEffect(() => {
+    if (pane.current) pane.current.scrollTop = 0;
+  }, [current]);
+  const [horizontal, setHorizontal] = React.useState(false);
+  React.useLayoutEffect(() => {
+    if (!dialog.isOpen) return;
+    const update = () => setHorizontal(window.innerWidth <= 700);
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, [dialog.isOpen]);
+  React.useLayoutEffect(() => {
+    const active = nav.current?.querySelector<HTMLButtonElement>('[aria-selected="true"]');
+    if (nav.current?.contains(document.activeElement)) active?.focus();
+    active?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [current, horizontal, dialog.isOpen]);
+
+  function navigate(e: React.KeyboardEvent, i: number) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    let next: number;
+    switch (e.key) {
+      case 'ArrowUp':
+      case 'ArrowLeft': next = (i + tabs.length - 1) % tabs.length; break;
+      case 'ArrowDown':
+      case 'ArrowRight': next = (i + 1) % tabs.length; break;
+      case 'Home': next = 0; break;
+      case 'End': next = tabs.length - 1; break;
+      default: return;
+    }
+    e.preventDefault();
+    change(tabs[next].id);
+  }
+
+  return (
+    <Dialog {...dialog} title={title} id={id} bodyClassName="tree-modal-shell">
+      <div
+        className="tree-nav"
+        ref={nav}
+        role="tablist"
+        aria-label={title}
+        aria-orientation={horizontal ? 'horizontal' : 'vertical'}
+      >
+        {tabs.map(({ id: key, label, shortLabel, group, icon: Icon, count }, i) => (
+          <React.Fragment key={key}>
+            {group && <strong className="tree-group" role="presentation">{group}</strong>}
+            <button
+              type="button"
+              role="tab"
+              id={id + '-' + key}
+              data-testid={id + '-' + key}
+              aria-label={count === undefined ? label : label + ' (' + count + ')'}
+              aria-selected={current === key}
+              aria-controls={id + '-pane'}
+              tabIndex={current === key ? 0 : -1}
+              onClick={() => change(key)}
+              onKeyDown={(e) => navigate(e, i)}
+            >
+              <Icon aria-hidden="true" />
+              {horizontal ? shortLabel : label}
+              {count !== undefined && <span className="count-chip push">{count}</span>}
+            </button>
+          </React.Fragment>
+        ))}
+      </div>
+      <section
+        ref={pane}
+        className="tree-pane modal-body"
+        role="tabpanel"
+        id={id + '-pane'}
+        aria-labelledby={id + '-' + current}
+      >
+        <header className="row">
+          <h3>{tabs.find((tab) => tab.id === current)?.label}</h3>
+          {headerAction}
+        </header>
+        {children}
+      </section>
+    </Dialog>
+  );
+}
+
+export type SettingsSection = 'general' | 'appearance' | 'assistant' | 'extensions';
+
 function SettingRow({
   title,
   hint,
@@ -544,54 +658,67 @@ function SettingRow({
   );
 }
 
-export interface SettingsModalProps {
+export interface SettingsModalProps extends DialogProps {
+  initialSection?: SettingsSection;
+  onSectionChange: (section: SettingsSection) => void;
+  renderPacks: (tab: SettingsSection) => React.ReactNode;
   onChooseFolder: () => void;
-  isOpen: boolean;
-  isTopmost: boolean;
-  stackZIndex: number;
   settings: WorkbenchSettings;
   engines: AiEngineStatus[];
   checkingEngines: boolean;
   onRefresh: () => void;
   onSaveSettings: (patch: Partial<WorkbenchSettings>) => Promise<boolean>;
   onPurgeCopilotHistory: () => void;
-  onClose: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
+  initialSection: section = 'general',
+  onSectionChange,
+  renderPacks,
   onChooseFolder,
   isOpen,
   isTopmost,
   stackZIndex,
   settings,
-  engines, checkingEngines, onRefresh,
+  engines,
+  checkingEngines,
+  onRefresh,
   onSaveSettings,
   onPurgeCopilotHistory,
   onClose,
 }) => {
-  const [section, setSection] = React.useState<SettingsSection>('general');
+  const [confirm, setConfirm] = React.useState(false);
   const t = useStrings();
-  React.useEffect(() => {
-    setConfirm('');
-    setSection('general');
-  }, [isOpen]);
-  const [confirm, setConfirm] = React.useState('');
+  React.useLayoutEffect(() => {
+    setConfirm(false);
+  }, [isOpen, section]);
 
   return (
-    <Dialog {...{ isOpen, isTopmost, stackZIndex, onClose }} title={t.settings} id="settings">
-      <Segments
-        label={t.settings}
-        current={section}
-        options={(['general', 'assistant'] as const).map((id) => ({
-          id,
-          label: t[id],
-          testId: id === 'assistant' ? 'settings-assistant' : id,
-        }))}
-        change={(id) => {
-          setConfirm('');
-          setSection(id);
-        }}
-      />
+    <TreeDialog<SettingsSection>
+      {...{ isOpen, isTopmost, stackZIndex, onClose }}
+      title={t.settings}
+      id="settings"
+      current={section}
+      tabs={[
+        { group: t.workbench, id: 'general', label: t.general, shortLabel: t.generalShort, icon: BookOpen },
+        { id: 'appearance', label: t.appearance, shortLabel: t.appearanceShort, icon: Palette },
+        { group: t.capabilities, id: 'assistant', label: t.engines, shortLabel: t.assistantShort, icon: Sparkles },
+        { id: 'extensions', label: t.extensions, shortLabel: t.extensionsShort, icon: Package },
+      ]}
+      change={onSectionChange}
+      headerAction={section === 'assistant' && (
+        <button
+          className="push"
+          disabled={checkingEngines}
+          onClick={onRefresh}
+          data-testid="refresh-engines"
+        >
+          <RefreshCw />
+          {checkingEngines ? t.checkingEngines : t.checkEngines}
+        </button>
+      )}
+    >
+      {renderPacks(section)}
       {section === 'general' && (
         <section className="inset-card settings-group">
           <SettingRow title={t.autoTranslate} hint={t.translateHint}>
@@ -623,30 +750,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       )}
       {section === 'assistant' && (
         <>
-          <EngineSettings {...{ engines, checkingEngines, onRefresh, settings, onSaveSettings }} />
+          <EngineSettings {...{ engines, checkingEngines, settings, onSaveSettings }} />
           <section className="inset-card settings-group">
             <SettingRow title={t.assistant}>
               <button
                 className="danger"
                 onClick={() => {
-                  if (confirm === 'purge') {
+                  if (confirm) {
                     onPurgeCopilotHistory();
-                    setConfirm('');
-                  } else setConfirm('purge');
+                    setConfirm(false);
+                  } else setConfirm(true);
                 }}
               >
-                {confirm === 'purge' ? t.confirmPurge : t.purge}
+                {confirm ? t.confirmPurge : t.purge}
               </button>
             </SettingRow>
           </section>
         </>
       )}
-      <footer className="row action-footer">
-        <button className="btn primary push" onClick={onClose}>
-          {t.close}
-        </button>
-      </footer>
-    </Dialog>
+    </TreeDialog>
   );
 };
 
@@ -654,20 +776,20 @@ function EngineSettings({
   settings,
   engines,
   checkingEngines,
-  onRefresh,
   onSaveSettings,
 }: Pick<
   SettingsModalProps,
-  'settings' | 'engines' | 'checkingEngines' | 'onRefresh' | 'onSaveSettings'
+  'settings' | 'engines' | 'checkingEngines' | 'onSaveSettings'
 >) {
   const t = useStrings();
   const selected = settings.aiEngine ?? 'auto';
   const active = activeEngine(settings, engines);
   const current = selected === 'auto' ? (active?.id ?? 'dsh') : selected;
-  const presets =
-    engines.find((engine) => engine.id === current)?.models ??
+  const engine = engines.find((e) => e.id === current);
+  const presets = engine?.models ??
     (current === 'dsh' ? ['deepseek-flash', 'deepseek-v4-pro'] : []);
-  const model = settings.aiModel ?? (current === 'dsh' ? settings.dshModel : '');
+  const override = modelOverride(settings, current, presets);
+  const model = override ?? (current === 'dsh' ? settings.dshModel : '');
   const [custom, setCustom] = React.useState(false);
   const [draft, setDraft] = React.useState(model);
   React.useEffect(() => {
@@ -682,18 +804,6 @@ function EngineSettings({
 
   return (
     <section className="engine-settings stack" data-testid="engine-settings">
-      <div className="row">
-        <strong>{t.engines}</strong>
-        <button
-          className="push"
-          disabled={checkingEngines}
-          onClick={onRefresh}
-          data-testid="refresh-engines"
-        >
-          <RefreshCw />
-          {checkingEngines ? t.checkingEngines : t.checkEngines}
-        </button>
-      </div>
       <div className="engine-grid" role="group" aria-label={t.engines}>
         <button
           data-testid="engine-auto"
@@ -743,29 +853,34 @@ function EngineSettings({
           {t.model} · {engineNames[current]}
           <select
             id={current === 'dsh' ? 'setting-dsh-model' : 'setting-ai-model'}
-            value={showCustom ? '__custom' : model}
+            value={showCustom ? '@custom' : model}
             onChange={(e) => {
               const value = e.target.value;
-              if (value === '__custom') {
+              if (value === '@custom') {
                 setCustom(true);
-                setDraft(settings.aiModel ?? '');
+                setDraft(override ?? '');
                 return;
               }
               setCustom(false);
               void onSaveSettings(
                 current === 'dsh'
-                  ? { aiModel: null, dshModel: value as WorkbenchSettings['dshModel'] }
-                  : { aiModel: value || null }
+                  ? { aiEngine: current, aiModel: null, dshModel: value as WorkbenchSettings['dshModel'] }
+                  : { aiEngine: value ? current : selected, aiModel: value || null }
               );
             }}
           >
-            {current !== 'dsh' && <option value="">{t.defaultModel}</option>}
+            {current !== 'dsh' && (
+              <option value="">
+                {engine?.defaultModel ? `${t.defaultModel} (${engine.defaultModel})` : t.defaultModel}
+              </option>
+            )}
             {presets.map((m) => (
               <option key={m} value={m}>
-                {m === 'deepseek-flash' ? 'V4.1-Flash' : m === 'deepseek-v4-pro' ? 'V4-Pro' : m}
+                {current === 'dsh' && m === 'deepseek-flash' ? 'V4.1-Flash'
+                  : current === 'dsh' && m === 'deepseek-v4-pro' ? 'V4-Pro' : m}
               </option>
             ))}
-            <option value="__custom">{t.customModel}</option>
+            <option value="@custom">{t.customModel}</option>
           </select>
         </label>
         {current === 'dsh' && (
@@ -790,7 +905,7 @@ function EngineSettings({
             className="custom-model"
             onSubmit={(e) => {
               e.preventDefault();
-              if (valid) void onSaveSettings({ aiModel: draft.trim() });
+              if (valid) void onSaveSettings({ aiEngine: current, aiModel: draft.trim() });
             }}
           >
             <label>

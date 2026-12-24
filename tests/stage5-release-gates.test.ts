@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import url from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { load } from 'js-yaml';
 import { verifyProductionBundles } from '../scripts/verify-production-bundles.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
@@ -89,6 +90,14 @@ function fixture() {
 }
 
 describe('Production graph', () => {
+  it('checks out the requested manual release tag for packaging', () => {
+    const workflow = load(fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8')) as {
+      jobs: Record<string, { steps: { uses?: string; with?: { ref?: string } }[] }>;
+    };
+    const checkout = workflow.jobs['build-packages'].steps.find((step) => step.uses === 'actions/checkout@v4');
+    expect(checkout?.with?.ref).toBe('${{ inputs.release_tag }}');
+  });
+
   it('verifies the real production build in less than two seconds', async () => {
     const start = performance.now();
     const { missing, specs } = await verifyProductionBundles(REPO_ROOT);
@@ -276,14 +285,14 @@ describe('Production graph', () => {
       '--out-dir',
       out,
       '--release-tag',
-      'v0.3.0',
+      'v0.3.1',
     ]);
     const artifact = (suffix: string) =>
       path.join(
         out,
         fs.readdirSync(out).find((name) => name.endsWith(suffix))!
       );
-    const bundle = 'meridian-workbench-v0.3.0-linux-' + arch;
+    const bundle = 'meridian-workbench-v0.3.1-linux-' + arch;
     run('bsdtar', [
       '-xf',
       artifact('.tar.gz'),
@@ -431,7 +440,7 @@ describe('Production graph', () => {
           '--electron-zip',
           eZip,
           '--release-tag',
-          'v0.3.0',
+          'v0.3.1',
           '--out-dir',
           outDir,
         ],

@@ -1,4 +1,4 @@
-# Meridian Workbench 0.3.0 (子午线个人工作台) — System Architecture
+# Meridian Workbench 0.3.1 (子午线个人工作台) — System Architecture
 
 ## 1. Vision & Core Architectural Guarantees
 
@@ -90,6 +90,8 @@ Playback samples update `media_playback_progress` and the renderer's progress ba
 The ledger worker holds one `AiHarnessRegistry` from `src/core/ai/registry.ts`. The same execution path serves digests, item and scoped Copilot questions, highlights refresh, comparisons, domain actions, Hub briefings, discovery filtering and reader translation. Existing prompt packs remain data. They cannot register executable modules. The renderer can list engines through `meridian:ai:listEngines` and save validated preferences. It cannot submit binaries, plugin policies, tool names or module paths.
 
 Automatic selection tries `dsh`, `claude`, `codex`, `agy`, then `gemini`, requiring both availability and account readiness. Manual selection pins the requested engine. The registry shares probes for 30 seconds and supports forced refresh. Account checks use local login markers or provider configuration and do not verify remote quota. Unavailable engines and failed completions leave the local extract or deterministic discovery score in place. Analysis results retain their actual provider and model. A null model means the CLI chose its configured default.
+
+Engine status includes a validated model list and the configured default when known. The worker reads bounded local settings and the Codex model cache. Claude local settings take precedence over user settings. After a successful version check, Antigravity runs `agy models` in an isolated directory with a five-second timeout and returns up to 40 distinct IDs. Choosing the engine default leaves the CLI model argument unset.
 
 The registry defaults to `zero-tool` and checks the capability at resolution and dispatch. Only dsh and Claude qualify. User-initiated tasks explicitly request `read-only-cli` for a pinned Codex, agy or Gemini engine, or when automatic selection finds neither zero-tool engine ready. Neither mode accepts plugin attachments.
 

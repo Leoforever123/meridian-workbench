@@ -320,12 +320,25 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     if (!(await win.webContents.executeJavaScript("Boolean(document.querySelector('.left-rail'))")))
       await testId('sidebar');
   };
+  const openSources = async () => {
+    await openRail();
+    await click('#rail-open-sources-btn');
+  };
   const positions: Record<string, number[]> = {};
   const checkBar = async (name: string) => {
     const xy: number[] = await win.webContents.executeJavaScript(`(()=>{
      const bar=document.querySelector('[data-testid="topbar"]')
      if(bar.offsetHeight!==52) throw Error('Top bar height')
-     return ['sidebar','add','language','theme','notifications-bell','assistant-toggle'].flatMap(id=>{
+     const fixed = bar.querySelector('.fixed-controls')
+     const label = fixed.querySelector('#toolbar-toggle-copilot-btn span')
+     const expected = document.documentElement.lang === 'en-US' ? 'Assistant' : 'AI 助手'
+     if (label.textContent !== expected || !label.offsetWidth || label.scrollWidth > label.clientWidth + 1 ||
+         fixed.querySelectorAll(':scope > button').length !== 3 ||
+         getComputedStyle(fixed).gridTemplateColumns.split(' ').length !== 3 ||
+         bar.scrollWidth > bar.clientWidth + 1 || bar.querySelector('[data-testid=engine-badge]') ||
+         document.querySelector('[data-testid=open-packs], [data-testid=theme], [data-testid=add]'))
+       throw Error('Toolbar layout at ' + innerWidth + 'px')
+     return ['sidebar','language','notifications-bell','assistant-toggle'].flatMap(id=>{
        const el=bar.querySelector('[data-testid="'+id+'"]'),r=el.getBoundingClientRect()
        if(r.width<24||r.height<24||r.right>innerWidth+1||r.top<0||getComputedStyle(el).visibility==='hidden')throw Error(id+' outside top bar')
        return [r.x,r.y,r.width,r.height]
@@ -341,8 +354,11 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     await checkBar(id);
   };
   const setTheme = async (theme: 'dark' | 'paper' | 'matcha') => {
-    await testId('theme');
-    await testId('theme-' + theme);
+    await openRail();
+    await click('#rail-open-settings-btn');
+    await testId('settings-appearance');
+    await testId('preview-theme-' + theme);
+    await click('.settings .modal-header button');
     if (
       (await win.webContents.executeJavaScript('document.documentElement.dataset.theme')) !== theme
     )
@@ -378,6 +394,83 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
     await sleep(220);
   };
+  const treeSizes: Record<string, number[]> = {};
+  const auditTrees = async (name: string) => {
+    await checkBar(name);
+    for (const [id, trigger, sections] of [
+      ['settings', '#rail-open-settings-btn', ['general', 'appearance', 'assistant', 'extensions']],
+      ['wizard', '#rail-open-sources-btn', ['urlTab', 'loginTab', 'bulkTab', 'manage']],
+    ] as const) {
+      await openRail();
+      await click(trigger);
+      for (const [index, section] of sections.entries()) {
+        const tab = id + '-' + section;
+        if (index === 1) await key('Down');
+        else if (index) await testId(tab);
+        const fit = await measureModalInternalFit(id);
+        if (!fit.found || !fit.cardFitsViewport || fit.bodyHasHorizontalOverflow || fit.offendingControl)
+          throw Error(name + ' ' + tab + ' overflow: ' + JSON.stringify(fit));
+        const size: number[] = await evaluate(`(() => {
+          const modal = document.querySelector('[data-testid="${id}"]');
+          const nav = modal.querySelector('.tree-nav[role=tablist]');
+          const pane = modal.querySelector('.tree-pane[role=tabpanel]');
+          const active = nav.querySelector('[aria-selected=true]');
+          const narrow = innerWidth <= 700;
+          if (${index} === 1) {
+            const focus = getComputedStyle(active);
+            if (!active.matches(':focus-visible') || focus.outlineStyle !== 'solid' ||
+                focus.outlineWidth !== '2px' || focus.boxShadow !== 'none')
+              throw Error('Incorrect keyboard focus ring for ${tab}');
+          }
+          if (active.dataset.testid !== '${tab}' || nav.querySelectorAll('[role=tab]').length !== 4 ||
+              nav.getAttribute('aria-orientation') !== (narrow ? 'horizontal' : 'vertical') ||
+              pane.getAttribute('aria-labelledby') !== active.id || !pane.querySelector('h3') ||
+              modal.querySelector('.segments, .action-footer:only-child'))
+            throw Error('Incorrect navigation for ${tab}');
+          const card = modal.getBoundingClientRect(), rail = nav.getBoundingClientRect();
+          const body = pane.getBoundingClientRect(), selected = active.getBoundingClientRect();
+          if (card.top < 0 || card.bottom > innerHeight + 1 ||
+              selected.left < rail.left - 1 || selected.right > rail.right + 1 ||
+              (narrow ? body.top < rail.bottom - 1 : body.left < rail.right - 1) ||
+              modal.scrollWidth > modal.clientWidth + 1 || pane.clientHeight < 80)
+            throw Error('Clipped tree layout for ${tab} at ' + innerWidth);
+          return [card.width, card.height];
+        })()`);
+        const base = (treeSizes[name] ??= size);
+        if (size.some((v, i) => Math.abs(v - base[i]) > 1)) throw Error('Unstable size: ' + tab);
+        screenshots.push(await capturePng(win, outDir, name + '-' + tab + '.png'));
+      }
+      await key('Escape');
+    }
+  };
+
+  const auditPrompts = async (name: string) => {
+    for (const [partition, fixture, expected, screenshot] of [
+      ['paper', 'osdi26:meridian-ebpf', 'action-academic:evaluate', 'paper'],
+      ['newsletter', 'github:release', 'action-developer:upgrade', 'github'],
+      ['newsletter', 'nl:visual-gate-monograph', '', 'newsletter'],
+      ['video', 'bili:BV1MeridianVisual01', '', ''],
+    ]) {
+      await clickNavKey(partition);
+      await click('[data-external-id="vg-fixture:' + fixture + '"]');
+      await assistant(true);
+      const found = await evaluate(`(() => {
+        const pane = document.querySelector('.copilot-pane');
+        if (!pane.querySelector('header [data-testid=engine-badge]') ||
+            !pane.querySelector('[data-testid=context-item][aria-selected=true]') ||
+            document.querySelector('.reading .actions, [data-testid=reader-play], [data-testid=release-item], [data-testid=extract-only]'))
+          throw Error('Incorrect reader or assistant for ${fixture}');
+        if (pane.querySelectorAll('.quick-prompt-grid button:not([data-testid])').length !== 2)
+          throw Error('Missing base prompts for ${fixture}');
+        return [...pane.querySelectorAll('.quick-prompt-grid [data-testid]')].map(b => b.dataset.testid).join();
+      })()`);
+      if (found !== expected) throw Error('Wrong prompts for ' + fixture + ': ' + found);
+      if (screenshot) screenshots.push(await capturePng(win, outDir, name + '-prompt-' + screenshot + '.png'));
+      await assistant(false);
+    }
+    await clickNavKey('today');
+  };
+
   if (graphical && (!win.isVisible() || win.webContents.isOffscreen()))
     throw Error('Missing desktop window');
   const assets = await evaluate(`(async () => {
@@ -403,10 +496,16 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       await checkBar(locale + '-' + theme);
       if ((await evaluate('document.documentElement.lang')) !== locale)
         throw Error('Locale changed');
+      await waitFor(() => evaluate(`!!document.querySelector('[data-testid="refresh-highlights"]:enabled') &&
+        !!document.querySelector('[data-testid="export-highlights"]:enabled')`), 'settled highlights');
       screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-${theme}.png`));
+      if (locale === 'zh-CN') {
+        await auditTrees(theme + '-1440');
+        await auditPrompts(theme + '-1440');
+      }
     }
-    await testId('add');
-    await testId('loginTab');
+    await openSources();
+    await testId('wizard-loginTab');
     for (const provider of ['bilibili', 'youtube', 'spotify']) {
       if (
         !(await evaluate(
@@ -441,20 +540,22 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
         );
         screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-hub-${hub}.png`));
         if (hub === 'research') {
-          await click('.actions summary');
+          await assistant(true);
+          await testId('context-hub');
           screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-quick-actions.png`));
-          await click('.actions summary');
+          await assistant(false);
           await testId('edit-hub');
           screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-edit-hub.png`));
           await key('Escape');
         }
       }
       await clickNavKey('today');
-      await testId('add');
-      await testId('manage');
+      await openSources();
+      await testId('wizard-manage');
       screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-manage.png`));
       await key('Escape');
-      await testId('open-packs');
+      await click('#rail-open-settings-btn');
+      await testId('settings-extensions');
       screenshots.push(await capturePng(win, outDir, `v${version}-${locale}-packs.png`));
       await key('Escape');
     }
@@ -476,8 +577,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
         fs.readFileSync(file, 'utf8') !== copied
       )
         throw Error('Clipboard / archive mismatch');
-      await testId('open-packs');
-      await testId('extensions');
+      await click('#rail-open-settings-btn');
+      await testId('settings-extensions');
       await click('.pack-import > summary');
       const download = path.join(dataDir, 'meridian-plugin.json');
       win.webContents.session.once('will-download', (_event, item) => item.setSavePath(download));
@@ -517,10 +618,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       geometry[name] = bounds;
       for (const overlay of [
         '#rail-open-settings-btn',
-        '[data-testid="add"]',
+        '#rail-open-sources-btn',
         'palette',
-        '[data-testid="theme"]',
-        '[data-testid="open-packs"]',
         '[data-testid="new-hub"]',
       ]) {
         if (overlay === 'palette') await key('k', ['control']);
@@ -551,8 +650,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     await testId('read');
     for (const provider of ['bilibili', 'youtube', 'spotify']) {
       console.log('[Desktop] Opening ' + provider);
-      await testId('add');
-      await testId('loginTab');
+      await openSources();
+      await testId('wizard-loginTab');
       await testId('login-' + provider);
       await waitFor(
         () => evaluate("!!document.querySelector('[data-testid=login-back]')"),
@@ -610,7 +709,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     { label: 'filterPillActive', selector: '.filter-pill.active' },
     { label: 'searchInputPlaceholder', selector: '.search-input', pseudo: '::placeholder' },
     { label: 'copilotPromptPlaceholder', selector: '.copilot-textarea', pseudo: '::placeholder' },
-    { label: 'standardButton', selector: '.btn' },
+    { label: 'standardButton', selector: '[data-testid=assistant-toggle]' },
   ];
   const mainStreamBorderSpecs: BorderAuditSpec[] = [
     { label: 'searchInputBorder', selector: '.search-input' },
@@ -826,7 +925,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const pdfStageSnapAfterPalette = mediaViews.getSnapshot();
 
   // Verify native view occlusion across Sources Modal, Settings Modal, AND nested Settings + Command Palette!
-  for (const id of ['theme', 'open-packs', 'new-hub', 'export-item']) {
+  for (const id of ['new-hub', 'export-item']) {
     await testId(id);
     if (
       mediaViews.getSnapshot().visible ||
@@ -838,7 +937,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     await sleep(180);
     if (!mediaViews.getSnapshot().visible) throw Error('Stage not restored ' + id);
   }
-  await testId('add');
+  await openSources();
   for (let i = 0; i < 25; i += 1) {
     if (!mediaViews.getSnapshot().visible) break;
     await sleep(60);
@@ -1068,7 +1167,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     [
       { label: 'sourcesUrlPlaceholder', selector: '#add-src-url', pseudo: '::placeholder' },
 
-      { label: 'standardButton', selector: '[data-testid="urlTab"]' },
+      { label: 'standardButton', selector: '[data-testid="wizard-urlTab"]' },
     ],
     [{ label: 'sourcesUrlInputBorder', selector: '#add-src-url' }]
   );
@@ -1143,7 +1242,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     }
   };
 
-  await testId('bulkTab');
+  await testId('wizard-bulkTab');
   const darkBulkAudit = await runContextStyleAudit(
     win,
     'dark-opml',
@@ -1381,7 +1480,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
     [
       { label: 'model', selector: '#setting-dsh-model' },
       { label: 'provider', selector: '#setting-dsh-provider' },
-      { label: 'primaryButton', selector: '[data-testid="settings"] .primary' },
+      { label: 'selectedSection', selector: '[data-testid="settings-assistant"]' },
     ],
     [
       { label: 'modelBorder', selector: '#setting-dsh-model' },
@@ -1437,7 +1536,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   screenshots.push(await capturePng(win, outDir, '15-paper-860-icon-rail-reflow.png'));
 
   // Helper measuring outer modal bounds AND internal control horizontal fit (`Gap 4`)
-  const measureModalInternalFit = async (dialogId: string) => {
+  async function measureModalInternalFit(dialogId: string) {
     return (await win.webContents.executeJavaScript(`
       (() => {
         const dialog = document.querySelector(${JSON.stringify(`[data-testid="${dialogId}"]`)});
@@ -1490,7 +1589,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
       offendingControl: string | null;
       controlCount: number;
     };
-  };
+  }
 
   // 200% Text/UI Zoom (`WCAG 1.4.4 Resize Text`) inside 1440x920 physical frame (= 720x460 CSS px!)
   win.setContentSize(1440, 920);
@@ -1652,7 +1751,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   `);
 
   // Check BOTH SourcesImportModal AND SettingsModal internal control bounds at 200% zoom (`Gap 4`)
-  await testId('add');
+  await openSources();
   await sleep(200);
   const zoom200SourcesModalAudit = await measureModalInternalFit('wizard');
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
@@ -1666,6 +1765,11 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(160);
+
+  win.setContentSize(960, 920);
+  await sleep(350);
+  await auditTrees('paper-480');
+  await auditPrompts('paper-480');
 
   // 320px CSS Viewport Single-Column Reflow (`WCAG 2.2 SC 1.4.10 Reflow`: 640x920 physical @ 2.0 zoom = 320x460 CSS px!)
   await setTheme('dark');
@@ -1691,7 +1795,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   screenshots.push(await capturePng(win, outDir, '18-dark-320px-wcag-reflow.png'));
 
   // Open SourcesImportModal AND SettingsModal at 320px CSS width to verify single-column form stacking (`Gap 4`)
-  await testId('add');
+  await openSources();
   await sleep(220);
   const reflow320SourcesModalAudit = await measureModalInternalFit('wizard');
   screenshots.push(await capturePng(win, outDir, '19-dark-320px-sources-modal-reflow.png'));
@@ -1708,6 +1812,8 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
   await sleep(160);
 
+  await auditTrees('dark-320');
+  await auditPrompts('dark-320');
   win.webContents.setZoomFactor(1.0);
   win.setContentSize(1440, 920);
 
@@ -1722,6 +1828,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
 
   const report = {
     generatedAt: new Date().toISOString(),
+    treeSizes,
     version,
     fonts: assets.fonts,
     electronVersion: process.versions.electron,
