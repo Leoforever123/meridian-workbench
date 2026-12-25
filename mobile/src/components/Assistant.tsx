@@ -18,14 +18,16 @@ export function Assistant({
   onPage,
   onComposerHeight,
   onHeaderHeight,
+  onEditingChange,
 }: {
   initial: Scope;
   inline?: boolean;
   onPage?: (page: number, scope: Scope, suppliedPageNumbers: number[]) => void;
   onComposerHeight?: (height: number) => void;
   onHeaderHeight?: (height: number) => void;
+  onEditingChange?: (editing: boolean) => void;
 }) {
-  const { c, tr, cite, expand, language, bump, run } = useUI();
+  const { c, tr, cite, expand, language, bump, run, reduce } = useUI();
   const [ctx, select] = useState(initial);
   const [loading, set] = useState('');
   const key = contextKey(ctx);
@@ -159,7 +161,7 @@ export function Assistant({
         ref={history}
         keyboardShouldPersistTaps="handled"
         style={styles.fill}
-        onContentSizeChange={() => history.current?.scrollToEnd()}
+        onContentSizeChange={() => history.current?.scrollToEnd({ animated: !reduce })}
       >
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 6 }}>
           {quick.map((prompt) => (
@@ -225,7 +227,11 @@ export function Assistant({
           multiline
           placeholder={tr('问助手', 'Ask assistant')}
           value={draft}
-          onFocus={() => !inline && expand(true)}
+          onFocus={() => {
+            if (!inline) expand(true);
+            onEditingChange?.(true);
+          }}
+          onBlur={() => onEditingChange?.(false)}
           onChangeText={(v) => save(key, v, turns)}
           maxLength={3600}
         />

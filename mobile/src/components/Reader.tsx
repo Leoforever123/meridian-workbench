@@ -1,8 +1,16 @@
 import { parseStrictPublicHttpsUrl } from '../../../src/shared/url-policy';
 import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { View, BackHandler, useWindowDimensions, AccessibilityInfo, Linking } from 'react-native';
-import { useIsFocused, usePreventRemove } from 'expo-router';
+import { router, useIsFocused, usePreventRemove } from 'expo-router';
 import { WebView } from 'react-native-webview';
+import Animated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withTiming,
+  type SharedValue,
+} from 'react-native-reanimated';
+import { hapticMedium } from '../haptics';
+import { readerScript } from '../readerDocument';
 import Pdf from 'react-native-pdf';
 import * as Clipboard from 'expo-clipboard';
 import { marked, Renderer } from 'marked';
@@ -10,6 +18,8 @@ import katex from 'katex';
 import { bundled } from '../theme/bundled';
 import {
   readerEvent,
+  nextReaderItem,
+  type Source,
   cached,
   type Scope,
   type Provenance,
@@ -22,10 +32,10 @@ import {
   citePage,
 } from '../model';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { exampleText, errorText, modeLabel, tagLabel, type Tr } from '../i18n';
-import { ChevronDown } from './icons';
+import { nextArticleLabels, exampleText, errorText, modeLabel, tagLabel, type Tr } from '../i18n';
+import { ChevronDown, ArrowLeft, ChevronRight } from './icons';
 import { uid, store, cachePdf, generate, translate, blocks } from '../runtime';
-import { useUI, Panel, Line, Field, Row, T, Btn, styles } from './ui';
+import { useUI, Panel, Line, Field, Row, T, Btn, SegmentedBar, styles } from './ui';
 import { Assistant, Appearance } from './Assistant';
 const escape = (v: string) =>
   v.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
@@ -60,7 +70,9 @@ function Prose({
   hide,
   ask,
   jump,
+  progress,
 }: {
+  progress: SharedValue<number>;
   jump: (page: number) => void;
   item: Item;
   mode: Mode;
@@ -68,21 +80,64 @@ function Prose({
   hide: (v: boolean) => void;
   ask: (n: number, text: string) => void;
 }) {
-  const { c, tr, language, scale, show, close, toast } = useUI();
+  const { c, tr, language, scale, show, close, toast, reduce, revision } = useUI();
   const { fontScale } = useWindowDimensions();
   const [screenReader, assist] = useState(false);
   useEffect(() => {
     void AccessibilityInfo.isScreenReaderEnabled().then(assist);
+    const subscription = AccessibilityInfo.addEventListener('screenReaderChanged', assist);
+    return () => subscription.remove();
   }, []);
+  useEffect(() => {
+    if (screenReader) hide(false);
+  }, [screenReader]);
   const current = useRef(0);
   const serif = store.pref('serif', true);
   const translatedItem =
     store.translation(item, language) ??
     (item.id === 'demo0' ? store.translation(item, 'zh-CN') : undefined);
-  const data = useMemo(
-    () => translatedItem?.blocks ?? blocks(content(item)),
-    [item, language, JSON.stringify(translatedItem?.blocks)],
+  const focused = useIsFocused();
+  const navigating = useRef(false);
+  const nextItem = useMemo(
+    () => nextReaderItem(item, store.all<Item>('items'), store.all<Source>('sources')),
+    [item.id, revision],
   );
+  const text = content(item);
+  const data = useMemo(
+    () => translatedItem?.blocks ?? blocks(text),
+    [text, language, JSON.stringify(translatedItem?.blocks)],
+  );
+  const labels = nextArticleLabels(tr);
+  const footer = nextItem
+    ? `<button id="next-article" type="button">
+    <small>${labels.title} · ${escape(nextItem.sourceTitle || nextItem.platform || 'Meridian')}</small>
+    <strong>${escape(exampleText(nextItem, nextItem.title, tr))}</strong>
+    <small data-release="${escape(labels.release)}">${labels.hint}</small></button>`
+    : '';
+  const paper = ['paper', 'document'].includes(item.medium);
+  const supplied = item.aiGrounding?.suppliedPageNumbers;
+  const details = [
+    item.venue && exampleText(item, item.venue, tr),
+    item.publishedAt.slice(0, 4),
+    item.author,
+    item.metrics?.citations && tr('引用 ', 'Citations ') + item.metrics.citations,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const tags = [
+    item.pdfUri ? tr('PDF 已缓存', 'PDF cached') : tr('PDF 未缓存', 'PDF not cached'),
+    item.pages?.some((p) => p.text)
+      ? tr('文本已抽取', 'Text extracted')
+      : item.pages?.length
+        ? tr('扫描页', 'Scanned pages')
+        : tr('仅摘要', 'Abstract only'),
+    supplied?.length
+      ? tr('AI 供页 ', 'AI pages ') + supplied.join(', ')
+      : tr('AI 未记录供页', 'AI pages unknown'),
+  ];
+  const metadata = paper
+    ? `<header>${escape(details)}<div>${tags.map((s) => '<span>' + escape(s) + '</span>').join('')}</div></header>`
+    : '';
   const { source, token } = useMemo(() => {
     const token = uid();
     const markup = data
@@ -110,22 +165,33 @@ function Prose({
         baseUrl: 'about:blank',
         html: `<!doctype html><html lang="${language}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; font-src data:; style-src 'unsafe-inline'; script-src 'nonce-${token}'"><style>
    ${bundled.math}
-   *{box-sizing:border-box}html{-webkit-text-size-adjust:100%;background:${c.canvas};color:${c.ink}}body{font:${17 * scale * fontScale}px/1.68 ${serif ? 'Newsreader,Georgia,serif' : 'system-ui,sans-serif'};margin:0;padding:12px 18px 40vh;overflow-wrap:anywhere}
-   h1{font-size:1.56em;line-height:1.25;letter-spacing:-.02em}h2{font-size:1.2em}button{min-height:44px;min-width:48px;font:.82em monospace;color:${c.accent};background:${c.surface};border:1px solid ${c.line};border-radius:8px;padding:0 10px;align-self:flex-start}section{display:flow-root}section>p{margin:.58em 0}aside{padding:1px .8em;border-left:2px solid ${c.signal};background:${c.surface}}a{color:${c.accent}}pre,table,.katex-display{display:block;overflow:auto;max-width:100%}pre,td,th{background:${c.inset};padding:10px}table{white-space:nowrap;font-variant-numeric:tabular-nums}pre{font-size:.86em}</style></head>
-   <body><h1>${escape(exampleText(item, item.title, tr))}</h1>${markup}
+   *{box-sizing:border-box}html{-webkit-text-size-adjust:100%;background:${c.canvas};color:${c.ink}}body{font:${17 * scale * fontScale}px/1.68 ${serif ? 'Newsreader,Georgia,serif' : 'system-ui,sans-serif'};margin:0;padding:58px 18px 32px;overflow-wrap:anywhere}
+   h1{font-size:1.56em;line-height:1.25;letter-spacing:-.02em}h2{font-size:1.2em}button{min-height:44px;min-width:48px;font:.82em monospace;color:${c.accent};background:${c.surface};border:1px solid ${c.line};border-radius:8px;padding:0 10px;align-self:flex-start}section{display:flow-root}section>p{margin:.58em 0}aside{padding:1px .8em;border-left:2px solid ${c.signal};background:${c.surface}}a{color:${c.accent}}pre,table,.katex-display{display:block;overflow:auto;max-width:100%}pre,td,th{background:${c.inset};padding:10px}table{white-space:nowrap;font-variant-numeric:tabular-nums}pre{font-size:.86em}
+   header{font:.76em/1.5 system-ui;color:${c.meta}}header div{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}header span{padding:4px 7px;background:${c.soft};border-radius:6px;color:${c.accent}}
+   #next-article{display:grid;width:100%;text-align:left;padding:16px;margin:32px 0 10px;gap:7px;color:${c.ink};font:inherit;border-radius:12px;overflow-wrap:anywhere}
+   #next-article small{font:.8em/1.5 system-ui;color:${c.accent}}#next-article small:last-child{color:${c.meta}}#next-article strong{line-height:1.38}
+   </style></head>
+   <body>${metadata}<h1>${escape(exampleText(item, item.title, tr))}</h1>${markup}${footer}
    <script nonce="${token}">
-   const send=(kind,n=0,y=0)=>window.ReactNativeWebView.postMessage(JSON.stringify({kind,n,y,token:'${token}'}));
-   const sections=[...document.querySelectorAll('section')];let previous=0,ready=false;
-   document.fonts.ready.then(()=>{const n=${anchor.current.index};if(n>=0&&sections[n]){const el=sections[n],height=Math.max(0,el.offsetHeight-1);scrollTo(0,el.offsetTop+Math.min(height,Math.max(0,Math.floor(${anchor.current.offsetRatio}*el.offsetHeight))))}previous=scrollY;ready=true});
-   addEventListener('scroll',()=>{if(!ready)return;const i=sections.findIndex(s=>s.getBoundingClientRect().bottom>0);
-     if(!scrollY)send('top');else if(i>=0)send('anchor',i,Math.min(1,Math.max(0,(scrollY-sections[i].offsetTop)/Math.max(1,sections[i].offsetHeight))));
-     if(Math.abs(previous-scrollY)>40&&!getSelection().toString()){send(scrollY>previous?'hide':'show');previous=scrollY}});
-   document.addEventListener('selectionchange',()=>{const el=getSelection()?.anchorNode?.parentElement?.closest('section');if(el)send('select',+el.dataset.n)});
-   document.addEventListener('click',e=>{if(e.target.dataset.page){send('page',+e.target.dataset.page);return}if(getSelection().toString()||e.target.closest('a'))return;const s=e.target.closest('section');if(s)send('tap',+s.dataset.n);else send('show')});
+   ${readerScript(token, anchor.current, reduce)}
    </script></body></html>`,
       },
     };
-  }, [data, c, scale, fontScale, serif, mode, language]);
+  }, [
+    data,
+    c,
+    scale,
+    fontScale,
+    serif,
+    mode,
+    language,
+    item.title,
+    item.pdfSha256,
+    metadata,
+    footer,
+    nextItem?.id,
+    reduce,
+  ]);
   function action(n: number, key: string) {
     const v = data[n];
     if (!v) return;
@@ -161,14 +227,19 @@ function Prose({
           const message = readerEvent(e.nativeEvent.data, token, data.length);
           if (!message) return;
           const { kind, n, y } = message;
+          if (kind === 'progress') progress.value = reduce ? y : withTiming(y, { duration: 75 });
+          if (kind === 'next' && nextItem && focused && !navigating.current) {
+            navigating.current = true;
+            void hapticMedium(reduce);
+            router.replace({ pathname: '/detail', params: { id: nextItem.id } });
+          }
           if (kind === 'top') anchor.current = { index: -1, offsetRatio: 0, mode };
           if (kind === 'page' && n === 6 && item.id === 'demo0') jump(n);
           if (kind === 'anchor') anchor.current = { index: n, offsetRatio: y, mode };
           if (kind === 'select') current.current = n;
           if (kind === 'hide' && !screenReader) hide(true);
-          if (kind === 'show') hide(false);
+          if (kind === 'show' || kind === 'tap') hide(false);
           if (kind === 'tap') {
-            hide(false);
             show(
               <Panel title={tr('第 ' + (n + 1) + ' 段', 'Paragraph ' + (n + 1))}>
                 <Line label={tr('复制整段', 'Copy paragraph')} action={() => action(n, 'copy')} />
@@ -275,7 +346,11 @@ export function Reader({
   item,
   hide,
   initial,
+  page,
+  turn,
 }: {
+  page: number;
+  turn: (page: number) => void;
   item: Item;
   hide: (v: boolean) => void;
   initial: number;
@@ -292,8 +367,9 @@ export function Reader({
   const anchor = useRef<Anchor>({ index: initial, offsetRatio: 0, mode });
   const stack = useRef(new CitationStack());
   const { width } = useWindowDimensions();
-  const [page, turn] = useState(0),
-    [total, count] = useState(item.pages?.length || 1),
+  const progress = useSharedValue(0);
+  const hairline = useAnimatedStyle(() => ({ transform: [{ scaleX: progress.value }] }));
+  const [total, count] = useState(item.pages?.length || 1),
     [column, view] = useState(() => initialColumn(width));
   const [container, size] = useState(width);
   const supplied = item.aiGrounding?.suppliedPageNumbers;
@@ -376,6 +452,7 @@ export function Reader({
             sourceTab: 0,
           });
         bump();
+        hide(false);
         turn(n);
       },
       tr('获取全文 PDF…', 'Fetching PDF…'),
@@ -444,28 +521,37 @@ export function Reader({
   };
   if (page && item.pdfUri?.startsWith('file:///'))
     return (
-      <>
+      <View style={{ flex: 1, paddingTop: styles.header.minHeight }}>
+        <SegmentedBar
+          items={columns.map((label, i) => ({ key: String(i), label }))}
+          activeKey={String(column)}
+          onSelect={(key) => view(Number(key))}
+        />
         <View onLayout={(e) => size(e.nativeEvent.layout.width)} style={{ flex: 1, overflow: 'hidden' }}>
-          <Pdf
-            key={column}
-            source={{ uri: item.pdfUri }}
-            trustAllCerts={false}
-            page={page}
-            fitPolicy={0}
-            enablePaging={false}
-            onLoadComplete={(n) => count(n)}
-            onPageChanged={(n, total) => {
-              turn(n);
-              count(total);
-            }}
-            onError={(e) => toast(errorText(e, tr))}
+          {/* Pdf applies style to both its wrapper and native child. Offset only this viewport. */}
+          <View
             style={{
               flex: 1,
               width: column ? container * 2 : container,
-              marginLeft: column === 2 ? -container : 0,
-              backgroundColor: c.inset,
+              transform: [{ translateX: column === 2 ? -container : 0 }],
             }}
-          />
+          >
+            <Pdf
+              key={column ? 'column' : 'page'}
+              source={{ uri: item.pdfUri }}
+              trustAllCerts={false}
+              page={page}
+              fitPolicy={0}
+              enablePaging={false}
+              onLoadComplete={(n) => count(n)}
+              onPageChanged={(n, total) => {
+                turn(n);
+                count(total);
+              }}
+              onError={(e) => toast(errorText(e, tr))}
+              style={{ flex: 1, backgroundColor: c.inset }}
+            />
+          </View>
         </View>
         <Row style={dock}>
           <Btn
@@ -484,28 +570,20 @@ export function Reader({
               )
             }
           />
-          <Btn
-            grow
-            label={columns[column]}
-            trailing={ChevronDown}
-            action={() =>
-              show(
-                <Panel title={tr('原版 PDF', 'Original PDF')}>
-                  {columns.map((v, i) => (
-                    <Line
-                      label={v}
-                      active={column === i}
-                      key={v}
-                      action={() => {
-                        view(i);
-                        close();
-                      }}
-                    />
-                  ))}
-                </Panel>,
-              )
-            }
-          />
+          <Row>
+            <Btn
+              icon={ArrowLeft}
+              label={tr('上一页', 'Previous page')}
+              disabled={page <= 1}
+              action={() => turn(page - 1)}
+            />
+            <Btn
+              icon={ChevronRight}
+              label={tr('下一页', 'Next page')}
+              disabled={page >= total}
+              action={() => turn(page + 1)}
+            />
+          </Row>
           <Btn
             grow
             label={tr('问本页', 'Ask Page')}
@@ -517,7 +595,7 @@ export function Reader({
           />
           <Btn grow label={tr('回精读', 'Reflow')} action={back} />
         </Row>
-      </>
+      </View>
     );
   const translation = () =>
     show(
@@ -530,48 +608,8 @@ export function Reader({
     );
   return (
     <>
-      {paper && (
-        <View style={{ paddingHorizontal: 14, paddingTop: 12, gap: 5 }}>
-          <T size={12} color={c.meta}>
-            {[
-              item.venue && exampleText(item, item.venue, tr),
-              item.publishedAt.slice(0, 4),
-              item.author,
-              item.metrics?.citations && tr('引用 ', 'Citations ') + item.metrics.citations,
-            ]
-              .filter(Boolean)
-              .join(' · ')}
-          </T>
-          <View style={{ flexDirection: 'row', gap: 5, flexWrap: 'wrap' }}>
-            {[
-              item.pdfUri ? tr('PDF 已缓存', 'PDF cached') : tr('PDF 未缓存', 'PDF not cached'),
-              item.pages?.some((p) => p.text)
-                ? tr('文本已抽取', 'Text extracted')
-                : item.pages?.length
-                  ? tr('扫描页', 'Scanned pages')
-                  : tr('仅摘要', 'Abstract only'),
-              supplied?.length
-                ? tr('AI 供页 ', 'AI pages ') + supplied.join(', ')
-                : tr('AI 未记录供页', 'AI pages unknown'),
-            ].map((s) => (
-              <View
-                key={s}
-                style={{
-                  backgroundColor: c.soft,
-                  paddingVertical: 4,
-                  paddingHorizontal: 7,
-                  borderRadius: 6,
-                }}
-              >
-                <T size={12} color={c.accent}>
-                  {s}
-                </T>
-              </View>
-            ))}
-          </View>
-        </View>
-      )}
       <Prose
+        progress={progress}
         item={item}
         mode={translatedItem ? mode : '原文'}
         anchor={anchor}
@@ -586,6 +624,21 @@ export function Reader({
         }}
       />
       <Row style={dock}>
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            {
+              position: 'absolute',
+              top: -1,
+              left: 0,
+              right: 0,
+              height: 1.5,
+              transformOrigin: 'left',
+              backgroundColor: c.signal,
+            },
+            hairline,
+          ]}
+        />
         <Btn
           grow
           active={!!item.aiDigestMd && showSummary}

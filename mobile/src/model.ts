@@ -180,11 +180,24 @@ export function videoEvidence(item: Item) {
     ? { text: subtitles + '\n' + content(item), scope: '字幕与简介' }
     : { text: content(item), scope: '视频简介' };
 }
+export function nextReaderItem(current: Item, items: Item[], sources: Source[]) {
+  const muted = new Set(sources.filter((s) => s.muteFromAll).map((s) => s.id));
+  const excluded = (i: Item) => i.platform === 'discovery' || muted.has(i.sourceId ?? '');
+  const includeHidden = excluded(current);
+  const ordered = items
+    .filter((i) => ['article', 'paper', 'document'].includes(i.medium))
+    .filter((i) => includeHidden || !excluded(i))
+    .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt));
+  const index = ordered.findIndex((i) => i.id === current.id);
+  return index < 0 ? undefined : ordered[index + 1];
+}
+
 export function readerEvent(data: string, token: string, count: number) {
   const msg = JSON.parse(data);
   if (msg.token !== token) return;
   const { kind, n, y } = msg;
-  if (kind === 'hide' || kind === 'show' || kind === 'top') return { kind };
+  if (kind === 'hide' || kind === 'show' || kind === 'top' || kind === 'next') return { kind };
+  if (kind === 'progress' && Number.isFinite(y) && y >= 0 && y <= 1) return { kind, y };
   if (!Number.isSafeInteger(n) || n < 0) return;
   if (kind === 'page') return n > 0 ? { kind, n } : undefined;
   if (n >= count) return;

@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.4.0' }}
+  TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.4.1' }}
   CI: '1'
 
 jobs:
@@ -28,7 +28,22 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: android-actions/setup-android@v3
+      - name: Use runner Android SDK
+        run: |
+          set -euo pipefail
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "$ANDROID_SDK/platform-tools" >> "$GITHUB_PATH"
+          SDKMANAGER="$ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find -L "$ANDROID_SDK/cmdline-tools" -maxdepth 3 -type f -executable -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
+          fi
+          [[ -x "$SDKMANAGER" ]] || { echo "::error::No executable sdkmanager under $ANDROID_SDK/cmdline-tools"; exit 1; }
+          # yes exits on SIGPIPE once sdkmanager has received all its answers.
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          set -o pipefail
       - uses: gradle/actions/setup-gradle@v4
       - run: npm ci && npx tsc --noEmit && npm test && npx expo prebuild --platform android --clean
       - run: python3 scripts/verify-native.py android

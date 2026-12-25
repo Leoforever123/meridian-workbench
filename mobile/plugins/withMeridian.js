@@ -40,6 +40,28 @@ module.exports = (config) => {
     const start = /override fun onCreate\(savedInstanceState: Bundle\?\)\s*\{/;
     if (activity.language !== 'kt' || !start.test(activity.contents))
       throw Error('Expected Expo Kotlin MainActivity.onCreate');
+    if (!activity.contents.includes('private fun enableHighRefreshRate(')) {
+      if (!activity.contents.includes('super.onCreate(null)'))
+        throw Error('Expected Expo MainActivity super.onCreate(null)');
+      activity.contents = activity.contents
+        .replace(
+          start,
+          (signature) => `private fun enableHighRefreshRate() {
+    val current = if (android.os.Build.VERSION.SDK_INT >= 30) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+    val active = current?.mode ?: return
+    val target = current.supportedModes
+      .filter { it.physicalWidth == active.physicalWidth && it.physicalHeight == active.physicalHeight }
+      .maxByOrNull { if (it.refreshRate in 119f..121f) 1000f else it.refreshRate }
+    // A startup animation can temporarily raise the active rate without setting a preference.
+    if (target != null && window.attributes.preferredDisplayModeId != target.modeId) {
+      window.attributes = window.attributes.apply { preferredDisplayModeId = target.modeId }
+    }
+  }
+
+  ${signature}`,
+        )
+        .replace('super.onCreate(null)', 'super.onCreate(null)\n    enableHighRefreshRate()');
+    }
     if (activity.contents.includes('private fun normalizeShareIntent(')) return mod;
     if (activity.contents.includes('override fun onNewIntent('))
       throw Error('MainActivity already overrides onNewIntent. Merge Meridian share handling.');

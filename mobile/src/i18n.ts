@@ -22,6 +22,11 @@ const viewNames: Record<string, string> = {
 export const viewLabel = (key: string, tr: Tr) => tr(key, viewNames[key] ?? key);
 export const modeLabel = (mode: Mode, tr: Tr) =>
   tr(mode, { 原文: 'Original', 双语对照: 'Bilingual', 译文: 'Translated' }[mode]);
+export const nextArticleLabels = (tr: Tr) => ({
+  title: tr('下一篇', 'Next up'),
+  hint: tr('上拉或点按继续阅读', 'Pull up or tap to read next'),
+  release: tr('松手阅读下一篇', 'Release to read next'),
+});
 export const itemCount = (n: number, tr: Tr) => tr(n + ' 项', n === 1 ? '1 item' : n + ' items');
 export const selectedLabel = (n: number, tr: Tr) => tr('所选 ' + n + ' 项', n + ' selected');
 export function shortDate(value: string, locale: string) {

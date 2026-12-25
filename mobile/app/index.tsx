@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useFocusEffect } from 'expo-router';
 import {
   View,
+  StyleSheet,
   ScrollView,
   Pressable,
   BackHandler,
@@ -9,6 +10,11 @@ import {
   Switch,
   FlatList,
 } from 'react-native';
+import Animated, { useAnimatedStyle, withSpring } from 'react-native-reanimated';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { scheduleOnRN } from 'react-native-worklets';
+import { hapticTick } from '../src/haptics';
+import { SPRING_SNAPPY, resolveRootTabSwipe } from '../src/motion';
 import Slider from '@react-native-community/slider';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { exampleText, itemCount, localized, shortDate, type Tr } from '../src/i18n';
@@ -30,6 +36,10 @@ import { type Hub, type Brief, type Source, type Item, extract, weights, content
 import { seed } from '../src/db/seed';
 import {
   Screen,
+  ScalePressable,
+  ScrubTrack,
+  EdgeBack,
+  useDirectionalSlide,
   T,
   Btn,
   Field,
@@ -41,11 +51,54 @@ import {
   styles,
   useUI,
 } from '../src/components/ui';
-import { Badge, Card, Stream, Research, refreshSources } from '../src/components/Stream';
+import { Badge, Card, useCardTray, Stream, Research, refreshSources } from '../src/components/Stream';
 import { Pair, Search, Settings } from '../src/components/Manage';
 const tabs = [Newspaper, Orbit, Compass, LibraryBig];
+function TabButton({
+  index,
+  label,
+  active,
+  rail,
+  onPress,
+}: {
+  index: number;
+  label: string;
+  active: boolean;
+  rail: boolean;
+  onPress: () => void;
+}) {
+  const { c, reduce } = useUI();
+  const Icon = tabs[index];
+  const lift = useAnimatedStyle(() => ({
+    transform: [{ scale: reduce ? 1 : withSpring(active ? 1.07 : 1, SPRING_SNAPPY) }],
+  }));
+  return (
+    <ScalePressable
+      accessibilityRole="tab"
+      accessibilityLabel={label}
+      accessibilityState={{ selected: active }}
+      onPress={onPress}
+      style={{
+        flex: rail ? undefined : 1,
+        paddingVertical: 8,
+        minHeight: 56,
+        alignItems: 'center',
+        gap: 3,
+        backgroundColor: rail && active ? c.soft : undefined,
+        borderRadius: 14,
+      }}
+    >
+      <Animated.View style={lift}>
+        <Icon size={21} color={active ? c.accent : c.meta} />
+      </Animated.View>
+      <T size={12} center bold={active} color={active ? c.accent : c.meta}>
+        {label}
+      </T>
+    </ScalePressable>
+  );
+}
 export default function Home() {
-  const { c, revision, tr, pref, show, run, language } = useUI();
+  const { c, revision, tr, pref, show, run, language, reduce } = useUI();
   const insets = useSafeAreaInsets();
   const [tab, go] = useState(0),
     [selected, select] = useState<string[]>(),
@@ -79,6 +132,21 @@ export default function Home() {
       return () => b.remove();
     }, [selected, sub, tab]),
   );
+  const slide = useDirectionalSlide(tab);
+  const switchTab = (next: number) => {
+    void hapticTick(reduce);
+    go(next);
+  };
+  const rootPan = Gesture.Pan()
+    .enabled((tab === 1 || tab === 3) && !sub && !selected)
+    .maxPointers(1)
+    .activeOffsetX([-28, 28])
+    .failOffsetY([-18, 18])
+    .onEnd((e, success) => {
+      if (!success) return;
+      const next = resolveRootTabSwipe(e.translationX, e.velocityX, tab);
+      if (next !== tab) scheduleOnRN(switchTab, next);
+    });
   if (!store.pref('started', false))
     return (
       <Screen>
@@ -104,7 +172,7 @@ export default function Home() {
             Meridian
           </T>
           <T size={13} mono color={c.meta}>
-            WORKBENCH / 0.4.0
+            WORKBENCH / 0.4.1
           </T>
           <View style={{ height: 28 }} />
           <Btn
@@ -126,10 +194,19 @@ export default function Home() {
       </Screen>
     );
   const rail = width >= 760;
+  const buttons = labels.map((label, n) => (
+    <TabButton
+      key={n}
+      index={n}
+      rail={rail}
+      active={tab === n}
+      label={label}
+      onPress={() => switchTab(n)}
+    />
+  ));
   const nav = (
     <View
       style={{
-        flexDirection: rail ? 'column' : 'row',
         width: rail ? 92 : undefined,
         borderColor: c.line,
         borderTopWidth: 1,
@@ -137,119 +214,121 @@ export default function Home() {
         paddingBottom: insets.bottom,
       }}
     >
-      {tabs.map((Icon, n) => (
-        <Pressable
-          accessibilityRole="tab"
-          accessibilityState={{ selected: n === tab }}
-          key={n}
-          style={{
-            flex: rail ? undefined : 1,
-            paddingVertical: 8,
-            minHeight: 56,
-            alignItems: 'center',
-            gap: 3,
-          }}
-          onPress={() => {
-            enter('');
-            go(n);
-          }}
-        >
-          <Icon size={21} color={tab === n ? c.accent : c.meta} />
-          <T size={12} bold={tab === n} color={tab === n ? c.accent : c.meta}>
-            {labels[n]}
-          </T>
-        </Pressable>
-      ))}
+      {rail ? (
+        buttons
+      ) : (
+        <ScrubTrack tabs count={tabs.length} activeIndex={tab} onSelect={switchTab}>
+          {buttons}
+        </ScrubTrack>
+      )}
     </View>
   );
   const hub = hubs.find((h) => h.id === sub);
   return (
     <Screen>
-      <View style={{ flex: 1, flexDirection: rail ? 'row' : 'column' }}>
-        {rail && !sub && !selected && nav}
-        <View style={[styles.fill, { paddingBottom: rail && !selected && !sub ? insets.bottom : 0 }]}>
-          {!!sub && !selected && (
-            <Back
-              label={hub ? hubTitle(hub, tr) : shelfLabels(tr)[sub as ShelfKey]}
-              action={() => enter('')}
-            />
-          )}
-          {hub ? (
-            <Stream
-              hub={hub}
-              selected={selected}
-              sources={sources}
-              items={items}
-              select={select}
-              header={<HubHead hub={hub} items={items} sources={sources} />}
-            />
-          ) : sub ? (
-            <Shelf name={sub as ShelfKey} items={items} briefs={briefs} />
-          ) : tab === 0 ? (
-            <Stream items={items} sources={sources} selected={selected} select={select} />
-          ) : tab === 1 ? (
-            <ScrollView contentContainerStyle={styles.pad}>
-              <Row>
-                <T flex size={20} bold>
-                  {labels[1]}
-                </T>
-                <Btn
-                  label={tr('+ 新建', '+ New')}
-                  action={() => show(<HubEditor sources={sources} />, true)}
-                />
-              </Row>
-              {hubs.map((h) => {
-                const members = sources.filter((s) => h.sourceIds.includes(s.id));
-                const unread = items.filter(
-                  (i) => !i.isRead && h.sourceIds.includes(i.sourceId || ''),
-                ).length;
-                const latest = briefs.find((b) => b.hubId === h.id);
-                return (
-                  <Pressable
-                    key={h.id}
-                    accessibilityRole="button"
-                    onPress={() => enter(h.id)}
-                    style={({ pressed }) => ({
-                      gap: 8,
-                      backgroundColor: pressed ? c.soft : c.surface,
-                      borderWidth: 1,
-                      borderColor: c.line,
-                      borderRadius: 10,
-                      padding: 14,
-                      marginVertical: 5,
-                    })}
-                  >
-                    <Row style={{ gap: 8 }}>
-                      <T bold flex size={17}>
-                        {hubTitle(h, tr)}
-                      </T>
-                      <Badge signal={!!unread}>{tr(unread + ' 未读', unread + ' unread')}</Badge>
-                      <ChevronRight size={17} color={c.meta} />
-                    </Row>
-                    <T size={14} lines={2} color={c.sub}>
-                      {[
-                        tr(h.sourceIds.length + ' 个来源', h.sourceIds.length + ' sources'),
-                        ...members.map((s) => s.title),
-                      ].join(' · ')}
+      <View
+        pointerEvents={sub ? 'none' : 'auto'}
+        accessibilityElementsHidden={!!sub}
+        importantForAccessibility={sub ? 'no-hide-descendants' : 'auto'}
+        style={{ flex: 1, flexDirection: rail ? 'row' : 'column' }}
+      >
+        {rail && !selected && nav}
+        <View style={[styles.fill, { paddingBottom: rail && !selected ? insets.bottom : 0 }]}>
+          <GestureDetector gesture={rootPan}>
+            <Animated.View style={[styles.fill, slide]}>
+              {tab === 0 ? (
+                <Stream items={items} sources={sources} selected={selected} select={select} />
+              ) : tab === 1 ? (
+                <ScrollView contentContainerStyle={styles.pad}>
+                  <Row>
+                    <T flex size={20} bold>
+                      {labels[1]}
                     </T>
-                    <T size={12} mono color={c.meta}>
-                      {latest
-                        ? tr('最近简报 · ', 'Latest briefing · ') + shortDate(latest.createdAt, language)
-                        : tr('暂无简报', 'No briefings yet')}
-                    </T>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          ) : tab === 2 ? (
-            <Discover items={items} hubs={hubs} sources={sources} />
-          ) : (
-            <Library items={items} sources={sources} briefs={briefs} enter={enter} />
-          )}
-          {selected ? <Research ids={selected} done={() => select(undefined)} /> : !sub && <Mini />}
+                    <Btn
+                      label={tr('+ 新建', '+ New')}
+                      action={() => show(<HubEditor sources={sources} />, true)}
+                    />
+                  </Row>
+                  {hubs.map((h) => {
+                    const members = sources.filter((s) => h.sourceIds.includes(s.id));
+                    const unread = items.filter(
+                      (i) => !i.isRead && h.sourceIds.includes(i.sourceId || ''),
+                    ).length;
+                    const latest = briefs.find((b) => b.hubId === h.id);
+                    return (
+                      <ScalePressable
+                        key={h.id}
+                        accessibilityRole="button"
+                        onPress={() => enter(h.id)}
+                        style={{
+                          gap: 8,
+                          backgroundColor: c.surface,
+                          borderWidth: 1,
+                          borderColor: c.line,
+                          borderRadius: 10,
+                          padding: 14,
+                          marginVertical: 5,
+                        }}
+                      >
+                        <Row style={{ gap: 8 }}>
+                          <T bold flex size={17}>
+                            {hubTitle(h, tr)}
+                          </T>
+                          <Badge signal={!!unread}>{tr(unread + ' 未读', unread + ' unread')}</Badge>
+                          <ChevronRight size={17} color={c.meta} />
+                        </Row>
+                        <T size={14} lines={2} color={c.sub}>
+                          {[
+                            tr(h.sourceIds.length + ' 个来源', h.sourceIds.length + ' sources'),
+                            ...members.map((s) => s.title),
+                          ].join(' · ')}
+                        </T>
+                        <T size={12} mono color={c.meta}>
+                          {latest
+                            ? tr('最近简报 · ', 'Latest briefing · ') +
+                              shortDate(latest.createdAt, language)
+                            : tr('暂无简报', 'No briefings yet')}
+                        </T>
+                      </ScalePressable>
+                    );
+                  })}
+                </ScrollView>
+              ) : tab === 2 ? (
+                <Discover items={items} hubs={hubs} sources={sources} />
+              ) : (
+                <Library items={items} sources={sources} briefs={briefs} enter={enter} />
+              )}
+            </Animated.View>
+          </GestureDetector>
+          {selected && !sub ? <Research ids={selected} done={() => select(undefined)} /> : <Mini />}
         </View>
-        {!rail && !sub && !selected && nav}
+        {!rail && !selected && nav}
       </View>
+      {!!sub && (
+        <View style={StyleSheet.absoluteFill}>
+          <EdgeBack edge={32} slideIn back={() => enter('')} enabled={!selected}>
+            {!selected && (
+              <Back
+                label={hub ? hubTitle(hub, tr) : shelfLabels(tr)[sub as ShelfKey]}
+                action={() => enter('')}
+              />
+            )}
+            {hub ? (
+              <Stream
+                hub={hub}
+                selected={selected}
+                sources={sources}
+                items={items}
+                select={select}
+                header={<HubHead hub={hub} items={items} sources={sources} />}
+              />
+            ) : (
+              <Shelf name={sub as ShelfKey} items={items} briefs={briefs} />
+            )}
+            {selected && <Research ids={selected} done={() => select(undefined)} />}
+          </EdgeBack>
+        </View>
+      )}
     </Screen>
   );
 }
@@ -481,7 +560,9 @@ function Tuner({ initial, items, hubs }: { initial: Tune; items: Item[]; hubs: H
 }
 function Discover({ items, hubs, sources }: { items: Item[]; hubs: Hub[]; sources: Source[] }) {
   const { tr, c, show, run, pref, busy } = useUI();
+  const tray = useCardTray();
   const [filtered, toggle] = useState(false);
+  React.useEffect(tray.closeTrays, [filtered]);
   const saved = store.pref<{ tune: Tune; rows: Rank[] } | null>('discovery', null);
   const tune = saved?.tune ?? defaults;
   const byId = new Map(items.map((i) => [i.id, i]));
@@ -531,12 +612,14 @@ function Discover({ items, hubs, sources }: { items: Item[]; hubs: Hub[]; source
         />
       </View>
       <FlatList
+        onScrollBeginDrag={tray.closeTrays}
         data={rows.filter((r) => r.filtered === filtered)}
         keyExtractor={(r) => r.id}
         renderItem={({ item: r }) => {
           const score = r.score.toFixed(2).replace(/^0/, '');
           return (
             <Card
+              tray={tray}
               item={byId.get(r.id)!}
               why={r.filtered && r.why ? localized(r.why, tr) : tr('匹配 · 综合 ', 'Score ') + score}
             />
@@ -672,11 +755,11 @@ function Library({
           {group.map((key) => {
             const count = key === 'notes' ? briefs.length + notes(store).length : data[key].length;
             return (
-              <Pressable
+              <ScalePressable
                 key={key}
                 accessibilityRole="button"
                 onPress={() => enter(key)}
-                style={({ pressed }) => ({
+                style={{
                   flex: 1,
                   minHeight: 84,
                   gap: 8,
@@ -685,8 +768,8 @@ function Library({
                   borderColor: c.line,
                   borderRadius: 10,
                   padding: 12,
-                  backgroundColor: pressed ? c.soft : c.panel,
-                })}
+                  backgroundColor: c.panel,
+                }}
               >
                 <Row style={{ gap: 4, alignItems: 'flex-start' }}>
                   <T bold flex size={14}>
@@ -697,7 +780,7 @@ function Library({
                 <T size={12} mono color={c.meta}>
                   {itemCount(count, tr)}
                 </T>
-              </Pressable>
+              </ScalePressable>
             );
           })}
         </Row>
@@ -721,6 +804,7 @@ function Library({
 function Shelf({ name, items, briefs }: { name: ShelfKey; items: Item[]; briefs: Brief[] }) {
   const { tr } = useUI();
   const insets = useSafeAreaInsets();
+  const tray = useCardTray(32);
   if (name === 'notes')
     return (
       <ScrollView contentContainerStyle={[styles.pad, { gap: 8, paddingBottom: insets.bottom }]}>
@@ -734,10 +818,11 @@ function Shelf({ name, items, briefs }: { name: ShelfKey; items: Item[]; briefs:
     );
   return (
     <FlatList
+      onScrollBeginDrag={tray.closeTrays}
       data={shelves(items)[name]}
       keyExtractor={(i) => i.id}
       contentContainerStyle={{ paddingBottom: insets.bottom }}
-      renderItem={({ item }) => <Card item={item} />}
+      renderItem={({ item }) => <Card tray={tray} item={item} />}
       ListEmptyComponent={<T>{tr('暂无条目', 'No items yet')}</T>}
     />
   );

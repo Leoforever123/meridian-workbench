@@ -1,12 +1,32 @@
 import { parseStrictPublicHttpsUrl } from '../../src/shared/url-policy';
 import { hubTitle } from '../src/library';
 import React, { useState, useEffect } from 'react';
-import { View, Linking, Share } from 'react-native';
-import { router, useLocalSearchParams } from 'expo-router';
+import { View, Linking, Platform, Share } from 'react-native';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+  withSequence,
+  withSpring,
+} from 'react-native-reanimated';
+import { SPRING_POP } from '../src/motion';
+import { hapticLight } from '../src/haptics';
+import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { ArrowLeft, Star, MoreHorizontal } from '../src/components/icons';
 import { store, bridge, session } from '../src/runtime';
 import { content, type Item, type Source, type Hub, clock } from '../src/model';
-import { Btn, Line, Row, Screen, T, Panel, AudioPill, useUI, styles } from '../src/components/ui';
+import {
+  Btn,
+  Line,
+  Row,
+  Screen,
+  T,
+  Panel,
+  AudioPill,
+  useUI,
+  EdgeBack,
+  styles,
+} from '../src/components/ui';
 import { Reader } from '../src/components/Reader';
 import { Video, Podcast } from '../src/components/Media';
 import { Appearance } from '../src/components/Assistant';
@@ -107,9 +127,26 @@ function Menu({ item }: { item: Item }) {
 }
 export default function Detail() {
   const { id, block } = useLocalSearchParams<{ id: string; block?: string }>();
-  const { c, change, show, episode, bump, toast, close, revision, tr } = useUI();
+  return <ItemDetail key={id} id={id} block={block} />;
+}
+function ItemDetail({ id, block }: { id: string; block?: string }) {
+  const { c, change, show, episode, bump, toast, close, revision, tr, reduce } = useUI();
   const item = React.useMemo(() => store.get(id), [id, revision]);
   const [hidden, hide] = useState(false);
+  const [pdfPage, turn] = useState(0);
+  const backGestureEnabled = pdfPage === 0;
+  const reading = item?.medium !== 'audio' && item?.medium !== 'video';
+  const concealed = reading && !pdfPage && hidden;
+  const header = useAnimatedStyle(() => ({
+    opacity: reduce ? Number(!concealed) : withTiming(concealed ? 0 : 1, { duration: 150 }),
+    transform: [
+      {
+        translateY: reduce ? 0 : withTiming(concealed ? -styles.header.minHeight : 0, { duration: 180 }),
+      },
+    ],
+  }));
+  const scale = useSharedValue(1);
+  const star = useAnimatedStyle(() => ({ transform: [{ scale: reduce ? 1 : scale.value }] }));
   const [resolution, resolve] = useState<{ id: string; position: number }>();
   useEffect(() => {
     if (!item) return;
@@ -152,37 +189,63 @@ export default function Detail() {
     );
   return (
     <Screen>
-      {!hidden && (
-        <Row style={{ minHeight: 48, borderBottomColor: c.line, borderBottomWidth: 1 }}>
-          <Btn label={tr('返回', 'Back')} icon={ArrowLeft} action={back} />
-          <T flex size={14} lines={1} bold>
-            {item.sourceTitle || item.platform || 'Meridian'}
-          </T>
-          {episode?.id !== id && <AudioPill />}
-          <Btn
-            icon={Star}
-            label={tr('星标', 'Star')}
-            active={!!item.isStarred}
-            action={() => change(item, 'isStarred', !item.isStarred)}
+      <Stack.Screen options={{ gestureEnabled: backGestureEnabled }} />
+      <EdgeBack edge={28} enabled={Platform.OS === 'android' && backGestureEnabled} back={back}>
+        <Animated.View
+          pointerEvents={concealed ? 'none' : 'auto'}
+          accessibilityElementsHidden={concealed}
+          importantForAccessibility={concealed ? 'no-hide-descendants' : 'auto'}
+          style={[
+            { backgroundColor: c.canvas },
+            reading && { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 20 },
+            header,
+          ]}
+        >
+          <Row style={{ ...styles.header, borderBottomColor: c.line }}>
+            <Btn compact label={tr('返回', 'Back')} icon={ArrowLeft} action={back} />
+            <T flex size={14} lines={1} bold>
+              {item.sourceTitle || item.platform || 'Meridian'}
+            </T>
+            {episode?.id !== id && <AudioPill compact />}
+            <Btn
+              compact
+              icon={Star}
+              iconStyle={star}
+              label={item.isStarred ? tr('取消星标', 'Unstar') : tr('星标', 'Star')}
+              active={!!item.isStarred}
+              action={() => {
+                if (!reduce)
+                  scale.value = withSequence(withSpring(1.24, SPRING_POP), withSpring(1, SPRING_POP));
+                void hapticLight(reduce);
+                change(item, 'isStarred', !item.isStarred);
+              }}
+            />
+            <Btn
+              compact
+              icon={MoreHorizontal}
+              label={tr('更多', 'More')}
+              action={() => show(<Menu item={item} />)}
+            />
+          </Row>
+        </Animated.View>
+        {item.medium === 'video' ? (
+          <Video
+            key={item.id + ':' + (resolution?.position ?? 'initial')}
+            item={item}
+            resolvedStart={resolution?.id === item.id ? resolution.position : undefined}
           />
-          <Btn
-            icon={MoreHorizontal}
-            label={tr('更多', 'More')}
-            action={() => show(<Menu item={item} />)}
+        ) : item.medium === 'audio' ? (
+          <Podcast item={item} />
+        ) : (
+          <Reader
+            page={pdfPage}
+            turn={turn}
+            item={item}
+            hide={hide}
+            initial={block ? Number(block) : -1}
           />
-        </Row>
-      )}
-      {item.medium === 'video' ? (
-        <Video
-          key={item.id + ':' + (resolution?.position ?? 'initial')}
-          item={item}
-          resolvedStart={resolution?.id === item.id ? resolution.position : undefined}
-        />
-      ) : item.medium === 'audio' ? (
-        <Podcast item={item} />
-      ) : (
-        <Reader item={item} hide={hide} initial={block ? Number(block) : -1} />
-      )}
+        )}
+      </EdgeBack>
     </Screen>
   );
 }

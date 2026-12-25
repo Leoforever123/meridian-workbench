@@ -12,6 +12,12 @@ import {
   useWindowDimensions,
   StyleSheet,
 } from 'react-native';
+import PagerView, {
+  type PagerViewOnPageScrollEvent,
+  type PagerViewOnPageSelectedEvent,
+} from 'react-native-pager-view';
+import Animated, { useSharedValue, useAnimatedStyle, useEvent } from 'react-native-reanimated';
+import { hapticTick } from '../haptics';
 import { useFocusEffect } from 'expo-router';
 import { WebView } from 'react-native-webview';
 import { useAudioPlayerStatus } from 'expo-audio';
@@ -35,16 +41,86 @@ import {
   type Provenance,
 } from '../model';
 import { session, store, generate, translate } from '../runtime';
-import { T, Btn, Row, Field, styles, useUI, Panel } from './ui';
+import { T, Btn, Row, Field, styles, useUI, Panel, ScalePressable } from './ui';
 import { Assistant } from './Assistant';
-function Tabs({ tabs, index, go }: { tabs: string[]; index: number; go: (i: number) => void }) {
-  const { c } = useUI();
+const AnimatedPager = Animated.createAnimatedComponent(PagerView);
+
+function usePager() {
+  const { reduce } = useUI();
+  const pagerRef = useRef<PagerView>(null);
+  const [index, setIndex] = useState(0);
+  const progress = useSharedValue(0);
+  const onPageScroll = useEvent<PagerViewOnPageScrollEvent>(
+    (e) => {
+      'worklet';
+      progress.value = e.position + e.offset;
+    },
+    ['onPageScroll'],
+  );
+  const go = (i: number) => {
+    void hapticTick(reduce);
+    if (reduce) pagerRef.current?.setPageWithoutAnimation(i);
+    else pagerRef.current?.setPage(i);
+  };
+  return {
+    index,
+    go,
+    progress,
+    props: {
+      ref: pagerRef,
+      style: styles.fill,
+      onPageScroll,
+      onPageSelected: (e: PagerViewOnPageSelectedEvent) => setIndex(e.nativeEvent.position),
+    },
+  };
+}
+
+function Tabs({ tabs, pager }: { tabs: string[]; pager: ReturnType<typeof usePager> }) {
+  const { c, reduce } = useUI();
+  const { index, progress, go } = pager;
+  const width = useSharedValue(0);
+  const line = useAnimatedStyle(() => ({
+    width: width.value,
+    transform: [{ translateX: (reduce ? index : progress.value) * width.value }],
+  }));
   return (
-    <Row style={{ borderBottomColor: c.line, borderBottomWidth: StyleSheet.hairlineWidth }}>
+    <View
+      onLayout={(e) => {
+        width.value = e.nativeEvent.layout.width / tabs.length;
+      }}
+      style={{
+        flexDirection: 'row',
+        borderBottomColor: c.line,
+        borderBottomWidth: StyleSheet.hairlineWidth,
+      }}
+    >
       {tabs.map((s, i) => (
-        <Btn key={s} label={s} active={index === i} grow action={() => go(i)} />
+        <ScalePressable
+          key={s}
+          accessibilityRole="tab"
+          accessibilityState={{ selected: index === i }}
+          style={{
+            flex: 1,
+            minHeight: 48,
+            justifyContent: 'center',
+            paddingHorizontal: 4,
+            paddingVertical: 6,
+          }}
+          onPress={() => go(i)}
+        >
+          <T size={14} center bold={index === i} color={index === i ? c.accent : c.sub}>
+            {s}
+          </T>
+        </ScalePressable>
       ))}
-    </Row>
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          { position: 'absolute', left: 0, bottom: 0, height: 2.5, backgroundColor: c.signal },
+          line,
+        ]}
+      />
+    </View>
   );
 }
 function Transcript({ item, seek }: { item: Item; seek?: (n: number) => void }) {
@@ -81,9 +157,10 @@ function Transcript({ item, seek }: { item: Item; seek?: (n: number) => void }) 
 export function Podcast({ item }: { item: Item }) {
   const insets = useSafeAreaInsets();
   const { c, episode, play, audio, show, run, language, tr } = useUI();
-  const [index, go] = useState(0);
+  const pager = usePager();
   const status = useAudioPlayerStatus(audio),
     active = item.id === episode?.id;
+  const PlayingIcon = active && status.playing ? Pause : Play;
   const progress = store.progress(item.id);
   const time = active ? status.currentTime : resume(progress),
     duration = active ? status.duration : item.durationSec || progress?.durationSec || 0;
@@ -99,70 +176,75 @@ export function Podcast({ item }: { item: Item }) {
           tr('节目说明', 'Show notes'),
           tr('摘要与翻译', 'Summary & translation'),
         ]}
-        index={index}
-        go={go}
+        pager={pager}
       />
-      <ScrollView contentContainerStyle={{ padding: 16, gap: 14 }}>
-        <T bold serif size={23}>
-          {exampleText(item, item.title, tr)}
-        </T>
-        {index === 0 ? (
-          <Transcript item={item} seek={seek} />
-        ) : index === 1 ? (
-          <T>{exampleText(item, content(item), tr)}</T>
-        ) : (
-          <>
-            <T>{item.aiDigestMd || extract(exampleText(item, content(item), tr))}</T>
-            <T size={12} color={c.meta}>
-              {tagLabel(
-                liveSummary && liveSummary.text === item.aiDigestMd
-                  ? liveSummary.tag
-                  : item.digestTag
-                    ? cached(item.digestTag)
-                    : {
-                        who: item.aiProvenance || '本地提取',
-                        scope: '节目说明',
-                        origin: '本机缓存',
-                      },
-                tr,
-              )}
-            </T>
-            <Btn
-              label={tr('生成摘要', 'Generate summary')}
-              action={() =>
-                run(async () => {
-                  const result = await generate('summarize', content(item), '节目说明');
-                  setSummary(result);
-                  store.putItem({
-                    ...store.get(item.id)!,
-                    aiDigestMd: result.text,
-                    digestTag: result.tag,
-                  });
-                })
-              }
-            />
-            <Btn
-              label={tr('翻译说明', 'Translate notes')}
-              action={() =>
-                run(async () => setTranslation({ language, tag: await translate(item, language) }))
-              }
-            />
-            {translation && (
-              <T size={12} color={c.meta}>
-                {tagLabel(
-                  liveTranslation?.language === language
-                    ? liveTranslation.tag
-                    : cached(translation.provenance),
-                  tr,
-                )}
+      <AnimatedPager {...pager.props}>
+        {[0, 1, 2].map((page) => (
+          <View key={page} collapsable={false}>
+            <ScrollView contentContainerStyle={{ padding: 16, gap: 14 }}>
+              <T bold serif size={23}>
+                {exampleText(item, item.title, tr)}
               </T>
-            )}
-            {translation?.blocks.map((p, i) => (
-              <T key={i}>{p.translated}</T>
-            ))}
-          </>
-        )}
-      </ScrollView>
+              {page === 0 ? (
+                <Transcript item={item} seek={seek} />
+              ) : page === 1 ? (
+                <T>{exampleText(item, content(item), tr)}</T>
+              ) : (
+                <>
+                  <T>{item.aiDigestMd || extract(exampleText(item, content(item), tr))}</T>
+                  <T size={12} color={c.meta}>
+                    {tagLabel(
+                      liveSummary && liveSummary.text === item.aiDigestMd
+                        ? liveSummary.tag
+                        : item.digestTag
+                          ? cached(item.digestTag)
+                          : {
+                              who: item.aiProvenance || '本地提取',
+                              scope: '节目说明',
+                              origin: '本机缓存',
+                            },
+                      tr,
+                    )}
+                  </T>
+                  <Btn
+                    label={tr('生成摘要', 'Generate summary')}
+                    action={() =>
+                      run(async () => {
+                        const result = await generate('summarize', content(item), '节目说明');
+                        setSummary(result);
+                        store.putItem({
+                          ...store.get(item.id)!,
+                          aiDigestMd: result.text,
+                          digestTag: result.tag,
+                        });
+                      })
+                    }
+                  />
+                  <Btn
+                    label={tr('翻译说明', 'Translate notes')}
+                    action={() =>
+                      run(async () => setTranslation({ language, tag: await translate(item, language) }))
+                    }
+                  />
+                  {translation && (
+                    <T size={12} color={c.meta}>
+                      {tagLabel(
+                        liveTranslation?.language === language
+                          ? liveTranslation.tag
+                          : cached(translation.provenance),
+                        tr,
+                      )}
+                    </T>
+                  )}
+                  {translation?.blocks.map((p, i) => (
+                    <T key={i}>{p.translated}</T>
+                  ))}
+                </>
+              )}
+            </ScrollView>
+          </View>
+        ))}
+      </AnimatedPager>
       <View style={{ paddingHorizontal: 12, paddingBottom: insets.bottom, backgroundColor: c.surface }}>
         <Row>
           <T mono size={12}>
@@ -183,13 +265,20 @@ export function Podcast({ item }: { item: Item }) {
         </Row>
         <Row>
           <Btn label="−15s" grow action={() => seek(time - 15)} />
-          <Btn
-            grow
-            label={active && status.playing ? tr('暂停', 'Pause') : tr('播放', 'Play')}
-            icon={active && status.playing ? Pause : Play}
-            active
-            action={() => play(item)}
-          />
+          <ScalePressable
+            accessibilityLabel={active && status.playing ? tr('暂停', 'Pause') : tr('播放', 'Play')}
+            onPress={() => play(item)}
+            style={{
+              width: 52,
+              height: 52,
+              borderRadius: 26,
+              backgroundColor: c.signal,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <PlayingIcon color={c.on} size={24} />
+          </ScalePressable>
           <Btn grow label="+30s" action={() => seek(time + 30)} />
           <Btn grow label={(status.playbackRate || 1) + '×'} action={() => show(<Speed />)} />
           <Btn
@@ -236,15 +325,10 @@ type DirectPlaybackProps = {
   seek: React.RefObject<((n: number) => void) | null>;
 };
 function Direct({ item, ...playback }: DirectPlaybackProps & { item: Item }) {
-
   const { tr } = useUI();
   const uri = item.mediaUrl || item.url;
   const local: number | string | null =
-    item.id === 'demo8'
-      ? require('../../assets/trace.mp4')
-      : uri.startsWith('file:///')
-        ? uri
-        : null;
+    item.id === 'demo8' ? require('../../assets/trace.mp4') : uri.startsWith('file:///') ? uri : null;
   const [remote, setRemote] = useState<string | null>();
   useEffect(() => {
     if (local != null) return;
@@ -360,8 +444,9 @@ export function Video({ item, resolvedStart }: { item: Item; resolvedStart?: num
   const insets = useSafeAreaInsets();
   const { c, scale, pause, pref, tr } = useUI();
   const { width, fontScale } = useWindowDimensions();
-  const [index, go] = useState(0),
-    [playing, play] = useState(false),
+  const pager = usePager();
+  const { index, go } = pager;
+  const [playing, play] = useState(false),
     [collapsed, fold] = useState(false);
   const [ctx, attach] = useState<Scope>({
     ids: [item.id],
@@ -377,6 +462,18 @@ export function Video({ item, resolvedStart }: { item: Item; resolvedStart?: num
   const [height, measure] = useState(0);
   const container = useRef<React.ElementRef<typeof View>>(null);
   const [keyboard, kb] = useState(Keyboard.metrics());
+  const [editing, setEditing] = useState(false);
+  const focusedInputsRef = useRef(new Set<string>());
+  const setInputFocused = (name: string, focused: boolean) => {
+    const inputs = focusedInputsRef.current;
+    if (focused) inputs.add(name);
+    else inputs.delete(name);
+    setEditing(inputs.size > 0);
+  };
+  const focusProps = (name: string) => ({
+    onFocus: () => setInputFocused(name, true),
+    onBlur: () => setInputFocused(name, false),
+  });
   const [overlap, setOverlap] = useState(0);
   const [composer, setComposer] = useState(0);
   const [header, setHeader] = useState(0);
@@ -397,9 +494,16 @@ export function Video({ item, resolvedStart }: { item: Item; resolvedStart?: num
     from(pos.current.p);
   }
   useEffect(() => {
-    const a = Keyboard.addListener('keyboardDidShow', (e) => kb(e.endCoordinates));
+    const a = Keyboard.addListener('keyboardDidShow', (e) => {
+      kb(e.endCoordinates);
+      // Android Back can hide the keyboard without blurring the input.
+      if (focusedInputsRef.current.size > 0) setEditing(true);
+    });
     const resized = Keyboard.addListener('keyboardDidChangeFrame', (e) => kb(e.endCoordinates));
-    const b = Keyboard.addListener('keyboardDidHide', () => kb(undefined));
+    const b = Keyboard.addListener('keyboardDidHide', () => {
+      kb(undefined);
+      setEditing(false);
+    });
     const s = AppState.addEventListener('change', (state) => {
       if (state !== 'active') stop();
     });
@@ -503,7 +607,13 @@ export function Video({ item, resolvedStart }: { item: Item; resolvedStart?: num
             external ? (
               <Embed item={item} start={start} tick={tick} seek={seek} />
             ) : (
-              <Direct key={item.mediaUrl || item.url} item={item} start={start} tick={tick} seek={seek} />
+              <Direct
+                key={item.mediaUrl || item.url}
+                item={item}
+                start={start}
+                tick={tick}
+                seek={seek}
+              />
             )
           ) : (
             <ImageBackground
@@ -569,102 +679,112 @@ export function Video({ item, resolvedStart }: { item: Item; resolvedStart?: num
             tr('字幕与笔记', 'Captions & notes'),
             tr('问助手', 'Ask assistant'),
           ]}
-          index={index}
-          go={go}
+          pager={pager}
         />
       </View>
       <View style={{ flex: 1, paddingBottom: insets.bottom, backgroundColor: c.surface }}>
-        {index === 2 ? (
-          <Assistant
-            key={JSON.stringify(ctx)}
-            inline
-            initial={ctx}
-            onComposerHeight={setComposer}
-            onHeaderHeight={setHeader}
-          />
-        ) : (
-          <ScrollView contentContainerStyle={{ padding: 16, gap: 12 }}>
-            <T bold size={19}>
-              {exampleText(item, item.title, tr)}
-            </T>
-            {index === 0 ? (
-              <>
-                <T>{item.aiDigestMd || extract(exampleText(item, evidence.text, tr))}</T>
+        <AnimatedPager {...pager.props} scrollEnabled={!editing} keyboardDismissMode="on-drag">
+          {[0, 1].map((page) => (
+            <View key={page} collapsable={false}>
+              <ScrollView contentContainerStyle={{ padding: 16, gap: 12 }}>
+                <T bold size={19}>
+                  {exampleText(item, item.title, tr)}
+                </T>
+                {page === 0 ? (
+                  <>
+                    <T>{item.aiDigestMd || extract(exampleText(item, evidence.text, tr))}</T>
+                    <T mono size={12} color={c.meta}>
+                      {tagLabel(
+                        item.digestTag
+                          ? cached(item.digestTag)
+                          : {
+                              who: item.aiProvenance || '本地提取',
+                              scope: evidence.scope,
+                              origin: item.aiDigestMd ? '本机缓存' : '本机生成',
+                            },
+                        tr,
+                      )}
+                    </T>
+                  </>
+                ) : (
+                  <>
+                    <Transcript
+                      item={item}
+                      seek={playing && !bili ? (n) => seek.current?.(n) : undefined}
+                    />
+                    <Field
+                      multiline
+                      placeholder={tr('本机笔记', 'Local notes')}
+                      value={store.pref('note:' + item.id, '')}
+                      {...focusProps('notes')}
+                      onChangeText={(v) => pref('note:' + item.id, v)}
+                    />
+                  </>
+                )}
+                {bili && (
+                  <>
+                    <T color={c.meta}>
+                      {tr(
+                        '此嵌入播放器不提供可信时间。可手动输入秒数。',
+                        'Playback time is unavailable here. Enter seconds manually.',
+                      )}
+                    </T>
+                    <Field
+                      placeholder={tr('时间（秒）', 'Time (seconds)')}
+                      value={manual}
+                      keyboardType="numeric"
+                      {...focusProps(`seconds-${page}`)}
+                      onChangeText={edit}
+                    />
+                  </>
+                )}
+                <Row style={{ gap: 8 }}>
+                  <Btn
+                    grow
+                    bordered
+                    label={tr('标记此刻 ', 'Mark ') + clock(bili ? Number(manual) || 0 : time)}
+                    disabled={bili && !/^\d+$/.test(manual)}
+                    active
+                    action={() => mark(bili ? Number(manual) : Math.floor(time))}
+                  />
+                  {item.id !== 'demo8' && !!parseStrictPublicHttpsUrl(item.url) && (
+                    <Btn
+                      grow
+                      bordered
+                      trailing={ArrowUpRight}
+                      label={tr('打开原 App', 'Open in app')}
+                      action={() => {
+                        stop();
+                        void Linking.openURL(item.url);
+                      }}
+                    />
+                  )}
+                </Row>
+                {playing && <Btn label={tr('暂停并收起', 'Pause & collapse')} action={stop} />}
+                {!playing && (
+                  <T mono size={12} color={c.meta}>
+                    {tr('可在「字幕与笔记」中保留本机笔记', 'Save local notes in Captions & notes.')}
+                  </T>
+                )}
                 <T mono size={12} color={c.meta}>
-                  {tagLabel(
-                    item.digestTag
-                      ? cached(item.digestTag)
-                      : {
-                          who: item.aiProvenance || '本地提取',
-                          scope: evidence.scope,
-                          origin: item.aiDigestMd ? '本机缓存' : '本机生成',
-                        },
-                    tr,
-                  )}
+                  {bili
+                    ? tr('外部播放进度不可用', 'External playback progress unavailable')
+                    : tr('上次在 Meridian 播到 ', 'Last played in Meridian · ') + clock(time)}
                 </T>
-              </>
-            ) : (
-              <>
-                <Transcript item={item} seek={playing && !bili ? (n) => seek.current?.(n) : undefined} />
-                <Field
-                  multiline
-                  placeholder={tr('本机笔记', 'Local notes')}
-                  value={store.pref('note:' + item.id, '')}
-                  onChangeText={(v) => pref('note:' + item.id, v)}
-                />
-              </>
-            )}
-            {bili && (
-              <>
-                <T color={c.meta}>
-                  {tr(
-                    '此嵌入播放器不提供可信时间。可手动输入秒数。',
-                    'Playback time is unavailable here. Enter seconds manually.',
-                  )}
-                </T>
-                <Field
-                  placeholder={tr('时间（秒）', 'Time (seconds)')}
-                  value={manual}
-                  keyboardType="numeric"
-                  onChangeText={edit}
-                />
-              </>
-            )}
-            <Row style={{ gap: 8 }}>
-              <Btn
-                grow
-                bordered
-                label={tr('标记此刻 ', 'Mark ') + clock(bili ? Number(manual) || 0 : time)}
-                disabled={bili && !/^\d+$/.test(manual)}
-                active
-                action={() => mark(bili ? Number(manual) : Math.floor(time))}
-              />
-              {item.id !== 'demo8' && !!parseStrictPublicHttpsUrl(item.url) && (
-                <Btn
-                  grow
-                  bordered
-                  trailing={ArrowUpRight}
-                  label={tr('打开原 App', 'Open in app')}
-                  action={() => {
-                    stop();
-                    void Linking.openURL(item.url);
-                  }}
-                />
-              )}
-            </Row>
-            {playing && <Btn label={tr('暂停并收起', 'Pause & collapse')} action={stop} />}
-            {!playing && (
-              <T mono size={12} color={c.meta}>
-                {tr('可在「字幕与笔记」中保留本机笔记', 'Save local notes in Captions & notes.')}
-              </T>
-            )}
-            <T mono size={12} color={c.meta}>
-              {bili
-                ? tr('外部播放进度不可用', 'External playback progress unavailable')
-                : tr('上次在 Meridian 播到 ', 'Last played in Meridian · ') + clock(time)}
-            </T>
-          </ScrollView>
-        )}
+              </ScrollView>
+            </View>
+          ))}
+          <View key="assistant" collapsable={false}>
+            <Assistant
+              key={JSON.stringify(ctx)}
+              inline
+              initial={ctx}
+              onEditingChange={(focused) => setInputFocused('assistant', focused)}
+              onComposerHeight={setComposer}
+              onHeaderHeight={setHeader}
+            />
+          </View>
+        </AnimatedPager>
       </View>
     </View>
   );

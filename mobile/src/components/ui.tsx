@@ -4,7 +4,7 @@ import {
   View,
   Text,
   Pressable,
-  Modal,
+  BackHandler,
   ScrollView,
   StyleSheet,
   TextInput,
@@ -16,7 +16,34 @@ import {
   AccessibilityInfo,
   type TextInputProps,
   type ViewStyle,
+  type PressableProps,
+  useWindowDimensions,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withSpring,
+  withTiming,
+  withRepeat,
+  interpolate,
+  Extrapolation,
+  FadeInDown,
+  FadeOutDown,
+  useReducedMotion,
+  Easing,
+} from 'react-native-reanimated';
+import { scheduleOnRN } from 'react-native-worklets';
+import {
+  SPRING_PRESS,
+  SPRING_SHEET,
+  SPRING_SNAPPY,
+  resolveMiniPlayerSwipe,
+  resolveSheetGesture,
+  rubberBand,
+  resolveEdgeSwipeBack,
+} from '../motion';
+import { hapticTick, hapticLight } from '../haptics';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { router, useRootNavigationState } from 'expo-router';
@@ -37,12 +64,18 @@ function useController(Pair: PairScreen) {
   const [mode, setMode] = useState<SheetMode>('auto');
   const [revision, bump] = React.useReducer((x) => x + 1, 0);
   const [sheet, set] = useState<React.ReactNode>(null);
+  const [sheetId, identify] = useState(0);
+  const generation = useRef(0);
+  const closeRef = useRef<(() => void) | null>(null);
+  const finishClose = React.useCallback((id: number) => {
+    if (generation.current === id) set(null);
+  }, []);
   const [tall, expand] = useState(false);
   const [notice, notify] = useState<Toast>();
   const [busy, working] = useState('');
   const [episode, choose] = useState<Item>();
   const [playing, setPlaying] = useState(false);
-  const [reduce, setReduce] = useState(false);
+  const [reduce, setReduce] = useState(useReducedMotion());
   const audio = useAudioPlayer(null, { updateInterval: 500 });
   const pendingAudio = useRef<{ remove: () => void } | null>(null);
   const saveAudio = useRef<ReturnType<typeof session> | null>(null);
@@ -56,11 +89,12 @@ function useController(Pair: PairScreen) {
   const tr = translator(language);
   const show = (body: React.ReactNode, size: SheetMode | boolean = 'auto') => {
     const next = typeof size === 'boolean' ? (size ? 'full' : 'auto') : size;
+    identify(++generation.current);
     setMode(next);
     expand(next === 'full');
     set(body);
   };
-  const close = () => set(null);
+  const close = React.useCallback(() => closeRef.current?.(), []);
   const toast = (text: string, undo?: () => void) => notify({ text, undo });
   const pref = (k: string, v: unknown) => {
     store.save(k, v);
@@ -279,6 +313,9 @@ function useController(Pair: PairScreen) {
     notify,
     busy,
     sheet,
+    sheetId,
+    closeRef,
+    finishClose,
     mode,
     tall,
     expand,
@@ -302,115 +339,300 @@ const Context = React.createContext<ReturnType<typeof useController>>(null!);
 export const useUI = () => useContext(Context);
 export const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center' },
+  header: { minHeight: 52, paddingVertical: 3, paddingHorizontal: 4, borderBottomWidth: 1 },
   pad: { paddingHorizontal: 16 },
   fill: { flex: 1 },
   line: { borderBottomWidth: StyleSheet.hairlineWidth },
 });
-export function Provider({ children, Pair }: { children: React.ReactNode; Pair: PairScreen }) {
-  const ui = useController(Pair),
-    { c, notice, sheet, close, mode, tall, expand, busy, reduce, tr } = ui;
+function Notice({ floating = false }: { floating?: boolean }) {
+  const { notice, busy, c, notify, reduce, tr, episode } = useUI();
   const insets = useSafeAreaInsets();
-  const sheetSize: ViewStyle = mode === 'auto' ? { maxHeight: '86%' } : { height: tall ? '92%' : '58%' };
-  const banner =
-    notice || busy ? (
-      <View
-        accessibilityLiveRegion="polite"
-        style={[
-          styles.row,
-          styles.pad,
-          {
-            minHeight: 48,
-            backgroundColor: c.soft,
-            borderWidth: 1,
-            borderColor: c.line,
-            borderRadius: 8,
-          },
-        ]}
-      >
-        <T flex color={c.accent}>
-          {busy || notice?.text}
-        </T>
-        {notice?.undo && (
-          <Btn
-            label={tr('撤销', 'Undo')}
-            action={() => {
-              notice.undo?.();
-              ui.notify(undefined);
-            }}
-          />
-        )}
-      </View>
-    ) : null;
+  const x = useSharedValue(0);
+  const y = useSharedValue(0);
+  const dismiss = () => notify((current) => (current === notice ? undefined : current));
+  const swipe = Gesture.Pan()
+    .enabled(!!notice && !busy)
+    .maxPointers(1)
+    .minDistance(8)
+    .onUpdate((e) => {
+      if (!reduce) {
+        x.value = e.translationX;
+        y.value = Math.max(0, e.translationY);
+      }
+    })
+    .onEnd((e, success) => {
+      if (success && (e.translationY > 20 || e.velocityY > 350 || Math.abs(e.translationX) > 72)) {
+        scheduleOnRN(dismiss);
+      } else {
+        x.value = withSpring(0, SPRING_SNAPPY);
+        y.value = withSpring(0, SPRING_SNAPPY);
+      }
+    });
+  const drag = useAnimatedStyle(() => ({
+    transform: [{ translateX: x.value }, { translateY: y.value }],
+  }));
+  useEffect(() => {
+    x.value = 0;
+    y.value = 0;
+  }, [notice, busy]);
+  if (!busy && !notice) return null;
   return (
-    <Context.Provider value={ui}>
-      <StatusBar style={ui.theme === 'dark' ? 'light' : 'dark'} />
-      {children}
-      {!sheet && banner && (
-        <View
-          style={{
-            position: 'absolute',
-            bottom: insets.bottom + (ui.episode ? 118 : 64),
-            left: 12,
-            right: 12,
-          }}
+    <Animated.View
+      entering={reduce ? undefined : FadeInDown.springify().stiffness(380).damping(30).mass(0.85)}
+      exiting={reduce ? undefined : FadeOutDown.springify().stiffness(380).damping(30).mass(0.85)}
+      style={
+        floating && {
+          position: 'absolute',
+          bottom: insets.bottom + (episode ? 118 : 64),
+          left: 12,
+          right: 12,
+        }
+      }
+    >
+      <GestureDetector gesture={swipe}>
+        <Animated.View
+          accessibilityLiveRegion="polite"
+          style={[
+            styles.row,
+            styles.pad,
+            {
+              minHeight: 48,
+              backgroundColor: c.soft,
+              borderWidth: 1,
+              borderColor: c.line,
+              borderRadius: 8,
+            },
+            drag,
+          ]}
         >
-          {banner}
-        </View>
-      )}
-      {!!sheet && (
-        <Modal
-          transparent
-          visible
-          animationType={reduce ? 'none' : 'fade'}
-          onRequestClose={close}
-          statusBarTranslucent
-          navigationBarTranslucent
-        >
-          <KeyboardAvoidingView
-            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-            style={{ flex: 1, justifyContent: 'flex-end', backgroundColor: '#0007' }}
-          >
-            <Pressable
-              style={StyleSheet.absoluteFill}
-              onPress={close}
-              accessibilityLabel={tr('关闭', 'Close')}
-            />
-            <View
-              style={{
-                ...sheetSize,
-                backgroundColor: c.panel,
-                borderTopLeftRadius: 16,
-                borderTopRightRadius: 16,
-                paddingBottom: insets.bottom,
+          <T flex color={c.accent}>
+            {busy || notice?.text}
+          </T>
+          {!!notice?.undo && !busy && (
+            <Btn
+              label={tr('撤销', 'Undo')}
+              action={() => {
+                notice.undo?.();
+                dismiss();
               }}
-            >
-              <View
-                style={{
+            />
+          )}
+        </Animated.View>
+      </GestureDetector>
+    </Animated.View>
+  );
+}
+
+function SheetSurface() {
+  const { c, sheet, close, mode, tall, expand, reduce, tr, finishClose, closeRef, sheetId } = useUI();
+  const { height: screenHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const [containerHeight, measure] = useState(screenHeight);
+  const available = containerHeight - insets.top;
+  const full = available * 0.92;
+  const half = available * 0.58;
+  const target = tall ? full : half;
+  const tallSV = useSharedValue(tall);
+  const dragBase = useSharedValue(target);
+  const height = useSharedValue(target);
+  const measured = useSharedValue(screenHeight);
+  const y = useSharedValue(reduce ? 0 : screenHeight);
+  const dragging = useSharedValue(false);
+  const closing = useSharedValue(false);
+  const [leaving, leave] = useState(false);
+
+  React.useLayoutEffect(() => {
+    if (!closing.value) y.value = reduce ? 0 : withSpring(0, SPRING_SHEET);
+  }, [reduce]);
+  React.useLayoutEffect(() => {
+    tallSV.value = tall;
+  }, [tall]);
+  React.useLayoutEffect(() => {
+    height.value = reduce ? target : withSpring(target, SPRING_SHEET);
+  }, [target, reduce]);
+  React.useLayoutEffect(() => {
+    function requestClose() {
+      if (reduce) return finishClose(sheetId);
+      if (closing.value) return;
+      closing.value = true;
+      leave(true);
+      y.value = withTiming(screenHeight, { duration: 185 }, (finished) => {
+        if (finished) scheduleOnRN(finishClose, sheetId);
+      });
+    }
+    closeRef.current = requestClose;
+    return () => {
+      closeRef.current = null;
+    };
+  }, [reduce, screenHeight, sheetId, finishClose]);
+  useEffect(() => {
+    const back = BackHandler.addEventListener('hardwareBackPress', () => {
+      close();
+      return true;
+    });
+    return () => back.remove();
+  }, [close]);
+
+  const release = (result: ReturnType<typeof resolveSheetGesture>) => {
+    void hapticTick(reduce);
+    if (result === 'dismiss') close();
+    else expand(result === 'expand');
+  };
+  const pan = Gesture.Pan()
+    .enabled(!leaving)
+    .maxPointers(1)
+    .activeOffsetY([-5, 5])
+    .onStart(() => {
+      dragBase.value = tallSV.value ? full : half;
+      dragging.value = true;
+    })
+    .onUpdate((e) => {
+      if (closing.value || reduce) return;
+      const dy = e.translationY;
+      const lift =
+        mode === 'half' && !tallSV.value ? Math.min(full - dragBase.value, Math.max(0, -dy)) : 0;
+      height.value = dragBase.value + lift;
+      y.value = dy >= 0 ? dy : rubberBand(dy + lift, 84);
+    })
+    .onEnd((e, success) => {
+      dragging.value = false;
+      if (closing.value) return;
+      const result = success
+        ? resolveSheetGesture(
+            mode,
+            tallSV.value,
+            e.translationY,
+            e.velocityY,
+            mode === 'auto' ? measured.value : dragBase.value,
+          )
+        : 'stay';
+      if (result === 'expand' || result === 'collapse') tallSV.value = result === 'expand';
+      if (result !== 'stay') scheduleOnRN(release, result);
+      if (result === 'dismiss') return;
+      const next = tallSV.value ? full : half;
+      height.value = reduce ? next : withSpring(next, SPRING_SHEET);
+      y.value = reduce ? 0 : withSpring(0, SPRING_SHEET);
+    });
+  const sheetStyle = useAnimatedStyle(() => ({
+    height: mode === 'auto' ? undefined : height.value,
+    transform: [{ translateY: y.value }],
+  }));
+  const scrim = useAnimatedStyle(() => ({
+    opacity: interpolate(
+      y.value,
+      [0, Math.max(1, mode === 'auto' ? measured.value : height.value)],
+      [0.54, 0],
+      Extrapolation.CLAMP,
+    ),
+  }));
+  const pill = useAnimatedStyle(() => ({
+    transform: [{ scaleX: reduce ? 1 : withSpring(dragging.value ? 1.18 : 1, SPRING_PRESS) }],
+    backgroundColor: dragging.value ? c.control : c.line,
+  }));
+  return (
+    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={styles.fill}>
+      <View
+        style={{ flex: 1, paddingTop: insets.top, justifyContent: 'flex-end' }}
+        onLayout={(e) => measure(e.nativeEvent.layout.height)}
+      >
+        <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: '#000' }, scrim]}>
+          <Pressable
+            style={styles.fill}
+            onPress={close}
+            accessibilityRole="button"
+            accessibilityLabel={tr('关闭', 'Close')}
+          />
+        </Animated.View>
+        <Animated.View
+          pointerEvents={leaving ? 'none' : 'auto'}
+          onLayout={
+            mode === 'auto'
+              ? (e) => {
+                  measured.value = e.nativeEvent.layout.height;
+                }
+              : undefined
+          }
+          style={[
+            {
+              maxHeight: mode === 'auto' ? '86%' : '100%',
+              backgroundColor: c.panel,
+              borderTopLeftRadius: 16,
+              borderTopRightRadius: 16,
+              paddingBottom: insets.bottom,
+              overflow: 'hidden',
+            },
+            sheetStyle,
+          ]}
+        >
+          <Row style={{ minHeight: 46, justifyContent: 'center' }}>
+            <GestureDetector gesture={pan}>
+              <View style={{ flex: 1, minHeight: 46 }} />
+            </GestureDetector>
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                {
+                  position: 'absolute',
+                  top: 10,
+                  left: '50%',
+                  marginLeft: -18,
                   width: 36,
                   height: 4,
                   borderRadius: 2,
-                  backgroundColor: c.line,
-                  alignSelf: 'center',
-                  marginTop: 8,
-                  marginBottom: 2,
-                }}
-              />
-              <Row style={{ justifyContent: 'flex-end', gap: 4, paddingRight: 6 }}>
-                {mode !== 'auto' && (
-                  <Btn
-                    bordered
-                    compact
-                    label={tall ? tr('收起', 'Collapse') : tr('展开', 'Expand')}
-                    action={() => expand(!tall)}
-                  />
-                )}
-                <Btn icon={X} label={tr('关闭', 'Close')} action={close} />
-              </Row>
-              {banner}
-              {sheet}
-            </View>
-          </KeyboardAvoidingView>
-        </Modal>
+                },
+                pill,
+              ]}
+            />
+            {/* Reserve the right edge and let longer labels grow outside the pan target. */}
+            <Row
+              style={{
+                minWidth: mode !== 'auto' ? 128 : 56,
+                justifyContent: 'flex-end',
+                paddingRight: 6,
+                gap: 8,
+              }}
+            >
+              {mode !== 'auto' && (
+                <Btn
+                  bordered
+                  compact
+                  label={tall ? tr('收起', 'Collapse') : tr('展开', 'Expand')}
+                  action={() => expand(!tall)}
+                />
+              )}
+              <Btn compact icon={X} label={tr('关闭', 'Close')} action={close} />
+            </Row>
+          </Row>
+          <Notice />
+          {sheet}
+        </Animated.View>
+      </View>
+    </KeyboardAvoidingView>
+  );
+}
+
+export function Provider({ children, Pair }: { children: React.ReactNode; Pair: PairScreen }) {
+  const ui = useController(Pair);
+  return (
+    <Context.Provider value={ui}>
+      <StatusBar style={ui.theme === 'dark' ? 'light' : 'dark'} />
+      <View
+        style={styles.fill}
+        accessibilityElementsHidden={!!ui.sheet}
+        importantForAccessibility={ui.sheet ? 'no-hide-descendants' : 'auto'}
+      >
+        {children}
+      </View>
+      {ui.sheet ? (
+        <View
+          style={[StyleSheet.absoluteFill, { zIndex: 1000, elevation: 1000 }]}
+          accessibilityViewIsModal
+          importantForAccessibility="yes"
+        >
+          <SheetSurface key={ui.sheetId} />
+        </View>
+      ) : (
+        <Notice floating />
       )}
     </Context.Provider>
   );
@@ -476,12 +698,253 @@ export function T({
 export function Row({ children, style }: { children: React.ReactNode; style?: ViewStyle }) {
   return <View style={[styles.row, style]}>{children}</View>;
 }
+const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
+export function ScalePressable({
+  style,
+  disabled,
+  onPressIn,
+  onPressOut,
+  ...props
+}: Omit<PressableProps, 'style'> & { style?: React.ComponentProps<typeof View>['style'] }) {
+  const { reduce } = useUI();
+  const pressed = useSharedValue(false);
+  const feedback = useAnimatedStyle(() => ({
+    transform: [{ scale: reduce ? 1 : withSpring(pressed.value ? 0.968 : 1, SPRING_PRESS) }],
+    opacity: disabled ? 0.5 : pressed.value ? 0.78 : 1,
+  }));
+  return (
+    <AnimatedPressable
+      accessibilityRole="button"
+      disabled={disabled}
+      {...props}
+      onPressIn={(e) => {
+        pressed.value = true;
+        onPressIn?.(e);
+      }}
+      onPressOut={(e) => {
+        pressed.value = false;
+        onPressOut?.(e);
+      }}
+      style={[feedback, style]}
+    />
+  );
+}
+
+// Measure the inner track, excluding insets, so the capsule and finger share coordinates.
+export function ScrubTrack({
+  count,
+  itemKeys,
+  activeIndex,
+  onSelect,
+  children,
+  tabs = false,
+}: {
+  count: number;
+  itemKeys?: readonly string[];
+  activeIndex: number;
+  onSelect: (i: number) => void;
+  children: React.ReactNode;
+  tabs?: boolean;
+}) {
+  const { c, reduce } = useUI();
+  const width = useSharedValue(0);
+  const lastIndexSV = useSharedValue(activeIndex);
+  // A new list can keep the same active index while the last scrub belongs to the old list.
+  const itemKeysSignature = JSON.stringify(itemKeys);
+  React.useLayoutEffect(() => {
+    lastIndexSV.value = activeIndex;
+  }, [activeIndex, itemKeysSignature, lastIndexSV]);
+  const pan = Gesture.Pan()
+    .maxPointers(1)
+    .activeOffsetX([-10, 10])
+    .failOffsetY([-12, 12])
+    .onUpdate((e) => {
+      if (!width.value) return;
+      const i = Math.max(0, Math.min(count - 1, Math.floor(e.x / width.value)));
+      if (lastIndexSV.value === i) return;
+      lastIndexSV.value = i;
+      scheduleOnRN(onSelect, i);
+    });
+  const capsule = useAnimatedStyle(() => ({
+    width: width.value,
+    opacity: activeIndex < 0 ? 0 : 1,
+    transform: [
+      {
+        translateX: reduce
+          ? activeIndex * width.value
+          : withSpring(activeIndex * width.value, SPRING_SNAPPY),
+      },
+    ],
+  }));
+  return (
+    <GestureDetector gesture={pan}>
+      <View
+        onLayout={(e) => {
+          width.value = e.nativeEvent.layout.width / count;
+        }}
+        style={{ flexDirection: 'row' }}
+      >
+        <Animated.View
+          pointerEvents="none"
+          style={[{ position: 'absolute', left: 0, top: tabs ? 4 : 0, bottom: tabs ? 4 : 0 }, capsule]}
+        >
+          <View
+            style={
+              tabs
+                ? { flex: 1, marginHorizontal: 6, backgroundColor: c.soft, borderRadius: 14 }
+                : {
+                    flex: 1,
+                    borderRadius: 8,
+                    backgroundColor: c.panel,
+                    borderWidth: 1,
+                    borderColor: c.line,
+                  }
+            }
+          />
+        </Animated.View>
+        {children}
+      </View>
+    </GestureDetector>
+  );
+}
+
+export function SegmentedBar({
+  items,
+  activeKey,
+  onSelect,
+  onActivePress,
+}: {
+  items: { key: string; label: string; trailing?: IconType }[];
+  activeKey: string;
+  onSelect: (key: string) => void;
+  onActivePress?: (key: string) => void;
+}) {
+  const { c, reduce } = useUI();
+  const activeIndex = items.findIndex((v) => v.key === activeKey);
+  const select = (i: number) => {
+    void hapticTick(reduce);
+    onSelect(items[i].key);
+  };
+  return (
+    <View
+      style={{
+        marginHorizontal: 14,
+        marginVertical: 6,
+        padding: 3,
+        borderRadius: 11,
+        backgroundColor: c.inset,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: c.line,
+      }}
+    >
+      <ScrubTrack
+        count={items.length}
+        itemKeys={items.map((item) => item.key)}
+        activeIndex={activeIndex}
+        onSelect={select}
+      >
+        {items.map(({ key, label, trailing: Trailing }, i) => {
+          const active = i === activeIndex;
+          const color = active ? c.accent : c.sub;
+          return (
+            <ScalePressable
+              key={key}
+              accessibilityRole="tab"
+              accessibilityLabel={label}
+              accessibilityState={{ selected: active }}
+              onPress={() => (active ? onActivePress?.(key) : select(i))}
+              style={[
+                styles.row,
+                { flex: 1, minHeight: 48, paddingHorizontal: 3, justifyContent: 'center', gap: 2 },
+              ]}
+            >
+              <T center shrink bold={active} color={color} size={13}>
+                {label}
+              </T>
+              {Trailing && <Trailing color={color} size={14} />}
+            </ScalePressable>
+          );
+        })}
+      </ScrubTrack>
+    </View>
+  );
+}
+
+export function useDirectionalSlide(index: number) {
+  const { reduce } = useUI();
+  const last = useRef(index);
+  const phase = useSharedValue(0);
+  React.useLayoutEffect(() => {
+    const direction = Math.sign(index - last.current);
+    last.current = index;
+    phase.value = reduce ? 0 : direction;
+    if (!reduce && direction)
+      phase.value = withTiming(0, { duration: 170, easing: Easing.out(Easing.cubic) });
+  }, [index, reduce]);
+  return useAnimatedStyle(() => ({
+    opacity: 1 - Math.abs(phase.value) * 0.28,
+    transform: [{ translateX: 16 * phase.value }],
+  }));
+}
+
+export function EdgeBack({
+  children,
+  edge,
+  back,
+  enabled = true,
+  slideIn = false,
+}: {
+  children: React.ReactNode;
+  edge: number;
+  back: () => void;
+  enabled?: boolean;
+  slideIn?: boolean;
+}) {
+  const { width } = useWindowDimensions();
+  const { c, reduce } = useUI();
+  const x = useSharedValue(slideIn && !reduce ? width : 0);
+  React.useLayoutEffect(() => {
+    x.value = reduce ? 0 : withSpring(0, SPRING_SHEET);
+  }, [reduce, enabled]);
+  const finish = () => {
+    void hapticTick(reduce);
+    back();
+  };
+  const gesture = Gesture.Pan()
+    .enabled(enabled)
+    .maxPointers(1)
+    .hitSlop({ left: 0, width: edge })
+    .activeOffsetX(10)
+    .failOffsetY([-16, 16])
+    .onUpdate((e) => {
+      if (!reduce) x.value = Math.max(0, e.translationX);
+    })
+    .onEnd((e, success) => {
+      if (success && resolveEdgeSwipeBack(e.translationX, e.velocityX, width)) {
+        if (reduce || !slideIn) scheduleOnRN(finish);
+        else
+          x.value = withTiming(width, { duration: 150 }, (done) => {
+            if (done) scheduleOnRN(finish);
+          });
+      } else x.value = reduce ? 0 : withSpring(0, SPRING_SHEET);
+    });
+  const style = useAnimatedStyle(() => ({ transform: [{ translateX: x.value }] }));
+  return (
+    <GestureDetector gesture={gesture}>
+      <Animated.View style={[styles.fill, { backgroundColor: c.canvas }, style]}>
+        {children}
+      </Animated.View>
+    </GestureDetector>
+  );
+}
+
 export function Btn({
   label,
   action,
   active,
   grow,
   icon: Icon,
+  iconStyle,
   disabled,
   solid,
   bordered,
@@ -493,6 +956,7 @@ export function Btn({
   active?: boolean;
   grow?: boolean;
   icon?: IconType;
+  iconStyle?: React.ComponentProps<typeof Animated.View>['style'];
   disabled?: boolean;
   solid?: boolean;
   bordered?: boolean;
@@ -501,15 +965,16 @@ export function Btn({
 }) {
   const { c } = useUI();
   const color = solid ? c.on : active ? c.accent : c.ink;
+  const icon = Icon && <Icon color={color} size={21} />;
   return (
-    <Pressable
+    <ScalePressable
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityState={{ disabled, selected: active }}
       disabled={disabled}
       hitSlop={compact ? { top: 4, bottom: 4 } : undefined}
       onPress={action}
-      style={({ pressed }) => ({
+      style={{
         flex: grow ? 1 : undefined,
         minHeight: compact ? 40 : 48,
         minWidth: 48,
@@ -523,13 +988,10 @@ export function Btn({
         borderRadius: 8,
         borderWidth: bordered ? 1 : 0,
         borderColor: active ? c.accent : c.line,
-        backgroundColor: solid ? c.signal : pressed || active ? c.soft : undefined,
-        opacity: disabled ? 0.5 : pressed ? 0.76 : 1,
-      })}
+        backgroundColor: solid ? c.signal : active ? c.soft : undefined,
+      }}
     >
-      {Icon ? (
-        <Icon color={color} size={21} />
-      ) : (
+      {(icon && iconStyle ? <Animated.View style={iconStyle}>{icon}</Animated.View> : icon) ?? (
         <T
           shrink
           center
@@ -541,7 +1003,7 @@ export function Btn({
         </T>
       )}
       {Trailing && <Trailing color={color} size={16} />}
-    </Pressable>
+    </ScalePressable>
   );
 }
 export function Line({
@@ -631,19 +1093,25 @@ export function Panel({ title, children }: { title: string; children: React.Reac
 export function Back({ label, action }: { label: string; action?: () => void }) {
   const { c, tr } = useUI();
   return (
-    <Row style={{ minHeight: 48, borderBottomColor: c.line, borderBottomWidth: 1 }}>
-      <Btn icon={ArrowLeft} label={tr('返回', 'Back')} action={action ?? (() => router.back())} />
+    <Row style={{ ...styles.header, borderBottomColor: c.line }}>
+      <Btn
+        compact
+        icon={ArrowLeft}
+        label={tr('返回', 'Back')}
+        action={action ?? (() => router.back())}
+      />
       <T bold flex>
         {label}
       </T>
-      <AudioPill />
+      <AudioPill compact />
     </Row>
   );
 }
-export function AudioPill() {
+export function AudioPill({ compact }: { compact?: boolean }) {
   const { episode, open, tr } = useUI();
   return episode ? (
     <Btn
+      compact={compact}
       icon={AudioLines}
       active
       action={() => open(episode.id)}
@@ -651,31 +1119,75 @@ export function AudioPill() {
     />
   ) : null;
 }
+function WaveBar({ index, playing }: { index: number; playing: boolean }) {
+  const { c, reduce } = useUI();
+  const scale = useSharedValue(1);
+  useEffect(() => {
+    scale.value =
+      playing && !reduce
+        ? withRepeat(withTiming(0.35, { duration: [390, 290, 470][index] }), -1, true)
+        : 1;
+  }, [reduce, playing, index]);
+  const pulse = useAnimatedStyle(() => ({ transform: [{ scaleY: scale.value }] }));
+  return (
+    <Animated.View
+      style={[
+        { width: 3, height: [12, 21, 16][index], borderRadius: 2, backgroundColor: c.signal },
+        pulse,
+      ]}
+    />
+  );
+}
+
 export function Mini() {
-  const { episode, audio, play, playing, c, open, tr } = useUI();
+  const { episode, audio, play, playing, c, open, tr, reduce } = useUI();
   const s = useAudioPlayerStatus(audio);
+  const progress = useSharedValue(0);
+  useEffect(() => {
+    const value = s.duration ? Math.max(0, Math.min(1, s.currentTime / s.duration)) : 0;
+    progress.value =
+      reduce || !playing ? value : withTiming(value, { duration: 480, easing: Easing.linear });
+  }, [s.currentTime, s.duration, playing, reduce]);
+  const bar = useAnimatedStyle(() => ({ transform: [{ scaleX: progress.value }] }));
+  const expand = () => {
+    if (!episode) return;
+    void hapticLight(reduce);
+    open(episode.id);
+  };
+  const swipe = Gesture.Pan()
+    .maxPointers(1)
+    .activeOffsetY([-10, 10])
+    .failOffsetX([-16, 16])
+    .onEnd((e, success) => {
+      if (success && resolveMiniPlayerSwipe(e.translationY, e.velocityY) === 'expand')
+        scheduleOnRN(expand);
+    });
   return episode ? (
-    <View style={{ backgroundColor: c.panel }}>
+    <View style={{ backgroundColor: c.panel, borderTopWidth: 1, borderColor: c.line }}>
       <Row style={{ height: 50 }}>
-        <Pressable
-          onPress={() => open(episode.id)}
-          style={{ flex: 1, paddingLeft: 16, minHeight: 48, justifyContent: 'center' }}
-        >
-          <T lines={1}>{exampleText(episode, episode.title, tr)}</T>
-        </Pressable>
+        <GestureDetector gesture={swipe}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={expand}
+            style={[styles.row, { flex: 1, paddingLeft: 16, minHeight: 48, gap: 12 }]}
+          >
+            <Row style={{ gap: 3 }}>
+              {[0, 1, 2].map((i) => (
+                <WaveBar key={i} index={i} playing={playing} />
+              ))}
+            </Row>
+            <T flex lines={1}>
+              {exampleText(episode, episode.title, tr)}
+            </T>
+          </Pressable>
+        </GestureDetector>
         <Btn
           label={playing ? tr('暂停', 'Pause') : tr('继续', 'Resume')}
           action={() => play(episode)}
           icon={playing ? Pause : Play}
         />
       </Row>
-      <View
-        style={{
-          height: 2,
-          width: ((100 * s.currentTime) / (s.duration || 1) + '%') as `${number}%`,
-          backgroundColor: c.signal,
-        }}
-      />
+      <Animated.View style={[{ height: 2, backgroundColor: c.signal, transformOrigin: 'left' }, bar]} />
     </View>
   ) : null;
 }
