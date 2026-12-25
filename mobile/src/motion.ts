@@ -6,14 +6,16 @@ export const SPRING_POP = { stiffness: 460, damping: 18, mass: 0.75 };
 export function rubberBand(offset: number, dimension: number, coeff = 0.34) {
   'worklet';
   return (
-    (1 - 1 / ((Math.abs(offset) * coeff) / Math.max(1, dimension) + 1)) * dimension * Math.sign(offset)
+    (1 - 1 / ((Math.abs(offset) * coeff) / Math.max(1, dimension) + 1)) *
+    dimension *
+    Math.sign(offset)
   );
 }
 
-export const CARD_TRAY_WIDTH = 192;
+export const CARD_TRAY_WIDTH = 234;
 export const CARD_READ_THRESHOLD = 76;
 export const CARD_STAR_COMMIT_THRESHOLD = 196;
-export const OPEN_TRAY_STAR_PULL = CARD_STAR_COMMIT_THRESHOLD - CARD_TRAY_WIDTH + 68;
+export const OPEN_TRAY_STAR_PULL = 72;
 
 // dx is relative to the start of this drag, including when the tray was already open.
 export function resolveCardSwipe(
@@ -46,7 +48,8 @@ export function resolveSheetGesture(
     if (tall && (dy > 64 || (dy > 24 && vy > 560)))
       return dy > Math.max(220, sheetHeight * 0.52) || vy > 1450 ? 'dismiss' : 'collapse';
   }
-  if (dy > Math.min(136, Math.max(72, sheetHeight * 0.26)) || (dy > 28 && vy > 680)) return 'dismiss';
+  if (dy > Math.min(136, Math.max(72, sheetHeight * 0.26)) || (dy > 28 && vy > 680))
+    return 'dismiss';
   return 'stay';
 }
 

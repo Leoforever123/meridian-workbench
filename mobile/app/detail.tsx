@@ -1,7 +1,7 @@
 import { parseStrictPublicHttpsUrl } from '../../src/shared/url-policy';
 import { hubTitle } from '../src/library';
 import React, { useState, useEffect } from 'react';
-import { View, Linking, Platform, Share } from 'react-native';
+import { Linking, Platform, Share } from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -12,7 +12,7 @@ import Animated, {
 import { SPRING_POP } from '../src/motion';
 import { hapticLight } from '../src/haptics';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
-import { ArrowLeft, Star, MoreHorizontal } from '../src/components/icons';
+import { FontIcon, ArrowLeft, Star, StarOutline, MoreHorizontal } from '../src/components/icons';
 import { store, bridge, session } from '../src/runtime';
 import { content, type Item, type Source, type Hub, clock } from '../src/model';
 import {
@@ -23,6 +23,7 @@ import {
   T,
   Panel,
   AudioPill,
+  SourceAvatar,
   useUI,
   EdgeBack,
   styles,
@@ -37,9 +38,14 @@ function Menu({ item }: { item: Item }) {
   return (
     <Panel title={tr('条目操作', 'Item actions')}>
       {!!parseStrictPublicHttpsUrl(item.url) && (
-        <Line label={tr('打开原网页', 'Open original page')} action={() => Linking.openURL(item.url)} />
+        <Line
+          icon="open-in-new"
+          label={tr('打开原网页', 'Open original page')}
+          action={() => Linking.openURL(item.url)}
+        />
       )}
       <Line
+        icon="laptop"
         label={queued ? tr('移出队列', 'Remove from queue') : tr('留待桌面', 'For Desktop')}
         action={() => {
           close();
@@ -48,6 +54,7 @@ function Menu({ item }: { item: Item }) {
       />
       {queued && (
         <Line
+          icon="check-all"
           label={tr('标记完成', 'Mark complete')}
           action={() => {
             close();
@@ -56,16 +63,22 @@ function Menu({ item }: { item: Item }) {
         />
       )}
       <Line
+        icon="share-variant-outline"
         label={tr('分享 Markdown', 'Share Markdown')}
         action={() =>
           Share.share({ message: '# ' + item.title + '\n\n' + content(item) + '\n\n' + item.url })
         }
       />
-      <Line label={tr('Aa · 阅读外观', 'Aa · Reading appearance')} action={() => show(<Appearance />)} />
+      <Line
+        icon="format-size"
+        label={tr('阅读外观', 'Reading appearance')}
+        action={() => show(<Appearance />)}
+      />
       {source && (
         <>
           <T bold>{tr('来源操作', 'Source actions')}</T>
           <Line
+            icon="layers-plus"
             label={tr('将 ' + source.title + ' 加入兴趣点', 'Add ' + source.title + ' to a hub')}
             action={() =>
               show(
@@ -73,6 +86,7 @@ function Menu({ item }: { item: Item }) {
                   {store.all<Hub>('hubs').map((h) => (
                     <Line
                       key={h.id}
+                      icon="layers-outline"
                       label={hubTitle(h, tr)}
                       active={h.sourceIds.includes(source.id)}
                       action={() => {
@@ -105,6 +119,7 @@ function Menu({ item }: { item: Item }) {
             }
           />
           <Line
+            icon={source.muteFromAll ? 'eye-outline' : 'eye-off-outline'}
             label={
               source.muteFromAll
                 ? tr('重新显示 ', 'Show again · ') + source.title
@@ -141,7 +156,9 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
     opacity: reduce ? Number(!concealed) : withTiming(concealed ? 0 : 1, { duration: 150 }),
     transform: [
       {
-        translateY: reduce ? 0 : withTiming(concealed ? -styles.header.minHeight : 0, { duration: 180 }),
+        translateY: reduce
+          ? 0
+          : withTiming(concealed ? -styles.header.minHeight : 0, { duration: 180 }),
       },
     ],
   }));
@@ -164,6 +181,7 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
           {[p, p.conflict].map((v, n) => (
             <Line
               key={n}
+              icon="history"
               label={
                 (n ? tr('另一设备', 'Other device') : tr('当前记录', 'Current position')) +
                 ' · ' +
@@ -201,27 +219,43 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
             header,
           ]}
         >
-          <Row style={{ ...styles.header, borderBottomColor: c.line }}>
-            <Btn compact label={tr('返回', 'Back')} icon={ArrowLeft} action={back} />
+          <Row style={{ ...styles.header, gap: 4 }}>
+            <Btn compact label={tr('返回', 'Back')} iconOnly icon={ArrowLeft} action={back} />
+            <SourceAvatar item={item} />
             <T flex size={14} lines={1} bold>
               {item.sourceTitle || item.platform || 'Meridian'}
             </T>
             {episode?.id !== id && <AudioPill compact />}
+            {reading && !pdfPage && (
+              <Btn
+                compact
+                iconOnly
+                label={tr('阅读外观', 'Reading appearance')}
+                icon={FontIcon}
+                action={() => show(<Appearance />)}
+              />
+            )}
             <Btn
               compact
-              icon={Star}
+              iconOnly
+              icon={item.isStarred ? Star : StarOutline}
               iconStyle={star}
               label={item.isStarred ? tr('取消星标', 'Unstar') : tr('星标', 'Star')}
               active={!!item.isStarred}
               action={() => {
                 if (!reduce)
-                  scale.value = withSequence(withSpring(1.24, SPRING_POP), withSpring(1, SPRING_POP));
+                  scale.value = withSequence(
+                    withSpring(1.24, SPRING_POP),
+                    withSpring(1, SPRING_POP),
+                  );
                 void hapticLight(reduce);
-                change(item, 'isStarred', !item.isStarred);
+                const latest = store.get(item.id) ?? item;
+                change(latest, 'isStarred', !latest.isStarred);
               }}
             />
             <Btn
               compact
+              iconOnly
               icon={MoreHorizontal}
               label={tr('更多', 'More')}
               action={() => show(<Menu item={item} />)}
@@ -242,6 +276,7 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
             turn={turn}
             item={item}
             hide={hide}
+            hidden={concealed}
             initial={block ? Number(block) : -1}
           />
         )}

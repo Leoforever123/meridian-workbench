@@ -1,7 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import * as Clipboard from 'expo-clipboard';
-import { exampleText, errorText, viewLabel, views } from '../i18n';
-import { Platform, Switch } from 'react-native';
+import { exampleText, errorText, itemCount, localized, type Tr } from '../i18n';
+import { Platform, ScrollView, View } from 'react-native';
+import { Switch, Surface } from 'react-native-paper';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { router } from 'expo-router';
+import { refreshSources } from '../refresh';
+import { Typography, Choice } from './Preferences';
+import { Rss, RefreshCw, Laptop, Plus, symbol } from './icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Secure from 'expo-secure-store';
 import * as Picker from 'expo-document-picker';
@@ -10,10 +16,10 @@ import { store, bridge, connect, sync, uid, keyName } from '../runtime';
 import { beginPairing } from '../sync/client';
 import { loadSource, feedCandidate, importRows, imports, publicUrl } from '../sync/feeds';
 import { type Source, type Item, link } from '../model';
-import { Btn, Field, T, Line, Row, Panel, useUI } from './ui';
-import { Appearance } from './Assistant';
+import { Btn, Field, T, Line, Row, Panel, useUI, Medallion } from './ui';
+
 export function Pair({ initialCode = '' }: { initialCode?: string }) {
-  const { c, run, close, pref, tr, busy } = useUI();
+  const { c, run, close, pref, tr, busy, sheetId } = useUI();
   const [code, input] = useState(initialCode),
     [name, rename] = useState<string>(Platform.OS === 'ios' ? 'iPhone' : 'Android');
   const [permission, ask] = useCameraPermissions();
@@ -34,7 +40,7 @@ export function Pair({ initialCode = '' }: { initialCode?: string }) {
           pref('started', true);
           set(undefined);
           await run(sync, tr('合并桌面资料…', 'Merging desktop data…'));
-          close();
+          close(sheetId);
           return;
         }
         timer = setTimeout(poll, 1800);
@@ -59,6 +65,7 @@ export function Pair({ initialCode = '' }: { initialCode?: string }) {
       </T>
       {bridge() && (
         <Line
+          icon="laptop"
           label={bridge()!.access.desktopName}
           value={tr('立即同步', 'Sync now')}
           action={() => run(sync)}
@@ -88,7 +95,7 @@ export function Pair({ initialCode = '' }: { initialCode?: string }) {
               placeholder={tr('粘贴桌面配对邀请', 'Desktop invitation')}
             />
             <Btn
-              bordered
+              tonal
               label={tr('粘贴邀请', 'Paste')}
               action={() =>
                 run(async () => {
@@ -102,6 +109,8 @@ export function Pair({ initialCode = '' }: { initialCode?: string }) {
             />
           </Row>
           <Btn
+            icon={symbol('qrcode-scan')}
+            tonal
             label={tr('扫描配对二维码', 'Scan pairing QR code')}
             action={async () => {
               if (permission?.granted || (await ask()).granted) camera(true);
@@ -119,6 +128,7 @@ export function Pair({ initialCode = '' }: { initialCode?: string }) {
             />
           )}
           <Btn
+            icon={Laptop}
             label={tr('请求配对', 'Request pairing')}
             solid
             disabled={!!busy || !code.trim() || !name.trim()}
@@ -142,46 +152,15 @@ export function Pair({ initialCode = '' }: { initialCode?: string }) {
     </Panel>
   );
 }
-export function Settings() {
-  const { language, pref, show, toast, c, run, tr } = useUI();
+function ApiSettings() {
+  const { pref, toast, c, run, tr } = useUI();
   const [key, set] = useState('');
-  const [endpoint, url] = useState(store.pref('endpoint', 'https://api.deepseek.com/chat/completions'));
+  const [endpoint, url] = useState(
+    store.pref('endpoint', 'https://api.deepseek.com/chat/completions'),
+  );
   const [model, name] = useState(store.pref('model', 'deepseek-chat'));
   return (
-    <Panel title={tr('主题 / 语言 / 字号 / 隐私与 AI 设置', 'Appearance, Language & AI')}>
-      <Line
-        label={tr('主题与字号 · Aa', 'Theme & font size · Aa')}
-        action={() => show(<Appearance />)}
-      />
-      <Line
-        label={tr('语言 · Language', 'Language')}
-        value={language}
-        action={() => pref('language', language === 'zh-CN' ? 'en-US' : 'zh-CN')}
-      />
-      <Line
-        label={tr('启动视图', 'Startup view')}
-        value={viewLabel(store.pref('landing', '今天'), tr)}
-        action={() =>
-          pref('landing', store.pref<string>('landing', '今天') === '今天' ? '全部' : '今天')
-        }
-      />
-      <T bold>{tr('常用媒介 · 选两项', 'Pin two media types')}</T>
-      <Row>
-        {views.slice(2).map((label) => {
-          const pinned = store.pref<string[]>('fixed', ['视频', '论文']);
-          return (
-            <Btn
-              grow
-              key={label}
-              label={viewLabel(label, tr)}
-              active={pinned.includes(label)}
-              action={() => {
-                if (!pinned.includes(label)) pref('fixed', [pinned[1], label]);
-              }}
-            />
-          );
-        })}
-      </Row>
+    <Panel title={tr('直连与隐私', 'API & privacy')}>
       <T color={c.meta} size={13}>
         {tr(
           '桌面不可用时，直连会把请求与阅读节选发送到所配置的 API。密钥仅存于系统安全存储。',
@@ -194,7 +173,12 @@ export function Settings() {
         onChangeText={url}
       />
       <Field placeholder={tr('模型', 'Model')} value={model} onChangeText={name} />
-      <Field secureTextEntry placeholder={tr('API 密钥', 'API key')} value={key} onChangeText={set} />
+      <Field
+        secureTextEntry
+        placeholder={tr('API 密钥', 'API key')}
+        value={key}
+        onChangeText={set}
+      />
       <Row>
         <Btn
           label={tr('保存直连参数', 'Save API settings')}
@@ -237,15 +221,9 @@ export function Settings() {
             'Google Translate · Send full text if AI translation fails',
           ),
         ],
-        [
-          'fast',
-          tr(
-            'Google Translate · 首选快速全文翻译',
-            'Google Translate · Prefer fast full-text translation',
-          ),
-        ],
       ].map(([k, label]) => (
-        <Row key={k} style={{ minHeight: 48 }}>
+        <Row key={k} style={{ minHeight: 56, gap: 10 }}>
+          <Medallion icon={k === 'direct' ? 'key-outline' : 'translate'} />
           <T flex>{label}</T>
           <Switch
             accessibilityLabel={label}
@@ -258,7 +236,7 @@ export function Settings() {
   );
 }
 export function Search({ manage = false }: { manage?: boolean }) {
-  const { c, run, open, toast, bump, tr } = useUI();
+  const { run, open, toast, bump, tr } = useUI();
   const [q, set] = useState(''),
     [preview, choose] = useState<{ s: Source; items: Item[] }>();
   let url = '';
@@ -280,7 +258,9 @@ export function Search({ manage = false }: { manage?: boolean }) {
   return (
     <Panel
       title={
-        manage ? tr('订阅与账号', 'Subscriptions & Feeds') : tr('搜索与链接智能收录', 'Search & Capture')
+        manage
+          ? tr('订阅与账号', 'Subscriptions & Feeds')
+          : tr('搜索与链接智能收录', 'Search & Capture')
       }
     >
       <Field
@@ -297,6 +277,7 @@ export function Search({ manage = false }: { manage?: boolean }) {
       {!!url && (
         <Btn
           solid
+          icon={Plus}
           label={tr('收录这条', 'Save item')}
           action={() =>
             run(async () => {
@@ -309,7 +290,12 @@ export function Search({ manage = false }: { manage?: boolean }) {
         />
       )}
       {/^https?:/.test(candidate) && (
-        <Btn active label={tr('预览订阅', 'Preview feed')} action={() => run(() => check(candidate))} />
+        <Btn
+          active
+          icon={Rss}
+          label={tr('预览订阅', 'Preview feed')}
+          action={() => run(() => check(candidate))}
+        />
       )}
       {/^\d+$/.test(q) && (
         <Btn
@@ -321,6 +307,7 @@ export function Search({ manage = false }: { manage?: boolean }) {
         <>
           <T>{preview.items[0]?.title}</T>
           <Btn
+            icon={Rss}
             label={tr('订阅此来源', 'Subscribe to feed')}
             solid
             action={() => {
@@ -335,10 +322,18 @@ export function Search({ manage = false }: { manage?: boolean }) {
       {q.trim().length > 0 &&
         store
           .search(q)
-          .map((i) => <Line key={i.id} label={exampleText(i, i.title, tr)} action={() => open(i.id)} />)}
+          .map((i) => (
+            <Line
+              icon="file-document-outline"
+              key={i.id}
+              label={exampleText(i, i.title, tr)}
+              action={() => open(i.id)}
+            />
+          ))}
       {manage && (
         <>
           <Line
+            icon="file-import-outline"
             label={tr('导入 OPML / YouTube CSV', 'Import OPML / YouTube CSV')}
             action={() =>
               run(async () => {
@@ -358,6 +353,7 @@ export function Search({ manage = false }: { manage?: boolean }) {
           {sources.map((s) => (
             <Line
               key={s.id}
+              icon="rss"
               label={s.title}
               value={s.muteFromAll ? tr('已隐藏', 'Hidden') : tr('显示', 'Visible')}
               action={() => {
@@ -370,5 +366,211 @@ export function Search({ manage = false }: { manage?: boolean }) {
         </>
       )}
     </Panel>
+  );
+}
+
+function ledger(items: Item[], tr: Tr) {
+  const cached = items.filter((i) => i.pdfUri).length;
+  return [
+    tr('公开网络 · ', 'Public network · ') + localized(store.pref('publicState', '尚未刷新'), tr),
+    tr('桌面桥接 · ', 'Desktop bridge · ') +
+      localized(store.pref('bridgeState', bridge() ? '待同步' : '未配对'), tr),
+    tr('本地缓存 · ', 'Local cache · ') + itemCount(items.length, tr) + ' / ' + cached + ' PDF',
+  ];
+}
+function Diagnostics({ sources }: { sources: Source[] }) {
+  const { c, run, tr } = useUI();
+  const n = store.pending().length,
+    failures = store.failures();
+  const types: Record<string, string> = {
+    setStarred: tr('星标', 'Star'),
+    setRead: tr('阅读状态', 'Read status'),
+    captureUrl: tr('收录', 'Capture'),
+    setDesktopQueue: tr('桌面队列', 'Desktop queue'),
+    subscribeSource: tr('订阅', 'Subscribe'),
+    hubMembership: tr('兴趣点来源', 'Hub sources'),
+    playbackCheckpoint: tr('播放进度', 'Playback position'),
+  };
+  return (
+    <Panel title={tr('同步诊断', 'Sync Diagnostics')}>
+      {ledger(store.all<Item>('items'), tr).map((s, index) => (
+        <Row key={s} style={{ gap: 12, minHeight: 52 }}>
+          <Medallion icon={(['web', 'laptop', 'database-outline'] as const)[index]} />
+          <T flex>{s}</T>
+        </Row>
+      ))}
+      <T>
+        {tr(
+          '待同步 ' + n + ' 项 · 需处理 ' + failures.length + ' 项',
+          n + ' pending · ' + failures.length + ' need attention',
+        )}
+      </T>
+      {failures.map((r) => (
+        <T key={r.operationId} color={c.caution}>
+          {types[JSON.parse(r.data).kind] ?? tr('同步', 'Sync')} · {localized(r.reason, tr)}
+        </T>
+      ))}
+      {failures.length > 0 && (
+        <Btn
+          label={tr('重试失败项', 'Retry failed items')}
+          action={() =>
+            run(async () => {
+              store.retry();
+              await sync();
+            })
+          }
+        />
+      )}
+      <Btn icon={Laptop} tonal label={tr('同步桌面', 'Sync desktop')} action={() => run(sync)} />
+      <Btn
+        icon={RefreshCw}
+        tonal
+        label={tr('刷新公开源', 'Refresh public feeds')}
+        action={() => run(() => refreshSources(sources))}
+      />
+      {store.all<Source>('sources').map((s) =>
+        s.error ? (
+          <T key={s.id}>
+            {s.title} · {localized(s.error, tr)}
+          </T>
+        ) : null,
+      )}
+    </Panel>
+  );
+}
+
+export function Group({ children, title }: { children: React.ReactNode; title?: string }) {
+  const { c } = useUI();
+  return (
+    <View style={{ gap: 8 }}>
+      {!!title && (
+        <T bold size={16} color={c.primary}>
+          {title}
+        </T>
+      )}
+      <Surface
+        elevation={0}
+        style={{ borderRadius: 22, backgroundColor: c.surfaceContainerLow, padding: 10 }}
+      >
+        {children}
+      </Surface>
+    </View>
+  );
+}
+export function Management({ library = false }: { library?: boolean }) {
+  const { tr, show } = useUI();
+  const desktop = bridge()?.access.desktopName;
+  const sources = store.all<Source>('sources');
+  const pending = store.pending().length;
+  return (
+    <>
+      <Line
+        icon="qrcode-scan"
+        label={tr('桌面工作台配对', 'Desktop pairing')}
+        subtitle={
+          desktop
+            ? tr('已配对 ', 'Paired with ') + desktop
+            : tr('未连接 · 扫码同步桌面数据', 'Scan a code to sync with your desktop')
+        }
+        action={() => show(<Pair />, true)}
+      />
+      <Line
+        icon="playlist-edit"
+        label={tr('订阅源与 OPML 导入', 'Subscriptions & OPML')}
+        subtitle={tr(
+          sources.length + ' 个来源 · 管理 RSS 与公开频道',
+          sources.length + ' feeds · RSS and public channels',
+        )}
+        action={() => show(<Search manage />, true)}
+      />
+      <Line
+        icon="cloud-sync-outline"
+        label={tr('同步状态与诊断', 'Sync diagnostics')}
+        subtitle={tr('待同步 ' + pending + ' 项', pending + ' pending')}
+        action={() => show(<Diagnostics sources={sources} />, true)}
+      />
+      {library && (
+        <Line
+          icon="cog-outline"
+          label={tr('设置、主题与手势', 'Settings, themes & gestures')}
+          subtitle={tr('外观、语言与 AI 引擎', 'Appearance, language and AI')}
+          action={() => router.push('/settings')}
+        />
+      )}
+    </>
+  );
+}
+export function Settings() {
+  const { tr, language, pref, show, c } = useUI();
+  const insets = useSafeAreaInsets();
+  return (
+    <ScrollView
+      showsVerticalScrollIndicator={false}
+      contentContainerStyle={{
+        width: '100%',
+        maxWidth: 680,
+        alignSelf: 'center',
+        paddingHorizontal: 16,
+        paddingTop: 12,
+        paddingBottom: insets.bottom + 24,
+        gap: 22,
+      }}
+    >
+      <Group title={tr('外观与排版', 'Appearance & typography')}>
+        <Typography />
+      </Group>
+      <Group title={tr('手势与浏览偏好', 'Gestures & browsing')}>
+        <Choice
+          title={tr('默认首页视图', 'Default Stream view')}
+          icon="home-variant-outline"
+          options={[tr('今天', 'Today'), tr('全部', 'All')]}
+          current={Number(store.pref<string>('landing', '今天') === '全部')}
+          select={(i) => pref('landing', i ? '全部' : '今天')}
+        />
+        <Choice
+          title={tr('左滑长拉快捷动作', 'Full left swipe')}
+          icon="gesture-swipe-left"
+          options={[tr('星标收藏', 'Star'), tr('留待桌面', 'For desktop')]}
+          current={Number(store.pref<string>('leftSwipeAction', 'star') === 'desktop')}
+          select={(i) => pref('leftSwipeAction', i ? 'desktop' : 'star')}
+        />
+      </Group>
+      <Group title={tr('语言与 AI 引擎', 'Language & AI')}>
+        <Choice
+          title={tr('界面语言', 'App language')}
+          icon="translate"
+          options={['简体中文', 'English']}
+          current={Number(language === 'en-US')}
+          select={(i) => pref('language', i ? 'en-US' : 'zh-CN')}
+        />
+        <Choice
+          title={tr('默认翻译通道', 'Translation engine')}
+          icon="flash"
+          options={[tr('AI 精翻', 'AI'), tr('快速翻译', 'Fast translation')]}
+          current={Number(store.pref('fast', false))}
+          select={(i) => pref('fast', !!i)}
+        />
+        {store.pref('fast', false) && (
+          <T size={13} color={c.meta}>
+            {tr(
+              '快速翻译会将待译文本发送至 Google Translate。',
+              'Fast translation sends text to Google Translate.',
+            )}
+          </T>
+        )}
+        <Line
+          icon="shield-lock-outline"
+          label={tr('直连与隐私', 'API & privacy')}
+          subtitle={tr(
+            '模型、密钥与 Google 翻译授权',
+            'Model, key and Google Translate permissions',
+          )}
+          action={() => show(<ApiSettings />, true)}
+        />
+      </Group>
+      <Group title={tr('桌面协同与数据', 'Desktop sync & data')}>
+        <Management />
+      </Group>
+    </ScrollView>
   );
 }

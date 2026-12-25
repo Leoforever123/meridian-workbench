@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { safeThumbnail } from '../src/thumbnail';
 import { loadSource, parseFeed, resolveSafeMediaUrl } from '../src/sync/feeds';
 
 const source = { id: 'news', title: 'News', feedUrl: 'https://news.example.com/rss' };
@@ -77,7 +78,12 @@ test('media preflight rejects unsafe initial URLs and intermediate hops before p
       ? Response.redirect(destination, 301)
       : new Response(null, { status: 307, headers: { location } });
   });
-  for (location of [...unsafe, 'https://192.168.1.1/a', '//100.64.0.1/a', 'https://169.254.1.1/a']) {
+  for (location of [
+    ...unsafe,
+    'https://192.168.1.1/a',
+    '//100.64.0.1/a',
+    'https://169.254.1.1/a',
+  ]) {
     calls.length = 0;
     await assert.rejects(resolveSafeMediaUrl(location), /HTTPS/);
     assert.deepEqual(calls, []);
@@ -115,4 +121,53 @@ test('media preflight allows five redirects and never requests a sixth target', 
   redirects = 6;
   await assert.rejects(resolveSafeMediaUrl(media));
   assert.equal(calls, 6);
+});
+
+test('feed thumbnails use the public HTTPS policy and retain duration metadata', () => {
+  const [youtube] = parseFeed(
+    '<feed><entry><link href="https://example.com/watch"/><media:group><media:thumbnail url="https://example.com/watch.png"/></media:group><itunes:duration>1:02:03</itunes:duration></entry></feed>',
+    source,
+  );
+  assert.equal(youtube.thumbnailUrl, 'https://example.com/watch.png');
+  assert.equal(youtube.durationSec, 3723);
+  for (const image of unsafe) {
+    const [post] = parseFeed(JSON.stringify({ items: [{ url: '/post', image }] }), source);
+    assert.equal(post.thumbnailUrl, undefined);
+  }
+});
+
+test('thumbnail bytes follow only public hops and native loaders receive local data', async (t) => {
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(init.redirect, 'manual');
+    assert.equal(init.credentials, 'omit');
+    calls.push(url);
+    if (url.endsWith('/private')) return Response.redirect('https://10.0.0.1/pixel');
+    if (url.endsWith('/image')) return Response.redirect('https://cdn.example/image.png');
+    return new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'image/png' } });
+  });
+  for (const url of unsafe) assert.equal(await safeThumbnail(url), undefined);
+  assert.equal(await safeThumbnail('https://news.example/private'), undefined);
+  const url = 'https://news.example/image';
+  const a = safeThumbnail(url);
+  assert.equal(safeThumbnail(url), a);
+  assert.equal(await a, 'data:image/png;base64,AQID');
+  assert.equal(await safeThumbnail(url), await a);
+  assert.deepEqual(calls, ['https://news.example/private', url, 'https://cdn.example/image.png']);
+});
+
+test('thumbnails reject excessive hops, wrong types and oversized bodies even without a length', async (t) => {
+  let count = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    count++;
+    if (url.endsWith('/loop')) return Response.redirect(url);
+    if (url.endsWith('/html'))
+      return new Response('<html/>', { headers: { 'content-type': 'text/html' } });
+    const headers = new Headers({ 'content-type': 'image/jpeg' });
+    if (url.endsWith('/large')) headers.set('content-length', '2097153');
+    return new Response(url.endsWith('/large') ? 'x' : new Uint8Array(2097153), { headers });
+  });
+  for (const path of ['loop', 'html', 'large', 'chunked'])
+    assert.equal(await safeThumbnail('https://news.example/' + path), undefined);
+  assert.equal(count, 9);
 });

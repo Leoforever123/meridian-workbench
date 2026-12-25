@@ -114,6 +114,19 @@ export function parseFeed(text: string, source: Source): Item[] {
         row.attachments?.[0]?.url ??
         links.find((l) => l?.['@rel'] === 'enclosure')?.['@href'];
       const audio = parseStrictPublicHttpsUrl(enclosure)?.href;
+      const thumbnail = row['media:group']?.['media:thumbnail'] ?? row['media:thumbnail'];
+      const thumbnailUrl = parseStrictPublicHttpsUrl(
+        array<any>(thumbnail)[0]?.['@url'] ??
+          row['itunes:image']?.['@href'] ??
+          row.image ??
+          row.banner_image,
+      )?.href;
+      const duration = String(
+        row['itunes:duration'] ?? row.attachments?.[0]?.duration_in_seconds ?? '',
+      );
+      const durationSec = /^\d{1,6}(:[0-5]?\d){0,2}$/.test(duration)
+        ? duration.split(':').reduce((seconds, n) => seconds * 60 + Number(n), 0)
+        : undefined;
       const body = clean(
         row.content_text ||
           row.content_html ||
@@ -148,6 +161,8 @@ export function parseFeed(text: string, source: Source): Item[] {
           publishedAt: new Date(Number.isFinite(time) ? time : Date.now()).toISOString(),
           author: clean(array<any>(row.author)[0]?.name || row['dc:creator']),
           mediaUrl: audio,
+          thumbnailUrl,
+          durationSec,
           venue: arxiv ? 'arXiv' : undefined,
           pdfUrl,
           platform: source.platform,
@@ -161,7 +176,8 @@ export function parseFeed(text: string, source: Source): Item[] {
 export async function loadSource(s: Source) {
   const read = async (url: string) => {
     const r = await publicGet(url, AbortSignal.timeout(16000));
-    if (!r.ok || Number(r.headers.get('content-length')) > 5000000) throw Error('源不可用 ' + r.status);
+    if (!r.ok || Number(r.headers.get('content-length')) > 5000000)
+      throw Error('源不可用 ' + r.status);
     const body = await r.text();
     if (body.length > 5000000) throw Error('源过大');
     return body;
@@ -169,7 +185,9 @@ export async function loadSource(s: Source) {
   let data = await read(s.feedUrl!);
   if (/<html/i.test(data.slice(0, 1000))) {
     const id = data.match(/"channelId":"(UC[\w-]{22})"/)?.[1];
-    const rss = data.match(/<link[^>]+(?:rss|atom)\+xml[^>]*>/i)?.[0].match(/href=["']([^"']+)/i)?.[1];
+    const rss = data
+      .match(/<link[^>]+(?:rss|atom)\+xml[^>]*>/i)?.[0]
+      .match(/href=["']([^"']+)/i)?.[1];
     if (!id && !rss) throw Error('没有发现 RSS');
     s.feedUrl = id ? feedCandidate(id) : resolvePublic(rss!, s.feedUrl!);
     data = await read(s.feedUrl);
@@ -179,7 +197,8 @@ export async function loadSource(s: Source) {
 export function importRows(store: Store, s: Source, rows: Item[], subscribe = false) {
   store.db.withTransactionSync(() => {
     store.put('sources', { ...s, error: undefined });
-    if (subscribe) store.enqueue('subscribeSource', { sourceId: s.id, url: s.feedUrl, title: s.title });
+    if (subscribe)
+      store.enqueue('subscribeSource', { sourceId: s.id, url: s.feedUrl, title: s.title });
     for (const row of rows) {
       const old = store.get(row.id) ?? store.by('url', canonicalUrl(row.url));
       if (old?.remoteId) continue;

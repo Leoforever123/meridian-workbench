@@ -2,6 +2,7 @@ import { parseStrictPublicHttpsUrl } from '../../../src/shared/url-policy';
 import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { View, BackHandler, useWindowDimensions, AccessibilityInfo, Linking } from 'react-native';
 import { router, useIsFocused, usePreventRemove } from 'expo-router';
+import { LinearGradient } from 'expo-linear-gradient';
 import { WebView } from 'react-native-webview';
 import Animated, {
   useSharedValue,
@@ -33,12 +34,37 @@ import {
 } from '../model';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { nextArticleLabels, exampleText, errorText, modeLabel, tagLabel, type Tr } from '../i18n';
-import { ChevronDown, ArrowLeft, ChevronRight } from './icons';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Translate,
+  Ask,
+  Sparkles,
+  PdfIcon,
+  FontIcon,
+  Book,
+} from './icons';
 import { uid, store, cachePdf, generate, translate, blocks } from '../runtime';
-import { useUI, Panel, Line, Field, Row, T, Btn, SegmentedBar, styles } from './ui';
+import {
+  ScalePressable,
+  useUI,
+  Panel,
+  Line,
+  Field,
+  Row,
+  T,
+  Btn,
+  DockButton,
+  SegmentedBar,
+  styles,
+} from './ui';
 import { Assistant, Appearance } from './Assistant';
 const escape = (v: string) =>
-  v.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+  v
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 function render(raw: string, tr: Tr) {
   const renderer = new Renderer();
   renderer.html = ({ text }) => escape(text);
@@ -68,19 +94,23 @@ function Prose({
   mode,
   anchor,
   hide,
+  hidden,
   ask,
   jump,
   progress,
+  bottomPadding,
 }: {
+  bottomPadding: number;
   progress: SharedValue<number>;
   jump: (page: number) => void;
   item: Item;
   mode: Mode;
   anchor: React.RefObject<Anchor>;
-  hide: (v: boolean) => void;
+  hide: React.Dispatch<React.SetStateAction<boolean>>;
+  hidden: boolean;
   ask: (n: number, text: string) => void;
 }) {
-  const { c, tr, language, scale, show, close, toast, reduce, revision } = useUI();
+  const { c, tr, language, scale, toast, reduce, revision } = useUI();
   const { fontScale } = useWindowDimensions();
   const [screenReader, assist] = useState(false);
   useEffect(() => {
@@ -91,6 +121,11 @@ function Prose({
   useEffect(() => {
     if (screenReader) hide(false);
   }, [screenReader]);
+  const web = useRef<WebView<object>>(null);
+  const syncInset = React.useCallback(() => {
+    web.current?.injectJavaScript(`window.setReaderInset?.(${hidden ? 0 : 58}); true;`);
+  }, [hidden]);
+  useEffect(syncInset, [syncInset]);
   const current = useRef(0);
   const serif = store.pref('serif', true);
   const translatedItem =
@@ -148,12 +183,16 @@ function Prose({
           n +
           '">' +
           (mode !== '译文' || !translated ? render(v.source, tr) : '') +
-          (mode !== '原文' && translated ? '<aside>' + render(v.translated!, tr) + '</aside>' : '') +
+          (mode !== '原文' && translated
+            ? '<aside>' + render(v.translated!, tr) + '</aside>'
+            : '') +
           (item.id === 'demo0' &&
           item.pdfSha256 === bundled.hash &&
           item.aiGrounding?.suppliedPageNumbers?.includes(6) &&
           n === 2
-            ? '<button data-page="6">[p. 6] · ' + tr('尾延迟', 'Tail latency') + '</button>'
+            ? '<button data-page="6"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="2"><path d="M5 2h9l5 5v15H5zM14 2v6h5M8 12h8M8 16h6"/></svg>[p. 6] · ' +
+              tr('尾延迟', 'Tail latency') +
+              '</button>'
             : '') +
           '</section>'
         );
@@ -165,10 +204,11 @@ function Prose({
         baseUrl: 'about:blank',
         html: `<!doctype html><html lang="${language}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; font-src data:; style-src 'unsafe-inline'; script-src 'nonce-${token}'"><style>
    ${bundled.math}
-   *{box-sizing:border-box}html{-webkit-text-size-adjust:100%;background:${c.canvas};color:${c.ink}}body{font:${17 * scale * fontScale}px/1.68 ${serif ? 'Newsreader,Georgia,serif' : 'system-ui,sans-serif'};margin:0;padding:58px 18px 32px;overflow-wrap:anywhere}
-   h1{font-size:1.56em;line-height:1.25;letter-spacing:-.02em}h2{font-size:1.2em}button{min-height:44px;min-width:48px;font:.82em monospace;color:${c.accent};background:${c.surface};border:1px solid ${c.line};border-radius:8px;padding:0 10px;align-self:flex-start}section{display:flow-root}section>p{margin:.58em 0}aside{padding:1px .8em;border-left:2px solid ${c.signal};background:${c.surface}}a{color:${c.accent}}pre,table,.katex-display{display:block;overflow:auto;max-width:100%}pre,td,th{background:${c.inset};padding:10px}table{white-space:nowrap;font-variant-numeric:tabular-nums}pre{font-size:.86em}
-   header{font:.76em/1.5 system-ui;color:${c.meta}}header div{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}header span{padding:4px 7px;background:${c.soft};border-radius:6px;color:${c.accent}}
-   #next-article{display:grid;width:100%;text-align:left;padding:16px;margin:32px 0 10px;gap:7px;color:${c.ink};font:inherit;border-radius:12px;overflow-wrap:anywhere}
+   *{box-sizing:border-box}html{-webkit-text-size-adjust:100%;background:${c.canvas};color:${c.ink}}body{font:${17 * scale * fontScale}px/1.68 ${serif ? 'Newsreader,Georgia,serif' : 'system-ui,sans-serif'};margin:0 auto;max-width:72ch;padding:58px 18px ${bottomPadding}px;overflow-wrap:anywhere}
+   h1{font-size:1.56em;line-height:1.25;letter-spacing:-.02em}h2{font-size:1.2em}button{min-height:48px;min-width:48px;font:.82em system-ui;color:${c.accent};background:${c.surfaceContainerHigh};border:0;border-radius:999px;padding:0 10px;align-self:flex-start}section{display:flow-root}section>p{margin:.58em 0}aside{padding:1px .8em;border-radius:18px;background:${c.surfaceContainer}}a{color:${c.accent}}pre,table,.katex-display{display:block;overflow:auto;max-width:100%}pre,td,th{background:${c.inset};padding:10px}table{white-space:nowrap;font-variant-numeric:tabular-nums}pre{font-size:.86em}
+   header{font:.76em/1.5 system-ui;color:${c.meta}}header div{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}header span{padding:4px 7px;background:${c.soft};border-radius:999px;color:${c.onPrimaryContainer}}
+   button[data-page]{display:inline-flex;align-items:center;gap:6px;padding:0 12px;min-height:34px;vertical-align:middle}
+   #next-article{display:grid;width:100%;text-align:left;padding:16px;margin:32px 0 10px;gap:7px;color:${c.ink};font:inherit;border-radius:20px;overflow-wrap:anywhere}
    #next-article small{font:.8em/1.5 system-ui;color:${c.accent}}#next-article small:last-child{color:${c.meta}}#next-article strong{line-height:1.38}
    </style></head>
    <body>${metadata}<h1>${escape(exampleText(item, item.title, tr))}</h1>${markup}${footer}
@@ -190,6 +230,7 @@ function Prose({
     metadata,
     footer,
     nextItem?.id,
+    bottomPadding,
     reduce,
   ]);
   function action(n: number, key: string) {
@@ -198,12 +239,14 @@ function Prose({
     if (key === 'ask') ask(n, v.source);
     else {
       void Clipboard.setStringAsync(v.source);
-      close();
       toast(tr('已复制整段', 'Paragraph copied'));
     }
   }
   return (
-    <WebView
+    <WebView<object>
+      showsVerticalScrollIndicator={false}
+      ref={web}
+      onLoadEnd={syncInset}
       source={source}
       style={{ flex: 1, backgroundColor: c.canvas }}
       originWhitelist={['*']}
@@ -227,7 +270,7 @@ function Prose({
           const message = readerEvent(e.nativeEvent.data, token, data.length);
           if (!message) return;
           const { kind, n, y } = message;
-          if (kind === 'progress') progress.value = reduce ? y : withTiming(y, { duration: 75 });
+          if (kind === 'progress') progress.value = y;
           if (kind === 'next' && nextItem && focused && !navigating.current) {
             navigating.current = true;
             void hapticMedium(reduce);
@@ -238,15 +281,8 @@ function Prose({
           if (kind === 'anchor') anchor.current = { index: n, offsetRatio: y, mode };
           if (kind === 'select') current.current = n;
           if (kind === 'hide' && !screenReader) hide(true);
-          if (kind === 'show' || kind === 'tap') hide(false);
-          if (kind === 'tap') {
-            show(
-              <Panel title={tr('第 ' + (n + 1) + ' 段', 'Paragraph ' + (n + 1))}>
-                <Line label={tr('复制整段', 'Copy paragraph')} action={() => action(n, 'copy')} />
-                <Line label={tr('问这段', 'Ask about passage')} action={() => action(n, 'ask')} />
-              </Panel>,
-            );
-          }
+          if (kind === 'show') hide(false);
+          if ((kind === 'tap' || kind === 'toggle') && !screenReader) hide((value) => !value);
         } catch {}
       }}
     />
@@ -263,7 +299,7 @@ export function TranslationMenu({
   choose: (v: Mode, tag?: Provenance) => void;
   live?: Provenance;
 }) {
-  const { language, run, close, pref, c, tr } = useUI();
+  const { language, run, close, pref, c, tr, sheetId, isCurrentSheet } = useUI();
   const translatedItem =
     store.translation(item, language) ??
     (item.id === 'demo0' ? store.translation(item, 'zh-CN') : undefined);
@@ -272,12 +308,19 @@ export function TranslationMenu({
       {(['原文', '双语对照', '译文'] as Mode[]).map((v) => (
         <Line
           key={v}
+          icon={
+            v === '原文'
+              ? 'file-document-outline'
+              : v === '译文'
+                ? 'translate'
+                : 'book-open-page-variant-outline'
+          }
           active={mode === v}
           disabled={!translatedItem && v !== '原文'}
           label={modeLabel(v, tr)}
           action={() => {
             choose(v);
-            close();
+            close(sheetId);
           }}
         />
       ))}
@@ -305,6 +348,7 @@ export function TranslationMenu({
           translatedItem ? tr('重新翻译', 'Translate again') : tr('翻译全文', 'Translate full text')
         }
         solid
+        icon={Translate}
         action={async () => {
           let tag: Provenance | undefined;
           if (
@@ -315,8 +359,9 @@ export function TranslationMenu({
               tr('翻译中…', 'Translating…'),
             )
           ) {
+            if (!isCurrentSheet(sheetId)) return;
             choose('双语对照', tag);
-            close();
+            close(sheetId);
           }
         }}
       />
@@ -345,6 +390,7 @@ function Jump({ page, total, go }: { page: number; total: number; go: (n: number
 export function Reader({
   item,
   hide,
+  hidden,
   initial,
   page,
   turn,
@@ -352,10 +398,12 @@ export function Reader({
   page: number;
   turn: (page: number) => void;
   item: Item;
-  hide: (v: boolean) => void;
+  hide: React.Dispatch<React.SetStateAction<boolean>>;
+  hidden: boolean;
   initial: number;
 }) {
-  const { c, show, close, toast, run, language, bump, tr, sheet } = useUI();
+  const { c, show, showIfCurrent, close, toast, run, language, bump, tr, sheet, sheetId, reduce } =
+    useUI();
   const insets = useSafeAreaInsets();
   const showSummary = React.isValidElement(sheet) && sheet.key === 'summary:' + item.id;
   const columns = [tr('整页', 'Page'), tr('左栏', 'Left Col'), tr('右栏', 'Right Col')];
@@ -368,7 +416,11 @@ export function Reader({
   const stack = useRef(new CitationStack());
   const { width } = useWindowDimensions();
   const progress = useSharedValue(0);
-  const hairline = useAnimatedStyle(() => ({ transform: [{ scaleX: progress.value }] }));
+  const [dockHeight, setDockHeight] = useState(0);
+  const bottomPadding = dockHeight + insets.bottom + 48;
+  const maskHeight = hidden ? insets.bottom + 14 : bottomPadding;
+  const fadeEnd = (hidden ? 14 : 44) / maskHeight;
+  const fill = useAnimatedStyle(() => ({ width: `${100 * progress.value}%` as const }));
   const [total, count] = useState(item.pages?.length || 1),
     [column, view] = useState(() => initialColumn(width));
   const [container, size] = useState(width);
@@ -399,7 +451,9 @@ export function Reader({
         }
         onPage={(n, scope, pages) => {
           try {
-            citePage(scope.hash, store.get(item.id)!, n, pages);
+            const live = store.get(item.id);
+            if (!live) return;
+            citePage(scope.hash, live, n, pages);
             void pdf(n, scope);
           } catch (e) {
             toast(errorText(e, tr));
@@ -419,6 +473,13 @@ export function Reader({
     hide(false);
   };
   const focused = useIsFocused();
+  const summaryRequest = useRef(0);
+  useEffect(
+    () => () => {
+      summaryRequest.current++;
+    },
+    [focused, item.id],
+  );
   usePreventRemove(focused && page > 0, back);
   useEffect(() => {
     if (!focused || !page) return;
@@ -460,19 +521,32 @@ export function Reader({
     load(false);
   }
   async function summary() {
+    const request = ++summaryRequest.current;
     let current = item.digestTag ? { ...item, digestTag: cached(item.digestTag) } : item;
     if (!item.aiDigestMd) {
       const ok = await run(
         async () => {
-          const r = await generate('summarize', content(item), item.contentMd ? '正文节选' : '仅摘要');
-          current = { ...store.get(item.id)!, aiDigestMd: r.text, digestTag: r.tag };
+          const r = await generate(
+            'summarize',
+            content(item),
+            item.contentMd ? '正文节选' : '仅摘要',
+          );
+          const live = store.get(item.id);
+          if (!live) throw Error(tr('来源已移除', 'Source removed'));
+          if (
+            live.revision !== item.revision ||
+            (request !== summaryRequest.current && live.aiDigestMd)
+          )
+            return;
+          current = { ...live, aiDigestMd: r.text, digestTag: r.tag };
           store.putItem(current);
         },
         tr('思考中…', 'Thinking…'),
       );
-      if (!ok) return;
+      if (!ok || request !== summaryRequest.current || !current.aiDigestMd) return;
     }
-    show(
+    showIfCurrent(
+      sheetId,
       <Panel key={'summary:' + item.id} title={tr('摘要', 'Summary')}>
         <T>{exampleText(current, current.aiDigestMd || '', tr)}</T>
         <T mono size={12} color={c.meta}>
@@ -490,11 +564,13 @@ export function Reader({
           )}
         </T>
         {[...new Set(current.aiDigestMd?.match(/\[p\.\s*\d+\]/gi))]
-          .filter((label) => current.pdfSha256 && supplied?.includes(Number(label.match(/\d+/)?.[0])))
+          .filter(
+            (label) => current.pdfSha256 && supplied?.includes(Number(label.match(/\d+/)?.[0])),
+          )
           .map((label) => (
             <View key={label} style={{ alignSelf: 'flex-start' }}>
               <Btn
-                bordered
+                tonal
                 compact
                 label={label}
                 action={() => {
@@ -513,21 +589,46 @@ export function Reader({
     );
   }
   const dock = {
-    minHeight: 52 + insets.bottom,
-    paddingBottom: insets.bottom,
-    backgroundColor: c.surface,
-    borderTopWidth: 1,
-    borderColor: c.line,
+    marginHorizontal: 16,
+    marginBottom: insets.bottom + 10,
+    padding: 4,
+    minHeight: 56,
+    borderRadius: 999,
+    backgroundColor: c.surfaceContainerHigh,
+    elevation: 4,
+    shadowColor: c.onSurface,
+    shadowOpacity: 0.13,
+    shadowOffset: { width: 0, height: 3 },
+    shadowRadius: 8,
   };
+  const dockMotion = useAnimatedStyle(() => ({
+    opacity: reduce ? Number(!hidden) : withTiming(hidden ? 0 : 1, { duration: 150 }),
+    transform: [
+      { translateY: reduce ? 0 : withTiming(hidden ? 140 + insets.bottom : 0, { duration: 180 }) },
+    ],
+  }));
   if (page && item.pdfUri?.startsWith('file:///'))
     return (
       <View style={{ flex: 1, paddingTop: styles.header.minHeight }}>
         <SegmentedBar
-          items={columns.map((label, i) => ({ key: String(i), label }))}
+          items={columns.map((label, i) => ({
+            key: String(i),
+            label,
+            icon: (
+              [
+                'book-open-page-variant-outline',
+                'page-layout-sidebar-left',
+                'page-layout-sidebar-right',
+              ] as const
+            )[i],
+          }))}
           activeKey={String(column)}
           onSelect={(key) => view(Number(key))}
         />
-        <View onLayout={(e) => size(e.nativeEvent.layout.width)} style={{ flex: 1, overflow: 'hidden' }}>
+        <View
+          onLayout={(e) => size(e.nativeEvent.layout.width)}
+          style={{ flex: 1, marginHorizontal: 8, borderRadius: 16, overflow: 'hidden' }}
+        >
           {/* Pdf applies style to both its wrapper and native child. Offset only this viewport. */}
           <View
             style={{
@@ -543,6 +644,7 @@ export function Reader({
               page={page}
               fitPolicy={0}
               enablePaging={false}
+              showsVerticalScrollIndicator={false}
               onLoadComplete={(n) => count(n)}
               onPageChanged={(n, total) => {
                 turn(n);
@@ -553,11 +655,25 @@ export function Reader({
             />
           </View>
         </View>
-        <Row style={dock}>
+        <Row style={{ ...dock, marginTop: 14 }}>
           <Btn
-            grow
-            label={page + '/' + total + tr(' 页', '')}
-            action={() =>
+            iconOnly
+            icon={ChevronLeft}
+            label={tr('上一页', 'Previous page')}
+            disabled={page <= 1}
+            action={() => turn(page - 1)}
+          />
+          <ScalePressable
+            accessibilityLabel={tr('跳转页码', 'Go to page')}
+            accessibilityValue={{ text: page + ' / ' + total }}
+            style={{
+              minHeight: 48,
+              minWidth: 60,
+              flexShrink: 1,
+              paddingHorizontal: 2,
+              justifyContent: 'center',
+            }}
+            onPress={() =>
               show(
                 <Jump
                   page={page}
@@ -569,31 +685,29 @@ export function Reader({
                 />,
               )
             }
-          />
-          <Row>
-            <Btn
-              icon={ArrowLeft}
-              label={tr('上一页', 'Previous page')}
-              disabled={page <= 1}
-              action={() => turn(page - 1)}
-            />
-            <Btn
-              icon={ChevronRight}
-              label={tr('下一页', 'Next page')}
-              disabled={page >= total}
-              action={() => turn(page + 1)}
-            />
-          </Row>
+          >
+            <T size={13} bold center>
+              {page} / {total}
+            </T>
+          </ScalePressable>
           <Btn
-            grow
-            label={tr('问本页', 'Ask Page')}
+            iconOnly
+            icon={ChevronRight}
+            label={tr('下一页', 'Next page')}
+            disabled={page >= total}
+            action={() => turn(page + 1)}
+          />
+
+          <DockButton
+            icon={Ask}
+            label={tr('问本页', 'Ask page')}
             action={() => {
               ask();
               if (!item.pages?.find((p) => p.page === page)?.text)
                 toast(tr('当前仅有页图，无提取文本', 'Page image only, no extracted text'));
             }}
           />
-          <Btn grow label={tr('回精读', 'Reflow')} action={back} />
+          <DockButton icon={Book} label={tr('回精读', 'Reflow')} action={back} />
         </Row>
       </View>
     );
@@ -603,55 +717,74 @@ export function Reader({
         item={item}
         mode={mode}
         choose={choose}
-        live={fresh?.language === language && fresh.revision === item.revision ? fresh.tag : undefined}
+        live={
+          fresh?.language === language && fresh.revision === item.revision ? fresh.tag : undefined
+        }
       />,
     );
   return (
     <>
-      <Prose
-        progress={progress}
-        item={item}
-        mode={translatedItem ? mode : '原文'}
-        anchor={anchor}
-        hide={hide}
-        ask={ask}
-        jump={(n) => {
-          try {
-            void pdf(citePage(bundled.hash, item, n, supplied));
-          } catch (e) {
-            toast(errorText(e, tr));
-          }
-        }}
+      {dockHeight > 0 && (
+        <Prose
+          bottomPadding={bottomPadding}
+          progress={progress}
+          item={item}
+          mode={translatedItem ? mode : '原文'}
+          anchor={anchor}
+          hide={hide}
+          hidden={hidden}
+          ask={ask}
+          jump={(n) => {
+            try {
+              void pdf(citePage(bundled.hash, item, n, supplied));
+            } catch (e) {
+              toast(errorText(e, tr));
+            }
+          }}
+        />
+      )}
+      <LinearGradient
+        pointerEvents="none"
+        colors={[c.canvas + '00', c.canvas + 'EB', c.canvas]}
+        locations={[0, fadeEnd * 0.78, fadeEnd]}
+        style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: maskHeight }}
       />
-      <Row style={dock}>
-        <Animated.View
+      <Animated.View
+        onLayout={(e) => setDockHeight(e.nativeEvent.layout.height)}
+        style={[
+          dock,
+          { position: 'absolute', bottom: 0, left: 0, right: 0, paddingTop: 0 },
+          dockMotion,
+        ]}
+        pointerEvents={hidden ? 'none' : 'auto'}
+        accessibilityElementsHidden={hidden}
+        importantForAccessibility={hidden ? 'no-hide-descendants' : 'auto'}
+      >
+        <View
           pointerEvents="none"
-          style={[
-            {
-              position: 'absolute',
-              top: -1,
-              left: 0,
-              right: 0,
-              height: 1.5,
-              transformOrigin: 'left',
-              backgroundColor: c.signal,
-            },
-            hairline,
-          ]}
-        />
-        <Btn
-          grow
-          active={!!item.aiDigestMd && showSummary}
-          label={tr('摘要', 'Summary')}
-          action={summary}
-        />
-        {width >= 720 && translatedItem ? (
-          (['原文', '双语对照', '译文'] as Mode[]).map((v) => (
-            <Btn grow key={v} label={modeLabel(v, tr)} active={mode === v} action={() => choose(v)} />
-          ))
-        ) : (
-          <Btn
-            grow
+          style={{
+            marginHorizontal: 22,
+            marginTop: 6,
+            marginBottom: 2,
+            height: 3,
+            borderRadius: 999,
+            backgroundColor: c.surfaceContainerHighest,
+            overflow: 'hidden',
+          }}
+        >
+          <Animated.View
+            style={[{ height: 3, borderRadius: 999, backgroundColor: c.primary }, fill]}
+          />
+        </View>
+        <Row>
+          <DockButton
+            icon={Sparkles}
+            active={showSummary}
+            label={tr('摘要', 'Summary')}
+            action={summary}
+          />
+          <DockButton
+            icon={Translate}
             label={
               translatedItem
                 ? mode === '双语对照'
@@ -660,26 +793,17 @@ export function Reader({
                 : tr('翻译', 'Translate')
             }
             active={!!translatedItem && mode !== '原文'}
-            trailing={ChevronDown}
             action={translation}
           />
-        )}
-        <Btn grow label={tr('助手', 'Assistant')} action={() => ask()} />
-        <Btn
-          grow
-          disabled={loading}
-          label={
-            paper
-              ? loading
-                ? tr('获取中', 'Loading')
-                : item.pdfUri
-                  ? tr('原版 PDF', 'Original PDF')
-                  : tr('全文 / PDF', 'Full PDF')
-              : 'Aa'
-          }
-          action={() => (paper ? pdf() : show(<Appearance />))}
-        />
-      </Row>
+          <DockButton icon={Ask} label={tr('助手', 'Ask')} action={() => ask()} />
+          <DockButton
+            icon={paper ? PdfIcon : FontIcon}
+            disabled={loading}
+            label={paper ? (loading ? tr('获取中', 'Loading') : 'PDF') : tr('外观', 'Style')}
+            action={() => (paper ? pdf() : show(<Appearance />))}
+          />
+        </Row>
+      </Animated.View>
     </>
   );
 }

@@ -18,6 +18,7 @@ const viewNames: Record<string, string> = {
   音频: 'Audio',
   未读: 'Unread',
   仅看星标: 'Starred only',
+  已星标: 'Starred',
 };
 export const viewLabel = (key: string, tr: Tr) => tr(key, viewNames[key] ?? key);
 export const modeLabel = (mode: Mode, tr: Tr) =>
@@ -46,6 +47,7 @@ const messages: Record<string, string> = {
   '离线或源不可用 · 浏览缓存': 'Offline or unavailable · Viewing cache',
   '桌面休眠或网络不可用 · 待重连': 'Desktop asleep or offline · Reconnecting',
   桌面待重连: 'Reconnecting to desktop',
+  来源已移除: 'Source removed',
   源暂不可用: 'Feed temporarily unavailable',
   '请输入局域网、USB 或 Tailscale 邀请': 'Enter a LAN, USB or Tailscale invitation',
   '设备已撤销，请重新配对': 'Device revoked. Pair again.',
@@ -65,6 +67,8 @@ const messages: Record<string, string> = {
   '不支持此 XML': 'Unsupported XML',
   未发现可读取的公开条目: 'No readable public items found',
   源不可用: 'Feed unavailable',
+  媒体不可用: 'Media unavailable',
+  媒体重定向次数过多: 'Too many media redirects',
   源过大: 'Feed too large',
   '没有发现 RSS': 'No RSS feed found',
   请先连接桌面: 'Connect your desktop first',
@@ -126,12 +130,15 @@ export function localized(value: string, tr: Tr): string {
       .map((s) => localized(s, tr))
       .join(' + ');
   const dynamic = text
-    .replace(/^已更新 (\d+) 个源$/, '$1 feeds updated')
+    .replace(/^已更新 (\d+) 个源$/, (_, n) => (n === '1' ? '1 feed updated' : n + ' feeds updated'))
     .replace(/^第 (\d+) 页$/, 'Page $1')
     .replace(/^(\d+) 页$/, '$1 pages')
     .replace(/^PDF 第 (.+) 页$/, 'PDF pages $1')
     .replace(/^(\d+) 项节选$/, (_, n) => 'Excerpts from ' + itemCount(Number(n), tr))
-    .replace(/^(桌面请求失败|直连请求失败|源不可用|桌面|直连) /, (_, key) => messages[key] + ' ');
+    .replace(
+      /^(桌面请求失败|直连请求失败|源不可用|媒体不可用|桌面|直连) /,
+      (_, key) => messages[key] + ' ',
+    );
   return tr(text, dynamic);
 }
 export const errorText = (e: unknown, tr: Tr) =>

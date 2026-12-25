@@ -63,7 +63,12 @@ export type Item = {
   digestTag?: Provenance;
   metrics?: Record<string, string | number>;
   sample?: boolean;
-  fullTranslation?: { blocks: Paragraph[]; provenance: string; targetLocale: string; revision: number };
+  fullTranslation?: {
+    blocks: Paragraph[];
+    provenance: string;
+    targetLocale: string;
+    revision: number;
+  };
 };
 export type Anchor = { index: number; offsetRatio: number; mode: Mode };
 export type Frame = {
@@ -134,7 +139,9 @@ export function link(text: string) {
   return u ? canonicalUrl(u) : '';
 }
 export function content(item: Item) {
-  return item.contentMd || item.pages?.map((p) => p.text).join('\n\n') || item.summaryText || item.title;
+  return (
+    item.contentMd || item.pages?.map((p) => p.text).join('\n\n') || item.summaryText || item.title
+  );
 }
 export function extract(text: string, n = 3) {
   const sentences = text
@@ -196,7 +203,8 @@ export function readerEvent(data: string, token: string, count: number) {
   const msg = JSON.parse(data);
   if (msg.token !== token) return;
   const { kind, n, y } = msg;
-  if (kind === 'hide' || kind === 'show' || kind === 'top' || kind === 'next') return { kind };
+  if (kind === 'toggle' || kind === 'hide' || kind === 'show' || kind === 'top' || kind === 'next')
+    return { kind };
   if (kind === 'progress' && Number.isFinite(y) && y >= 0 && y <= 1) return { kind, y };
   if (!Number.isSafeInteger(n) || n < 0) return;
   if (kind === 'page') return n > 0 ? { kind, n } : undefined;

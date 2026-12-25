@@ -57,6 +57,11 @@ const schema = `
  DELETE FROM conversations WHERE updated < (unixepoch()-2592000)*1000;
 `;
 export class Store {
+  private removalListeners = new Set<(id: string) => void>();
+  onItemRemoved(listener: (id: string) => void) {
+    this.removalListeners.add(listener);
+    return () => this.removalListeners.delete(listener);
+  }
   constructor(
     readonly db: SQL,
     readonly uuid: () => string,
@@ -285,6 +290,9 @@ export class Store {
   }
   checkpoint(sample: Checkpoint, remote = false) {
     const { itemId, partId, deviceId = '', sessionId = '', sequence = 0 } = sample;
+    // Snapshot collections page independently. Remote progress can precede its item.
+    const current = remote ? undefined : this.get(itemId);
+    if (!remote && !current) return;
     const old = this.progress(itemId, partId);
     const seen = this.db.getFirstSync<{ sequence: number }>(
       'SELECT sequence FROM sessions WHERE itemId=? AND partId=? AND device=? AND session=?',
@@ -318,9 +326,9 @@ export class Store {
         sessionId,
         Math.max(sequence, seen?.sequence ?? -1),
       );
-      if (!remote && this.canSend(this.get(itemId)!)) {
-        this.ensureRemote(this.get(itemId)!);
-        this.enqueue('playbackCheckpoint', { ...sample, itemId: this.get(itemId)?.remoteId ?? itemId });
+      if (current && this.canSend(current)) {
+        this.ensureRemote(current);
+        this.enqueue('playbackCheckpoint', { ...sample, itemId: current.remoteId ?? itemId });
       }
     };
     if (remote) apply();
@@ -429,6 +437,7 @@ export class Store {
     );
   }
   merge(delta: Delta, cursor?: number, detail = false) {
+    const removed: string[] = [];
     this.db.withTransactionSync(() => {
       const sourceId = (id: string) => this.pref('source:' + id, id);
       const pending = this.pending();
@@ -521,11 +530,14 @@ export class Store {
           ) {
             this.db.runSync('DELETE FROM items_fts WHERE id=?', i.id);
             this.db.runSync('DELETE FROM items WHERE id=?', i.id);
+            removed.push(i.id);
           }
         }
       }
       if (delta.discoverySettings) this.save('discoverySettings', delta.discoverySettings);
       if (cursor !== undefined) this.save('cursor', cursor);
     });
+    // Notify the player only after commit, and only for items actually removed.
+    for (const id of removed) for (const listener of this.removalListeners) listener(id);
   }
 }

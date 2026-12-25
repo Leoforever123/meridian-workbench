@@ -4,6 +4,7 @@ import * as Secure from 'expo-secure-store';
 import * as Crypto from 'expo-crypto';
 import { File, Paths } from 'expo-file-system';
 import { Store } from './db/store';
+import { localized, translator } from './i18n';
 import { type Access, Bridge } from './sync/client';
 import { request } from './sync/request';
 import { publicUrl, publicGet } from './sync/feeds';
@@ -25,6 +26,9 @@ upgradeStarterHubs(store);
 export const tokenKey = 'meridian-access';
 export const keyName = 'meridian-api';
 export const uid = () => Crypto.randomUUID();
+const language = () => store.pref('language', 'zh-CN');
+const runtimeText = (key: string) => localized(key, translator(language()));
+const runtimeError = (key: string) => Error(runtimeText(key));
 let client: Bridge | undefined;
 let running: Promise<unknown> | undefined;
 export function bridge() {
@@ -44,14 +48,14 @@ export async function connect(access?: Access) {
   return client;
 }
 export async function sync() {
-  if (!client) throw Error('请先连接桌面');
+  if (!client) throw runtimeError('请先连接桌面');
   if (!running)
     running = client
       .synchronize()
       .then((s) =>
         store.save(
           'bridgeState',
-          s.desktopName + ' · ' + s.aiEngine + ' · ' + new Date().toLocaleTimeString(),
+          s.desktopName + ' · ' + s.aiEngine + ' · ' + new Date().toLocaleTimeString(language()),
         ),
       )
       .finally(() => (running = undefined));
@@ -95,24 +99,27 @@ export async function cachePdf(item: Item) {
     bytes = pdf.bytes;
     expected ??= pdf.sha;
   } else {
-    if (!item.pdfUrl) throw Error('没有 PDF 地址，请打开原网页');
+    if (!item.pdfUrl) throw runtimeError('没有 PDF 地址，请打开原网页');
     const response = await publicGet(item.pdfUrl);
     if (!response.ok || Number(response.headers.get('content-length')) > 41943040)
-      throw Error('PDF 无法下载');
+      throw runtimeError('PDF 无法下载');
     bytes = new Uint8Array(await response.arrayBuffer());
   }
   if (bytes.length > 41943040 || String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-')
-    throw Error('PDF 无效');
+    throw runtimeError('PDF 无效');
   const hash = Array.from(
     new Uint8Array(await Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, bytes)),
   )
     .map((n) => n.toString(16).padStart(2, '0'))
     .join('');
-  if (expected && !equalBytes(hexToBytes(expected), hexToBytes(hash))) throw Error('PDF 版本已变更');
+  if (expected && !equalBytes(hexToBytes(expected), hexToBytes(hash)))
+    throw runtimeError('PDF 版本已变更');
+  if (client && item.remoteId) await client.detail(item).catch(() => {});
+  const live = store.get(item.id);
+  if (!live) throw runtimeError('来源已移除');
   const f = new File(Paths.document, hash + '.pdf');
   f.write(bytes);
-  if (client && item.remoteId) await client.detail(item).catch(() => {});
-  const updated = { ...store.get(item.id)!, pdfUri: f.uri, pdfSha256: hash };
+  const updated = { ...live, pdfUri: f.uri, pdfSha256: hash };
   store.putItem(updated);
   return updated;
 }
@@ -128,7 +135,7 @@ export async function generate(
   text: string,
   scope: string,
   question?: string,
-  locale = store.pref('language', 'zh-CN'),
+  locale = language(),
 ): Promise<Result> {
   const send = { text: text.slice(0, 24000), question, targetLocale: locale };
   if (client) {
@@ -174,17 +181,17 @@ export async function generate(
         signal: AbortSignal.timeout(90000),
       },
     );
-    if (!r.ok) throw Error('直连请求失败 ' + r.status);
+    if (!r.ok) throw runtimeError('直连请求失败 ' + r.status);
     return {
       text: (await r.json()).choices[0].message.content,
       tag: { who: '直连 ' + model, scope, origin: '直连生成' },
     };
   }
-  if (kind !== 'summarize') throw Error('请连接桌面或在资料库配置直连 API');
+  if (kind !== 'summarize') throw runtimeError('请连接桌面或在资料库配置直连 API');
   return { text: extract(text), tag: { who: '本地提取', scope, origin: '本机生成' } };
 }
 export async function google(text: string, locale: string) {
-  if (text.length > 4500) throw Error('段落过长');
+  if (text.length > 4500) throw runtimeError('段落过长');
   if (!text.trim()) return text;
   const r = await publicGet(
     'https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=' +
@@ -193,7 +200,7 @@ export async function google(text: string, locale: string) {
       encodeURIComponent(text),
     AbortSignal.timeout(15000),
   );
-  if (!r.ok) throw Error('Google 翻译失败');
+  if (!r.ok) throw runtimeError('Google 翻译失败');
   return (await r.json())[0].map((s: string[]) => s[0]).join('') as string;
 }
 export async function translate(item: Item, locale: string) {
@@ -206,7 +213,7 @@ export async function translate(item: Item, locale: string) {
     const batch = texts.slice(i, end),
       payload = JSON.stringify(batch.map((p) => p.source));
     try {
-      if (store.pref('fast', false) || payload.length > 12000) throw Error('请选择翻译引擎');
+      if (store.pref('fast', false) || payload.length > 12000) throw runtimeError('请选择翻译引擎');
       const result = await generate('translate', payload, '正文', undefined, locale);
       const values = JSON.parse(result.text.replace(/^```(?:json)?|```$/g, '').trim());
       if (
@@ -214,7 +221,7 @@ export async function translate(item: Item, locale: string) {
         values.length !== batch.length ||
         values.some((v) => typeof v !== 'string' || !v.trim())
       )
-        throw Error('译本不完整');
+        throw runtimeError('译本不完整');
       batch.forEach((p, j) => (p.translated = values[j]));
       tags.push(result.tag);
     } catch (e) {
@@ -226,7 +233,7 @@ export async function translate(item: Item, locale: string) {
   }
   const tag = batchProvenance(tags);
   if (!tags.length || !store.translation(item, locale, { blocks: parts, provenance: tag }))
-    throw Error('内容已变更或没有可翻译的正文');
+    throw runtimeError('内容已变更或没有可翻译的正文');
   return tag;
 }
 export function evidence(ctx: Scope) {
@@ -239,7 +246,7 @@ export function evidence(ctx: Scope) {
         ?.filter((s) => s.startSec !== null && s.startSec <= (ctx.timestampSec ?? -1))
         .at(-1);
       const text = ctx.page
-        ? page?.text || '仅有页图，无提取文本'
+        ? page?.text || runtimeText('仅有页图，无提取文本')
         : ctx.timestampSec !== undefined
           ? seg?.text || i.summaryText
           : ctx.anchor || content(i);

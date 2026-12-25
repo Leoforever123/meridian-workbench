@@ -1,12 +1,12 @@
-# Meridian Mobile 0.4.0
+# Meridian Mobile 0.5.0
 
-[Mobile design specification](../docs/MOBILE_DESIGN.md) · [Build workflow](../.github/workflows/mobile-release.yml)
+[Mobile interface](DESIGN.md) · [Original design specification](../docs/MOBILE_DESIGN.md) · [Build workflow](../.github/workflows/mobile-release.yml)
 
 This Expo SDK 58 app uses React Native 0.88.2, Expo Router and native SQLite, PDF, sharing, video and audio modules. Use a native build. Expo Go lacks the required native modules. Keep the repository together since the app imports the desktop's shared URL and checkpoint rules.
 
 ## Local verification
 
-Run from the repository root with Node 24. The mobile lockfile is independent of Electron. The postinstall step derives the three themes from the desktop CSS and prepares the offline reader fonts, math styles and demonstration PDF. Run `npm run generate` in this directory after changing desktop tokens.
+Run from the repository root with Node 24. The mobile lockfile is independent of Electron. The postinstall step prepares the offline reader fonts, math styles and demonstration PDF. Mobile themes use HCT palettes in `src/theme/tokens.ts`.
 
 ```sh
 cd mobile
@@ -33,12 +33,12 @@ On macOS with Xcode and CocoaPods, use `npx expo prebuild --platform ios`, then 
 
 ## Pairing and offline use
 
-Choose **先在手机使用** to explore the seeded library offline. The 14-page paper, timed audio and silent chart video are Meridian teaching examples. Refresh the public feeds to get live source material. System shares are deduplicated by canonical URL in SQLite.
+Choose **先在手机体验** to explore the seeded library offline. The 14-page paper, timed audio and silent chart video are Meridian teaching examples. Refresh the public feeds to get live source material. System shares are deduplicated by canonical URL in SQLite.
 
 Desktop bridging is off by default. Protocol v2 uses authenticated ChaCha20-Poly1305 envelopes over HTTP for pairing and all bridge traffic, including PDFs and AI. Network addresses, message lengths, device IDs and timing remain visible. Use a trusted private network, Tailscale or USB. Enabling the bridge binds all IPv4 interfaces. Limit incoming connections with the host firewall. A paired device can submit work to the desktop AI provider. Pairing uploads queued captures and changes. Review the phone's privacy settings before enabling a direct provider or external translation.
 
 1. On desktop, open **Settings → 移动端配对**, enable the bridge on port 43120 and generate an invitation. Select the desktop address reachable from the phone, for example `192.168.3.26` on the test LAN.
-2. On the phone choose **连接我的桌面** or **资料库 → 桌面配对**. Scan the QR code, open `meridian://pair?host=HOST&port=PORT&invite=INVITE_ID.INVITE_SECRET.DESKTOP_ID`, or use **Paste** with either that link or `HOST:PORT#INVITE_ID.INVITE_SECRET.DESKTOP_ID`. Check the device name and tap **Request pairing**. The invitation is single-use and expires after five minutes.
+2. On the phone choose **连接我的桌面** or **资料库 → 桌面工作台配对**. Scan the QR code, open `meridian://pair?host=HOST&port=PORT&invite=INVITE_ID.INVITE_SECRET.DESKTOP_ID`, or use **Paste** with either that link or `HOST:PORT#INVITE_ID.INVITE_SECRET.DESKTOP_ID`. Check the device name and tap **Request pairing**. The invitation is single-use and expires after five minutes.
 3. Compare the device name and six digits on both screens before choosing **批准配对**. Reject unexpected requests. Use **撤销设备** to invalidate a device key.
 4. For USB testing, run `adb -s <serial> reverse tcp:43120 tcp:43120` and select `127.0.0.1` in the desktop invitation. Debug builds can also forward Metro with `adb -s <serial> reverse tcp:8081 tcp:8081`.
 

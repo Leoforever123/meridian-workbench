@@ -8,6 +8,11 @@ import ts from 'typescript';
 import * as i18n from '../src/i18n';
 import * as model from '../src/model';
 import * as motion from '../src/motion';
+import * as readerDocument from '../src/readerDocument';
+import * as library from '../src/library';
+import * as discovery from '../src/discovery';
+import { themes } from '../src/theme/tokens';
+import * as marked from 'marked';
 import * as urls from '../../src/shared/url-policy';
 
 type Props = Record<string, any>;
@@ -32,6 +37,7 @@ export function get(node: Element, type: string) {
 
 class Pan {
   enabled = () => this;
+  minDistance = () => this;
   maxPointers = () => this;
   hitSlop = () => this;
   activeOffsetX = () => this;
@@ -70,7 +76,7 @@ export function mount(file: string, name: string, options: Props = {}) {
     compiled.set(file, outputText);
   }
   const ui = {
-    c: {},
+    c: themes.paper,
     tr: i18n.translator('en-US'),
     language: 'en-US',
     scale: 1,
@@ -78,6 +84,11 @@ export function mount(file: string, name: string, options: Props = {}) {
     tall: false,
     sheet: null as string | null,
     closeRef: { current: null },
+    desktopSwipe: {
+      get value() {
+        return options.preferences?.leftSwipeAction === 'desktop';
+      },
+    },
     bump: noop,
     ...options,
   };
@@ -112,6 +123,7 @@ export function mount(file: string, name: string, options: Props = {}) {
     useCallback: identity,
     useMemo: run,
     useEffect: effect,
+    useEffectEvent: identity,
     useLayoutEffect: effect,
     useRef: (current: unknown) => slot(() => ({ current })),
     useReducer: () => [0, noop],
@@ -126,14 +138,38 @@ export function mount(file: string, name: string, options: Props = {}) {
     },
   };
   const modules: Props = {
-    react: { ...hooks, default: hooks },
+    react: { ...hooks, default: { ...hooks, isValidElement: (v: any) => !!v?.props } },
+    'expo-linear-gradient': { LinearGradient: 'LinearGradient' },
+    slider: { default: 'Slider' },
+    'expo-audio': {
+      useAudioPlayerStatus: () => options.status ?? {},
+      useAudioPlayer: () => options.audio,
+      setAudioModeAsync: noop,
+    },
+    'expo-localization': { getLocales: () => [{ languageCode: 'en' }] },
+    'expo-system-ui': { setBackgroundColorAsync: noop },
+    feeds: { resolveSafeMediaUrl: options.resolveSafeMediaUrl },
+    'react-native-pdf': { default: 'Pdf' },
+    thumbnail: { useSafeThumbnail: options.useSafeThumbnail ?? noop },
     'jsx-runtime': { jsx: element, jsxs: element },
     'react-native': {
+      AccessibilityInfo: {
+        isScreenReaderEnabled: async () => false,
+        isReduceMotionEnabled: async () => false,
+        addEventListener: () => ({ remove: noop }),
+      },
+      Linking: {
+        addEventListener: () => ({ remove: noop }),
+        getInitialURL: () => Promise.resolve(null),
+      },
+      Pressable: 'Pressable',
       View: 'View',
+      FlatList: 'FlatList',
       Modal: 'Modal',
       ScrollView: 'ScrollView',
       Platform: { OS: 'android' },
-      useWindowDimensions: () => ({ width: 375, height: 1000, fontScale: 1 }),
+      useColorScheme: () => 'light',
+      useWindowDimensions: () => ({ width: 375, height: 1000, fontScale: options.fontScale ?? 1 }),
       StyleSheet: { create: identity, absoluteFill: { position: 'absolute', inset: 0 } },
       BackHandler: {
         addEventListener: (name: string, handler: () => boolean) => {
@@ -142,25 +178,61 @@ export function mount(file: string, name: string, options: Props = {}) {
           return { remove: () => backHandlers.delete(handler) };
         },
       },
-      AppState: { addEventListener: noop },
+      AppState: { addEventListener: () => ({ remove: noop }) },
       Keyboard: {
         metrics: noop,
         addListener: (event: string, fn: KeyboardListener) => {
           keyboard[event] = fn;
+          return { remove: () => delete keyboard[event] };
         },
       },
     },
     'react-native-safe-area-context': {
-      useSafeAreaInsets: () => ({ top: options.top ?? 0, bottom: 0 }),
+      useSafeAreaInsets: () => ({ top: options.top ?? 0, bottom: options.bottom ?? 0 }),
     },
+    'react-native-paper': {
+      MD3DarkTheme: { colors: {}, animation: {} },
+      MD3LightTheme: { colors: {}, animation: {} },
+      PaperProvider: 'PaperProvider',
+      ThemeProvider: 'ThemeProvider',
+      Button: 'Button',
+      IconButton: 'IconButton',
+      Surface: 'Surface',
+      TouchableRipple: 'TouchableRipple',
+      FAB: 'FAB',
+      Searchbar: 'Searchbar',
+      Chip: 'Chip',
+    },
+    'bottom-sheet': {
+      default: 'BottomSheet',
+      BottomSheetModalProvider: 'BottomSheetModalProvider',
+      BottomSheetView: 'BottomSheetView',
+      BottomSheetBackdrop: 'BottomSheetBackdrop',
+    },
+    'react-native-webview': { WebView: 'WebView' },
+    'expo-image': { Image: 'Image' },
+    tokens: { themes },
+    readerDocument,
+    marked,
+    library,
+    discovery,
+    bundled: { bundled: { math: '' } },
+    Preferences: { Choice: 'Choice', Typography: 'Typography' },
     'react-native-pager-view': { default: 'PagerView' },
     'react-native-gesture-handler': {
       Gesture: { Pan: () => new Pan() },
+      usePanGesture: (p: Props) => ({
+        start: p.onActivate,
+        update: p.onUpdate,
+        end: (e: Props, success: boolean) => p.onDeactivate({ ...e, canceled: !success }),
+      }),
       GestureDetector: 'GestureDetector',
     },
     'react-native-reanimated': {
       default: { View: 'Animated.View', createAnimatedComponent: identity },
+      ReduceMotion: { Always: 'always', System: 'system' },
       useSharedValue: (value: unknown) => slot(() => ({ value })),
+      useReducedMotion: () => false,
       useAnimatedStyle: identity,
       useEvent: identity,
       withSpring: identity,
@@ -173,13 +245,25 @@ export function mount(file: string, name: string, options: Props = {}) {
     },
     'expo-router': {
       Stack: Object.assign(function Stack() {}, { Screen: 'Stack.Screen' }),
-      useFocusEffect: noop,
+      router: { push: options.push ?? noop },
+      useIsFocused: () => true,
+      useRootNavigationState: () => ({ index: 0, routes: [{ key: 'home' }] }),
+      useFocusEffect: options.focused ? effect : noop,
+      usePreventRemove: noop,
     },
     ui: {
       useUI: () => ui,
       styles: options.styles ?? {},
       Row: 'Row',
+      T: 'T',
+      Line: 'Line',
+      DockButton: 'DockButton',
+      Panel: 'Panel',
+      SegmentedBar: 'SegmentedBar',
       Btn: 'Btn',
+      SettingsButton: 'SettingsButton',
+      Screen: 'Screen',
+      Back: 'Back',
       AudioPill: 'AudioPill',
       useDirectionalSlide: noop,
       Field: 'Field',
@@ -188,19 +272,39 @@ export function mount(file: string, name: string, options: Props = {}) {
       ScrubTrack: 'ScrubTrack',
     },
     runtime: {
-      session: () => noop,
-      store: {
+      uid: () => 'doc',
+      cachePdf: options.cachePdf ?? noop,
+      generate: options.generate ?? noop,
+      translate: options.translate ?? noop,
+      blocks: (source: string) => [{ source }],
+      bridge: noop,
+      connect: async () => undefined,
+      session: options.session ?? (() => noop),
+      store: options.store ?? {
         all: () => [],
-        get: () => options.item,
+        get: options.getItem ?? (() => options.item),
         progress: noop,
-        change: noop,
-        db: { getFirstSync: noop },
-        pref: (key: string, fallback: unknown) => key === 'started' || fallback,
+        translation: noop,
+        change: options.storeChange ?? noop,
+        db: { getFirstSync: noop, getAllSync: () => [] },
+        pref: (key: string, fallback: unknown) =>
+          options.preferences?.[key] ?? (key === 'started' || fallback),
       },
     },
+    intake: { sharedText: noop },
+    'expo-sharing': { getSharedPayloads: () => [] },
     haptics: { hapticTick: noop, hapticLight: noop, hapticMedium: noop },
-    icons: { Star: 'Star', ArrowLeft: 'ArrowLeft', MoreHorizontal: 'MoreHorizontal' },
-    Assistant: { Assistant: 'Assistant' },
+    icons: {
+      FontIcon: 'FontIcon',
+      GlyphIcon: 'GlyphIcon',
+      StarOutline: 'StarOutline',
+      SettingsIcon: 'SettingsIcon',
+      Star: 'Star',
+      ArrowLeft: 'ArrowLeft',
+      MoreHorizontal: 'MoreHorizontal',
+    },
+    Stream: { Stream: 'Stream', Research: 'Research' },
+    Assistant: { Assistant: 'Assistant', Appearance: 'Appearance' },
     Reader: { Reader: 'Reader' },
     i18n,
     model,
@@ -213,6 +317,8 @@ export function mount(file: string, name: string, options: Props = {}) {
     compiled.get(file) + setup + '\n' + name,
     {
       exports: {},
+      setInterval: options.setInterval ?? noop,
+      clearInterval: noop,
       require: (id: string) => modules[basename(id)] ?? {},
     },
     { filename },

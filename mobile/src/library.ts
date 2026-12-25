@@ -42,9 +42,9 @@ export function shelves(items: Item[]) {
   };
 }
 export const shelfLabels = (tr: Tr) => ({
-  starred: tr('已星标（全局）', 'Starred (All)'),
+  starred: tr('已星标', 'Starred'),
   desktop: tr('留待桌面', 'For Desktop'),
-  pdf: tr('离线下载', 'Offline PDFs'),
+  pdf: tr('离线 PDF', 'Offline PDFs'),
   notes: tr('简报与笔记', 'Briefings & Notes'),
 });
 export type ShelfKey = keyof ReturnType<typeof shelfLabels>;

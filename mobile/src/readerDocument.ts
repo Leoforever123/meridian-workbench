@@ -8,10 +8,15 @@ export function readerScript(token: string, anchor: Anchor, reduce: boolean) {
     const send = (kind, n, y) => window.ReactNativeWebView.postMessage(JSON.stringify({kind,n,y,token:'${token}'}));
     const sections = [...document.querySelectorAll('section')];
     const root = document.documentElement;
-    let previous = 0, ready = false, hidden = false;
+    let previous = 0, ready = false, headerInset = 58;
+    // RN owns visibility. This inset only maps viewport coordinates to paragraphs.
+    window.setReaderInset = inset => {
+      headerInset = inset;
+      previous = scrollY;
+    };
     function reportProgress() {
       const range = root.scrollHeight - innerHeight;
-      send('progress', undefined, range <= 0 ? 1 : Math.min(1,Math.max(0,scrollY / range)));
+      send('progress', undefined, range <= 0 || scrollY <= 0 ? 0 : Math.min(1,Math.max(0,scrollY / range)));
     }
     document.fonts.ready.then(() => {
       const el = sections[${Number(anchor.index)}];
@@ -29,11 +34,10 @@ export function readerScript(token: string, anchor: Anchor, reduce: boolean) {
       reportProgress();
       if ((Math.abs(previous-scrollY)>40 || scrollY<=0) && !getSelection().toString()) {
         const conceal = scrollY>0 && scrollY>previous;
-        if (conceal !== hidden || scrollY<=0) send(conceal ? 'hide':'show');
-        hidden = conceal;
+        send(conceal ? 'hide' : 'show');
         previous = scrollY;
       }
-      const top = scrollY + (hidden ? 0 : 58);
+      const top = scrollY + headerInset;
       // Binary search keeps long documents from walking every paragraph on every frame.
       let lo=0,hi=sections.length;
       while(lo<hi) {
@@ -58,13 +62,11 @@ export function readerScript(token: string, anchor: Anchor, reduce: boolean) {
     }
     document.addEventListener('click',e=>{
       if(e.target.closest('#next-article')) { next(); return; }
-      if(e.target.dataset.page) { send('page',+e.target.dataset.page); return; }
+      const page = e.target.closest('[data-page]');
+      if(page) { send('page',+page.dataset.page); return; }
       if(getSelection().toString() || e.target.closest('a')) return;
-      const s=e.target.closest('section');
-      hidden=false;
       previous=scrollY;
-      if(s) send('tap',+s.dataset.n);
-      else send('show');
+      send('toggle');
     });
     if (footer) {
       const hint=footer.querySelector('[data-release]'), idle=hint.textContent;

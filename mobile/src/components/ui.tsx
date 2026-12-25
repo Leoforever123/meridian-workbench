@@ -1,3 +1,23 @@
+import {
+  PaperProvider,
+  ThemeProvider,
+  MD3DarkTheme,
+  MD3LightTheme,
+  Button,
+  IconButton,
+  TouchableRipple,
+  Surface,
+} from 'react-native-paper';
+import BottomSheet, {
+  BottomSheetModalProvider,
+  BottomSheetBackdrop,
+  BottomSheetScrollView,
+  BottomSheetTextInput,
+  BottomSheetView,
+  type BottomSheetBackdropProps,
+  type BottomSheetBackgroundProps,
+} from '@gorhom/bottom-sheet';
+import { GlyphIcon, SettingsIcon, mediumIcon, type Glyph } from './icons';
 import { resolveSafeMediaUrl } from '../sync/feeds';
 import React, { useState, useEffect, useContext, useRef } from 'react';
 import {
@@ -9,6 +29,7 @@ import {
   StyleSheet,
   TextInput,
   KeyboardAvoidingView,
+  Keyboard,
   Platform,
   useColorScheme,
   AppState,
@@ -26,8 +47,7 @@ import Animated, {
   withSpring,
   withTiming,
   withRepeat,
-  interpolate,
-  Extrapolation,
+  ReduceMotion,
   FadeInDown,
   FadeOutDown,
   useReducedMotion,
@@ -39,8 +59,6 @@ import {
   SPRING_SHEET,
   SPRING_SNAPPY,
   resolveMiniPlayerSwipe,
-  resolveSheetGesture,
-  rubberBand,
   resolveEdgeSwipeBack,
 } from '../motion';
 import { hapticTick, hapticLight } from '../haptics';
@@ -60,25 +78,79 @@ import { activeRouteKey, CitationStack, type Scope, type Item, type Theme, resum
 type Toast = { text: string; undo?: () => void };
 type PairScreen = React.ComponentType<{ initialCode?: string }>;
 type SheetMode = 'auto' | 'half' | 'full';
-function useController(Pair: PairScreen) {
+function useSheets() {
   const [mode, setMode] = useState<SheetMode>('auto');
-  const [revision, bump] = React.useReducer((x) => x + 1, 0);
   const [sheet, set] = useState<React.ReactNode>(null);
   const [sheetId, identify] = useState(0);
   const generation = useRef(0);
+  const closing = useRef(false);
   const closeRef = useRef<(() => void) | null>(null);
   const finishClose = React.useCallback((id: number) => {
-    if (generation.current === id) set(null);
+    if (generation.current === id) {
+      // The empty overlay is also a generation. Reader can start work from here.
+      identify(++generation.current);
+      closing.current = false;
+      set(null);
+    }
   }, []);
   const [tall, expand] = useState(false);
+  const show = (body: React.ReactNode, size: SheetMode | boolean = 'auto') => {
+    const next = typeof size === 'boolean' ? (size ? 'full' : 'auto') : size;
+    closing.current = false;
+    identify(++generation.current);
+    setMode(next);
+    expand(next === 'full');
+    set(body);
+  };
+  // Async callers retain the ID that owned the action, even after a replacement.
+  const isCurrentSheet = React.useCallback(
+    (id: number) => id === generation.current && !closing.current,
+    [],
+  );
+  const showIfCurrent = (id: number, ...args: Parameters<typeof show>) => {
+    if (isCurrentSheet(id)) show(...args);
+  };
+  const markClosing = React.useCallback((id: number, value: boolean) => {
+    if (id === generation.current) closing.current = value;
+  }, []);
+  const close = React.useCallback(
+    (id = generation.current) => {
+      if (id !== generation.current) return;
+      if (!closeRef.current) return finishClose(id);
+      closing.current = true;
+      closeRef.current();
+    },
+    [finishClose],
+  );
+  return {
+    sheet,
+    sheetId,
+    closeRef,
+    finishClose,
+    markClosing,
+    isCurrentSheet,
+    showIfCurrent,
+    mode,
+    tall,
+    expand,
+    show,
+    close,
+  };
+}
+function useController(Pair: PairScreen) {
+  const sheets = useSheets();
+  const { show, close } = sheets;
+  const [revision, bump] = React.useReducer((x) => x + 1, 0);
+  const desktopSwipe = useSharedValue(store.pref<string>('leftSwipeAction', 'star') === 'desktop');
   const [notice, notify] = useState<Toast>();
   const [busy, working] = useState('');
   const [episode, choose] = useState<Item>();
+  const [miniStackHeight, setMiniStackHeight] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [reduce, setReduce] = useState(useReducedMotion());
   const audio = useAudioPlayer(null, { updateInterval: 500 });
   const pendingAudio = useRef<{ remove: () => void } | null>(null);
-  const saveAudio = useRef<ReturnType<typeof session> | null>(null);
+  const activeAudio = useRef<{ id: string; save: ReturnType<typeof session> } | null>(null);
   const theme = store.pref<Theme>('theme', useColorScheme() === 'light' ? 'paper' : 'dark');
   const c = themes[theme],
     scale = store.pref('scale', 1),
@@ -87,17 +159,10 @@ function useController(Pair: PairScreen) {
       getLocales()[0]?.languageCode === 'zh' ? 'zh-CN' : 'en-US',
     );
   const tr = translator(language);
-  const show = (body: React.ReactNode, size: SheetMode | boolean = 'auto') => {
-    const next = typeof size === 'boolean' ? (size ? 'full' : 'auto') : size;
-    identify(++generation.current);
-    setMode(next);
-    expand(next === 'full');
-    set(body);
-  };
-  const close = React.useCallback(() => closeRef.current?.(), []);
   const toast = (text: string, undo?: () => void) => notify({ text, undo });
   const pref = (k: string, v: unknown) => {
     store.save(k, v);
+    if (k === 'leftSwipeAction') desktopSwipe.value = v === 'desktop';
     bump();
   };
   const run = async (task: () => Promise<unknown>, label = tr('执行中…', 'Working…')) => {
@@ -141,7 +206,11 @@ function useController(Pair: PairScreen) {
     if (frame.assistantOpen && frame.assistantScope && render)
       show(render(frame.assistantScope), 'half');
   }, [routeKey]);
-  const change = (i: Item, k: 'isRead' | 'isStarred' | 'desktopQueueState', v: string | boolean) => {
+  const change = (
+    i: Item,
+    k: 'isRead' | 'isStarred' | 'desktopQueueState',
+    v: string | boolean,
+  ) => {
     const old = i[k] ?? (k === 'desktopQueueState' ? 'none' : false);
     store.change(i.id, k, v);
     bump();
@@ -168,17 +237,23 @@ function useController(Pair: PairScreen) {
     );
   };
   const flush = () => {
-    if (audio.isLoaded && audio.duration) saveAudio.current?.(audio.currentTime, audio.duration);
+    if (audio.isLoaded && audio.duration)
+      activeAudio.current?.save(audio.currentTime, audio.duration);
   };
   const audioRequest = useRef(0);
+  const cancelPendingAudio = () => {
+    pendingAudio.current?.remove();
+    pendingAudio.current = null;
+  };
   const pause = () => {
     audioRequest.current++;
+    cancelPendingAudio();
     flush();
     audio.pause();
   };
   const play = async (item: Item, time?: number) => {
     const requestId = ++audioRequest.current;
-    if (item.id === episode?.id) {
+    if (item.id === activeAudio.current?.id) {
       if (time !== undefined) void audio.seekTo(time);
       if (audio.playing && time === undefined) pause();
       else audio.play();
@@ -197,16 +272,14 @@ function useController(Pair: PairScreen) {
       if (requestId === audioRequest.current) toast(tr('无法播放此音频', 'Unable to play audio'));
       return;
     }
-    if (requestId !== audioRequest.current) return;
+    if (requestId !== audioRequest.current || !store.get(item.id)) return;
     pause();
     choose(item);
-    saveAudio.current = session(item);
-    pendingAudio.current?.remove();
+    activeAudio.current = { id: item.id, save: session(item) };
     const start = time ?? resume(store.progress(item.id));
-    pendingAudio.current = audio.addListener('playbackStatusUpdate', (s) => {
-      if (!s.isLoaded) return;
-      pendingAudio.current?.remove();
-      pendingAudio.current = null;
+    const listener = audio.addListener('playbackStatusUpdate', (s) => {
+      if (!s.isLoaded || pendingAudio.current !== listener) return;
+      cancelPendingAudio();
       if (start) void audio.seekTo(start);
       audio.setActiveForLockScreen(true, {
         title: exampleText(item, item.title, tr),
@@ -214,6 +287,7 @@ function useController(Pair: PairScreen) {
       });
       audio.play();
     });
+    pendingAudio.current = listener;
     audio.replace(source);
   };
   const invitation = useRef(0);
@@ -250,8 +324,18 @@ function useController(Pair: PairScreen) {
       interruptionMode: 'doNotMix',
     });
     const sub = audio.addListener('playbackStatusUpdate', (s) => {
-      setPlaying(s.playing);
+      setPlaying(!!activeAudio.current && s.playing);
       if (s.didJustFinish) flush();
+    });
+    const unsubscribe = store.onItemRemoved((id) => {
+      if (activeAudio.current?.id !== id) return;
+      activeAudio.current = null;
+      cancelPendingAudio();
+      audio.pause();
+      audio.clearLockScreenControls();
+      audio.replace(null);
+      setPlaying(false);
+      choose(undefined);
     });
     const timer = setInterval(() => {
       if (audio.playing) flush();
@@ -284,6 +368,8 @@ function useController(Pair: PairScreen) {
     });
     return () => {
       audioRequest.current++;
+      unsubscribe();
+      cancelPendingAudio();
       sub.remove();
       active.remove();
       motion.remove();
@@ -312,15 +398,8 @@ function useController(Pair: PairScreen) {
     notice,
     notify,
     busy,
-    sheet,
-    sheetId,
-    closeRef,
-    finishClose,
-    mode,
-    tall,
-    expand,
-    show,
-    close,
+    ...sheets,
+    desktopSwipe,
     toast,
     pref,
     run,
@@ -328,6 +407,8 @@ function useController(Pair: PairScreen) {
     cite,
     change,
     episode,
+    miniStackHeight,
+    setMiniStackHeight,
     playing,
     audio,
     pause,
@@ -339,14 +420,14 @@ const Context = React.createContext<ReturnType<typeof useController>>(null!);
 export const useUI = () => useContext(Context);
 export const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center' },
-  header: { minHeight: 52, paddingVertical: 3, paddingHorizontal: 4, borderBottomWidth: 1 },
+  header: { minHeight: 58, paddingVertical: 5, paddingHorizontal: 4 },
   pad: { paddingHorizontal: 16 },
   fill: { flex: 1 },
-  line: { borderBottomWidth: StyleSheet.hairlineWidth },
 });
 function Notice({ floating = false }: { floating?: boolean }) {
-  const { notice, busy, c, notify, reduce, tr, episode } = useUI();
+  const { notice, busy, c, notify, reduce, tr, episode, scale, miniStackHeight } = useUI();
   const insets = useSafeAreaInsets();
+  const { fontScale } = useWindowDimensions();
   const x = useSharedValue(0);
   const y = useSharedValue(0);
   const dismiss = () => notify((current) => (current === notice ? undefined : current));
@@ -376,6 +457,8 @@ function Notice({ floating = false }: { floating?: boolean }) {
     y.value = 0;
   }, [notice, busy]);
   if (!busy && !notice) return null;
+  const bottom = insets.bottom + (episode ? 158 : 86);
+  const aboveMini = episode && scale * fontScale > 1 && miniStackHeight > 0;
   return (
     <Animated.View
       entering={reduce ? undefined : FadeInDown.springify().stiffness(380).damping(30).mass(0.85)}
@@ -383,7 +466,7 @@ function Notice({ floating = false }: { floating?: boolean }) {
       style={
         floating && {
           position: 'absolute',
-          bottom: insets.bottom + (episode ? 118 : 64),
+          bottom: aboveMini ? Math.max(bottom, miniStackHeight + 12) : bottom,
           left: 12,
           right: 12,
         }
@@ -397,15 +480,14 @@ function Notice({ floating = false }: { floating?: boolean }) {
             styles.pad,
             {
               minHeight: 48,
-              backgroundColor: c.soft,
-              borderWidth: 1,
-              borderColor: c.line,
-              borderRadius: 8,
+              backgroundColor: c.primaryContainer,
+              borderRadius: 999,
+              paddingVertical: 4,
             },
             drag,
           ]}
         >
-          <T flex color={c.accent}>
+          <T flex color={c.onPrimaryContainer}>
             {busy || notice?.text}
           </T>
           {!!notice?.undo && !busy && (
@@ -423,48 +505,115 @@ function Notice({ floating = false }: { floating?: boolean }) {
   );
 }
 
+function SheetHeader() {
+  const { c, close, mode, tall, expand, tr } = useUI();
+  return (
+    <View>
+      <Row style={{ minHeight: 48, paddingHorizontal: 8, justifyContent: 'flex-end' }}>
+        <View
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            top: 12,
+            left: '50%',
+            marginLeft: -18,
+            width: 36,
+            height: 4,
+            borderRadius: 2,
+            backgroundColor: c.outline,
+          }}
+        />
+        {mode !== 'auto' && (
+          <IconButton
+            style={{ margin: 0 }}
+            size={24}
+            icon={tall ? 'chevron-down' : 'chevron-up'}
+            accessibilityLabel={tall ? tr('收起', 'Collapse') : tr('展开', 'Expand')}
+            onPress={() => expand(!tall)}
+          />
+        )}
+        <Btn iconOnly icon={X} label={tr('关闭', 'Close')} action={() => close()} />
+      </Row>
+      <Notice />
+    </View>
+  );
+}
+// Gorhom's default background independently exposes an adjustable control.
+function SheetBackground({ style, pointerEvents }: BottomSheetBackgroundProps) {
+  return (
+    <View
+      style={style}
+      pointerEvents={pointerEvents}
+      accessible={false}
+      importantForAccessibility="no"
+    />
+  );
+}
+function SheetBackdrop(props: BottomSheetBackdropProps) {
+  const { tr } = useUI();
+  return (
+    <BottomSheetBackdrop
+      {...props}
+      accessibilityLabel={tr('关闭面板', 'Close sheet')}
+      accessibilityHint={tr('轻点以关闭面板', 'Tap to close the sheet')}
+      appearsOnIndex={0}
+      disappearsOnIndex={-1}
+      opacity={0.48}
+      pressBehavior="close"
+    />
+  );
+}
+const InSheet = React.createContext(false);
 function SheetSurface() {
-  const { c, sheet, close, mode, tall, expand, reduce, tr, finishClose, closeRef, sheetId } = useUI();
-  const { height: screenHeight } = useWindowDimensions();
+  const {
+    c,
+    sheet,
+    close,
+    mode,
+    tall,
+    expand,
+    reduce,
+    finishClose,
+    markClosing,
+    closeRef,
+    sheetId,
+  } = useUI();
+  const { height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
-  const [containerHeight, measure] = useState(screenHeight);
-  const available = containerHeight - insets.top;
-  const full = available * 0.92;
-  const half = available * 0.58;
-  const target = tall ? full : half;
-  const tallSV = useSharedValue(tall);
-  const dragBase = useSharedValue(target);
-  const height = useSharedValue(target);
-  const measured = useSharedValue(screenHeight);
-  const y = useSharedValue(reduce ? 0 : screenHeight);
-  const dragging = useSharedValue(false);
-  const closing = useSharedValue(false);
-  const [leaving, leave] = useState(false);
-
+  const ref = useRef<BottomSheet>(null);
+  // Gorhom lays out content at the largest snap point. Keep the composer and
+  // scroll viewport inside the visible part as the sheet travels between stops.
+  const position = useSharedValue(height);
+  // Edge-to-edge Android can leave the window at its original height under
+  // adjustResize. Use the keyboard's top edge to avoid subtracting it twice.
+  const [keyboardTop, setKeyboardTop] = useState(Keyboard.metrics()?.screenY);
+  useEffect(() => {
+    const show = Keyboard.addListener('keyboardDidShow', (e) =>
+      setKeyboardTop(e.endCoordinates.screenY),
+    );
+    const resize = Keyboard.addListener('keyboardDidChangeFrame', (e) =>
+      setKeyboardTop(e.endCoordinates.screenY),
+    );
+    const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardTop(undefined));
+    return () => {
+      show.remove();
+      resize.remove();
+      hide.remove();
+    };
+  }, []);
+  const bottom = Math.min(height, keyboardTop ?? height);
+  const viewport = useAnimatedStyle(() => ({
+    maxHeight: Math.max(0, bottom - position.value - 48),
+  }));
+  const automatic = mode === 'auto';
+  const overlap = automatic && Platform.OS === 'android' ? height - bottom : 0;
+  const points = React.useMemo(() => ['58%', '92%'], []);
   React.useLayoutEffect(() => {
-    if (!closing.value) y.value = reduce ? 0 : withSpring(0, SPRING_SHEET);
-  }, [reduce]);
-  React.useLayoutEffect(() => {
-    tallSV.value = tall;
-  }, [tall]);
-  React.useLayoutEffect(() => {
-    height.value = reduce ? target : withSpring(target, SPRING_SHEET);
-  }, [target, reduce]);
-  React.useLayoutEffect(() => {
-    function requestClose() {
-      if (reduce) return finishClose(sheetId);
-      if (closing.value) return;
-      closing.value = true;
-      leave(true);
-      y.value = withTiming(screenHeight, { duration: 185 }, (finished) => {
-        if (finished) scheduleOnRN(finishClose, sheetId);
-      });
-    }
-    closeRef.current = requestClose;
+    closeRef.current = () => ref.current?.close();
     return () => {
       closeRef.current = null;
     };
-  }, [reduce, screenHeight, sheetId, finishClose]);
+  }, [closeRef]);
   useEffect(() => {
     const back = BackHandler.addEventListener('hardwareBackPress', () => {
       close();
@@ -472,168 +621,94 @@ function SheetSurface() {
     });
     return () => back.remove();
   }, [close]);
-
-  const release = (result: ReturnType<typeof resolveSheetGesture>) => {
-    void hapticTick(reduce);
-    if (result === 'dismiss') close();
-    else expand(result === 'expand');
-  };
-  const pan = Gesture.Pan()
-    .enabled(!leaving)
-    .maxPointers(1)
-    .activeOffsetY([-5, 5])
-    .onStart(() => {
-      dragBase.value = tallSV.value ? full : half;
-      dragging.value = true;
-    })
-    .onUpdate((e) => {
-      if (closing.value || reduce) return;
-      const dy = e.translationY;
-      const lift =
-        mode === 'half' && !tallSV.value ? Math.min(full - dragBase.value, Math.max(0, -dy)) : 0;
-      height.value = dragBase.value + lift;
-      y.value = dy >= 0 ? dy : rubberBand(dy + lift, 84);
-    })
-    .onEnd((e, success) => {
-      dragging.value = false;
-      if (closing.value) return;
-      const result = success
-        ? resolveSheetGesture(
-            mode,
-            tallSV.value,
-            e.translationY,
-            e.velocityY,
-            mode === 'auto' ? measured.value : dragBase.value,
-          )
-        : 'stay';
-      if (result === 'expand' || result === 'collapse') tallSV.value = result === 'expand';
-      if (result !== 'stay') scheduleOnRN(release, result);
-      if (result === 'dismiss') return;
-      const next = tallSV.value ? full : half;
-      height.value = reduce ? next : withSpring(next, SPRING_SHEET);
-      y.value = reduce ? 0 : withSpring(0, SPRING_SHEET);
-    });
-  const sheetStyle = useAnimatedStyle(() => ({
-    height: mode === 'auto' ? undefined : height.value,
-    transform: [{ translateY: y.value }],
-  }));
-  const scrim = useAnimatedStyle(() => ({
-    opacity: interpolate(
-      y.value,
-      [0, Math.max(1, mode === 'auto' ? measured.value : height.value)],
-      [0.54, 0],
-      Extrapolation.CLAMP,
-    ),
-  }));
-  const pill = useAnimatedStyle(() => ({
-    transform: [{ scaleX: reduce ? 1 : withSpring(dragging.value ? 1.18 : 1, SPRING_PRESS) }],
-    backgroundColor: dragging.value ? c.control : c.line,
-  }));
   return (
-    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={styles.fill}>
-      <View
-        style={{ flex: 1, paddingTop: insets.top, justifyContent: 'flex-end' }}
-        onLayout={(e) => measure(e.nativeEvent.layout.height)}
-      >
-        <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: '#000' }, scrim]}>
-          <Pressable
-            style={styles.fill}
-            onPress={close}
-            accessibilityRole="button"
-            accessibilityLabel={tr('关闭', 'Close')}
-          />
-        </Animated.View>
-        <Animated.View
-          pointerEvents={leaving ? 'none' : 'auto'}
-          onLayout={
-            mode === 'auto'
-              ? (e) => {
-                  measured.value = e.nativeEvent.layout.height;
-                }
-              : undefined
-          }
-          style={[
-            {
-              maxHeight: mode === 'auto' ? '86%' : '100%',
-              backgroundColor: c.panel,
-              borderTopLeftRadius: 16,
-              borderTopRightRadius: 16,
-              paddingBottom: insets.bottom,
-              overflow: 'hidden',
-            },
-            sheetStyle,
-          ]}
-        >
-          <Row style={{ minHeight: 46, justifyContent: 'center' }}>
-            <GestureDetector gesture={pan}>
-              <View style={{ flex: 1, minHeight: 46 }} />
-            </GestureDetector>
-            <Animated.View
-              pointerEvents="none"
-              style={[
-                {
-                  position: 'absolute',
-                  top: 10,
-                  left: '50%',
-                  marginLeft: -18,
-                  width: 36,
-                  height: 4,
-                  borderRadius: 2,
-                },
-                pill,
-              ]}
-            />
-            {/* Reserve the right edge and let longer labels grow outside the pan target. */}
-            <Row
-              style={{
-                minWidth: mode !== 'auto' ? 128 : 56,
-                justifyContent: 'flex-end',
-                paddingRight: 6,
-                gap: 8,
-              }}
+    <BottomSheet
+      accessible={false}
+      accessibilityRole={null}
+      accessibilityLabel={null}
+      backgroundComponent={SheetBackground}
+      bottomInset={overlap}
+      ref={ref}
+      index={automatic ? 0 : Number(tall)}
+      topInset={insets.top}
+      animatedPosition={position}
+      enablePanDownToClose
+      snapPoints={automatic ? undefined : points}
+      enableDynamicSizing={automatic}
+      maxDynamicContentSize={Math.max(0, height - overlap - insets.top) * 0.92}
+      keyboardBehavior="interactive"
+      keyboardBlurBehavior="restore"
+      android_keyboardInputMode="adjustResize"
+      overrideReduceMotion={reduce ? ReduceMotion.Always : ReduceMotion.System}
+      handleComponent={SheetHeader}
+      backdropComponent={SheetBackdrop}
+      enableContentPanningGesture={automatic}
+      onAnimate={(_, to) => markClosing(sheetId, to === -1)}
+      onChange={(i) => {
+        if (!automatic && i >= 0) expand(i === 1);
+      }}
+      onClose={() => finishClose(sheetId)}
+      backgroundStyle={{
+        backgroundColor: c.surfaceContainerLow,
+        borderTopLeftRadius: 28,
+        borderTopRightRadius: 28,
+      }}
+    >
+      <InSheet.Provider value>
+        {automatic ? (
+          sheet
+        ) : (
+          <Animated.View style={[styles.fill, viewport]}>
+            <BottomSheetView
+              style={{ bottom: 0, paddingBottom: keyboardTop === undefined ? insets.bottom : 0 }}
             >
-              {mode !== 'auto' && (
-                <Btn
-                  bordered
-                  compact
-                  label={tall ? tr('收起', 'Collapse') : tr('展开', 'Expand')}
-                  action={() => expand(!tall)}
-                />
-              )}
-              <Btn compact icon={X} label={tr('关闭', 'Close')} action={close} />
-            </Row>
-          </Row>
-          <Notice />
-          {sheet}
-        </Animated.View>
-      </View>
-    </KeyboardAvoidingView>
+              {sheet}
+            </BottomSheetView>
+          </Animated.View>
+        )}
+      </InSheet.Provider>
+    </BottomSheet>
   );
 }
 
 export function Provider({ children, Pair }: { children: React.ReactNode; Pair: PairScreen }) {
   const ui = useController(Pair);
+  const theme = React.useMemo(() => {
+    const base = ui.theme === 'dark' ? MD3DarkTheme : MD3LightTheme;
+    return {
+      ...base,
+      colors: { ...base.colors, ...ui.c, surfaceVariant: ui.c.surfaceContainerHigh },
+      animation: { ...base.animation, scale: ui.reduce ? 0 : 1 },
+    };
+  }, [ui.theme, ui.c, ui.reduce]);
   return (
     <Context.Provider value={ui}>
-      <StatusBar style={ui.theme === 'dark' ? 'light' : 'dark'} />
-      <View
-        style={styles.fill}
-        accessibilityElementsHidden={!!ui.sheet}
-        importantForAccessibility={ui.sheet ? 'no-hide-descendants' : 'auto'}
-      >
-        {children}
-      </View>
-      {ui.sheet ? (
-        <View
-          style={[StyleSheet.absoluteFill, { zIndex: 1000, elevation: 1000 }]}
-          accessibilityViewIsModal
-          importantForAccessibility="yes"
-        >
-          <SheetSurface key={ui.sheetId} />
-        </View>
-      ) : (
-        <Notice floating />
-      )}
+      <PaperProvider theme={theme}>
+        {/* PaperProvider resets animation.scale when given a custom theme. */}
+        <ThemeProvider theme={theme}>
+          <BottomSheetModalProvider>
+            <StatusBar style={ui.theme === 'dark' ? 'light' : 'dark'} />
+            <View
+              style={styles.fill}
+              accessibilityElementsHidden={!!ui.sheet}
+              importantForAccessibility={ui.sheet ? 'no-hide-descendants' : 'auto'}
+            >
+              {children}
+            </View>
+            {ui.sheet ? (
+              <View
+                style={[StyleSheet.absoluteFill, { zIndex: 1000, elevation: 1000 }]}
+                accessibilityViewIsModal
+                importantForAccessibility="yes"
+              >
+                <SheetSurface key={ui.sheetId} />
+              </View>
+            ) : (
+              <Notice floating />
+            )}
+          </BottomSheetModalProvider>
+        </ThemeProvider>
+      </PaperProvider>
     </Context.Provider>
   );
 }
@@ -641,7 +716,10 @@ export function Screen({ children }: { children: React.ReactNode }) {
   const { c } = useUI();
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={{ flex: 1, backgroundColor: c.canvas }}>
-      <KeyboardAvoidingView style={styles.fill} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoidingView
+        style={styles.fill}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
         {children}
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -786,19 +864,23 @@ export function ScrubTrack({
       >
         <Animated.View
           pointerEvents="none"
-          style={[{ position: 'absolute', left: 0, top: tabs ? 4 : 0, bottom: tabs ? 4 : 0 }, capsule]}
+          style={[
+            { position: 'absolute', left: 0, top: tabs ? 4 : 0, bottom: tabs ? 4 : 0 },
+            capsule,
+          ]}
         >
           <View
             style={
               tabs
-                ? { flex: 1, marginHorizontal: 6, backgroundColor: c.soft, borderRadius: 14 }
-                : {
-                    flex: 1,
-                    borderRadius: 8,
-                    backgroundColor: c.panel,
-                    borderWidth: 1,
-                    borderColor: c.line,
+                ? {
+                    width: 64,
+                    height: 32,
+                    alignSelf: 'center',
+                    marginTop: 4,
+                    backgroundColor: c.secondaryContainer,
+                    borderRadius: 16,
                   }
+                : { flex: 1, borderRadius: 999, backgroundColor: c.secondaryContainer }
             }
           />
         </Animated.View>
@@ -813,8 +895,10 @@ export function SegmentedBar({
   activeKey,
   onSelect,
   onActivePress,
+  checkedTrack = false,
 }: {
-  items: { key: string; label: string; trailing?: IconType }[];
+  checkedTrack?: boolean;
+  items: { key: string; label: string; icon?: Glyph }[];
   activeKey: string;
   onSelect: (key: string) => void;
   onActivePress?: (key: string) => void;
@@ -828,13 +912,11 @@ export function SegmentedBar({
   return (
     <View
       style={{
-        marginHorizontal: 14,
-        marginVertical: 6,
+        marginHorizontal: checkedTrack ? 0 : 14,
+        marginVertical: checkedTrack ? 0 : 6,
         padding: 3,
-        borderRadius: 11,
-        backgroundColor: c.inset,
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: c.line,
+        borderRadius: 999,
+        backgroundColor: checkedTrack ? c.surfaceContainerHighest : c.surfaceContainer,
       }}
     >
       <ScrubTrack
@@ -843,9 +925,9 @@ export function SegmentedBar({
         activeIndex={activeIndex}
         onSelect={select}
       >
-        {items.map(({ key, label, trailing: Trailing }, i) => {
+        {items.map(({ key, label, icon }, i) => {
           const active = i === activeIndex;
-          const color = active ? c.accent : c.sub;
+          const color = active ? c.onSecondaryContainer : c.sub;
           return (
             <ScalePressable
               key={key}
@@ -855,13 +937,14 @@ export function SegmentedBar({
               onPress={() => (active ? onActivePress?.(key) : select(i))}
               style={[
                 styles.row,
-                { flex: 1, minHeight: 48, paddingHorizontal: 3, justifyContent: 'center', gap: 2 },
+                { flex: 1, minHeight: 48, paddingHorizontal: 3, justifyContent: 'center', gap: 6 },
               ]}
             >
+              {icon && <GlyphIcon name={icon} color={color} size={18} />}
               <T center shrink bold={active} color={color} size={13}>
                 {label}
               </T>
-              {Trailing && <Trailing color={color} size={14} />}
+              {checkedTrack && active && <Check size={16} color={color} />}
             </ScalePressable>
           );
         })}
@@ -947,8 +1030,10 @@ export function Btn({
   iconStyle,
   disabled,
   solid,
-  bordered,
+  tonal,
   compact,
+  iconOnly,
+  hero,
   trailing: Trailing,
 }: {
   label: string;
@@ -959,51 +1044,205 @@ export function Btn({
   iconStyle?: React.ComponentProps<typeof Animated.View>['style'];
   disabled?: boolean;
   solid?: boolean;
-  bordered?: boolean;
+  tonal?: boolean;
   compact?: boolean;
+  iconOnly?: boolean;
+  hero?: boolean;
   trailing?: IconType;
 }) {
-  const { c } = useUI();
-  const color = solid ? c.on : active ? c.accent : c.ink;
-  const icon = Icon && <Icon color={color} size={21} />;
+  const { c, scale } = useUI();
+  const color = solid ? c.onPrimary : active ? c.onSecondaryContainer : c.onSurface;
+  const background = solid
+    ? c.primary
+    : active
+      ? c.secondaryContainer
+      : tonal
+        ? c.surfaceContainerHigh
+        : undefined;
+  const common = {
+    accessibilityLabel: label,
+    accessibilityState: { disabled, selected: active },
+    disabled,
+    onPress: action,
+  };
+  if (iconOnly && Icon)
+    return (
+      <IconButton
+        {...common}
+        size={24}
+        iconColor={color}
+        containerColor={background}
+        style={{ height: 48, width: 48, margin: 0, borderRadius: 999 }}
+        icon={({ color, size }) => (
+          <Animated.View style={iconStyle}>
+            <Icon color={color} size={size} />
+          </Animated.View>
+        )}
+      />
+    );
+  // Allow long localized actions to wrap, especially in the assistant and on narrow screens.
+  if (grow || Trailing || label.length > 26 || (label.length > 13 && !hero && !Icon))
+    return (
+      <TouchableRipple
+        {...common}
+        accessibilityRole="button"
+        borderless
+        style={{
+          flex: grow ? 1 : undefined,
+          maxWidth: '100%',
+          borderRadius: 999,
+          backgroundColor: background,
+          opacity: disabled ? 0.5 : 1,
+        }}
+      >
+        <Row
+          style={{
+            justifyContent: 'center',
+            gap: 5,
+            paddingHorizontal: grow ? 6 : 12,
+            minHeight: 48,
+            paddingVertical: 6,
+          }}
+        >
+          {Icon && <Icon color={color} size={19} />}
+          <T shrink center bold={!!active || solid} color={color} size={compact ? 13 : 14}>
+            {label}
+          </T>
+          {Trailing && <Trailing color={color} size={16} />}
+        </Row>
+      </TouchableRipple>
+    );
   return (
-    <ScalePressable
+    <Button
+      {...common}
+      compact={compact}
+      mode={solid ? 'contained' : tonal || active ? 'contained-tonal' : 'text'}
+      icon={Icon ? ({ color }) => <Icon color={color} size={hero ? 21 : 18} /> : undefined}
+      buttonColor={background}
+      textColor={color}
+      style={{ borderRadius: 999, minWidth: 48, maxWidth: '100%' }}
+      contentStyle={{ minHeight: hero ? 52 : 48, paddingHorizontal: hero ? 8 : 0 }}
+      labelStyle={{
+        fontSize: (hero ? 16 : compact ? 13 : 14) * scale,
+        lineHeight: Math.round((hero ? 22 : 20) * scale),
+        marginHorizontal: compact ? 9 : Icon ? 24 : 16,
+        marginVertical: 6,
+      }}
+    >
+      {label}
+    </Button>
+  );
+}
+export function SettingsButton() {
+  const { tr } = useUI();
+  return (
+    <Btn
+      iconOnly
+      label={tr('设置', 'Settings')}
+      icon={SettingsIcon}
+      action={() => router.push('/settings')}
+    />
+  );
+}
+export function Medallion({
+  icon,
+  size = 38,
+  radius = 999,
+  ring,
+  bg,
+  fg,
+}: {
+  icon: Glyph;
+  size?: number;
+  radius?: number;
+  ring?: string;
+  bg?: string;
+  fg?: string;
+}) {
+  const { c } = useUI();
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: radius,
+        borderWidth: ring ? 1.5 : 0,
+        borderColor: ring,
+        backgroundColor: bg ?? c.primaryContainer,
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <GlyphIcon name={icon} color={fg ?? c.onPrimaryContainer} size={Math.round(size * 0.56)} />
+    </View>
+  );
+}
+export function SourceAvatar({
+  item,
+  checked = false,
+  selecting = false,
+}: {
+  item: Item;
+  checked?: boolean;
+  selecting?: boolean;
+}) {
+  const { c } = useUI();
+  const [icon, id] = mediumIcon(item);
+  return (
+    <Medallion
+      size={32}
+      ring={selecting && !checked ? c.outline : undefined}
+      icon={checked ? 'check' : icon}
+      bg={checked ? c.primary : c.media[id]?.bg}
+      fg={checked ? c.onPrimary : c.media[id]?.fg}
+    />
+  );
+}
+export function DockButton({
+  icon: Icon,
+  label,
+  action,
+  disabled,
+  active,
+}: {
+  icon: IconType;
+  label: string;
+  action: () => unknown;
+  disabled?: boolean;
+  active?: boolean;
+}) {
+  const { c } = useUI();
+  const color = active ? c.onSecondaryContainer : c.ink;
+  return (
+    <TouchableRipple
+      borderless
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityState={{ disabled, selected: active }}
-      disabled={disabled}
-      hitSlop={compact ? { top: 4, bottom: 4 } : undefined}
       onPress={action}
+      disabled={disabled}
       style={{
-        flex: grow ? 1 : undefined,
-        minHeight: compact ? 40 : 48,
+        flex: 1,
+        borderRadius: 999,
         minWidth: 48,
-        maxWidth: '100%',
-        flexDirection: 'row',
-        gap: 4,
-        paddingHorizontal: compact ? 10 : grow ? 4 : 7,
-        paddingVertical: 5,
-        alignItems: 'center',
-        justifyContent: 'center',
-        borderRadius: 8,
-        borderWidth: bordered ? 1 : 0,
-        borderColor: active ? c.accent : c.line,
-        backgroundColor: solid ? c.signal : active ? c.soft : undefined,
+        backgroundColor: active ? c.secondaryContainer : undefined,
+        opacity: disabled ? 0.5 : 1,
       }}
     >
-      {(icon && iconStyle ? <Animated.View style={iconStyle}>{icon}</Animated.View> : icon) ?? (
-        <T
-          shrink
-          center
-          size={compact || (grow && Trailing) ? 13 : 14}
-          color={color}
-          bold={active || solid}
-        >
+      <View
+        style={{
+          minHeight: 48,
+          justifyContent: 'center',
+          alignItems: 'center',
+          paddingHorizontal: 2,
+        }}
+      >
+        <Icon color={color} size={21} />
+        <T center size={12} color={color}>
           {label}
         </T>
-      )}
-      {Trailing && <Trailing color={color} size={16} />}
-    </ScalePressable>
+      </View>
+    </TouchableRipple>
   );
 }
 export function Line({
@@ -1012,55 +1251,70 @@ export function Line({
   active,
   disabled,
   action,
+  icon = 'circle-small',
+  subtitle,
 }: {
   label: string;
   value?: string;
   active?: boolean;
   disabled?: boolean;
   action: () => unknown;
+  icon?: Glyph;
+  subtitle?: string;
 }) {
   const { c } = useUI();
   return (
-    <Pressable
+    <TouchableRipple
       onPress={action}
       disabled={disabled}
       accessibilityState={{ disabled, selected: active }}
       accessibilityRole="button"
-      style={({ pressed }) => [
-        styles.row,
-        styles.line,
-        {
-          gap: 6,
-          opacity: disabled ? 0.5 : 1,
-          minHeight: 50,
-          paddingVertical: 9,
-          borderColor: c.line,
-          backgroundColor: pressed ? c.soft : undefined,
-        },
-      ]}
+      borderless
+      style={{ borderRadius: 18, opacity: disabled ? 0.5 : 1 }}
     >
-      <T flex bold={active} color={active ? c.accent : c.ink}>
-        {label}
-      </T>
-      {value && (
-        <T color={c.meta} size={13}>
-          {value}
-        </T>
-      )}
-      {active ? (
-        <Check color={c.accent} size={19} />
-      ) : (
-        active === undefined && <ChevronRight color={c.meta} size={18} />
-      )}
-    </Pressable>
+      <Row style={{ gap: 12, minHeight: 56, paddingHorizontal: 6, paddingVertical: 10 }}>
+        <Medallion icon={icon} bg={c.secondaryContainer} fg={c.onSecondaryContainer} />
+        <View style={styles.fill}>
+          <T bold={active || !!subtitle} color={active ? c.accent : c.ink}>
+            {label}
+          </T>
+          {!!subtitle && (
+            <T color={c.meta} size={13}>
+              {subtitle}
+            </T>
+          )}
+        </View>
+        {!!value && (
+          <T shrink color={c.meta} size={13}>
+            {value}
+          </T>
+        )}
+        {active ? (
+          <Check color={c.accent} size={20} />
+        ) : (
+          active === undefined && <ChevronRight color={c.meta} size={20} />
+        )}
+      </Row>
+    </TouchableRipple>
   );
 }
-export function Field(p: TextInputProps) {
+export function Field({ leading, ...p }: TextInputProps & { leading?: Glyph }) {
   const { c, scale } = useUI();
+  const sheet = useContext(InSheet);
+  const Input = sheet ? BottomSheetTextInput : TextInput;
   const { flex, ...inputStyle } = StyleSheet.flatten(p.style) ?? {};
   return (
-    <View style={{ flex, borderColor: c.control, borderWidth: 1, borderRadius: 6 }}>
-      <TextInput
+    <View
+      style={{
+        flex,
+        ...(leading && { flexDirection: 'row', alignItems: 'center', paddingLeft: 16 }),
+        backgroundColor: c.surfaceContainerHigh,
+        borderRadius: p.multiline ? 20 : 999,
+      }}
+    >
+      {leading && <GlyphIcon name={leading} color={c.sub} size={20} />}
+      <Input
+        selectionColor={c.primary}
         placeholderTextColor={c.meta}
         autoCapitalize="none"
         autoCorrect={false}
@@ -1068,7 +1322,8 @@ export function Field(p: TextInputProps) {
         {...p}
         underlineColorAndroid="transparent"
         style={[
-          { color: c.ink, fontSize: 16 * scale, minHeight: 46, paddingHorizontal: 12 },
+          { color: c.ink, fontSize: 16 * scale, minHeight: 48, paddingHorizontal: 18 },
+          leading && { flex: 1, paddingHorizontal: 10 },
           inputStyle,
           { borderWidth: 0, backgroundColor: 'transparent' },
         ]}
@@ -1077,25 +1332,35 @@ export function Field(p: TextInputProps) {
   );
 }
 export function Panel({ title, children }: { title: string; children: React.ReactNode }) {
+  const { mode } = useUI();
+  const sheet = useContext(InSheet);
+  const insets = useSafeAreaInsets();
+  const Scroll = sheet && mode === 'auto' ? BottomSheetScrollView : ScrollView;
   return (
-    <ScrollView
-      style={{ flexGrow: 0, flexShrink: 1 }}
+    <Scroll
+      showsVerticalScrollIndicator={false}
       keyboardShouldPersistTaps="handled"
-      contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 4, paddingBottom: 16, gap: 8 }}
+      contentContainerStyle={{
+        paddingHorizontal: 16,
+        paddingTop: 4,
+        paddingBottom: 16 + (mode === 'auto' ? insets.bottom : 0),
+        gap: 8,
+      }}
     >
       <T bold size={20}>
         {title}
       </T>
       {children}
-    </ScrollView>
+    </Scroll>
   );
 }
 export function Back({ label, action }: { label: string; action?: () => void }) {
-  const { c, tr } = useUI();
+  const { tr } = useUI();
   return (
-    <Row style={{ ...styles.header, borderBottomColor: c.line }}>
+    <Row style={styles.header}>
       <Btn
         compact
+        iconOnly
         icon={ArrowLeft}
         label={tr('返回', 'Back')}
         action={action ?? (() => router.back())}
@@ -1112,6 +1377,7 @@ export function AudioPill({ compact }: { compact?: boolean }) {
   return episode ? (
     <Btn
       compact={compact}
+      iconOnly
       icon={AudioLines}
       active
       action={() => open(episode.id)}
@@ -1132,7 +1398,12 @@ function WaveBar({ index, playing }: { index: number; playing: boolean }) {
   return (
     <Animated.View
       style={[
-        { width: 3, height: [12, 21, 16][index], borderRadius: 2, backgroundColor: c.signal },
+        {
+          width: 3,
+          height: [12, 21, 16][index],
+          borderRadius: 2,
+          backgroundColor: c.onPrimaryContainer,
+        },
         pulse,
       ]}
     />
@@ -1163,31 +1434,69 @@ export function Mini() {
         scheduleOnRN(expand);
     });
   return episode ? (
-    <View style={{ backgroundColor: c.panel, borderTopWidth: 1, borderColor: c.line }}>
-      <Row style={{ height: 50 }}>
+    <Surface
+      elevation={2}
+      style={{
+        backgroundColor: c.surfaceContainerHigh,
+        marginHorizontal: 12,
+        marginBottom: 8,
+        borderRadius: 20,
+        padding: 8,
+      }}
+    >
+      <Row style={{ minHeight: 50 }}>
         <GestureDetector gesture={swipe}>
           <Pressable
             accessibilityRole="button"
             onPress={expand}
-            style={[styles.row, { flex: 1, paddingLeft: 16, minHeight: 48, gap: 12 }]}
+            style={[styles.row, { flex: 1, paddingLeft: 4, minHeight: 48, gap: 12 }]}
           >
-            <Row style={{ gap: 3 }}>
+            <Row
+              style={{
+                gap: 3,
+                width: 38,
+                height: 38,
+                borderRadius: 14,
+                justifyContent: 'center',
+                backgroundColor: c.primaryContainer,
+              }}
+            >
               {[0, 1, 2].map((i) => (
                 <WaveBar key={i} index={i} playing={playing} />
               ))}
             </Row>
-            <T flex lines={1}>
-              {exampleText(episode, episode.title, tr)}
-            </T>
+            <View style={styles.fill}>
+              <T bold lines={1}>
+                {exampleText(episode, episode.title, tr)}
+              </T>
+              <T size={12} color={c.meta} lines={1}>
+                {episode.sourceTitle || episode.platform || tr('播客', 'Podcast')}
+              </T>
+            </View>
           </Pressable>
         </GestureDetector>
         <Btn
           label={playing ? tr('暂停', 'Pause') : tr('继续', 'Resume')}
           action={() => play(episode)}
+          iconOnly
+          active
           icon={playing ? Pause : Play}
         />
       </Row>
-      <Animated.View style={[{ height: 2, backgroundColor: c.signal, transformOrigin: 'left' }, bar]} />
-    </View>
+      <View
+        style={{
+          marginHorizontal: 12,
+          marginTop: 4,
+          height: 3,
+          borderRadius: 2,
+          backgroundColor: c.outlineVariant,
+          overflow: 'hidden',
+        }}
+      >
+        <Animated.View
+          style={[{ height: 3, backgroundColor: c.signal, transformOrigin: 'left' }, bar]}
+        />
+      </View>
+    </Surface>
   ) : null;
 }

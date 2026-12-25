@@ -1,38 +1,5 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-const css = fs.readFileSync('../src/renderer/styles/tokens.css', 'utf8');
-const themes = {};
-const names = {
-  canvas: 'bg-canvas',
-  surface: 'bg-surface-1',
-  panel: 'bg-surface-2',
-  inset: 'bg-inset',
-  line: 'border-strong',
-  control: 'border-control',
-  ink: 'ink-primary',
-  sub: 'ink-secondary',
-  meta: 'ink-tertiary',
-  signal: 'accent-signal',
-  accent: 'accent-signal-text',
-  soft: 'accent-signal-soft',
-  on: 'accent-on-solid',
-  good: 'semantic-verified',
-  danger: 'semantic-danger',
-  caution: 'semantic-caution',
-  info: 'semantic-info',
-};
-for (const theme of ['dark', 'paper', 'matcha']) {
-  const block = css.split("[data-theme='" + theme + "'] {")[1].split('}')[0];
-  themes[theme] = Object.fromEntries(
-    Object.entries(names).map(([k, v]) => [k, block.split('--' + v + ': ')[1].split(';')[0]]),
-  );
-}
-fs.writeFileSync(
-  'src/theme/tokens.ts',
-  '// Generated from desktop tokens.css\nexport const themes = ' +
-    JSON.stringify(themes, null, 2) +
-    ';\n',
-);
 const encode = (f) => fs.readFileSync(f).toString('base64');
 const math = fs
   .readFileSync('node_modules/katex/dist/katex.min.css', 'utf8')

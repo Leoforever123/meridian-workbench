@@ -32,7 +32,11 @@ import {
 
 test('spring presets and symmetric, bounded edge resistance', () => {
   assert.deepEqual(
-    [SPRING_PRESS, SPRING_SNAPPY, SPRING_SHEET, SPRING_POP].map((s) => [s.stiffness, s.damping, s.mass]),
+    [SPRING_PRESS, SPRING_SNAPPY, SPRING_SHEET, SPRING_POP].map((s) => [
+      s.stiffness,
+      s.damping,
+      s.mass,
+    ]),
     [
       [520, 34, 0.7],
       [380, 30, 0.85],
@@ -50,7 +54,10 @@ test('spring presets and symmetric, bounded edge resistance', () => {
 });
 
 test('card distance and flick decisions use drag-relative deltas', () => {
-  assert.deepEqual([CARD_TRAY_WIDTH, CARD_READ_THRESHOLD, CARD_STAR_COMMIT_THRESHOLD], [192, 76, 196]);
+  assert.deepEqual(
+    [CARD_TRAY_WIDTH, CARD_READ_THRESHOLD, CARD_STAR_COMMIT_THRESHOLD],
+    [234, 76, 196],
+  );
   const cases: [number, number, boolean, ReturnType<typeof resolveCardSwipe>][] = [
     [0, 0, false, 'close'],
     [75, 0, false, 'close'],
@@ -180,6 +187,7 @@ function item(id: string, medium: Item['medium'] = 'article'): Item {
 test('card swipes use the last release before RN catches up, and respect external tray closure', () => {
   const actions: string[] = [];
   const card = mount('src/components/Stream', 'Card', {
+    item: item('1'),
     change: (_: Item, key: string) => actions.push(key),
   });
   const tray = {
@@ -218,7 +226,12 @@ test('card swipes use the last release before RN catches up, and respect externa
 });
 
 test('rapid card swipes and queue presses toggle the latest stored value before rerender', () => {
-  const initial: Item = { ...item('1'), isRead: false, isStarred: false, desktopQueueState: 'none' };
+  const initial: Item = {
+    ...item('1'),
+    isRead: false,
+    isStarred: false,
+    desktopQueueState: 'none',
+  };
   const changes: [string, string | boolean][] = [];
   const state = {
     item: initial,
@@ -273,100 +286,49 @@ test('provider keeps the sheet in-window and restores background accessibility a
   }
 });
 
-test('sheet consumes hardware back only while mounted and sizes detents below the cutout', () => {
-  let closes = 0;
-  const sheet = mount('src/components/ui', 'SheetSurface', {
-    top: 40,
-    mode: 'full',
-    tall: true,
-    close: () => closes++,
-  });
-  const outer = sheet.render().props.children.props;
-  assert.equal(outer.style.paddingTop, 40);
-  outer.onLayout({ nativeEvent: { layout: { height: 800 } } });
-  const panel = all(sheet.render(), 'Animated.View').find((v) => v.pointerEvents === 'auto')!;
-  assert.equal(panel.style[1]().height, (800 - 40) * 0.92);
-  assert.equal(sheet.backHandlers.size, 1);
-  assert.equal([...sheet.backHandlers][0](), true);
-  assert.equal(closes, 1);
-  sheet.unmount();
-  assert.equal(sheet.backHandlers.size, 0);
-});
-
-test('sheet pill stays centered on the full header independently of the drag and button widths', () => {
+test('Gorhom sheets use safe detents, dynamic menus and hardware back only while mounted', () => {
   for (const mode of ['auto', 'half', 'full']) {
-    const tree = mount('src/components/ui', 'SheetSurface', { mode }).render();
-    const [header, controls] = all(tree, 'Row');
-    assert.equal(header.style.minHeight, 46);
-    assert.equal(controls.style.minWidth, mode === 'auto' ? 56 : 128);
-    const handle = get(tree, 'GestureDetector');
-    assert.equal(handle.children.props.style.minHeight, 46);
-    assert.equal(all(handle.children, 'Animated.View').length, 0);
-    const pill = get({ type: 'Row', props: header }, 'Animated.View');
-    assert.equal(pill.pointerEvents, 'none');
-    const [style] = pill.style;
-    assert.equal(style.position, 'absolute');
-    assert.equal(style.top, 10);
-    assert.equal(style.left, '50%');
-    assert.equal(style.marginLeft, -style.width / 2);
-    assert.deepEqual([style.width, style.height], [36, 4]);
-  }
-});
-
-test('an immediate drag from expanded height collapses without dismissing, even with reduced motion', () => {
-  for (const reduce of [false, true]) {
-    const actions: string[] = [];
+    let closes = 0;
     const sheet = mount('src/components/ui', 'SheetSurface', {
-      reduce,
-      mode: 'half',
-      tall: false,
-      expand: (tall: boolean) => actions.push(tall ? 'expand' : 'collapse'),
-      close: () => actions.push('dismiss'),
+      top: 40,
+      mode,
+      tall: mode === 'full',
+      close: () => closes++,
     });
-    const { gesture: pan } = get(sheet.render(), 'GestureDetector');
-    function drag(translationY: number) {
-      pan.start();
-      pan.update({ translationY });
-      pan.end({ translationY, velocityY: 0 }, true);
-    }
-    drag(-80);
-    // 360 would dismiss from 580, but must collapse from 920.
-    drag(360);
-    drag(-80);
-    assert.deepEqual(actions, []);
-    sheet.flush();
-    assert.deepEqual(actions, ['expand', 'collapse', 'expand']);
+    const panel = get(sheet.render(), 'BottomSheet');
+    assert.equal(panel.topInset, 40);
+    assert.equal(panel.enablePanDownToClose, true);
+    assert.equal(panel.enableDynamicSizing, mode === 'auto');
+    assert.equal(panel.index, mode === 'full' ? 1 : 0);
+    if (mode !== 'auto') assert.deepEqual(Array.from(panel.snapPoints), ['58%', '92%']);
+    assert.equal(panel.maxDynamicContentSize, 960 * 0.92);
+    assert.equal(panel.backgroundStyle.borderTopLeftRadius, 28);
+    assert.equal(sheet.backHandlers.size, 1);
+    assert.equal([...sheet.backHandlers][0](), true);
+    assert.equal(closes, 1);
+    sheet.unmount();
+    assert.equal(sheet.backHandlers.size, 0);
   }
 });
-
-test('sheet buttons sit outside the drag region and button expansion sets the next drag height', () => {
-  const actions: string[] = [];
-  const sheet = mount('src/components/ui', 'SheetSurface', {
-    mode: 'half',
-    tall: false,
-    expand: (tall: boolean) => actions.push(tall ? 'expand' : 'collapse'),
-    close: () => actions.push('dismiss'),
-  });
-  const tree = sheet.render();
-  const handle = get(tree, 'GestureDetector');
-  assert.equal(handle.children.props.style.flex, 1);
-  assert.equal(all(handle.children, 'Btn').length, 0);
-  const buttons = all(tree, 'Btn');
-  assert.deepEqual(
-    buttons.map((b) => b.label),
-    ['Expand', 'Close'],
-  );
-  buttons[0].action();
-  sheet.ui.tall = true;
-  const expanded = sheet.render();
-  assert.equal(all(expanded, 'Btn')[0].label, 'Collapse');
-  const { gesture: pan } = get(expanded, 'GestureDetector');
-  pan.start();
-  pan.end({ translationY: 360, velocityY: 0 }, true);
-  sheet.flush();
-  assert.deepEqual(actions, ['expand', 'collapse']);
-  buttons[1].action();
-  assert.equal(actions.at(-1), 'dismiss');
+test('sheet drag state and header buttons update the same detent with and without motion', () => {
+  for (const reduce of [true, false]) {
+    let tall = false;
+    const options = { mode: 'half', reduce, expand: (next: boolean) => (tall = next) };
+    const sheet = mount('src/components/ui', 'SheetSurface', options);
+    const header = mount('src/components/ui', 'SheetHeader', options);
+    const panel = get(sheet.render(), 'BottomSheet');
+    assert.equal(panel.overrideReduceMotion, reduce ? 'always' : 'system');
+    panel.onChange(1);
+    assert.equal(tall, true);
+    header.ui.tall = tall;
+    const tree = header.render();
+    assert.equal(all(tree, 'View').find((v) => v.pointerEvents === 'none')?.style.left, '50%');
+    get(tree, 'IconButton').onPress();
+    assert.equal(tall, false);
+    panel.onChange(1);
+    panel.onChange(0);
+    assert.equal(tall, false);
+  }
 });
 
 test('bottom tabs and segments deliver 0 → 1 → 0 within and across scrubs before rerender', () => {
@@ -456,39 +418,128 @@ test('a selection change outside a scrub updates the next starting index', () =>
   assert.deepEqual(emitted, [0]);
 });
 
-test('header highlights clear the divider while compact icon targets retain 48dp', () => {
+test('icon buttons provide 48dp targets and filled stars without hiding action labels', () => {
   const back = mount('src/components/ui', 'Back').render({ label: 'Library' });
   const header = get(back, 'Row').style;
-  assert.deepEqual(
-    [header.minHeight, header.paddingVertical, header.paddingHorizontal, header.borderBottomWidth],
-    [52, 3, 4, 1],
-  );
-  const detail = mount('app/detail', 'ItemDetail', {
-    item: { ...item('1'), isStarred: true },
-    styles: { header },
-  }).render({ id: '1' });
-  const star = all(detail, 'Btn').find((b) => b.label === 'Unstar')!;
-  assert.equal(star.active, true);
-  assert.ok(star.iconStyle);
-  for (const tree of [back, detail]) {
-    assert.equal(get(tree, 'Row').style.minHeight, header.minHeight);
-    assert.equal(get(tree, 'AudioPill').compact, true);
-    for (const button of all(tree, 'Btn')) {
-      const btn = mount('src/components/ui', 'Btn', { c: { soft: 'highlight' } }).render(button);
-      const { style, hitSlop } = get(btn, 'ScalePressable');
-      if (button === star) {
-        assert.equal(style.backgroundColor, 'highlight');
-        assert.equal(get(btn, 'Animated.View').children.type, 'Star');
-      }
-      assert.ok(
-        style.minHeight + 2 * header.paddingVertical + header.borderBottomWidth <= header.minHeight,
-      );
-      assert.ok(style.minHeight + hitSlop.top + hitSlop.bottom >= 48);
-      assert.ok(style.minWidth >= 48);
+  assert.equal(header.borderBottomWidth, undefined);
+  for (const starred of [false, true]) {
+    const detail = mount('app/detail', 'ItemDetail', {
+      item: { ...item('1'), isStarred: starred },
+      styles: { header },
+    }).render({ id: '1' });
+    const star = all(detail, 'Btn').find((b) => b.label === (starred ? 'Unstar' : 'Star'))!;
+    assert.equal(star.icon, starred ? 'Star' : 'StarOutline');
+    assert.ok(star.iconStyle);
+    for (const button of [...all(back, 'Btn'), ...all(detail, 'Btn')]) {
+      const icon = get(mount('src/components/ui', 'Btn').render(button), 'IconButton');
+      assert.equal(icon.accessibilityLabel, button.label);
+      assert.ok(icon.style.height >= 48 && icon.style.width >= 48);
     }
   }
+  const cta = get(
+    mount('src/components/ui', 'Btn').render({
+      label: 'Connect',
+      icon: 'Laptop',
+      hero: true,
+      solid: true,
+    }),
+    'Button',
+  );
+  assert.equal(cta.children, 'Connect');
+  assert.equal(cta.icon({ size: 20, color: 'blue' }).type, 'Laptop');
+  assert.equal(cta.contentStyle.minHeight, 52);
 });
-
+test('full left swipe honors live desktop preference before a React refresh', () => {
+  const preferences = { leftSwipeAction: 'star' };
+  const changes: string[] = [];
+  const card = mount('src/components/Stream', 'Card', {
+    item: item('1'),
+    preferences,
+    change: (_: Item, key: string) => changes.push(key),
+  });
+  const { gesture } = get(
+    card.render({ item: item('1'), tray: { leftEdge: 24, closeTrays: () => {} } }),
+    'GestureDetector',
+  );
+  const swipe = () => {
+    gesture.start();
+    gesture.end({ translationX: -225, velocityX: 0 }, true);
+    card.flush();
+  };
+  swipe();
+  preferences.leftSwipeAction = 'desktop';
+  swipe();
+  assert.deepEqual(changes, ['isStarred', 'desktopQueueState']);
+});
+test('settings gear opens its own route and swipe choice persists', () => {
+  const paths: string[] = [];
+  const gear = get(
+    mount('src/components/ui', 'SettingsButton', {
+      push: (path: string) => paths.push(path),
+    }).render(),
+    'Btn',
+  );
+  assert.equal(gear.label, 'Settings');
+  assert.equal(
+    get(mount('src/components/ui', 'SettingsButton', { tr: translator('zh-CN') }).render(), 'Btn')
+      .label,
+    '设置',
+  );
+  gear.action();
+  assert.deepEqual(paths, ['/settings']);
+  const preferences: Record<string, string> = {};
+  const settings = mount('src/components/Manage', 'Settings', {
+    preferences,
+    pref: (k: string, v: string) => (preferences[k] = v),
+  });
+  const choice = () =>
+    all(settings.render(), 'Choice').find((v) => v.icon === 'gesture-swipe-left')!;
+  assert.equal(choice().current, 0);
+  choice().select(1);
+  assert.equal(preferences.leftSwipeAction, 'desktop');
+  assert.equal(choice().current, 1);
+});
+test('one stream chip rail exposes all media, plus six venues for papers', () => {
+  const stream = mount('src/components/Stream', 'Stream', { reduce: true });
+  const render = () => stream.render({ items: [], sources: [] });
+  const home = render();
+  get(home, 'SettingsButton');
+  get(home, 'Searchbar');
+  get(home, 'FAB');
+  const rail = get(home, 'ChipRail');
+  assert.deepEqual(
+    Array.from(rail.items, (it: any) => it[0]),
+    ['今天', '全部', '图文', '视频', '音频', '论文'],
+  );
+  rail.select('论文');
+  assert.equal(all(render(), 'ChipRail')[1].items.length, 6);
+});
+test('avatar and long press select, public HTTPS thumbnails only', () => {
+  let verified: string | undefined;
+  const card = mount('src/components/Stream', 'Card', {
+    useSafeThumbnail: (url: string) =>
+      url === 'https://example.com/story.png' ? verified : undefined,
+  });
+  const selected: string[] = [];
+  const render = (url: string) =>
+    card.render({
+      item: { ...item('1'), thumbnailUrl: url },
+      tray: { closeTrays: () => {} },
+      toggle: (id: string) => selected.push(id),
+    });
+  const tree = render('https://example.com/story.png');
+  all(tree, 'ScalePressable')
+    .find((b) => b.accessibilityLabel === 'Select item')!
+    .onPress();
+  get(tree, 'Pressable').onLongPress();
+  assert.deepEqual(selected, ['1', '1']);
+  assert.equal(all(tree, 'Image').length, 0);
+  verified = 'data:image/png;base64,AAAA';
+  const image = get(render('https://example.com/story.png'), 'Image');
+  assert.equal(image.source.uri, verified);
+  assert.equal(image.style.width, 76);
+  assert.equal(all(render('https://127.0.0.1/a'), 'Image').length, 0);
+});
 test('stack back is edge-only and both gesture paths yield to Original PDF until exit', () => {
   const nav = mount('app/_layout', 'Navigation');
   const { screenOptions } = get(nav.render(), 'Stack');
@@ -597,7 +648,14 @@ test('reader skips players between readable items and after the final document',
   const article = item('6'),
     paper = item('4', 'paper'),
     document = item('2', 'document');
-  const items = [article, item('5', 'audio'), paper, item('3', 'video'), document, item('1', 'audio')];
+  const items = [
+    article,
+    item('5', 'audio'),
+    paper,
+    item('3', 'video'),
+    document,
+    item('1', 'audio'),
+  ];
   for (const sources of [[], [{ id: '6', title: 'Muted', muteFromAll: true }]]) {
     assert.equal(nextReaderItem(article, items, sources), paper);
     assert.equal(nextReaderItem(paper, items, sources), document);
@@ -630,9 +688,15 @@ function documentEvents(reduce = false, locale = 'en-US') {
     innerHeight: 600,
     scrollY: 0,
     getSelection: () => '',
-    window: { ReactNativeWebView: { postMessage: (data: string) => messages.push(JSON.parse(data)) } },
+    window: {
+      setReaderInset: (_inset: number) => {},
+      ReactNativeWebView: { postMessage: (data: string) => messages.push(JSON.parse(data)) },
+    },
   };
-  runInNewContext(readerScript('doc', { index: -1, offsetRatio: 0, mode: '原文' }, reduce), context);
+  runInNewContext(
+    readerScript('doc', { index: -1, offsetRatio: 0, mode: '原文' }, reduce),
+    context,
+  );
   const target = (ancestor: string) => ({
     dataset: {},
     closest: (selectors: string) =>
@@ -745,16 +809,18 @@ test('paragraph and background taps restore header space and restart the hide th
     const { context, events, messages, tap } = documentEvents();
     context.scrollY = 100;
     events.scroll();
-    assert.equal(messages.at(-1)?.y, 0.1);
+    assert.equal(messages.at(-1)?.y, 0.158);
+    context.window.setReaderInset(0);
     context.scrollY = 130;
     tap(ancestor);
-    assert.equal(messages.at(-1)?.kind, ancestor === 'section' ? 'tap' : 'show');
+    assert.equal(messages.at(-1)?.kind, 'toggle');
+    context.window.setReaderInset(58);
     context.scrollY = 170;
     events.scroll();
     assert.equal(messages.at(-1)?.y, (170 + 58) / 1000);
     context.scrollY = 171;
     events.scroll();
-    assert.equal(messages.at(-1)?.y, 0.171);
+    assert.equal(messages.at(-1)?.y, 0.229);
     assert.equal(messages.filter((m) => m.kind === 'hide').length, 2);
   }
 });
@@ -829,7 +895,10 @@ test('native validation rejects stale Android, iOS host and share extension vers
   `;
   verify('verify_gradle', [gradle(config.android!.versionCode!)]);
   verify('verify_gradle', [gradle(0)], 'versionCode');
-  const info = { CFBundleShortVersionString: config.version, CFBundleVersion: config.ios!.buildNumber };
+  const info = {
+    CFBundleShortVersionString: config.version,
+    CFBundleVersion: config.ios!.buildNumber,
+  };
   const share = {
     CFBundleShortVersionString: '$(MARKETING_VERSION)',
     CFBundleVersion: '$(CURRENT_PROJECT_VERSION)',
@@ -860,7 +929,11 @@ test('native validation rejects stale Android, iOS host and share extension vers
     [info, { ...share, CFBundleShortVersionString: '0.0.0' }, pbx],
     'Share version',
   );
-  verify('verify_ios_versions', [info, { ...share, CFBundleVersion: '0' }, pbx], 'Share build number');
+  verify(
+    'verify_ios_versions',
+    [info, { ...share, CFBundleVersion: '0' }, pbx],
+    'Share build number',
+  );
   verify(
     'verify_ios_versions',
     [info, share, settings('Debug', '0.0.0') + settings('Release')],
@@ -879,8 +952,13 @@ test(
     skip: process.platform !== 'linux',
   },
   (t) => {
-    const workflow = readFileSync(join(__dirname, '../../.github/workflows/mobile-release.yml'), 'utf8');
-    const step = workflow.match(/- name: Use runner Android SDK\n\s+run: \|\n((?: {10}.*\n)+)/)?.[1];
+    const workflow = readFileSync(
+      join(__dirname, '../../.github/workflows/mobile-release.yml'),
+      'utf8',
+    );
+    const step = workflow.match(
+      /- name: Use runner Android SDK\n\s+run: \|\n((?: {10}.*\n)+)/,
+    )?.[1];
     assert.ok(step);
     const sdk = mkdtempSync(join(tmpdir(), 'meridian sdk-'));
     t.after(() => rmSync(sdk, { recursive: true, force: true }));
@@ -917,3 +995,357 @@ test(
     assert.equal(run(), 0);
   },
 );
+
+test('Reader toggles both ways for paragraphs and whitespace, retaining selection-only actions', () => {
+  const changes: boolean[] = [];
+  let panels = 0;
+  const prose = mount('src/components/Reader', 'Prose', { show: () => panels++ });
+  for (const kind of ['tap', 'toggle']) {
+    for (const hidden of [false, true]) {
+      const tree = prose.render({
+        item: { ...item('1'), contentMd: 'hello' },
+        hidden,
+        hide: (update: (v: boolean) => boolean) => changes.push(update(hidden)),
+        mode: '原文',
+        anchor: { current: { index: -1, offsetRatio: 0 } },
+      });
+      const web = get(tree, 'WebView');
+      web.onMessage({ nativeEvent: { data: JSON.stringify({ kind, n: 0, token: 'doc' }) } });
+      assert.deepEqual(
+        Array.from(web.menuItems, (v: any) => v.key),
+        ['copy', 'ask'],
+      );
+    }
+  }
+  assert.equal(panels, 0);
+  assert.deepEqual(changes, [true, false, true, false]);
+});
+
+test('sheet composer fits above the IME at both detents and recovers on keyboard dismissal', () => {
+  const sheet = mount('src/components/ui', 'SheetSurface', { mode: 'half' });
+  const render = () => sheet.render();
+  const position = get(render(), 'BottomSheet').animatedPosition;
+  const available = () => get(render(), 'Animated.View').style[1]().maxHeight;
+  position.value = 420;
+  assert.equal(available(), 532);
+  position.value = 80;
+  sheet.keyboard.keyboardDidShow({ endCoordinates: { screenY: 650 } });
+  assert.equal(available(), 522);
+  sheet.keyboard.keyboardDidChangeFrame({ endCoordinates: { screenY: 610 } });
+  assert.equal(available(), 482);
+  sheet.keyboard.keyboardDidHide();
+  assert.equal(available(), 872);
+  sheet.unmount();
+});
+
+test('sync tombstones prune Home selection and research actions before the next press', () => {
+  const items = new Map(['1', '2'].map((id) => [id, item(id)]));
+  const writes: string[] = [];
+  const options = {
+    getItem: (id: string) => items.get(id),
+    storeChange: (id: string) => writes.push(id),
+  };
+  const home = mount('app/index', 'Home', options);
+  const stream = () => get(home.render(), 'Stream');
+  stream().select(['1', '2']);
+  items.delete('1');
+  assert.deepEqual(Array.from(stream().selected), ['2']);
+  const research = mount('src/components/Stream', 'Research', options);
+  const props = { ids: ['1', '2'], done: () => {} };
+  const dock = research.render(props);
+  assert.equal(all(dock, 'DockButton').length, 4);
+  assert.equal(all(dock, 'DockButton')[1].disabled, true);
+  assert.equal(all(dock, 'Btn').length, 0);
+  items.delete('2');
+  all(dock, 'DockButton')[2].action();
+  assert.deepEqual(writes, []);
+  assert.equal(stream().selected, undefined);
+  assert.equal(research.render(props), null);
+  assert.equal(mount('src/components/Stream', 'ResearchMore', options).render(props), null);
+  items.set('2', item('2'));
+  assert.equal(stream().selected, undefined);
+});
+
+test('late translation and batch downloads cannot dismiss or replace a newer sheet', async () => {
+  const sheets = mount('src/components/ui', 'useSheets');
+  const state = () => sheets.render() as unknown as Record<string, any>;
+  let closed = 0;
+  state().closeRef.current = () => closed++;
+  for (const name of ['TranslationMenu', 'ResearchMenu']) {
+    state().show(name);
+    const owner = state();
+    let complete!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    const sample = { ...item('1', 'paper'), pdfUrl: 'https://example.com/p.pdf' };
+    let task: Promise<any> | undefined;
+    const options = {
+      ...owner,
+      item: sample,
+      cachePdf: () => pending,
+      translate: () => pending,
+      run: (fn: () => Promise<any>) => (task = fn().then(() => true)),
+      show: () => assert.fail('stale sheet replaced Appearance'),
+    };
+    const tree = mount(
+      name === 'TranslationMenu' ? 'src/components/Reader' : 'src/components/Stream',
+      name,
+      options,
+    ).render({
+      ids: ['1'],
+      item: sample,
+      mode: '原文',
+      choose: () => assert.fail('stale mode'),
+      done: () => assert.fail('stale selection'),
+    });
+    const action =
+      name === 'TranslationMenu'
+        ? all(tree, 'Btn').find((b) => b.solid)!
+        : all(tree, 'Line').find((b) => b.icon === 'file-download-outline')!;
+    const started = action.action();
+    assert.ok(task);
+    owner.finishClose(owner.sheetId);
+    state().show('Appearance');
+    complete();
+    await task;
+    await started;
+    owner.close(owner.sheetId);
+    owner.finishClose(owner.sheetId);
+    assert.equal(state().sheet, 'Appearance');
+  }
+  assert.equal(closed, 0);
+  const current = state();
+  current.close(current.sheetId);
+  assert.equal(closed, 1);
+});
+
+test('auto sheets subtract only actual IME overlap and expose localized controls', () => {
+  const sheet = mount('src/components/ui', 'SheetSurface', { mode: 'auto', top: 40 });
+  const panel = () => get(sheet.render(), 'BottomSheet');
+  assert.equal(panel().accessible, false);
+  assert.equal(panel().accessibilityLabel, null);
+  assert.equal(panel().accessibilityRole, null);
+  const background = panel().backgroundComponent({ pointerEvents: 'none' });
+  assert.equal(background.props.importantForAccessibility, 'no');
+  assert.equal(background.props.accessible, false);
+  assert.equal(panel().bottomInset, 0);
+  sheet.keyboard.keyboardDidShow({ endCoordinates: { screenY: 650 } });
+  assert.equal(panel().bottomInset, 350);
+  assert.equal(panel().maxDynamicContentSize, 610 * 0.92);
+  sheet.keyboard.keyboardDidChangeFrame({ endCoordinates: { screenY: 1100 } });
+  assert.equal(panel().bottomInset, 0);
+  sheet.keyboard.keyboardDidHide();
+  assert.equal(panel().bottomInset, 0);
+  for (const lang of ['en-US', 'zh-CN']) {
+    const backdrop = mount('src/components/ui', 'SheetBackdrop', { tr: translator(lang) });
+    assert.equal(
+      get(backdrop.render(), 'BottomSheetBackdrop').accessibilityLabel,
+      lang === 'en-US' ? 'Close sheet' : '关闭面板',
+    );
+  }
+});
+
+test('fast flick, second pull and immediate undo preview the exact committed action', () => {
+  const values: boolean[] = [];
+  const sample = item('1');
+  const card = mount('src/components/Stream', 'Card', {
+    item: sample,
+    change: (_: Item, k: string, v: boolean) => {
+      assert.equal(k, 'isStarred');
+      values.push(v);
+    },
+  });
+  const tree = card.render({
+    item: sample,
+    tray: { leftEdge: 24, closeTrays: () => {}, setOpenTrayId: () => {} },
+  });
+  const pan = get(tree, 'GestureDetector').gesture;
+  const preview = all(tree, 'SwipePreview')[0].action;
+  for (const [translationX, velocityX, expected] of [
+    [-125, -1030, 'star'],
+    [-90, 0, 'openTray'],
+    [-80, 0, 'unstar'],
+    [-207, 0, 'star'],
+  ] as const) {
+    pan.start();
+    pan.update({ translationX, velocityX });
+    assert.equal(preview.value, expected);
+    pan.end({ translationX, velocityX }, true);
+    assert.equal(preview.value, expected);
+  }
+  pan.start();
+  pan.update({ translationX: -220, velocityX: 0 });
+  pan.end({ translationX: -220, velocityX: 0 }, false);
+  assert.equal(preview.value, 'close');
+  card.flush();
+  assert.deepEqual(values, [true, false, true]);
+});
+
+test('Stream gives overlays priority and positions new items relative to the measured list', () => {
+  const feed = mount('src/components/Stream', 'Stream', {
+    reduce: true,
+    notice: null,
+    busy: '',
+    episode: null,
+  });
+  const rows: Item[] = [];
+  const render = () => feed.render({ items: rows, sources: [] });
+  const list = () => get(render(), 'FlatList');
+  assert.equal(list().contentContainerStyle.paddingBottom, 104);
+  assert.equal(list().showsVerticalScrollIndicator, false);
+  const layout = all(render(), 'Animated.View').find((v) => v.onLayout)!;
+  layout.onLayout({ nativeEvent: { layout: { y: 217 } } });
+  get(render(), 'ChipRail').select('全部');
+  rows.push(item('1'));
+  assert.equal(all(render(), 'Animated.View').find((v) => v.style.top)?.style.top, 225);
+  for (const field of ['episode', 'notice', 'busy']) {
+    Object.assign(feed.ui, { [field]: 'visible' });
+    assert.equal(all(render(), 'FAB').length, 0);
+    if (field === 'episode') assert.equal(list().contentContainerStyle.paddingBottom, 156);
+    Object.assign(feed.ui, { [field]: null });
+  }
+  list().onScroll({ nativeEvent: { contentOffset: { y: 55 } } });
+  assert.equal(all(render(), 'FAB').length, 0);
+  list().onScroll({ nativeEvent: { contentOffset: { y: 2 } } });
+  get(render(), 'FAB');
+});
+
+test('local-only wins over queued and delivered status', () => {
+  const card = mount('src/components/Stream', 'Card');
+  const tree = card.render({
+    item: { ...item('1'), localOnly: true, desktopQueueState: 'queued', delivered: true },
+    tray: {},
+  });
+  assert.equal(get(tree, 'Badge').children, 'Local only');
+  assert.ok(!all(tree, 'T').some((t) => t.children === 'Delivered'));
+});
+
+test('dock measurement reaches prose at large scale and the progress track starts empty', () => {
+  const reader = mount('src/components/Reader', 'Reader', { bottom: 24, scale: 1.5 });
+  const props = { item: item('1', 'paper'), initial: -1, hidden: false, page: 0 };
+  const render = () => reader.render(props);
+  all(render(), 'Animated.View')
+    .find((v) => v.onLayout)!
+    .onLayout({ nativeEvent: { layout: { height: 88 } } });
+  const tree = render();
+  const prose = get(tree, 'Prose');
+  assert.equal(prose.bottomPadding, 160);
+  const web = get(mount('src/components/Reader', 'Prose', { scale: 1.5 }).render(prose), 'WebView');
+  assert.match(web.source.html, /padding:58px 18px 160px/);
+  assert.equal(get(tree, 'LinearGradient').style.height, 160);
+  assert.equal(get(reader.render({ ...props, hidden: true }), 'LinearGradient').style.height, 38);
+  const fill = all(tree, 'Animated.View').find((v) => v.style[0].height === 3)!.style[1];
+  for (const y of [0, 0.37, 1, 0]) {
+    web.onMessage({ nativeEvent: { data: JSON.stringify({ kind: 'progress', y, token: 'doc' }) } });
+    assert.equal(fill().width, y * 100 + '%');
+  }
+  const { context, events, messages } = documentEvents();
+  context.document.documentElement.scrollHeight = 500;
+  events.resize();
+  assert.equal(messages.at(-1)?.y, 0);
+});
+
+test('only one transcript cue is active, including exact cue boundaries', () => {
+  const view = mount('src/components/Media', 'Transcript');
+  const transcript = [0, 7, 14].map((startSec) => ({ text: 'cue', startSec }));
+  for (const [time, selected] of [
+    [0, 0],
+    [6.99, 0],
+    [7, 1],
+    [14, 2],
+  ]) {
+    const tree = view.render({
+      time,
+      item: { ...item('1', 'audio'), transcriptKind: 'timed', transcript },
+    });
+    const chips = all(tree, 'ScalePressable');
+    assert.deepEqual(
+      chips.map((v) => v.accessibilityState.selected),
+      [0, 1, 2].map((i) => i === selected),
+    );
+  }
+});
+
+test('150% is a first-class preference and fast translation discloses Google in both languages', () => {
+  for (const lang of ['en-US', 'zh-CN']) {
+    const options = { tr: translator(lang), scale: 1.5, preferences: { fast: true } };
+    const typography = mount('src/components/Preferences', 'Typography', options);
+    const scale = get(typography.render(), 'Choice');
+    assert.deepEqual(Array.from(scale.options), ['90%', '100%', '115%', '130%', '150%']);
+    assert.equal(scale.current, 4);
+    const settings = mount('src/components/Manage', 'Settings', options).render();
+    const podcast = mount('src/components/Media', 'Podcast', options).render({
+      item: item('2', 'audio'),
+    });
+    for (const tree of [settings, podcast])
+      assert.ok(all(tree, 'T').some((t) => String(t.children).includes('Google Translate')));
+  }
+});
+
+test('Paper descendants read scale zero with reduced motion, even when the outer provider resets it', () => {
+  // Use Paper's real useTheme and ThemeProvider with React's server renderer.
+  // Only the native font/color defaults are unavailable in Node.
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const paper: Record<string, any> = {};
+  runInNewContext(
+    readFileSync(require.resolve('react-native-paper/lib/commonjs/core/theming'), 'utf8'),
+    {
+      exports: paper,
+      require: (id: string) =>
+        id === '../styles/themes' ? { MD3LightTheme: {}, MD3DarkTheme: {} } : require(id),
+    },
+  );
+  const { ThemeProvider, useTheme } = paper;
+  const probe = () => String(useTheme().animation.scale);
+  for (const reduce of [true, false]) {
+    const provider = mount('src/components/ui', 'Provider', { reduce }).render();
+    const outer = get(provider, 'PaperProvider');
+    assert.equal(outer.children.type, 'ThemeProvider');
+    const inner = get(provider, 'ThemeProvider');
+    const result = renderToStaticMarkup(
+      React.createElement(
+        ThemeProvider,
+        { theme: { ...outer.theme, animation: { scale: 1 } } },
+        React.createElement(ThemeProvider, { theme: inner.theme }, React.createElement(probe)),
+      ),
+    );
+    assert.equal(result, reduce ? '0' : '1');
+  }
+});
+
+test('tuner keeps all weight controls when switching between presets, custom text and free mode', () => {
+  const sheet = mount('app/index', 'Tuner', { sheetId: 1 });
+  const props = {
+    initial: { topic: '', hub: '', values: [45, 30, 25], free: false, ai: false },
+    hubs: [{ id: 'h', title: 'Research' }],
+    items: [],
+  };
+  const render = () => sheet.render(props);
+  assert.equal(get(render(), 'Field').leading, 'tag-outline');
+  get(render(), 'Chip').onPress();
+  assert.equal(get(render(), 'Chip').selected, true);
+  assert.equal(get(render(), 'Field').value, 'Research');
+  get(render(), 'Field').onChangeText('Art');
+  assert.equal(get(render(), 'Chip').selected, false);
+  assert.equal(get(render(), 'Field').value, 'Art');
+  for (const mode of ['free', 'topic']) {
+    get(render(), 'SegmentedBar').onSelect(mode);
+    assert.equal(all(render(), 'Chip').length, mode === 'free' ? 0 : 1);
+    assert.equal(all(render(), 'Slider').length, 3);
+  }
+});
+
+test('the PDF jump control is between previous and next and paper reflow has direct appearance access', () => {
+  const sample = { ...item('1', 'paper'), pdfUri: 'file:///paper.pdf' };
+  const detail = mount('app/detail', 'ItemDetail', { item: sample });
+  assert.ok(all(detail.render({ id: '1' }), 'Btn').some((b) => b.label === 'Reading appearance'));
+  const pdf = mount('src/components/Reader', 'Reader', { styles: { header: { minHeight: 58 } } });
+  const tree = pdf.render({ item: sample, page: 1, initial: -1 });
+  const dock = get(tree, 'Row');
+  assert.deepEqual(
+    Array.from(dock.children.slice(0, 3), (b: any) => b.props.label || b.props.accessibilityLabel),
+    ['Previous page', 'Go to page', 'Next page'],
+  );
+});

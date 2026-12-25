@@ -4,10 +4,8 @@ import {
   View,
   StyleSheet,
   ScrollView,
-  Pressable,
   BackHandler,
   useWindowDimensions,
-  Switch,
   FlatList,
 } from 'react-native';
 import Animated, { useAnimatedStyle, withSpring } from 'react-native-reanimated';
@@ -17,27 +15,42 @@ import { hapticTick } from '../src/haptics';
 import { SPRING_SNAPPY, resolveRootTabSwipe } from '../src/motion';
 import Slider from '@react-native-community/slider';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { exampleText, itemCount, localized, shortDate, type Tr } from '../src/i18n';
+import { exampleText, localized, shortDate, type Tr } from '../src/i18n';
 import { hubTitle, notes, shelves, shelfLabels, type ShelfKey } from '../src/library';
 import { rankItems, defaults, type Tune, type Rank } from '../src/discovery';
+import { Chip, Switch, Surface } from 'react-native-paper';
+import { refreshSources } from '../src/refresh';
 import {
-  ArrowUpRight,
-  ChevronDown,
+  GlyphIcon,
   ChevronRight,
   RefreshCw,
-  LibraryBig,
   Orbit,
-  Newspaper,
-  Compass,
   Plus,
+  Laptop,
+  Rss,
+  Globe,
+  Phone,
+  Filter,
+  type Glyph,
 } from '../src/components/icons';
-import { store, generate, sync, uid, bridge } from '../src/runtime';
-import { type Hub, type Brief, type Source, type Item, extract, weights, content } from '../src/model';
+import { store, generate, uid } from '../src/runtime';
+import {
+  type Hub,
+  type Brief,
+  type Source,
+  type Item,
+  extract,
+  normalize,
+  content,
+} from '../src/model';
 import { seed } from '../src/db/seed';
 import {
   Screen,
   ScalePressable,
+  Medallion,
+  SettingsButton,
   ScrubTrack,
+  SegmentedBar,
   EdgeBack,
   useDirectionalSlide,
   T,
@@ -51,9 +64,42 @@ import {
   styles,
   useUI,
 } from '../src/components/ui';
-import { Badge, Card, useCardTray, Stream, Research, refreshSources } from '../src/components/Stream';
-import { Pair, Search, Settings } from '../src/components/Manage';
-const tabs = [Newspaper, Orbit, Compass, LibraryBig];
+import {
+  Badge,
+  Card,
+  useCardTray,
+  Stream,
+  Research,
+  SelectionHeader,
+  useItemSelection,
+  type Selection,
+} from '../src/components/Stream';
+import { Pair, Search, Group, Management } from '../src/components/Manage';
+const tabs: [Glyph, Glyph][] = [
+  ['newspaper-variant-outline', 'newspaper-variant'],
+  ['layers-outline', 'layers'],
+  ['compass-outline', 'compass'],
+  ['bookmark-box-multiple-outline', 'bookmark-box-multiple'],
+];
+function hubIcon(id: string): Glyph {
+  return id === 'systems' ? 'atom' : id === 'developers' ? 'code-tags' : 'layers-triple';
+}
+function sourceIcon(source: Source): Glyph {
+  switch (source.platform) {
+    case 'arxiv':
+      return 'school-outline';
+    case 'github':
+      return 'github';
+    case 'youtube':
+      return 'youtube';
+    case 'bilibili':
+      return 'television-play';
+    case 'podcast':
+      return 'headphones';
+    default:
+      return 'rss';
+  }
+}
 function TabButton({
   index,
   label,
@@ -68,7 +114,7 @@ function TabButton({
   onPress: () => void;
 }) {
   const { c, reduce } = useUI();
-  const Icon = tabs[index];
+
   const lift = useAnimatedStyle(() => ({
     transform: [{ scale: reduce ? 1 : withSpring(active ? 1.07 : 1, SPRING_SNAPPY) }],
   }));
@@ -84,25 +130,47 @@ function TabButton({
         minHeight: 56,
         alignItems: 'center',
         gap: 3,
-        backgroundColor: rail && active ? c.soft : undefined,
-        borderRadius: 14,
       }}
     >
-      <Animated.View style={lift}>
-        <Icon size={21} color={active ? c.accent : c.meta} />
+      <Animated.View
+        style={[
+          lift,
+          {
+            width: 64,
+            height: 32,
+            borderRadius: 16,
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: rail && active ? c.secondaryContainer : undefined,
+          },
+        ]}
+      >
+        <GlyphIcon
+          name={tabs[index][Number(active)]}
+          size={24}
+          color={active ? c.onSecondaryContainer : c.sub}
+        />
       </Animated.View>
-      <T size={12} center bold={active} color={active ? c.accent : c.meta}>
+      <T size={12} center bold color={active ? c.ink : c.sub}>
         {label}
       </T>
     </ScalePressable>
   );
 }
 export default function Home() {
-  const { c, revision, tr, pref, show, run, language, reduce } = useUI();
+  const { c, revision, tr, pref, show, run, language, reduce, episode, setMiniStackHeight } =
+    useUI();
   const insets = useSafeAreaInsets();
   const [tab, go] = useState(0),
-    [selected, select] = useState<string[]>(),
+    [selection, select] = useState<string[]>(),
     [sub, enter] = useState('');
+  const selected = React.useMemo(() => {
+    const ids = selection?.filter((id) => store.get(id));
+    return ids?.length ? ids : undefined;
+  }, [selection, revision]);
+  React.useEffect(() => {
+    if (selection && selection.length !== selected?.length) select(selected);
+  }, [selection, selected]);
   const items = React.useMemo(
     () => store.all<Item>('items').sort((a, b) => b.publishedAt.localeCompare(a.publishedAt)),
     [revision],
@@ -120,6 +188,18 @@ export default function Home() {
     [revision],
   );
   const { width } = useWindowDimensions();
+  // The space below the flexible content includes Mini, its margin, the tab
+  // bar (including wrapped labels) and the safe area, or just Mini on a rail.
+  const [rootHeight, setRootHeight] = useState(0);
+  const [contentHeight, setContentHeight] = useState(0);
+  const miniVisible = !!episode && !selected && !sub;
+  useFocusEffect(
+    React.useCallback(() => {
+      if (!miniVisible || !contentHeight) return;
+      setMiniStackHeight(rootHeight - contentHeight);
+      return () => setMiniStackHeight(0);
+    }, [miniVisible, rootHeight, contentHeight, setMiniStackHeight]),
+  );
   useFocusEffect(
     React.useCallback(() => {
       const b = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -150,47 +230,121 @@ export default function Home() {
   if (!store.pref('started', false))
     return (
       <Screen>
-        <View
-          style={{
-            flex: 1,
-            justifyContent: 'center',
-            padding: 28,
-            paddingBottom: 28 + insets.bottom,
-            gap: 15,
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={{
+            flexGrow: 1,
+            alignSelf: 'center',
+            width: '100%',
+            maxWidth: 500,
+            padding: 16,
+            paddingBottom: insets.bottom + 44,
+            gap: 20,
           }}
         >
-          <View style={{ position: 'absolute', top: 12, right: 18 }}>
+          <Row style={{ justifyContent: 'flex-end' }}>
             <Btn
               compact
-              bordered
+              tonal
+              icon={Globe}
               label={tr('中文 / EN', 'EN / 中文')}
               action={() => pref('language', language === 'zh-CN' ? 'en-US' : 'zh-CN')}
             />
+          </Row>
+          <View style={{ flex: 1, justifyContent: 'center' }}>
+            <Surface
+              elevation={0}
+              style={{
+                borderRadius: 28,
+                backgroundColor: c.surfaceContainerLow,
+                padding: 20,
+                gap: 18,
+              }}
+            >
+              <Row style={{ justifyContent: 'space-between' }}>
+                <View
+                  style={{
+                    width: 72,
+                    height: 72,
+                    borderRadius: 24,
+                    backgroundColor: c.primaryContainer,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Orbit size={42} color={c.onPrimaryContainer} />
+                </View>
+              </Row>
+              <View>
+                <Row style={{ gap: 10, flexWrap: 'wrap' }}>
+                  <T size={38} bold>
+                    Meridian
+                  </T>
+                  <Badge>v0.5.0</Badge>
+                </Row>
+                <T color={c.sub} size={14}>
+                  {tr(
+                    '聚合订阅、双语精读与桌面同步的研究助手',
+                    'Your pocket feed, bilingual reader & desktop research companion',
+                  )}
+                </T>
+              </View>
+              <View style={{ gap: 10, alignItems: 'flex-start' }}>
+                {[
+                  tr('全媒介订阅流', 'All your feeds'),
+                  tr('双语与论文精读', 'Bilingual reading'),
+                  tr('端到端加密同步', 'End-to-end encrypted sync'),
+                ].map((label, i) => (
+                  <Row
+                    key={i}
+                    style={{
+                      gap: 7,
+                      paddingHorizontal: 12,
+                      paddingVertical: 8,
+                      borderRadius: 999,
+                      backgroundColor: c.surfaceContainerHigh,
+                      maxWidth: '100%',
+                    }}
+                  >
+                    <GlyphIcon
+                      name={
+                        (
+                          ['newspaper-variant-outline', 'translate', 'shield-lock-outline'] as const
+                        )[i]
+                      }
+                      color={c.primary}
+                      size={18}
+                    />
+                    <T shrink size={13}>
+                      {label}
+                    </T>
+                  </Row>
+                ))}
+              </View>
+            </Surface>
           </View>
-          <Orbit size={42} color={c.signal} />
-          <T size={38} serif bold>
-            Meridian
-          </T>
-          <T size={13} mono color={c.meta}>
-            WORKBENCH / 0.4.1
-          </T>
-          <View style={{ height: 28 }} />
-          <Btn
-            label={tr('连接我的桌面', 'Connect my desktop')}
-            solid
-            action={() => show(<Pair />, true)}
-          />
-          <Btn
-            label={tr('先在手机使用', 'Start on this phone')}
-            active
-            action={() =>
-              run(async () => {
-                seed(store);
-                pref('started', true);
-              })
-            }
-          />
-        </View>
+          <View style={{ gap: 12 }}>
+            <Btn
+              hero
+              solid
+              icon={Laptop}
+              label={tr('连接我的桌面', 'Connect my desktop')}
+              action={() => show(<Pair />, true)}
+            />
+            <Btn
+              hero
+              active
+              icon={Phone}
+              label={tr('先在手机体验', 'Start on this phone')}
+              action={() =>
+                run(async () => {
+                  seed(store);
+                  pref('started', true);
+                })
+              }
+            />
+          </View>
+        </ScrollView>
       </Screen>
     );
   const rail = width >= 760;
@@ -208,9 +362,7 @@ export default function Home() {
     <View
       style={{
         width: rail ? 92 : undefined,
-        borderColor: c.line,
-        borderTopWidth: 1,
-        backgroundColor: c.surface,
+        backgroundColor: c.surfaceContainer,
         paddingBottom: insets.bottom,
       }}
     >
@@ -227,6 +379,7 @@ export default function Home() {
   return (
     <Screen>
       <View
+        onLayout={(e) => setRootHeight(e.nativeEvent.layout.height)}
         pointerEvents={sub ? 'none' : 'auto'}
         accessibilityElementsHidden={!!sub}
         importantForAccessibility={sub ? 'no-hide-descendants' : 'auto'}
@@ -235,19 +388,30 @@ export default function Home() {
         {rail && !selected && nav}
         <View style={[styles.fill, { paddingBottom: rail && !selected ? insets.bottom : 0 }]}>
           <GestureDetector gesture={rootPan}>
-            <Animated.View style={[styles.fill, slide]}>
+            <Animated.View
+              onLayout={(e) => setContentHeight(e.nativeEvent.layout.height)}
+              style={[styles.fill, slide]}
+            >
               {tab === 0 ? (
                 <Stream items={items} sources={sources} selected={selected} select={select} />
               ) : tab === 1 ? (
-                <ScrollView contentContainerStyle={styles.pad}>
-                  <Row>
-                    <T flex size={20} bold>
+                <ScrollView
+                  showsVerticalScrollIndicator={false}
+                  stickyHeaderIndices={[0]}
+                  contentContainerStyle={{ paddingHorizontal: 14, gap: 6, paddingBottom: 24 }}
+                >
+                  <Row style={{ backgroundColor: c.canvas, paddingVertical: 4 }}>
+                    <T flex size={24} bold>
                       {labels[1]}
                     </T>
                     <Btn
-                      label={tr('+ 新建', '+ New')}
+                      icon={Plus}
+                      active
+                      compact
+                      label={tr('新建', 'New')}
                       action={() => show(<HubEditor sources={sources} />, true)}
                     />
+                    <SettingsButton />
                   </Row>
                   {hubs.map((h) => {
                     const members = sources.filter((s) => h.sourceIds.includes(s.id));
@@ -261,42 +425,101 @@ export default function Home() {
                         accessibilityRole="button"
                         onPress={() => enter(h.id)}
                         style={{
-                          gap: 8,
-                          backgroundColor: c.surface,
-                          borderWidth: 1,
-                          borderColor: c.line,
-                          borderRadius: 10,
-                          padding: 14,
-                          marginVertical: 5,
+                          gap: 14,
+                          backgroundColor: c.surfaceContainerLow,
+                          borderRadius: 24,
+                          padding: 18,
+                          marginVertical: 4,
                         }}
                       >
-                        <Row style={{ gap: 8 }}>
-                          <T bold flex size={17}>
+                        <Row style={{ gap: 10 }}>
+                          <Medallion
+                            size={42}
+                            radius={15}
+                            icon={hubIcon(h.id)}
+                            bg={h.id === 'developers' ? c.tertiaryContainer : c.primaryContainer}
+                            fg={
+                              h.id === 'developers' ? c.onTertiaryContainer : c.onPrimaryContainer
+                            }
+                          />
+                          <T bold flex size={18}>
                             {hubTitle(h, tr)}
                           </T>
-                          <Badge signal={!!unread}>{tr(unread + ' 未读', unread + ' unread')}</Badge>
-                          <ChevronRight size={17} color={c.meta} />
+                          <ChevronRight size={22} color={c.sub} />
                         </Row>
-                        <T size={14} lines={2} color={c.sub}>
-                          {[
-                            tr(h.sourceIds.length + ' 个来源', h.sourceIds.length + ' sources'),
-                            ...members.map((s) => s.title),
-                          ].join(' · ')}
-                        </T>
-                        <T size={12} mono color={c.meta}>
-                          {latest
-                            ? tr('最近简报 · ', 'Latest briefing · ') +
-                              shortDate(latest.createdAt, language)
-                            : tr('暂无简报', 'No briefings yet')}
-                        </T>
+                        <Row style={{ gap: 6, flexWrap: 'wrap' }}>
+                          {members.slice(0, 4).map((m) => (
+                            <Row
+                              key={m.id}
+                              style={{
+                                gap: 4,
+                                borderRadius: 999,
+                                paddingHorizontal: 9,
+                                paddingVertical: 5,
+                                maxWidth: '100%',
+                                backgroundColor: c.surfaceContainerHigh,
+                              }}
+                            >
+                              <GlyphIcon name={sourceIcon(m)} size={15} color={c.primary} />
+                              <T size={12} shrink color={c.sub}>
+                                {m.title}
+                              </T>
+                            </Row>
+                          ))}
+                          {members.length > 4 && <Badge>{'+' + (members.length - 4)}</Badge>}
+                        </Row>
+                        <Row style={{ gap: 6 }}>
+                          <GlyphIcon name="notebook-outline" size={18} color={c.meta} />
+                          <T flex size={13} color={c.meta}>
+                            {latest
+                              ? tr('最近简报 · ', 'Latest · ') +
+                                shortDate(latest.createdAt, language)
+                              : tr('暂无简报', 'No briefings yet')}
+                          </T>
+                          <Badge signal={!!unread}>
+                            {tr(unread + ' 未读', unread + ' unread')}
+                          </Badge>
+                        </Row>
                       </ScalePressable>
                     );
                   })}
+                  <ScalePressable
+                    onPress={() => show(<HubEditor sources={sources} />, true)}
+                    style={[
+                      styles.row,
+                      {
+                        gap: 12,
+                        borderRadius: 24,
+                        borderWidth: 1,
+                        borderColor: c.outline,
+                        borderStyle: 'dashed',
+                        padding: 18,
+                        marginVertical: 6,
+                        backgroundColor: c.surfaceContainerLow,
+                      },
+                    ]}
+                  >
+                    <Medallion icon="plus" />
+                    <View style={styles.fill}>
+                      <T bold color={c.primary}>
+                        {tr('创建新兴趣点', 'Create a hub')}
+                      </T>
+                      <T size={13} color={c.sub}>
+                        {tr('聚合跨平台来源与定期简报', 'Group sources and read regular briefings')}
+                      </T>
+                    </View>
+                  </ScalePressable>
                 </ScrollView>
               ) : tab === 2 ? (
-                <Discover items={items} hubs={hubs} sources={sources} />
+                <Discover
+                  selected={selected}
+                  select={select}
+                  items={items}
+                  hubs={hubs}
+                  sources={sources}
+                />
               ) : (
-                <Library items={items} sources={sources} briefs={briefs} enter={enter} />
+                <Library items={items} briefs={briefs} enter={enter} />
               )}
             </Animated.View>
           </GestureDetector>
@@ -323,7 +546,13 @@ export default function Home() {
                 header={<HubHead hub={hub} items={items} sources={sources} />}
               />
             ) : (
-              <Shelf name={sub as ShelfKey} items={items} briefs={briefs} />
+              <Shelf
+                selected={selected}
+                select={select}
+                name={sub as ShelfKey}
+                items={items}
+                briefs={briefs}
+              />
             )}
             {selected && <Research ids={selected} done={() => select(undefined)} />}
           </EdgeBack>
@@ -342,6 +571,7 @@ export function HubEditor({ sources, existing }: { sources: Source[]; existing?:
       {sources.map((s) => (
         <Line
           key={s.id}
+          icon="rss"
           label={s.title}
           active={ids.includes(s.id)}
           action={() => choose(ids.includes(s.id) ? ids.filter((v) => v !== s.id) : [...ids, s.id])}
@@ -359,7 +589,11 @@ export function HubEditor({ sources, existing }: { sources: Source[]; existing?:
             for (const s of sources) {
               if (ids.includes(s.id) === !!existing?.sourceIds.includes(s.id)) continue;
               if (s.feedUrl && !store.pref('remote-source:' + s.id, false))
-                store.enqueue('subscribeSource', { sourceId: s.id, url: s.feedUrl, title: s.title });
+                store.enqueue('subscribeSource', {
+                  sourceId: s.id,
+                  url: s.feedUrl,
+                  title: s.title,
+                });
               store.enqueue('hubMembership', {
                 hubId: id,
                 sourceId: s.id,
@@ -400,6 +634,7 @@ function BriefCard({ b }: { b: Brief }) {
       {b.citations?.map((v, i) => (
         <Line
           key={i}
+          icon="book-open-outline"
           label={'[' + (i + 1) + '] ' + citationTitle(v.itemId)}
           action={() => open(v.itemId, b.id === 'demo-brief' ? 2 : 0)}
         />
@@ -439,6 +674,7 @@ function HubHead({ hub, items, sources }: { hub: Hub; items: Item[]; sources: So
   return (
     <View style={styles.pad}>
       <Line
+        icon="layers-edit"
         label={
           sources
             .filter((s) => hub.sourceIds.includes(s.id))
@@ -489,80 +725,141 @@ async function discover(tune: Tune, items: Item[], hubs: Hub[], tr: Tr) {
   }
   return { tune, rows };
 }
+const axisIcons: Glyph[] = ['layers-triple-outline', 'clock-fast', 'compass-outline'];
 function Tuner({ initial, items, hubs }: { initial: Tune; items: Item[]; hubs: Hub[] }) {
-  const { c, run, pref, close, tr } = useUI();
+  const { c, run, pref, close, tr, sheetId, scale } = useUI();
   const [draft, set] = useState(initial);
   const patch = (v: Partial<Tune>) => set({ ...draft, ...v });
   const selectedHub = hubs.find((h) => h.id === draft.hub);
   const axes = [tr('深度', 'Depth'), tr('时效', 'Recency'), tr('破圈', 'Novelty')];
   async function apply() {
     pref('discovery', await discover(draft, items, hubs, tr));
-    close();
+    close(sheetId);
   }
   return (
     <Panel title={tr('调整探索算法', 'Tune Discover')}>
-      <Row>
-        <Btn
-          grow
-          active={!draft.free}
-          label={tr('话题定向', 'Topic')}
-          action={() => patch({ free: false })}
-        />
-        <Btn
-          grow
-          active={draft.free}
-          label={tr('无预设破圈', 'Explore freely')}
-          action={() => patch({ free: true })}
-        />
-      </Row>
+      <SegmentedBar
+        checkedTrack
+        items={[
+          { key: 'topic', label: tr('话题定向', 'Topic'), icon: 'target' },
+          { key: 'free', label: tr('无预设破圈', 'Explore freely'), icon: 'compass-outline' },
+        ]}
+        activeKey={draft.free ? 'free' : 'topic'}
+        onSelect={(k) => patch({ free: k === 'free' })}
+      />
       {!draft.free && (
         <>
           <Field
+            leading="tag-outline"
             placeholder={tr('自定义话题', 'Custom topic')}
             value={selectedHub ? hubTitle(selectedHub, tr) : draft.topic}
             onChangeText={(topic) => patch({ topic, hub: '' })}
           />
-          {hubs.map((h) => (
-            <Btn
-              key={h.id}
-              active={draft.hub === h.id}
-              label={hubTitle(h, tr)}
-              action={() => patch({ hub: h.id, topic: hubTitle(h, tr) })}
-            />
-          ))}
+          {!!hubs.length && (
+            <Row style={{ gap: 6, flexWrap: 'wrap', paddingVertical: 4 }}>
+              {hubs.map((h) => {
+                const active = draft.hub === h.id;
+                const color = active ? c.onSecondaryContainer : c.sub;
+                return (
+                  <Chip
+                    key={h.id}
+                    selected={active}
+                    showSelectedCheck={false}
+                    accessibilityLabel={hubTitle(h, tr)}
+                    icon={() => (
+                      <GlyphIcon name={active ? 'check' : hubIcon(h.id)} size={17} color={color} />
+                    )}
+                    onPress={() =>
+                      patch(active ? { hub: '', topic: '' } : { hub: h.id, topic: hubTitle(h, tr) })
+                    }
+                    hitSlop={{ top: 4, bottom: 4 }}
+                    style={{
+                      maxWidth: '100%',
+                      borderRadius: 999,
+                      backgroundColor: active ? c.secondaryContainer : c.surfaceContainerHigh,
+                      borderColor: active ? c.primary : c.outlineVariant,
+                    }}
+                    textStyle={{
+                      fontSize: 13 * scale,
+                      lineHeight: 20 * scale,
+                      color,
+                      marginLeft: 5,
+                      marginRight: 10,
+                    }}
+                  >
+                    {hubTitle(h, tr)}
+                  </Chip>
+                );
+              })}
+            </Row>
+          )}
         </>
       )}
-      <T mono color={c.accent}>
-        {weights(draft.values, tr)}
-      </T>
-      {draft.values.map((x, i) => (
-        <Row key={i}>
-          <T>{axes[i]}</T>
-          <Slider
-            style={{ height: 48, flex: 1 }}
-            accessibilityLabel={axes[i]}
-            minimumTrackTintColor={c.signal}
-            thumbTintColor={c.signal}
-            maximumValue={100}
-            step={1}
-            value={x}
-            onValueChange={(n) => patch({ values: draft.values.map((v, j) => (j === i ? n : v)) })}
-          />
-        </Row>
-      ))}
+      <View>
+        {draft.values.map((x, i) => (
+          <Row key={i} style={{ gap: 6 }}>
+            <GlyphIcon name={axisIcons[i]} size={20} color={c.primary} />
+            <T bold size={14}>
+              {axes[i]}
+            </T>
+            <Slider
+              style={{ height: 48, flex: 1 }}
+              accessibilityLabel={axes[i]}
+              minimumTrackTintColor={c.signal}
+              maximumTrackTintColor={c.outlineVariant}
+              thumbTintColor={c.signal}
+              maximumValue={100}
+              step={1}
+              value={x}
+              onValueChange={(n) =>
+                set((v) => ({ ...v, values: v.values.map((weight, j) => (j === i ? n : weight)) }))
+              }
+            />
+            <View
+              style={{
+                borderRadius: 999,
+                paddingHorizontal: 9,
+                paddingVertical: 4,
+                minWidth: 54,
+                backgroundColor: c.primaryContainer,
+              }}
+            >
+              <T bold center size={13} color={c.onPrimaryContainer}>
+                {Math.round(normalize(draft.values)[i] * 100)}%
+              </T>
+            </View>
+          </Row>
+        ))}
+      </View>
       <Row>
         <T flex>{tr('AI 筛选', 'AI filter')}</T>
-        <Switch value={draft.ai} onValueChange={(ai) => patch({ ai })} />
+        <Switch
+          accessibilityLabel={tr('AI 筛选', 'AI filter')}
+          value={draft.ai}
+          onValueChange={(ai) => patch({ ai })}
+        />
       </Row>
-      <Btn label={tr('应用并刷新', 'Apply & refresh')} solid action={() => run(apply)} />
+      <Btn
+        icon={RefreshCw}
+        label={tr('应用并刷新', 'Apply & refresh')}
+        solid
+        action={() => run(apply)}
+      />
     </Panel>
   );
 }
-function Discover({ items, hubs, sources }: { items: Item[]; hubs: Hub[]; sources: Source[] }) {
-  const { tr, c, show, run, pref, busy } = useUI();
+function Discover({
+  items,
+  hubs,
+  sources,
+  selected,
+  select,
+}: Selection & { items: Item[]; hubs: Hub[]; sources: Source[] }) {
+  const { tr, c, show, run, pref, busy, theme } = useUI();
   const tray = useCardTray();
+  const toggleItem = useItemSelection(selected, select);
   const [filtered, toggle] = useState(false);
-  React.useEffect(tray.closeTrays, [filtered]);
+  React.useEffect(tray.closeTrays, [filtered, selected]);
   const saved = store.pref<{ tune: Tune; rows: Rank[] } | null>('discovery', null);
   const tune = saved?.tune ?? defaults;
   const byId = new Map(items.map((i) => [i.id, i]));
@@ -584,35 +881,100 @@ function Discover({ items, hubs, sources }: { items: Item[]; hubs: Hub[]; source
     );
   return (
     <>
-      <Row style={{ minHeight: 48, paddingLeft: 16, paddingRight: 6 }}>
-        <T bold flex size={20}>
-          {tr('探索', 'Discover')}
-        </T>
-        <Btn icon={RefreshCw} label={tr('刷新', 'Refresh')} disabled={!!busy} action={refresh} />
-      </Row>
-      <Pressable
-        accessibilityRole="button"
-        style={[styles.row, { minHeight: 48, gap: 6, paddingHorizontal: 16, backgroundColor: c.soft }]}
-        onPress={() => show(<Tuner initial={tune} items={items} hubs={hubs} />, 'half')}
-      >
-        <T flex mono size={13} color={c.accent}>
-          {tune.free ? tr('无预设破圈', 'Explore') : tr('话题探索', 'Topic')} ·{' '}
-          {weights(tune.values, tr)}
-        </T>
-        <ChevronDown size={18} color={c.accent} />
-      </Pressable>
-      <View style={{ alignSelf: 'flex-start', marginVertical: 8, marginHorizontal: 16 }}>
-        <Btn
-          bordered
-          compact
-          active={filtered}
-          trailing={filtered ? ChevronDown : ChevronRight}
-          label={tr('已过滤项 · ', 'Filtered out · ') + rows.filter((r) => r.filtered).length}
-          action={() => toggle(!filtered)}
-        />
-      </View>
+      {selected ? (
+        <SelectionHeader selected={selected} select={select} />
+      ) : (
+        <>
+          <Row style={{ minHeight: 48, paddingLeft: 16, paddingRight: 6 }}>
+            <T bold flex size={24}>
+              {tr('探索', 'Discover')}
+            </T>
+            <Btn
+              iconOnly
+              icon={RefreshCw}
+              label={tr('刷新', 'Refresh')}
+              disabled={!!busy}
+              action={refresh}
+            />
+            <SettingsButton />
+          </Row>
+          <ScalePressable
+            style={{
+              marginHorizontal: 14,
+              marginVertical: 6,
+              gap: 12,
+              padding: 16,
+              backgroundColor: c.secondaryContainer,
+              borderRadius: 22,
+            }}
+            onPress={() => show(<Tuner initial={tune} items={items} hubs={hubs} />)}
+          >
+            <Row style={{ gap: 8 }}>
+              <GlyphIcon
+                name={tune.free ? 'compass-outline' : 'target'}
+                color={c.onSecondaryContainer}
+                size={24}
+              />
+              <T bold flex size={17} color={c.onSecondaryContainer}>
+                {tune.free ? tr('无预设破圈', 'Explore freely') : tr('话题探索', 'Topic discovery')}
+              </T>
+              <Row
+                style={{
+                  gap: 6,
+                  paddingHorizontal: 14,
+                  minHeight: 36,
+                  borderRadius: 999,
+                  backgroundColor: c.primary,
+                }}
+              >
+                <GlyphIcon name="tune-variant" size={18} color={c.onPrimary} />
+                <T size={14} bold color={c.onPrimary}>
+                  {tr('调节', 'Tune')}
+                </T>
+              </Row>
+            </Row>
+            <Row style={{ gap: 6, flexWrap: 'wrap' }}>
+              {normalize(tune.values).map((v, i) => (
+                <Row
+                  key={i}
+                  style={{
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: c.outline,
+                    backgroundColor:
+                      theme === 'dark' ? c.surfaceContainerHighest : c.surfaceContainerLowest,
+                  }}
+                >
+                  <GlyphIcon name={axisIcons[i]} size={15} color={c.primary} />
+                  <T size={12} bold color={c.sub}>
+                    {[tr('深度', 'Depth'), tr('时效', 'Recency'), tr('破圈', 'Novelty')][i] +
+                      ' ' +
+                      Math.round(v * 100) +
+                      '%'}
+                  </T>
+                </Row>
+              ))}
+            </Row>
+          </ScalePressable>
+          <View style={{ alignSelf: 'flex-start', marginVertical: 4, marginHorizontal: 14 }}>
+            <Btn
+              tonal
+              compact
+              active={filtered}
+              icon={Filter}
+              label={tr('已过滤项 · ', 'Filtered out · ') + rows.filter((r) => r.filtered).length}
+              action={() => toggle(!filtered)}
+            />
+          </View>
+        </>
+      )}
       <FlatList
+        showsVerticalScrollIndicator={false}
         onScrollBeginDrag={tray.closeTrays}
+        contentContainerStyle={{ paddingBottom: selected ? 136 : 24 }}
         data={rows.filter((r) => r.filtered === filtered)}
         keyExtractor={(r) => r.id}
         renderItem={({ item: r }) => {
@@ -620,8 +982,12 @@ function Discover({ items, hubs, sources }: { items: Item[]; hubs: Hub[]; source
           return (
             <Card
               tray={tray}
+              selected={selected}
+              toggle={toggleItem}
               item={byId.get(r.id)!}
-              why={r.filtered && r.why ? localized(r.why, tr) : tr('匹配 · 综合 ', 'Score ') + score}
+              why={
+                r.filtered && r.why ? localized(r.why, tr) : tr('匹配 · 综合 ', 'Score ') + score
+              }
             />
           );
         }}
@@ -639,79 +1005,12 @@ function Discover({ items, hubs, sources }: { items: Item[]; hubs: Hub[]; source
   );
 }
 
-function ledger(items: Item[], tr: Tr) {
-  const cached = items.filter((i) => i.pdfUri).length;
-  return [
-    tr('1. 公开网络 · ', '1. Public network · ') + localized(store.pref('publicState', '尚未刷新'), tr),
-    tr('2. 桌面桥接 · ', '2. Desktop bridge · ') +
-      localized(store.pref('bridgeState', bridge() ? '待同步' : '未配对'), tr),
-    tr('3. 本地缓存 · ', '3. Local cache · ') + itemCount(items.length, tr) + ' / ' + cached + ' PDF',
-  ];
-}
-function Diagnostics({ sources }: { sources: Source[] }) {
-  const { c, run, tr } = useUI();
-  const n = store.pending().length,
-    failures = store.failures();
-  const types: Record<string, string> = {
-    setStarred: tr('星标', 'Star'),
-    setRead: tr('阅读状态', 'Read status'),
-    captureUrl: tr('收录', 'Capture'),
-    setDesktopQueue: tr('桌面队列', 'Desktop queue'),
-    subscribeSource: tr('订阅', 'Subscribe'),
-    hubMembership: tr('兴趣点来源', 'Hub sources'),
-    playbackCheckpoint: tr('播放进度', 'Playback position'),
-  };
-  return (
-    <Panel title={tr('同步诊断', 'Sync Diagnostics')}>
-      {ledger(store.all<Item>('items'), tr).map((s) => (
-        <T key={s}>{s}</T>
-      ))}
-      <T>
-        {tr(
-          '待同步 ' + n + ' 项 · 需处理 ' + failures.length + ' 项',
-          n + ' pending · ' + failures.length + ' need attention',
-        )}
-      </T>
-      {failures.map((r) => (
-        <T key={r.operationId} color={c.caution}>
-          {types[JSON.parse(r.data).kind] ?? tr('同步', 'Sync')} · {localized(r.reason, tr)}
-        </T>
-      ))}
-      {failures.length > 0 && (
-        <Btn
-          label={tr('重试失败项', 'Retry failed items')}
-          action={() =>
-            run(async () => {
-              store.retry();
-              await sync();
-            })
-          }
-        />
-      )}
-      <Btn label={tr('同步桌面', 'Sync desktop')} action={() => run(sync)} />
-      <Btn
-        label={tr('刷新公开源', 'Refresh public feeds')}
-        action={() => run(() => refreshSources(sources))}
-      />
-      {store.all<Source>('sources').map((s) =>
-        s.error ? (
-          <T key={s.id}>
-            {s.title} · {localized(s.error, tr)}
-          </T>
-        ) : null,
-      )}
-    </Panel>
-  );
-}
-
 function Library({
   items,
-  sources,
   briefs,
   enter,
 }: {
   items: Item[];
-  sources: Source[];
   briefs: Brief[];
   enter: (s: ShelfKey) => void;
 }) {
@@ -723,91 +1022,109 @@ function Library({
     ['pdf', 'notes'],
   ];
   return (
-    <ScrollView contentContainerStyle={{ paddingHorizontal: 16, gap: 8 }}>
-      <Row>
-        <T size={21} bold flex>
+    <ScrollView
+      showsVerticalScrollIndicator={false}
+      stickyHeaderIndices={[0]}
+      contentContainerStyle={{
+        width: '100%',
+        maxWidth: 780,
+        alignSelf: 'center',
+        paddingHorizontal: 14,
+        gap: 12,
+        paddingBottom: 24,
+      }}
+    >
+      <Row style={{ backgroundColor: c.canvas, paddingVertical: 4 }}>
+        <T size={24} bold flex>
           {tr('资料库', 'Library')}
         </T>
         <Btn
-          label={tr('添加订阅', 'Add feed')}
-          icon={Plus}
+          active
+          compact
+          label={tr('订阅', 'Subscribe')}
+          icon={Rss}
           action={() => show(<Search manage />, true)}
         />
+        <SettingsButton />
       </Row>
-      <View
-        style={{
-          backgroundColor: c.surface,
-          padding: 14,
-          gap: 9,
-          borderColor: c.line,
-          borderWidth: 1,
-          borderRadius: 10,
-        }}
-      >
-        {ledger(items, tr).map((s) => (
-          <T key={s} mono size={13} color={c.sub}>
-            {s}
-          </T>
-        ))}
-      </View>
       {groups.map((group) => (
-        <Row key={group[0]} style={{ gap: 8, alignItems: 'stretch' }}>
+        <Row key={group[0]} style={{ gap: 12, alignItems: 'stretch' }}>
           {group.map((key) => {
             const count = key === 'notes' ? briefs.length + notes(store).length : data[key].length;
+            const icons = {
+              starred: 'star',
+              desktop: 'laptop',
+              pdf: 'file-download-outline',
+              notes: 'notebook-edit-outline',
+            } as const;
             return (
               <ScalePressable
                 key={key}
-                accessibilityRole="button"
                 onPress={() => enter(key)}
                 style={{
                   flex: 1,
-                  minHeight: 84,
-                  gap: 8,
-                  justifyContent: 'space-between',
-                  borderWidth: 1,
-                  borderColor: c.line,
-                  borderRadius: 10,
-                  padding: 12,
-                  backgroundColor: c.panel,
+                  minHeight: 116,
+                  gap: 14,
+                  borderRadius: 22,
+                  padding: 16,
+                  backgroundColor: c.surfaceContainerLow,
                 }}
               >
-                <Row style={{ gap: 4, alignItems: 'flex-start' }}>
-                  <T bold flex size={14}>
-                    {labels[key]}
+                <Row style={{ gap: 8, justifyContent: 'space-between' }}>
+                  <Medallion
+                    size={40}
+                    icon={icons[key]}
+                    bg={
+                      key === 'pdf'
+                        ? c.tertiaryContainer
+                        : key === 'desktop'
+                          ? c.secondaryContainer
+                          : c.primaryContainer
+                    }
+                    fg={
+                      key === 'pdf'
+                        ? c.onTertiaryContainer
+                        : key === 'desktop'
+                          ? c.onSecondaryContainer
+                          : c.onPrimaryContainer
+                    }
+                  />
+                  <T size={22} bold shrink>
+                    {count}
                   </T>
-                  <ArrowUpRight size={16} color={c.meta} />
                 </Row>
-                <T size={12} mono color={c.meta}>
-                  {itemCount(count, tr)}
+                <T size={15} bold>
+                  {labels[key]}
                 </T>
               </ScalePressable>
             );
           })}
         </Row>
       ))}
-      <Line
-        label={tr('订阅与账号', 'Subscriptions & Feeds')}
-        action={() => show(<Search manage />, true)}
-      />
-      <Line
-        label={tr('同步诊断', 'Sync Diagnostics')}
-        action={() => show(<Diagnostics sources={sources} />, true)}
-      />
-      <Line label={tr('桌面配对', 'Desktop Pairing')} action={() => show(<Pair />, true)} />
-      <Line
-        label={tr('外观、语言与 AI 设置', 'Appearance, Language & AI')}
-        action={() => show(<Settings />, true)}
-      />
+      <Group>
+        <Management library />
+      </Group>
     </ScrollView>
   );
 }
-function Shelf({ name, items, briefs }: { name: ShelfKey; items: Item[]; briefs: Brief[] }) {
+function Shelf({
+  name,
+  items,
+  briefs,
+  selected,
+  select,
+}: Selection & { name: ShelfKey; items: Item[]; briefs: Brief[] }) {
   const { tr } = useUI();
   const insets = useSafeAreaInsets();
   const tray = useCardTray(32);
+  const toggle = useItemSelection(selected, select);
+  React.useEffect(tray.closeTrays, [selected]);
   if (name === 'notes')
     return (
-      <ScrollView contentContainerStyle={[styles.pad, { gap: 8, paddingBottom: insets.bottom }]}>
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={[styles.pad, { gap: 8, paddingBottom: insets.bottom }]}
+      >
         {briefs.map((b) => (
           <BriefCard b={b} key={b.id} />
         ))}
@@ -817,13 +1134,19 @@ function Shelf({ name, items, briefs }: { name: ShelfKey; items: Item[]; briefs:
       </ScrollView>
     );
   return (
-    <FlatList
-      onScrollBeginDrag={tray.closeTrays}
-      data={shelves(items)[name]}
-      keyExtractor={(i) => i.id}
-      contentContainerStyle={{ paddingBottom: insets.bottom }}
-      renderItem={({ item }) => <Card tray={tray} item={item} />}
-      ListEmptyComponent={<T>{tr('暂无条目', 'No items yet')}</T>}
-    />
+    <>
+      <SelectionHeader selected={selected} select={select} />
+      <FlatList
+        showsVerticalScrollIndicator={false}
+        onScrollBeginDrag={tray.closeTrays}
+        data={shelves(items)[name]}
+        keyExtractor={(i) => i.id}
+        contentContainerStyle={{ paddingBottom: insets.bottom + (selected ? 104 : 0) }}
+        renderItem={({ item }) => (
+          <Card tray={tray} item={item} selected={selected} toggle={toggle} />
+        )}
+        ListEmptyComponent={<T>{tr('暂无条目', 'No items yet')}</T>}
+      />
+    </>
   );
 }

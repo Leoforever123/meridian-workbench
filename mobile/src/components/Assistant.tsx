@@ -1,10 +1,11 @@
+import { Typography } from './Preferences';
 import React, { useState, useRef } from 'react';
 import { View, ScrollView } from 'react-native';
 import { cached, type Scope, contextKey, quickPrompts, type Item } from '../model';
-import { ChevronDown } from './icons';
+import { ChevronDown, Ask, Sparkles } from './icons';
 import { exampleText, selectedLabel, tagLabel } from '../i18n';
 import { store, generate, evidence, type Result } from '../runtime';
-import { Btn, Field, T, Row, useUI, styles, Panel, Line } from './ui';
+import { Btn, Field, T, Row, useUI, styles, Panel } from './ui';
 
 type Turn = Result & {
   suppliedPageNumbers?: number[];
@@ -35,7 +36,10 @@ export function Assistant({
   function read(k: string) {
     const memory = live.current.get(k);
     if (memory) return memory;
-    const row = store.db.getFirstSync<{ data: string }>('SELECT data FROM conversations WHERE id=?', k);
+    const row = store.db.getFirstSync<{ data: string }>(
+      'SELECT data FROM conversations WHERE id=?',
+      k,
+    );
     const value: { draft: string; turns: Turn[] } = row
       ? JSON.parse(row.data)
       : { draft: '', turns: [] };
@@ -108,6 +112,7 @@ export function Assistant({
       <View onLayout={(e) => onHeaderHeight?.(e.nativeEvent.layout.height)}>
         <Row style={{ flexWrap: 'wrap' }}>
           <Btn
+            icon={Ask}
             trailing={ChevronDown}
             label={tr('追问 · ', 'Ask · ') + ctx.label}
             action={() => toggle(!menu)}
@@ -158,6 +163,7 @@ export function Assistant({
         )}
       </View>
       <ScrollView
+        showsVerticalScrollIndicator={false}
         ref={history}
         keyboardShouldPersistTaps="handled"
         style={styles.fill}
@@ -168,7 +174,8 @@ export function Assistant({
             <Btn
               key={prompt}
               compact
-              bordered
+              tonal
+              icon={Sparkles}
               label={prompt}
               disabled={!!loading}
               action={() => send(prompt)}
@@ -192,7 +199,9 @@ export function Assistant({
                     label={
                       label +
                       ' ' +
-                      (cited ? exampleText(cited, cited.title, tr) : tr('来源已移除', 'Source removed'))
+                      (cited
+                        ? exampleText(cited, cited.title, tr)
+                        : tr('来源已移除', 'Source removed'))
                     }
                     action={() =>
                       cite(id, ctx, (scope) => <Assistant initial={scope} onPage={onPage} />)
@@ -208,7 +217,7 @@ export function Assistant({
                 <View style={{ alignSelf: 'flex-start' }}>
                   <Btn
                     compact
-                    bordered
+                    tonal
                     label={'[p. ' + v.scope.page + ']'}
                     action={() => onPage(v.scope.page!, v.scope, v.suppliedPageNumbers!)}
                   />
@@ -246,36 +255,10 @@ export function Assistant({
   );
 }
 export function Appearance() {
-  const { theme, pref, scale, tr } = useUI();
+  const { tr } = useUI();
   return (
     <Panel title={tr('阅读外观', 'Reading appearance')}>
-      <Row>
-        {(['dark', 'paper', 'matcha'] as const).map((v, n) => (
-          <Btn
-            key={v}
-            active={theme === v}
-            grow
-            label={[tr('曜黑', 'Dark'), tr('纸张', 'Paper'), tr('抹茶', 'Matcha')][n]}
-            action={() => pref('theme', v)}
-          />
-        ))}
-      </Row>
-      <Row>
-        {[0.9, 1, 1.15, 1.3, 1.5].map((n) => (
-          <Btn
-            key={n}
-            grow
-            active={scale === n}
-            label={Math.round(100 * n) + '%'}
-            action={() => pref('scale', n)}
-          />
-        ))}
-      </Row>
-      <Line
-        label={tr('正文衬线', 'Serif body text')}
-        value={store.pref('serif', true) ? tr('开', 'On') : tr('关', 'Off')}
-        action={() => pref('serif', !store.pref('serif', true))}
-      />
+      <Typography />
     </Panel>
   );
 }
