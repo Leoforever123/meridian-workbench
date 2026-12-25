@@ -16,10 +16,10 @@
 - **Domain Vocabulary**: Sovereign ledger, frequency tuner, USENIX proceedings monograph, broadcast wire, persistent media stage, timestamp cue.
 - **Color World**:
   - *Obsidian Studio (Default Dark)*: Anodized carbon (`#0c0d10`), graphite card slate (`#121419`), elevated popover slate (`#181b22`), inset etched well (`#08090c`), titanium hairline (`rgba(255, 255, 255, 0.07)`), editorial vermilion-amber (`#e07a47`), verified sage (`#52b788`), crisp parchment ink (`#f0f2f7`).
-  - *Archival Broadsheet (Daytime Reading Light)*: Unbleached cotton paper (`#f5f3ed`), warm sheet (`#fcfbf8`), crisp popover white (`#ffffff`), inset margin well (`#ebe8df`), ink hairline (`rgba(23, 24, 28, 0.09)`), burnt sienna mark (`#c85a28`), deep press ink (`#15161a`).
+  - *Archival Broadsheet (Daytime Reading Light)*: Unbleached cotton paper (`#f5f3ed`), warm sheet (`#fcfbf8`), crisp popover white (`#ffffff`), inset margin well (`#ebe8df`), ink hairline (`rgba(23, 24, 28, 0.09)`), burnt sienna mark (`#943a14`), deep press ink (`#15161a`).
 - **Signature Element**: **The Algorithm Sovereignty Tuner & Dual-Mode Stage Bar** — in Discovery, a precision instrument strip with live simplex-normalized tabular readouts (`DEPTH 0.45 · RECENCY 0.30 · SERENDIPITY 0.25`) and explicit mode switch (`Topic-Guided` vs `Zero-Topic Serendipity`); in the Stage header, a 1-click toggle between **Editorial Reader / Digest** and **Isolated Native Chromium (`persist:meridian-media` or `meridian-pdf-ephemeral`)** alongside honest provenance badges (`Live DSH`, `Local Extractive`, `PDF Full-Text Grounded`, `Abstract-Only Preview`).
 - **Rejected AI Defaults**:
-  1. *Rejected*: Generic indigo/purple SaaS gradients → *Replaced with*: Monochromatic carbon/paper surfaces + a single semantic vermilion-amber signal accent (`#e07a47` / `#c85a28`).
+  1. *Rejected*: Generic indigo/purple SaaS gradients → *Replaced with*: Monochromatic carbon/paper surfaces + a single semantic vermilion-amber signal accent (`#e07a47` / `#943a14`).
   2. *Rejected*: Equal-card Bento dashboard → *Replaced with*: Asymmetric **4-zone responsive workbench** (`204px` Rail · `324px` Stream · `minmax(480px, 1fr)` Stage · `340px` Collapsible Copilot = `1348px` total 4-pane fit on `1440px` screens).
   3. *Rejected*: Sluggish animations on keyboard list stepping → *Replaced with*: **0ms instant keyboard navigation**, crisp `140ms cubic-bezier(0.23, 1, 0.32, 1)` tactile button press (`scale(0.97)`), and GPU-only `transform`/`opacity` overlay transitions.
 

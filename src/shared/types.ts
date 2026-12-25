@@ -98,13 +98,23 @@ export interface ItemDigestGrounding {
   generatedAt: string;
 }
 
+export type DesktopQueueState = 'none' | 'queued' | 'completed';
+
 export interface MediaProgressInput {
+  partId?: string;
+  sessionId?: string;
+  sequence?: number;
+  deviceId?: string;
+  recordedAt?: string;
+  baseUpdatedAt?: string;
+  resolveConflict?: boolean;
   itemId: string;
   positionSec: number;
   durationSec: number;
 }
 
 export interface MediaProgress extends MediaProgressInput {
+  conflict?: MediaProgressInput;
   updatedAt: string;
 }
 
@@ -132,6 +142,9 @@ export interface FeedItemDetail extends FeedItem {
 }
 
 export interface FeedItem {
+  desktopQueueState?: DesktopQueueState;
+  desktopQueuedAt?: string | null;
+  desktopCompletedAt?: string | null;
   playbackPositionSec?: number;
   playbackDurationSec?: number;
   playbackUpdatedAt?: string | null;
@@ -186,6 +199,8 @@ export const DiscoverySettingsSchema = z.object({
 export type DiscoverySettings = z.infer<typeof DiscoverySettingsSchema>;
 
 export const WorkbenchSettingsSchema = z.object({
+  mobileBridgeEnabled: z.boolean().default(false),
+  mobileBridgePort: z.number().int().min(1).max(65535).default(43120),
   theme: z.enum(['dark', 'paper', 'matcha']),
   locale: LocaleSchema.default('zh-CN'),
   groupBy: z.enum(['date', 'source', 'timeline']).default('date'),

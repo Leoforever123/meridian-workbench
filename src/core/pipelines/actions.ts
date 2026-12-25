@@ -1,3 +1,5 @@
+import { mobileBridge } from '../mobile-bridge.js';
+import { captureSchema, checkpointSchema, queueState } from '../mobile-sync.js';
 import path from 'node:path';
 import { z } from 'zod';
 import { LocaleSchema, MediumSchema, type SourceRecord } from '../../shared/types.js';
@@ -59,7 +61,18 @@ function matchesSource(s: SourceRecord, input: UpsertSourceInput) {
   return input.platform !== 'bilibili' && !!input.feedUrl && s.feedUrl === input.feedUrl;
 }
 
+const mutation={itemId:id,operationId:id.optional()};
 export const actions = {
+  setStarred:action(z.object({...mutation,isStarred:z.boolean()}).strict(),(db,p)=>({item:db.setStarred(p)})),
+  setReadState:action(z.object({...mutation,isRead:z.boolean()}).strict(),(db,p)=>({item:db.setReadState(p),unreadCounts:db.getUnreadCounts()})),
+  setDesktopQueueState:action(z.object({...mutation,state:queueState}).strict(),(db,p)=>({item:db.setDesktopQueueState(p)})),
+  captureItem:action(captureSchema.extend({operationId:id.optional()}).strict(),(db,p)=>db.captureItem(p)),
+  savePodcastProgress:action(checkpointSchema.strict(),(db,p)=>db.saveMediaProgress(p)),
+  getPodcastProgress:action(z.object({itemId:id}).strict(),(db,p)=>db.getMediaProgress(p.itemId)),
+  mobileState:action(empty,db=>mobileBridge(db).state()),
+  createMobilePairingInvite:action(empty,db=>mobileBridge(db).createMobilePairingInvite()),
+  approveMobilePairing:action(z.object({requestId:id,approved:z.boolean()}).strict(),(db,p)=>mobileBridge(db).approve(p.requestId,p.approved)),
+  revokeMobileDevice:action(z.object({deviceId:id}).strict(),(db,p)=>mobileBridge(db).revoke(p.deviceId)),
   subscriptionSnapshot: action(empty, (db) => ({
     sources: db.listSources(false), unreadCounts: db.getUnreadCounts(),
   })),

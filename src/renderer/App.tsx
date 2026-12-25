@@ -626,7 +626,7 @@ export const App: React.FC = () => {
     );
   const text = React.useRef(t);
   text.current = t;
-  const [view, setView] = React.useState<'today' | 'all' | 'starred' | 'hub'>('today');
+  const [view, setView] = React.useState<'today' | 'all' | 'starred' | 'desktop-queue' | 'hub'>('today');
   const [hubId, setHubId] = React.useState('');
   const [hubs, setHubs] = React.useState<InterestHub[]>([]),
     [counts, setCounts] = React.useState<Record<string, number>>({});
@@ -686,7 +686,7 @@ export const App: React.FC = () => {
     : venue
       ? { kind: 'venue', venue }
       : activePartition === 'all'
-        ? { kind: view === 'today' ? 'today' : view === 'starred' ? 'starred' : 'all' }
+        ? { kind: view === 'hub' ? 'all' : view }
         : {
             kind: 'medium',
             medium:
@@ -714,8 +714,8 @@ export const App: React.FC = () => {
     ? hubTitle(hub, locale)
     : (venue ??
       (activePartition === 'all'
-        ? view === 'starred'
-          ? t.starred
+        ? view === 'starred' || view === 'desktop-queue'
+          ? t[view]
           : view === 'today'
             ? t.today
             : t.all
@@ -1747,10 +1747,39 @@ export const App: React.FC = () => {
     [api, reloadItems]
   );
 
+  const [queueCount, setQueueCount] = React.useState(0);
+  React.useEffect(() => {
+    let live = true;
+    let cursor: number | undefined;
+    const refresh = () =>
+      api
+        .mobileState?.()
+        .then((state) => {
+          if (!live) return;
+          setQueueCount(state.queueCount);
+          if (view === 'desktop-queue' && cursor !== undefined && cursor !== state.cursor)
+            void reloadItems();
+          cursor = state.cursor;
+        })
+        .catch(() => {});
+    refresh();
+    const timer = setInterval(refresh, 3500);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [api, view, reloadItems]);
+  async function changeQueue(item: FeedItem, state: NonNullable<FeedItem['desktopQueueState']>) {
+    const result = await api.setDesktopQueueState({ itemId: item.id, state });
+    if (result.item) updateItem(result.item);
+    setQueueCount((await api.mobileState()).queueCount);
+    if (view === 'desktop-queue') await reloadItems();
+  }
+
   const handleToggleStar = React.useCallback(
     async (item: FeedItem) => {
       if (!canActOnItem(item.id)) return;
-      const res = await api.toggleItemStar(item.id);
+      const res = await api.setStarred({itemId:item.id,isStarred:!item.isStarred});
       if (res.item) {
         updateItem(res.item);
       }
@@ -3250,8 +3279,8 @@ export const App: React.FC = () => {
   const rail = (
     <nav className="left-rail" aria-label={t.streams}>
       <div className="rail-body">
-        {(['today', 'all', 'starred'] as const).map((id) => {
-          const Icon = id === 'today' ? CalendarDays : id === 'all' ? Layers : Star;
+        {(['today', 'all', 'starred', 'desktop-queue'] as const).map((id) => {
+          const Icon = id === 'today' ? CalendarDays : id === 'all' || id === 'desktop-queue' ? Layers : Star;
           return (
             <button
               key={id}
@@ -3262,6 +3291,7 @@ export const App: React.FC = () => {
             >
               <Icon />
               {t[id]}
+              {id === 'desktop-queue' && queueCount>0 && <small>{queueCount}</small>}
               {id === 'all' && <small>{unreadCounts.all}</small>}
             </button>
           );
@@ -3945,6 +3975,7 @@ export const App: React.FC = () => {
                       <button
                         data-testid="play-audio"
                         onClick={() => {
+                          setPodcastSeekRequest(null);
                           setActivePodcastEpisode(selectedItem);
                           setPodcastPlayToggleNonce((n) => n + 1);
                         }}
@@ -3973,6 +4004,40 @@ export const App: React.FC = () => {
                     >
                       <Star fill={selectedItem.isStarred ? 'currentColor' : 'none'} />
                     </button>
+                    {selectedItem.desktopQueueState && selectedItem.desktopQueueState !== 'none' ? (
+                      <>
+                        <button
+                          disabled={itemActionsDisabled}
+                          onClick={() =>
+                            void changeQueue(
+                              selectedItem,
+                              selectedItem.desktopQueueState === 'completed' ? 'queued' : 'completed',
+                            ).catch(fail)
+                          }
+                        >
+                          {selectedItem.desktopQueueState === 'completed'
+                            ? locale === 'zh-CN'
+                              ? '撤销完成'
+                              : 'Reopen'
+                            : locale === 'zh-CN'
+                              ? '标记完成'
+                              : 'Complete'}
+                        </button>
+                        <button
+                          disabled={itemActionsDisabled}
+                          onClick={() => void changeQueue(selectedItem, 'none').catch(fail)}
+                        >
+                          {locale === 'zh-CN' ? '移出队列' : 'Remove'}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        disabled={itemActionsDisabled}
+                        onClick={() => void changeQueue(selectedItem, 'queued').catch(fail)}
+                      >
+                        {t['desktop-queue']}
+                      </button>
+                    )}
                     <button
                       title={t.export}
                       aria-label={t.export}

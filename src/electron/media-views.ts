@@ -510,6 +510,7 @@ interface PooledMediaTab {
   commitTimer?: NodeJS.Timeout;
   progressTimer?: NodeJS.Timeout;
   progressReady?: Promise<void>;
+  baseUpdatedAt?: string;
   savedPositionSec: number | null;
   expectedDuration: number;
   resumePending: boolean;
@@ -1230,6 +1231,7 @@ export class MediaViewsManager {
       )
         return;
       tab.expectedDuration = Math.max(tab.expectedDuration, saved.durationSec);
+      tab.baseUpdatedAt = saved.updatedAt;
       tab.savedPositionSec = resumePosition(saved);
       tab.summary.positionSec = saved.positionSec;
       tab.summary.durationSec = saved.durationSec;
@@ -1281,6 +1283,7 @@ export class MediaViewsManager {
         const progress = itemId
           ? {
               itemId,
+              ...(tab.baseUpdatedAt ? { baseUpdatedAt: tab.baseUpdatedAt } : {}),
               positionSec: sample.positionSec,
               durationSec: sample.durationSec,
             }

@@ -1,4 +1,5 @@
-import { MAX_PREROLL_SEC, MIN_FEATURE_SEC, mediumPartition } from '../shared/reading.js';
+import { canonicalUrl, mediaPartIdentity, orderSample } from '../shared/mobile.js';
+import { mediumPartition, isPrerollDuration } from '../shared/reading.js';
 import { bilibiliIdentity, establishedBilibiliAid } from './bilibili-identity.js';
 import { seedPlugins } from './pipelines/plugins.js';
 import crypto from 'node:crypto';
@@ -51,6 +52,7 @@ export const DEFAULT_DISCOVERY_SETTINGS: DiscoverySettings = {
 };
 
 export const DEFAULT_WORKBENCH_SETTINGS: ResolvedSettings = {
+  mobileBridgeEnabled: false, mobileBridgePort: 43120,
   locale: 'zh-CN',
   groupBy: 'date',
   density: 'comfortable',
@@ -240,10 +242,11 @@ export function visibleItem(unmuted = false): string {
     ${unmuted ? 'AND a.mute_from_all=0' : ''}))`;
 }
 
-export const PLAYBACK_JOIN = 'LEFT JOIN media_playback_progress mp ON mp.item_id=i.id';
+export const PLAYBACK_JOIN = 'LEFT JOIN media_playback_progress mp ON mp.item_id=i.id AND mp.part_id=i.playback_part';
 export const CARD_COLUMNS = `i.id, i.medium, i.revision, i.platform, i.canonical_external_id, i.partition,
   mp.position_sec AS playback_position_sec, mp.duration_sec AS playback_duration_sec,
   mp.updated_at AS playback_updated_at,
+  i.desktop_queue_state, i.desktop_queued_at, i.desktop_completed_at,
   i.venue, i.title, i.author, i.url, i.media_url, i.pdf_url, i.local_pdf_path, i.thumbnail_url,
   i.published_at, i.duration_sec, i.summary_text, i.fulltext_status, i.pages_count, i.transcript_kind,
   i.tags_json, i.metrics_json, i.discovery_json, i.ai_digest_md, i.ai_provenance, i.ai_model_id,
@@ -462,7 +465,10 @@ export class MeridianDatabase {
   upsertItem(input: UpsertItemInput, hydrate: false): void;
   upsertItem(input: UpsertItemInput): FeedItem;
   upsertItem(input: UpsertItemInput, hydrate = true): FeedItem | void {
-    const video = input.platform === 'bilibili' && input.partition !== 'discovery';
+    const part = mediaPartIdentity(input.url);
+    if (part && !input.canonicalExternalId.endsWith(':' + part))
+      input = { ...input, canonicalExternalId: input.canonicalExternalId + ':' + part };
+    const video = !part && input.platform === 'bilibili' && input.partition !== 'discovery';
     if (video && !this.db.isTransaction)
       return this.transaction(() =>
         hydrate ? this.upsertItem(input) : this.upsertItem(input, false)
@@ -625,52 +631,220 @@ export class MeridianDatabase {
         ON CONFLICT(alias) DO UPDATE SET item_id=excluded.item_id WHERE item_id!=excluded.item_id`);
       for (const alias of identity.aliases) link.run(alias, targetId);
     }
+    if (part)
+      this.db
+        .prepare('UPDATE items SET playback_part=? WHERE id=? AND playback_part!=?')
+        .run(part, targetId, part);
     if (hydrate) return this.getItemById(targetId)!;
   }
 
-  saveMediaProgress({ itemId, positionSec, durationSec }: MediaProgressInput): void {
-    if (
-      typeof itemId !== 'string' ||
-      !itemId.trim() ||
-      !Number.isFinite(positionSec) ||
-      positionSec < 0 ||
-      !Number.isFinite(durationSec) ||
-      durationSec <= 0 ||
-      positionSec > durationSec
-    )
-      return;
-    // A feed refresh can delete the item between sampling the player and this write.
+  withReceipt<T>(operationId: string | undefined, deviceId: string, kind: string, apply: () => T): T {
+    if (!operationId) return apply();
+    if (!this.db.isTransaction)
+      return this.transaction(() => this.withReceipt(operationId, deviceId, kind, apply));
+    const row = this.db
+      .prepare('SELECT * FROM mobile_operation_receipts WHERE operation_id=?')
+      .get(operationId);
+    if (row) {
+      if (row.device_id !== deviceId || row.kind !== kind) throw new Error('Operation ID collision');
+      return JSON.parse(String(row.result_json));
+    }
+    const result = apply();
     this.db
-      .prepare(
-        `INSERT INTO media_playback_progress(item_id, position_sec, duration_sec, updated_at)
-      SELECT id, $position, $duration, $updated FROM items WHERE id=$id
-        AND NOT ($duration <= ${MAX_PREROLL_SEC} AND COALESCE(duration_sec, 0) >= ${MIN_FEATURE_SEC}
-          AND $duration * 2 < duration_sec)
-      ON CONFLICT(item_id) DO UPDATE SET position_sec=excluded.position_sec,
-        duration_sec=excluded.duration_sec, updated_at=excluded.updated_at
-      WHERE NOT (excluded.duration_sec <= ${MAX_PREROLL_SEC}
-        AND media_playback_progress.duration_sec >= ${MIN_FEATURE_SEC}
-        AND excluded.duration_sec * 2 < media_playback_progress.duration_sec)`
-      )
-      .run({ $position: positionSec, $duration: durationSec, $updated: new Date().toISOString(), $id: itemId });
+      .prepare('INSERT INTO mobile_operation_receipts VALUES (?,?,?,?,?)')
+      .run(operationId, deviceId, kind, JSON.stringify(result), new Date().toISOString());
+    return result;
   }
 
-  getMediaProgress(itemId: string): MediaProgress | null {
+  setStarred({
+    itemId,
+    isStarred,
+    operationId,
+  }: {
+    itemId: string;
+    isStarred: boolean;
+    operationId?: string;
+  }) {
+    return this.withReceipt(operationId, 'desktop', 'setStarred', () => {
+      this.db
+        .prepare('UPDATE items SET is_starred=? WHERE id=? AND is_starred!=?')
+        .run(+isStarred, itemId, +isStarred);
+      return this.getItemById(itemId);
+    });
+  }
+
+  setReadState({
+    itemId,
+    isRead,
+    operationId,
+  }: {
+    itemId: string;
+    isRead: boolean;
+    operationId?: string;
+  }) {
+    return this.withReceipt(operationId, 'desktop', 'setRead', () => this.markItemRead(itemId, isRead));
+  }
+
+  setDesktopQueueState({
+    itemId,
+    state,
+    operationId,
+  }: {
+    itemId: string;
+    state: import('../shared/types.js').DesktopQueueState;
+    operationId?: string;
+  }) {
+    return this.withReceipt(operationId, 'desktop', 'setDesktopQueue', () => {
+      this.db
+        .prepare(
+          `UPDATE items SET desktop_queue_state=$state,
+        desktop_queued_at=CASE WHEN $state!='none' THEN COALESCE(desktop_queued_at,$now) END,
+        desktop_completed_at=CASE WHEN $state='completed' THEN $now END
+        WHERE id=$id AND desktop_queue_state!=$state`,
+        )
+        .run({ $id: itemId, $state: state, $now: new Date().toISOString() });
+      return this.getItemById(itemId);
+    });
+  }
+
+  captureItem(input: {
+    url: string;
+    title?: string;
+    summaryText?: string;
+    contentMd?: string;
+    operationId?: string;
+    medium?: Medium;
+    mediaUrl?: string;
+    pdfUrl?: string;
+    queue?: boolean;
+  }): FeedItem {
+    if (!this.db.isTransaction) return this.transaction(() => this.captureItem(input));
+    return this.withReceipt(input.operationId, 'desktop', 'captureUrl', () => {
+      const url = canonicalUrl(input.url);
+      let existing = this.db
+        .prepare('SELECT id FROM items WHERE url IN (?,?) LIMIT 1')
+        .get(url, input.url);
+      if (!existing && !mediaPartIdentity(url) && new URL(url).hostname.endsWith('.bilibili.com')) {
+        const video = bilibiliIdentity({ canonicalExternalId: url, url });
+        if (video)
+          existing = this.db
+            .prepare('SELECT item_id AS id FROM bilibili_aliases WHERE alias=?')
+            .get('aid:' + video.aid);
+      }
+      const arxiv = url.startsWith('https://arxiv.org/abs/');
+      const medium =
+        input.medium ??
+        (arxiv || /\.pdf($|\?)/i.test(url)
+          ? 'paper'
+          : /(?:youtube\.com\/watch|bilibili\.com\/video|\.mp4$)/i.test(url)
+            ? 'video'
+            : 'article');
+      const item = existing
+        ? this.getItemById(String(existing.id))!
+        : this.upsertItem({
+            sourceId: null,
+            platform: 'capture',
+            canonicalExternalId: url,
+            partition: mediumPartition[medium],
+            medium,
+            url,
+            title: input.title || url,
+            summaryText: input.summaryText,
+            contentMd: input.contentMd,
+            mediaUrl: input.mediaUrl,
+            pdfUrl:
+              input.pdfUrl ??
+              (arxiv ? url.replace('/abs/', '/pdf/') : /\.pdf($|\?)/i.test(url) ? url : undefined),
+            publishedAt: new Date().toISOString(),
+          });
+      return input.queue === false
+        ? item
+        : this.setDesktopQueueState({ itemId: item.id, state: 'queued' })!;
+    });
+  }
+
+  saveMediaProgress(input: MediaProgressInput): void {
+    const {
+      itemId,
+      positionSec,
+      durationSec,
+      sessionId = '',
+      sequence = 0,
+      deviceId = 'desktop',
+    } = input;
+    if (!itemId || !Number.isSafeInteger(sequence) || sequence < 0) return;
+    if (!this.db.isTransaction) return this.transaction(() => this.saveMediaProgress(input));
+    const item = this.db.prepare('SELECT playback_part,duration_sec FROM items WHERE id=?').get(itemId);
+    if (!item || isPrerollDuration(durationSec, Number(item.duration_sec))) return;
+    const partId = input.partId ?? String(item.playback_part);
+    const old = this.getMediaProgress(itemId, partId);
+    const seen = this.db
+      .prepare(
+        'SELECT sequence FROM playback_sessions WHERE item_id=? AND part_id=? AND device_id=? AND session_id=?',
+      )
+      .get(itemId, partId, deviceId, sessionId);
+    const now = new Date(Math.max(Date.now(), old ? Date.parse(old.updatedAt) + 1 : 0)).toISOString();
+    const next = {
+      ...input,
+      deviceId,
+      sessionId,
+      sequence,
+      partId,
+      recordedAt: input.recordedAt || now,
+    };
+    const action = orderSample(old, next, Number(seen?.sequence ?? -1));
+    if (action === 'ignore') return;
+    if (sessionId)
+      this.db
+        .prepare('INSERT OR REPLACE INTO playback_sessions VALUES (?,?,?,?,?)')
+        .run(itemId, partId, deviceId, sessionId, Math.max(Number(seen?.sequence ?? -1), sequence));
+    if (action === 'conflict') {
+      this.db
+        .prepare('UPDATE media_playback_progress SET conflict_json=? WHERE item_id=? AND part_id=?')
+        .run(JSON.stringify(next), itemId, partId);
+      return;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO media_playback_progress(item_id,part_id,position_sec,duration_sec,updated_at,device_id,session_id,sequence,recorded_at,conflict_json)
+      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id,part_id) DO UPDATE SET
+      position_sec=excluded.position_sec,duration_sec=excluded.duration_sec,updated_at=excluded.updated_at,
+      device_id=excluded.device_id, session_id=excluded.session_id,sequence=excluded.sequence,recorded_at=excluded.recorded_at,conflict_json=excluded.conflict_json`,
+      )
+      .run(
+        itemId,
+        partId,
+        positionSec,
+        durationSec,
+        now,
+        deviceId,
+        sessionId,
+        sequence,
+        next.recordedAt,
+        input.resolveConflict || !old?.conflict ? null : JSON.stringify(old.conflict),
+      );
+  }
+
+  getMediaProgress(itemId: string, part?: string): MediaProgress | null {
     if (typeof itemId !== 'string' || !itemId.trim()) return null;
     const row = this.db
       .prepare(
-        `SELECT position_sec, duration_sec, updated_at
-      FROM media_playback_progress WHERE item_id=?`
+        `SELECT * FROM media_playback_progress WHERE item_id=? AND part_id=COALESCE(?,(SELECT playback_part FROM items WHERE id=?))`,
       )
-      .get(itemId);
-    return row
-      ? {
-          itemId,
-          positionSec: Number(row.position_sec),
-          durationSec: Number(row.duration_sec),
-          updatedAt: String(row.updated_at),
-        }
-      : null;
+      .get(itemId, part ?? null, itemId);
+    if (!row) return null;
+    return {
+      itemId,
+      positionSec: Number(row.position_sec),
+      durationSec: Number(row.duration_sec),
+      updatedAt: String(row.updated_at),
+      sessionId: String(row.session_id),
+      sequence: Number(row.sequence),
+      partId: String(row.part_id),
+      deviceId: String(row.device_id),
+      recordedAt: String(row.recorded_at ?? row.updated_at),
+      conflict: row.conflict_json ? JSON.parse(String(row.conflict_json)) : undefined,
+    };
   }
 
   getItemById(itemId: string, projection: 'full' | 'card' = 'full'): FeedItemDetail | null {
@@ -902,7 +1076,11 @@ export class MeridianDatabase {
   }
 
   clearUnstarredDiscoveryItems(): void {
-    this.db.prepare("DELETE FROM items WHERE partition = 'discovery' AND is_starred = 0").run();
+    this.db
+      .prepare(
+        "DELETE FROM items WHERE partition = 'discovery' AND is_starred = 0 AND desktop_queue_state = 'none'",
+      )
+      .run();
   }
 
   pruneUnstarredDiscoveryItemsExcept(keepCanonicalExternalIds: string[]): void {
@@ -915,14 +1093,16 @@ export class MeridianDatabase {
       .prepare(
         `DELETE FROM items
          WHERE partition = 'discovery'
-           AND is_starred = 0
-           AND canonical_external_id NOT IN (${placeholders})`
+           AND is_starred = 0 AND desktop_queue_state = 'none'
+           AND canonical_external_id NOT IN (${placeholders})`,
       )
       .run(...keepCanonicalExternalIds);
   }
 
   markItemRead(itemId: string, isRead = true): FeedItem | null {
-    this.db.prepare('UPDATE items SET is_read = ? WHERE id = ?').run(isRead ? 1 : 0, itemId);
+    this.db
+      .prepare('UPDATE items SET is_read = ? WHERE id = ? AND is_read!=?')
+      .run(+isRead, itemId, +isRead);
     return this.getItemById(itemId);
   }
 
@@ -1325,6 +1505,9 @@ export class MeridianDatabase {
         ? safeJsonParse<ItemDigestGrounding | null>(String(row.ai_grounding_json), null)
         : null,
       isRead: Number(row.is_read) === 1,
+      desktopQueueState: row.desktop_queue_state as FeedItem['desktopQueueState'],
+      desktopQueuedAt: row.desktop_queued_at as string | null,
+      desktopCompletedAt: row.desktop_completed_at as string | null,
       isStarred: Number(row.is_starred) === 1,
       createdAt: String(row.created_at),
     };

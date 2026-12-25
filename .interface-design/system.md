@@ -46,7 +46,7 @@
   - `--ink-secondary`: `#3b3f4a` (`9.4:1` on canvas)
   - `--ink-tertiary`: `#505664` (`6.6:1` on canvas / `7.1:1` on surface-1 / `6.0:1` on inset)
   - `--ink-muted`: `#8a909e` (disabled controls & decorative dividers ONLY)
-  - `--accent-signal`: `#c85a28`
+  - `--accent-signal`: `#943a14`
   - `--accent-signal-soft`: `rgba(200, 90, 40, 0.11)`
   - `--semantic-verified`: `#166534`
   - `--semantic-caution`: `#854d0e`

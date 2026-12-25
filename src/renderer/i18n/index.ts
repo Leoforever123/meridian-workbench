@@ -110,6 +110,7 @@ const copy = {
   this_week: ['本周', 'This Week'],
   earlier: ['更早', 'Earlier'],
   all: ['全部信息流', 'All'],
+  'desktop-queue': ['留待桌面', 'For Desktop'],
   starred: ['已星标', 'Starred'],
   interests: ['兴趣点', 'Interests'],
   streams: ['信息流', 'Streams'],

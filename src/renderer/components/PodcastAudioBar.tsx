@@ -3,7 +3,7 @@ import { Pause, Play, RotateCcw, RotateCw, Volume2, X } from 'lucide-react';
 import React from 'react';
 import type { FeedItem } from '../../shared/types.js';
 import { parseStrictPublicHttpsUrl } from '../../shared/url-policy.js';
-import { formatClockSeconds } from '../meridian-api.js';
+import { formatClockSeconds, getMeridianApi } from '../meridian-api.js';
 
 export interface PodcastAudioBarProps {
   episode: FeedItem | null;
@@ -27,6 +27,45 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
   const [duration, setDuration] = React.useState(0);
   const [speedIdx, setSpeedIdx] = React.useState(1);
   const [audioError, setAudioError] = React.useState<string | null>(null);
+
+  const session = React.useMemo(
+    () => ({
+      id: crypto.randomUUID(),
+      seq: 0,
+      last: 0,
+      base: undefined as string | undefined,
+      ready: false,
+    }),
+    [episode?.id],
+  );
+  function checkpoint(el: HTMLAudioElement, force = false) {
+    if (
+      !episode ||
+      !session.ready ||
+      !Number.isFinite(el.duration) ||
+      el.duration <= 0 ||
+      (!force && Date.now() - session.last < 8000)
+    )
+      return;
+    session.last = Date.now();
+    void getMeridianApi()
+      .savePodcastProgress({
+        itemId: episode.id,
+        sessionId: session.id,
+        sequence: ++session.seq,
+        recordedAt: new Date().toISOString(),
+        baseUpdatedAt: session.base,
+        positionSec: el.currentTime,
+        durationSec: el.duration,
+      })
+      .catch(() => {});
+  }
+  React.useLayoutEffect(() => {
+    const el = audioRef.current;
+    return () => {
+      if (el) checkpoint(el, true);
+    };
+  }, [session]);
 
   const audioSrc = React.useMemo(
     () =>
@@ -110,16 +149,25 @@ export const PodcastAudioBar: React.FC<PodcastAudioBarProps> = ({
   return (
     <footer className="podcast-audio-bar" aria-label={t.audioBar}>
       <audio
+        key={episode.id}
         ref={audioRef}
         src={audioSrc}
         preload="metadata"
         onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
-        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onPause={e=>{setIsPlaying(false);checkpoint(e.currentTarget,true)}}
+        onSeeked={e=>checkpoint(e.currentTarget,true)}
+        onTimeUpdate={e=>{setCurrentTime(e.currentTarget.currentTime);checkpoint(e.currentTarget)}}
         onLoadedMetadata={(e) => {
           if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
             setDuration(e.currentTarget.duration);
           }
+          const audio=e.currentTarget;
+          void getMeridianApi().getPodcastProgress({itemId:episode.id}).then(p=>{
+            if(!p||audioRef.current!==audio)return;
+            session.base=p.updatedAt;
+            if(!seekRequest && audio.currentTime<3 && p.positionSec>=5 && p.durationSec-p.positionSec>10)
+              audio.currentTime=p.positionSec;
+          }).catch(()=>{}).finally(()=>{session.ready=true});
           e.currentTarget.playbackRate = SPEED_STEPS[speedIdx]!;
         }}
         onError={() => setAudioError(t.audioError)}

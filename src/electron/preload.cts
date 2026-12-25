@@ -92,6 +92,16 @@ function subscribe<T>(channel: string, listener: (value: T) => void) {
 // Sandboxed preloads cannot require local modules. Keep this allowlist checked
 // against the worker's method names and signatures at compile time.
 const meridianApi = Object.freeze<WorkbenchApi>({
+  setStarred: (payload) => ipcRenderer.invoke('meridian:v2:setStarred', payload),
+  setReadState: (payload) => ipcRenderer.invoke('meridian:v2:setReadState', payload),
+  setDesktopQueueState: (payload) => ipcRenderer.invoke('meridian:v2:setDesktopQueueState', payload),
+  captureItem: (payload) => ipcRenderer.invoke('meridian:v2:captureItem', payload),
+  savePodcastProgress: (payload) => ipcRenderer.invoke('meridian:v2:savePodcastProgress', payload),
+  getPodcastProgress: (payload) => ipcRenderer.invoke('meridian:v2:getPodcastProgress', payload),
+  mobileState: () => ipcRenderer.invoke('meridian:v2:mobileState', {}),
+  createMobilePairingInvite: () => ipcRenderer.invoke('meridian:v2:createMobilePairingInvite', {}),
+  approveMobilePairing: (payload) => ipcRenderer.invoke('meridian:v2:approveMobilePairing', payload),
+  revokeMobileDevice: (payload) => ipcRenderer.invoke('meridian:v2:revokeMobileDevice', payload),
   subscriptionSnapshot: () => ipcRenderer.invoke('meridian:v2:subscriptionSnapshot', {}),
   unsubscribeSources: (payload) => ipcRenderer.invoke('meridian:v2:unsubscribeSources', payload),
   listConnectors: () => ipcRenderer.invoke('meridian:v2:listConnectors', {}),

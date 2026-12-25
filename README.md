@@ -1,6 +1,12 @@
-# Meridian Workbench v0.3.1 · 子午线个人工作台
+# Meridian Workbench v0.4.0 · 子午线个人工作台
 
 Meridian is a local-first desktop workbench for managing your attention across feeds, papers, videos and podcasts. Choose your sources, group them by research interest and follow citations back to the original material. Your library and reading history live in SQLite. Summaries and research actions work offline with locally available text. For AI work, Meridian can use DeepSeek Harness (dsh), OpenAI Codex, Claude Code, Antigravity or Gemini CLI.
+
+## Meridian Mobile
+
+[Android and iOS setup](mobile/README.md) · [Mobile design](docs/MOBILE_DESIGN.md)
+
+Open **Settings → Mobile pairing** to enable the bridge on a trusted network. Confirm the six digits on both devices. The **For Desktop / 留待桌面** queue accepts single links and articles even if their publisher has no subscription. Complete, reopen or remove an item from the reader toolbar. The bridge is off by default.
 
 ## Find your way around
 
@@ -64,7 +70,7 @@ Meridian starts the installed binaries with their existing account configuration
 
 **Full-text translation** defaults to the active AI engine. Choosing fast translation, an unavailable agent, or an invalid AI response sends prose to Google Translate. This explicit reader action is independent of the automatic cover setting. A completed translation reopens from SQLite for the same item revision and language. Failed retries leave the previous copy intact.
 
-Meridian 0.3.1 upgrades existing libraries in place to schema v27. Your subscriptions, saved items, Interest Hubs, installed packs and Copilot threads stay in the same database. The existing 30-day retention policy for assistant history still applies.
+Meridian 0.4.0 upgrades existing libraries in place to schema v28. Your subscriptions, saved items, Interest Hubs, installed packs and Copilot threads stay in the same database. The existing 30-day retention policy for assistant history still applies.
 
 ## Runtime & Isolation Design
 
@@ -130,11 +136,11 @@ npm run package:release
 
 For the graphical X11 smoke test, set `MERIDIAN_GRAPHICAL_GATE=1` and `MERIDIAN_VISUAL_GATE_OUT_DIR` to a temporary capture directory, then run `node scripts/run-visual-gate.mjs`. Set `MERIDIAN_GATE_APP` to the extracted `resources/app` directory to test a staged build. Use a dedicated display for `MERIDIAN_GATE_EXPORTS=1`, which writes to its clipboard. `MERIDIAN_GATE_DIALOGS=1` also opens the folder and Save As dialogs for interaction. The test opens provider login pages without entering credentials.
 
-## Release packages for v0.3.1
+## Release packages for v0.4.0
 
 Arch and Debian packages install both `meridian` and `meridian-workbench`. On Wayland, the launchers select native Wayland and text input v3 unless you pass an explicit `--ozone-platform` option.
 
-The Linux x64 build produces `meridian-workbench-v0.3.1-linux-x64.tar.gz`, `meridian-workbench_0.3.1_amd64.deb` and `meridian-workbench-0.3.1-1-x86_64.pkg.tar.zst`. Other targets include `meridian-workbench-v0.3.1-darwin-arm64.dmg` and `meridian-workbench-v0.3.1-win32-x64.zip`.
+The Linux x64 build produces `meridian-workbench-v0.4.0-linux-x64.tar.gz`, `meridian-workbench_0.4.0_amd64.deb` and `meridian-workbench-0.4.0-1-x86_64.pkg.tar.zst`. Other targets include `meridian-workbench-v0.4.0-darwin-arm64.dmg` and `meridian-workbench-v0.4.0-win32-x64.zip`.
 
 Meridian Workbench ships zero native C++ Node addons (using Electron 40's built-in `node:sqlite`), enabling deterministic packaging across **Linux**, **macOS**, and **Windows**:
 

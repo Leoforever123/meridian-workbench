@@ -1,3 +1,4 @@
+import { randomUUID as playbackUUID } from 'node:crypto';
 import { actions } from '../core/pipelines/actions.js';
 import { archiveMarkdown, noteName, renderMarkdown } from '../core/pipelines/notes.js';
 import { markdownInput } from '../shared/workbench.js';
@@ -57,6 +58,9 @@ import {
   importSelectedSessionSubscriptions,
 } from './session-sync.js';
 import { runVisualGateSuite } from './visual-gate-driver.js';
+
+const videoSession = playbackUUID();
+let videoSequence = 0;
 
 // Register `meridian-pdf://` before `app.whenReady()` so Chromium's built-in PDFium viewer can stream it cleanly
 protocol.registerSchemesAsPrivileged([
@@ -788,7 +792,9 @@ async function createWorkbenchWindow(
     {
       isOffscreenGate: isVisualGate,
       getMediaProgress: (itemId) => ledgerClient?.call<MediaProgress | null>('getMediaProgress', { itemId }) ?? null,
-      saveMediaProgress: (progress) => ledgerClient?.call<void>('saveMediaProgress', { ...progress }),
+      saveMediaProgress: (progress) => ledgerClient?.call<void>('saveMediaProgress', {
+        ...progress,sessionId:videoSession,sequence:++videoSequence,recordedAt:new Date().toISOString()
+      }),
     }
   );
 

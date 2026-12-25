@@ -1531,7 +1531,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
   });
 
   it('keeps 850/3600 through a 10/30 pre-roll and retries when the feature replaces it', async () => {
-    const saved = { itemId: 'item', positionSec: 850, durationSec: 3600, updatedAt: '' };
+    const saved = { itemId: 'item', positionSec: 850, durationSec: 3600, deviceId: 'mobile', updatedAt: '2026-12-01T00:00:00.000Z' };
     const saveMediaProgress = vi.fn();
     const { manager, changed } = await pool({ getMediaProgress: () => saved, saveMediaProgress });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
@@ -1565,7 +1565,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     wc.emit('media-started-playing');
     await vi.advanceTimersByTimeAsync(10_000);
     expect(saveMediaProgress).toHaveBeenCalledExactlyOnceWith({
-      itemId: saved.itemId, positionSec: 861, durationSec: 3600,
+      itemId: saved.itemId, positionSec: 861, durationSec: 3600, baseUpdatedAt: saved.updatedAt,
     });
     await manager.destroy();
     expect(vi.getTimerCount()).toBe(0);

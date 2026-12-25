@@ -12,8 +12,9 @@ function streamPlan(ledger: MeridianDatabase, query: StreamQuery, now: Date, sin
   const { scope } = query;
   const groupBy = query.groupBy ?? ledger.getWorkbenchSettings().groupBy;
   const all = scope.kind === 'all' || scope.kind === 'today';
-  const saved = scope.kind === 'starred';
-  const where = saved ? ['i.is_starred=1'] : ["i.partition!='discovery'"];
+  const queued = scope.kind === 'desktop-queue';
+  const saved = scope.kind === 'starred' || queued;
+  const where = queued ? ["i.desktop_queue_state!='none'"] : saved ? ['i.is_starred=1'] : ["i.partition!='discovery'"];
   const params: string[] = [];
   let membership = '';
   if (all) membership = 'AND a.mute_from_all=0';
@@ -120,7 +121,7 @@ export function queryStream(
   const last = rows[limit - 1];
   const sourceLabels: Record<string, string> = {};
   if (groupBy === 'source') {
-    const sources = ledger.listSources(query.scope.kind === 'starred');
+    const sources = ledger.listSources(query.scope.kind === 'starred' || query.scope.kind === 'desktop-queue');
     const labels = sourceDisplayLabels(sources);
     for (const { key } of counts) {
       const id = String(key);

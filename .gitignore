@@ -14,3 +14,9 @@ packaging/arch/src/
 .env.*
 *.sqlite
 *.sqlite-*
+
+/mobile/node_modules/
+/mobile/.expo/
+/mobile/android/
+/mobile/ios/
+/mobile/dist/

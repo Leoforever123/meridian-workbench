@@ -1,3 +1,4 @@
+import { mediaPartIdentity } from '../shared/mobile.js';
 import { establishedBilibiliAid, indexBilibiliHistory } from './bilibili-identity.js';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -1527,4 +1528,70 @@ const phaseOneMigrations: Array<[number, (db: DatabaseSync) => void]> = [
       PRIMARY KEY (item_id, revision, target_locale)
     );
   `)],
+  [28, mobileMigration],
+  [29, db => db.exec(`
+    CREATE TABLE IF NOT EXISTS bridge_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), seed BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS bridge_nonces(peer TEXT, nonce TEXT, expires INTEGER, PRIMARY KEY(peer,nonce));
+    CREATE INDEX IF NOT EXISTS bridge_nonce_expiry ON bridge_nonces(expires);
+    UPDATE mobile_paired_devices SET revoked=1;
+  `)],
 ];
+
+function mobileMigration(db: DatabaseSync) {
+  ensureColumnExists(db, 'items', 'playback_part', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(
+    db,
+    'items',
+    'desktop_queue_state',
+    "TEXT NOT NULL DEFAULT 'none' CHECK(desktop_queue_state IN ('none','queued','completed'))",
+  );
+  ensureColumnExists(db, 'items', 'desktop_queued_at', 'TEXT');
+  ensureColumnExists(db, 'items', 'desktop_completed_at', 'TEXT');
+  const assignPart = db.prepare('UPDATE items SET playback_part=? WHERE id=?');
+  for (const item of db.prepare("SELECT id,url FROM items WHERE url LIKE '%bilibili.com/%p=%'").all()) {
+    const part = mediaPartIdentity(String(item.url));
+    if (part) assignPart.run(part, item.id);
+  }
+  if (
+    !db.prepare("SELECT 1 FROM pragma_table_info('media_playback_progress') WHERE name='part_id'").get()
+  ) {
+    db.exec(`
+      ALTER TABLE media_playback_progress RENAME TO progress_v26;
+      CREATE TABLE media_playback_progress (
+        item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, part_id TEXT NOT NULL DEFAULT '',
+        position_sec REAL NOT NULL, duration_sec REAL NOT NULL, updated_at TEXT NOT NULL,
+        session_id TEXT NOT NULL DEFAULT '', sequence INTEGER NOT NULL DEFAULT 0,
+        device_id TEXT NOT NULL DEFAULT 'desktop', conflict_json TEXT, recorded_at TEXT,
+        PRIMARY KEY(item_id,part_id));
+      INSERT INTO media_playback_progress(item_id,position_sec,duration_sec,updated_at,part_id)
+        SELECT p.item_id,p.position_sec,p.duration_sec,p.updated_at,i.playback_part FROM progress_v26 p JOIN items i ON i.id=p.item_id;
+      DROP TABLE progress_v26;
+    `);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_queue ON items(desktop_queue_state,desktop_queued_at);
+    CREATE INDEX IF NOT EXISTS idx_capture_url ON items(url);
+    CREATE TABLE IF NOT EXISTS sync_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_id TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS mobile_operation_receipts(operation_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, kind TEXT NOT NULL, result_json TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS mobile_paired_devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS playback_sessions(item_id TEXT REFERENCES items(id) ON DELETE CASCADE,part_id TEXT,device_id TEXT,session_id TEXT,sequence INTEGER,PRIMARY KEY(item_id,part_id,device_id,session_id));
+    CREATE TABLE IF NOT EXISTS mobile_aliases(device_id TEXT, local_id TEXT, entity TEXT, remote_id TEXT, PRIMARY KEY(device_id,local_id,entity));
+  `);
+  // Track all write paths, including background refresh, cascades and removals.
+  for (const [table, entity, key] of [
+    ['items', 'items', 'id'],
+    ['sources', 'sources', 'id'],
+    ['interest_hubs', 'hubs', 'id'],
+    ['hub_sources', 'hubs', 'hub_id'],
+    ['item_sources', 'items', 'item_id'],
+    ['media_playback_progress', 'playback', 'item_id'],
+    ['briefings', 'briefings', 'id'],
+    ['item_translations', 'items', 'item_id'],
+  ]) {
+    for (const op of ['INSERT', 'UPDATE', 'DELETE']) {
+      const row = op === 'DELETE' ? 'OLD' : 'NEW';
+      db.exec(`CREATE TRIGGER IF NOT EXISTS sync_${table}_${op} AFTER ${op} ON ${table} BEGIN
+        INSERT INTO sync_events(entity,entity_id) VALUES ('${entity}',${row}.${key}); END;`);
+    }
+  }
+}

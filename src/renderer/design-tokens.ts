@@ -46,7 +46,7 @@ export const ARCHIVAL_PAPER_TOKENS: MeridianColorTokens = {
   inkSecondary: '#3b3f4a',
   inkTertiary: '#505664',
   inkMutedDecorativeOnly: '#8a909e',
-  accentSignal: '#c85a28',
+  accentSignal: '#943a14',
   accentSignalText: '#a9471b',
   accentOnSolid: '#ffffff',
   semanticVerified: '#166534',

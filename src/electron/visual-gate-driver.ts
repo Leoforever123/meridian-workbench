@@ -398,7 +398,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   const auditTrees = async (name: string) => {
     await checkBar(name);
     for (const [id, trigger, sections] of [
-      ['settings', '#rail-open-settings-btn', ['general', 'appearance', 'assistant', 'extensions']],
+      ['settings', '#rail-open-settings-btn', ['general', 'appearance', 'assistant', 'mobile', 'extensions']],
       ['wizard', '#rail-open-sources-btn', ['urlTab', 'loginTab', 'bulkTab', 'manage']],
     ] as const) {
       await openRail();
@@ -422,7 +422,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
                 focus.outlineWidth !== '2px' || focus.boxShadow !== 'none')
               throw Error('Incorrect keyboard focus ring for ${tab}');
           }
-          if (active.dataset.testid !== '${tab}' || nav.querySelectorAll('[role=tab]').length !== 4 ||
+          if (active.dataset.testid !== '${tab}' || nav.querySelectorAll('[role=tab]').length !== ${sections.length} ||
               nav.getAttribute('aria-orientation') !== (narrow ? 'horizontal' : 'vertical') ||
               pane.getAttribute('aria-labelledby') !== active.id || !pane.querySelector('h3') ||
               modal.querySelector('.segments, .action-footer:only-child'))

@@ -1,6 +1,6 @@
 {
   "name": "meridian-workbench",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "description": "Local-first workbench for personal information, media, and research powered by Electron 40+ and DeepSeek Harness",
   "type": "module",
@@ -14,7 +14,7 @@
     "start": "npm run build && node scripts/run-electron.mjs",
     "dev:renderer": "vite --port 5179 --strictPort",
     "pretest": "node scripts/pretest-build.mjs",
-    "test": "vitest run --pool=threads --no-cache --configLoader runner",
+    "test": "vitest run --exclude \"mobile/**\" --pool=threads --no-cache --configLoader runner",
     "test:electron-sqlite": "env -u NODE_OPTIONS ELECTRON_RUN_AS_NODE=1 /usr/lib/electron40/electron scripts/verify-electron-sqlite.mjs",
     "test:visual-gate": "npm run build && node scripts/run-visual-gate.mjs",
     "package:release": "node scripts/package-release.mjs"
@@ -32,6 +32,7 @@
     "linkedom": "^0.18.11",
     "lucide-react": "^0.511.0",
     "parse5": "^8.1.1",
+    "qrcode.react": "^4.2.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",
@@ -45,12 +46,16 @@
     "zod": "^3.25.0"
   },
   "devDependencies": {
+    "@noble/ciphers": "2.1.1",
+    "@noble/curves": "2.0.1",
+    "@noble/hashes": "2.0.1",
     "@types/katex": "^0.16.7",
     "@types/node": "^24.0.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@types/turndown": "^5.0.5",
     "@vitejs/plugin-react": "^4.5.0",
+    "base64-js": "1.5.1",
     "electron": "^40.0.0",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",

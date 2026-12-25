@@ -224,7 +224,7 @@ describe('Ledger upgrades and membership', () => {
     raw.close();
     const upgraded = new MeridianDatabase(dir);
     try {
-      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(27);
+      expect(upgraded.db.prepare('SELECT max(version) v FROM schema_migrations').get()?.v).toBe(29);
       expect(upgraded.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(upgraded.getItemPages('i')[0].text).toBe('Preserved');
       expect(upgraded.getItemById('i')?.transcript[0].text).toBe('Intro');
@@ -288,7 +288,7 @@ describe('Ledger upgrades and membership', () => {
     let before: ReturnType<typeof snapshot>;
     try {
       const migrations = original.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all();
-      expect(migrations.map((r) => r.version)).toEqual(Array.from({ length: 27 }, (_, i) => i + 1));
+      expect(migrations.map((r) => r.version)).toEqual(Array.from({ length: 29 }, (_, i) => i + 1));
       // These tables only exist in upgraded profiles. Fresh ledgers must not create them.
       original.db.exec(`
         CREATE TABLE messages(id TEXT PRIMARY KEY, body TEXT, is_unread INTEGER);
@@ -783,7 +783,7 @@ describe('Bilingual evidence and actions', () => {
         expect(db.db.prepare('SELECT MAX(version) v FROM schema_migrations').get()?.v).toBe(25);
         initializeDatabaseSchema(db.db, true);
       }
-      expect(db.db.prepare('SELECT MAX(version) v FROM schema_migrations').get()?.v).toBe(27);
+      expect(db.db.prepare('SELECT MAX(version) v FROM schema_migrations').get()?.v).toBe(29);
       const itemId = item.id;
       expect(db.getMediaProgress(itemId)).toBeNull();
       expect(db.getItemById(itemId)).toMatchObject({
@@ -805,6 +805,7 @@ describe('Bilingual evidence and actions', () => {
         db.saveMediaProgress({ itemId, positionSec, durationSec });
       const saved = db.getMediaProgress(itemId);
       expect(saved).toEqual({
+        deviceId:"desktop", partId:"", sessionId:"", sequence:0, recordedAt:expect.any(String),
         itemId,
         positionSec: 24.25,
         durationSec: 121.5,

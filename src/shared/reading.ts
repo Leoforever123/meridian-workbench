@@ -1,3 +1,5 @@
+import { mediaPartIdentity } from './mobile.js';
+export { mediaPartIdentity };
 import type { FeedItem, Locale, SourceRecord } from './types.js';
 
 export const mediumPartition = {
@@ -138,7 +140,10 @@ export function videoIdentity(rawUrl: string) {
   }
   if (/(^|\.)bilibili\.com$/.test(hostname)) {
     const id = pathname.match(/\/video\/(BV[a-zA-Z0-9]+|av\d+)(?:\/|$)/i)?.[1];
-    if (id) return 'bilibili:' + id;
+    if (id) {
+      const part = mediaPartIdentity(rawUrl);
+      return 'bilibili:' + id + (part ? ':' + part : '');
+    }
   }
   return rawUrl;
 }

@@ -1,0 +1,141 @@
+name: Meridian Mobile
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.4.0' }}
+  CI: '1'
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - run: npm ci && npx tsc --noEmit && npm test && npx expo prebuild --platform android --clean
+      - run: python3 scripts/verify-native.py android
+      - name: Build and verify installable release APK
+        env:
+          SIGNING_STORE: ${{ secrets.MERIDIAN_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.MERIDIAN_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MERIDIAN_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.MERIDIAN_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd android
+          # The release config is separate from Expo's generated debug key.
+          export KEYSTORE_PATH="$RUNNER_TEMP/meridian.jks"
+          if [[ -n "$SIGNING_STORE" ]]; then
+            printf '%s' "$SIGNING_STORE" | base64 -d > "$KEYSTORE_PATH"
+          else
+            echo "::warning::Using an ephemeral APK signing key. Configure repository signing secrets for in-place upgrades."
+            export KEY_ALIAS=meridian
+            export STORE_PASSWORD="$(openssl rand -hex 24)"
+            export KEY_PASSWORD="$STORE_PASSWORD"
+            keytool -genkeypair -keystore "$KEYSTORE_PATH" -storepass:env STORE_PASSWORD -keypass:env KEY_PASSWORD -alias "$KEY_ALIAS" -keyalg RSA -keysize 3072 -validity 3650 -dname 'CN=Meridian Preview'
+          fi
+          cat >> app/build.gradle <<'GRADLE'
+          android {
+            signingConfigs {
+              meridian {
+                storeFile file(System.getenv('KEYSTORE_PATH'))
+                storePassword System.getenv('STORE_PASSWORD')
+                keyAlias System.getenv('KEY_ALIAS')
+                keyPassword System.getenv('KEY_PASSWORD')
+              }
+            }
+            buildTypes.release.signingConfig signingConfigs.meridian
+          }
+          GRADLE
+          ./gradlew assembleRelease --no-daemon
+          apk="../meridian-mobile-${TAG_NAME}-android.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$apk"
+          "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)" verify "$apk"
+          unzip -Z1 "$apk" | grep '^lib/arm64-v8a/' > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobile-android
+          path: mobile/meridian-mobile-*-android.apk
+          if-no-files-found: error
+
+  build-ios:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Set up CocoaPods
+        run: |
+          command -v pod || brew install cocoapods
+          pod --version
+          xcodebuild -version
+      - run: npm ci && npx tsc --noEmit && npm test && npx expo prebuild --platform ios --clean
+      - run: python3 scripts/verify-native.py ios
+      - name: Build simulator app and unsigned device archive
+        run: |
+          set -euo pipefail
+          common=(-workspace ios/Meridian.xcworkspace -scheme Meridian -configuration Release)
+          xcodebuild "${common[@]}" -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/simulator" CODE_SIGNING_ALLOWED=NO build
+          tar -C "$RUNNER_TEMP/simulator/Build/Products/Release-iphonesimulator" -czf "meridian-mobile-${TAG_NAME}-ios-simulator.tar.gz" Meridian.app
+          xcodebuild "${common[@]}" -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/device" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir -p Payload
+          ditto "$RUNNER_TEMP/device/Build/Products/Release-iphoneos/Meridian.app" Payload/Meridian.app
+          test -d Payload/Meridian.app/PlugIns
+          zip -qry "meridian-mobile-${TAG_NAME}-ios-unsigned.ipa" Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobile-ios
+          path: |
+            mobile/meridian-mobile-*-ios-simulator.tar.gz
+            mobile/meridian-mobile-*-ios-unsigned.ipa
+          if-no-files-found: error
+
+  attach:
+    needs: [build-android, build-ios]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mobile-*
+          merge-multiple: true
+          path: packages
+      - name: Attach binaries and mobile checksums
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum meridian-mobile-* > SHA256SUMS-mobile.txt
+          gh release view "$TAG_NAME" >/dev/null || gh release create "$TAG_NAME" --verify-tag --prerelease --title "Meridian Workbench $TAG_NAME (Preview v0)" --generate-notes || gh release view "$TAG_NAME"
+          gh release upload "$TAG_NAME" ./* --clobber

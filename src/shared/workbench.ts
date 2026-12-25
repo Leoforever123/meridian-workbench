@@ -24,6 +24,7 @@ export const streamScope = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('hub'), hubId: id }).strict(),
   z.object({ kind: z.literal('source'), sourceId: id }).strict(),
   z.object({ kind: z.literal('venue'), venue: id }).strict(),
+  z.object({ kind: z.literal('desktop-queue') }).strict(),
   z.object({ kind: z.literal('starred') }).strict(),
 ]);
 export const streamQuery = z

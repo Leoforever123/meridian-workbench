@@ -3,7 +3,8 @@ import { AI_ENGINES, modelOverride } from '../../shared/types.js';
 import { activeEngine, engineNames } from '../ai.js';
 import { getMeridianApi } from '../meridian-api.js';
 import { useStrings } from '../i18n/index.js';
-import { X, Search, RefreshCw, Check, BookOpen, Palette, Package, Sparkles, type LucideIcon } from 'lucide-react';
+import { MobileSettings } from './MobileSettings.js';
+import { Smartphone, X, Search, RefreshCw, Check, BookOpen, Palette, Package, Sparkles, type LucideIcon } from 'lucide-react';
 import React from 'react';
 import type {
   FeedItem,
@@ -636,7 +637,7 @@ export function TreeDialog<T extends string>({
   );
 }
 
-export type SettingsSection = 'general' | 'appearance' | 'assistant' | 'extensions';
+export type SettingsSection = 'general' | 'appearance' | 'assistant' | 'extensions' | 'mobile';
 
 function SettingRow({
   title,
@@ -703,6 +704,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         { group: t.workbench, id: 'general', label: t.general, shortLabel: t.generalShort, icon: BookOpen },
         { id: 'appearance', label: t.appearance, shortLabel: t.appearanceShort, icon: Palette },
         { group: t.capabilities, id: 'assistant', label: t.engines, shortLabel: t.assistantShort, icon: Sparkles },
+        { id:'mobile',label:settings.locale==='zh-CN'?'移动端配对':'Mobile pairing',shortLabel:settings.locale==='zh-CN'?'移动端':'Mobile',icon:Smartphone },
         { id: 'extensions', label: t.extensions, shortLabel: t.extensionsShort, icon: Package },
       ]}
       change={onSectionChange}
@@ -719,6 +721,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       )}
     >
       {renderPacks(section)}
+      {section === 'mobile' && <MobileSettings settings={settings} save={onSaveSettings}/>}
       {section === 'general' && (
         <section className="inset-card settings-group">
           <SettingRow title={t.autoTranslate} hint={t.translateHint}>

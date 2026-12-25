@@ -1333,6 +1333,8 @@ async function stageProductionAppPayload(destAppDir, { platform, arch }, preferr
     }
 
     verifyPortableStagedSymlinks(isoAppDir);
+    // The Expo tree has an independent lockfile and toolchain. Fail closed on staging drift.
+    if (fs.existsSync(path.join(isoAppDir, 'mobile'))) throw new Error('Unexpected mobile project in Electron archive');
     const stagedSpecs = await verifyBuiltArtifactsComplete(isoAppDir, target);
     await verifyStagedAppRuntimeDependencies(
       isoAppDir,

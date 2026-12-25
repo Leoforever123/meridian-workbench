@@ -263,6 +263,7 @@ function createMockWorkbenchApi() {
       item: itemsByPartition.all.find((x) => x.id === id) ?? null,
       unreadCounts: { all: 2, video: 0, podcast: 1, newsletter: 1, paper: 0, discovery: 0 },
     }),
+    setStarred: async ({itemId}) => ({item:itemsByPartition.all.find(i=>i.id===itemId)??null}),
     toggleItemStar: async (id) => ({
       item: itemsByPartition.all.find((x) => x.id === id) ?? null,
     }),
@@ -543,6 +544,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       item: db.markItemRead(id),
       unreadCounts: db.getUnreadCounts(),
     });
+    api.setStarred = async input => ({ item: db.setStarred(input) });
     api.toggleItemStar = async (id) => ({ item: db.toggleItemStar(id) });
     const base = api.bootstrap;
     api.bootstrap = async () => ({ ...(await base()), settings: db.getWorkbenchSettings() });
@@ -698,14 +700,14 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     const { db, document, click, el, id, key, win } = await phaseTwo();
     try {
       for (const [dialog, trigger, sections] of [
-        ['settings', '#rail-open-settings-btn', ['general', 'appearance', 'assistant', 'extensions']],
+        ['settings', '#rail-open-settings-btn', ['general', 'appearance', 'assistant', 'mobile', 'extensions']],
         ['wizard', '#rail-open-sources-btn', ['urlTab', 'loginTab', 'bulkTab', 'manage']],
       ] as const) {
         await click(trigger);
         const nav = el('.tree-nav');
         expect(nav.getAttribute('aria-orientation')).toBe('vertical');
         expect(nav.querySelectorAll('.tree-group')).toHaveLength(2);
-        expect(nav.querySelectorAll('[role=tab]')).toHaveLength(4);
+        expect(nav.querySelectorAll('[role=tab]')).toHaveLength(sections.length);
         expect(id(dialog).querySelector('.segments, .action-footer')).toBeNull();
         const check = (index: number) => {
           const tab = id(dialog + '-' + sections[index]);
@@ -717,8 +719,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
         };
         check(0);
         for (const [code, next] of [
-          ['ArrowUp', 3], ['ArrowDown', 0], ['ArrowDown', 1], ['ArrowDown', 2],
-          ['End', 3], ['Home', 0],
+          ['ArrowUp', sections.length-1], ['ArrowDown', 0], ['ArrowDown', 1], ['ArrowDown', 2],
+          ['End', sections.length-1], ['Home', 0],
         ] as const) {
           await act(async () => { dispatchDomKeyDown(document.activeElement!, { key: code }); });
           check(next);
@@ -1471,7 +1473,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       await key('Escape');
       await click(el('#rail-open-settings-btn'));
       expect(Array.from(id('settings').querySelectorAll('[role=tab]'), (tab) => tab.textContent))
-        .toEqual(['常规与阅读', '外观与主题', 'AI 助手与引擎', '扩展与信息包']);
+        .toEqual(['常规与阅读', '外观与主题', 'AI 助手与引擎', '移动端配对', '扩展与信息包']);
       expect(document.querySelector('#setting-dsh-model')).toBeNull();
       db.saveWorkbenchSettings({ streamWidth: 400 });
       await click('reset-panes');
@@ -1584,7 +1586,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     const load = vi.spyOn(h.api, 'loadEmbeddedStage');
     const switchTab = vi.spyOn(h.api, 'switchTab');
     const digest = vi.spyOn(h.api, 'summarizeItem');
-    const star = vi.spyOn(h.api, 'toggleItemStar');
+    const star = vi.spyOn(h.api, 'setStarred');
     const translate = vi.spyOn(h.api, 'translateFull');
     const copy = vi.fn().mockResolvedValue(true);
     win.meridian = Object.assign(h.api, { copyMarkdown: copy });
@@ -1627,7 +1629,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     await click('export-item');
     await click('export-copy');
     expect(digest).toHaveBeenCalledExactlyOnceWith(a.id);
-    expect(star).toHaveBeenCalledExactlyOnceWith(a.id);
+    expect(star).toHaveBeenCalledExactlyOnceWith({itemId:a.id,isStarred:!a.isStarred});
     expect(copy).toHaveBeenCalledWith(expect.objectContaining({
       citations: [expect.objectContaining({ itemId: a.id })],
     }));
@@ -1792,10 +1794,11 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     await click('[data-testid=item-two]');
     await navigateInsidePlayer(two.url + '/?p=3');
     await click('[data-testid=embed]');
-    expect(load).toHaveBeenCalledTimes(3);
+    // p=3 is a different part. Returning to the original item reloads p=1.
+    expect(load).toHaveBeenCalledTimes(4);
     await navigateInsidePlayer('https://www.bilibili.com/video/av23456');
     await click('[data-testid=embed]');
-    expect(load).toHaveBeenCalledTimes(4);
+    expect(load).toHaveBeenCalledTimes(5);
     expect(load).toHaveBeenLastCalledWith('media', two.url, expect.objectContaining({ itemId: two.id, platform: two.platform }));
     expect(close).not.toHaveBeenCalled();
     expect(el('#stage-embed-slot')).toBeTruthy();
@@ -1845,7 +1848,7 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     await pointer('pointerup', 530);
     expect(save).toHaveBeenCalledExactlyOnceWith({ streamWidth: 440 });
     expect(h.geometryCalls.at(-1)?.occlusionCount).toBe(0);
-    expect(load).toHaveBeenCalledTimes(4);
+    expect(load).toHaveBeenCalledTimes(5);
     await act(async () => {
       dispatchDomKeyDown(splitter, { key: 'ArrowLeft', shiftKey: true });
     });

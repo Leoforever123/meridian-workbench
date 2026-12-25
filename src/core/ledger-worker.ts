@@ -1,5 +1,6 @@
 import { feedFailure, modelOverride, type SyncFailure } from '../shared/types.js';
 import { buildBilibiliFeedUrl } from './pipelines/bilibili.js';
+import { mobileBridge } from './mobile-bridge.js';
 import { actions } from './pipelines/actions.js';
 import { type Upgrade, answerQuestion } from './pipelines/synthesis.js';
 import { questionInput } from '../shared/workbench.js';
@@ -88,6 +89,11 @@ if (
 const db = new MeridianDatabase(effectiveDataDir, effectiveDbFilename);
 
 // Periodic background 30-day Copilot retention enforcement during long-running sessions
+const bridge = mobileBridge(db);
+const bridgeSettings = db.getWorkbenchSettings();
+if (!isMemoryLedger && bridgeSettings.mobileBridgeEnabled)
+  void bridge.start(bridgeSettings.mobileBridgePort).catch(() => {}); // A stopped port is visible in Settings.
+
 const maintenanceInterval = setInterval(
   () => {
     try {
@@ -174,6 +180,7 @@ const execute: typeof runUserTask = (request) =>
 async function shutdown() {
   shuttingDown = true;
   clearInterval(maintenanceInterval);
+  await bridge.stop();
   aiHarness.abortStatusChecks();
   for (const aborter of activeCopilotAborters) aborter.abort();
   for (const controller of activeAi.keys()) controller.abort();
@@ -477,11 +484,7 @@ async function dispatch(
     }
 
     case 'saveMediaProgress':
-      return db.saveMediaProgress({
-        itemId: params.itemId as string,
-        positionSec: params.positionSec as number,
-        durationSec: params.durationSec as number,
-      });
+      return db.saveMediaProgress(params as unknown as import('../shared/types.js').MediaProgressInput);
 
     case 'getMediaProgress':
       return db.getMediaProgress(params.itemId as string);
@@ -748,6 +751,16 @@ async function dispatch(
 
     case 'saveWorkbenchSettings': {
       const patch = (params.settings ?? {}) as Partial<WorkbenchSettings>;
+      if ('mobileBridgeEnabled' in patch || 'mobileBridgePort' in patch) {
+        const before=db.getWorkbenchSettings();
+        if (patch.mobileBridgeEnabled ?? before.mobileBridgeEnabled) {
+          try { await bridge.start(patch.mobileBridgePort ?? before.mobileBridgePort); }
+          catch(error) {
+            if (before.mobileBridgeEnabled) await bridge.start(before.mobileBridgePort).catch(()=>{});
+            throw error;
+          }
+        } else await bridge.stop();
+      }
       return db.saveWorkbenchSettings(patch);
     }
 

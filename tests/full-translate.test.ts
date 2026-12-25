@@ -241,7 +241,7 @@ describe('full-text translation', () => {
     db.saveItemDigest(id, 'Legacy digest', 'dsh-v4-pro');
     db.db.exec('DROP TABLE item_translations; DELETE FROM schema_migrations WHERE version=27');
     initializeDatabaseSchema(db.db, true);
-    expect(db.db.prepare('SELECT max(version) AS v FROM schema_migrations').get()?.v).toBe(27);
+    expect(db.db.prepare('SELECT max(version) AS v FROM schema_migrations').get()?.v).toBe(29);
     expect(db.getItemById(id)?.aiProvenance).toBe('dsh-v4-pro');
     expect(db.saveItemDigest(id, 'New digest', 'gemini', null)?.aiProvenance).toBe('gemini');
     const execute = vi.fn(translate);
