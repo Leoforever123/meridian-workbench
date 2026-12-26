@@ -75,3 +75,51 @@ export function resolvePullNext(overscrollY: number) {
   'worklet';
   return overscrollY >= NEXT_ARTICLE_PULL_PX;
 }
+
+/** Resolve the card that owns a snapped scroll position. Pure and worklet-safe. */
+export function resolveSnapTimelineIndex(offsetY: number, stride: number, count: number) {
+  'worklet';
+  if (!count || !Number.isFinite(stride) || stride <= 0) return 0;
+  return Math.min(count - 1, Math.max(0, Math.round(Math.max(0, offsetY) / stride)));
+}
+
+/** Return the visible progress of a timeline segment as a dash offset. */
+export function resolveTimelineDashOffset(segmentHeight: number, progress: number) {
+  'worklet';
+  const height = Math.max(0, segmentHeight);
+  return height * (1 - Math.min(1, Math.max(0, progress)));
+}
+
+/** Resolve the nearest wheel detent, giving a quick flick one extra notch. */
+export function resolveWheelSnapIndex(
+  offset: number,
+  velocity: number,
+  itemHeight: number,
+  count: number,
+) {
+  'worklet';
+  if (!count || !Number.isFinite(itemHeight) || itemHeight <= 0) return 0;
+  const projected = offset + velocity * 0.16;
+  return Math.min(count - 1, Math.max(0, Math.round(projected / itemHeight)));
+}
+
+/** The largest radius needed to cover a viewport from a press origin. */
+export function circularRevealRadius(
+  width: number,
+  height: number,
+  originX: number,
+  originY: number,
+) {
+  'worklet';
+  const x = Math.max(0, Math.min(width, originX));
+  const y = Math.max(0, Math.min(height, originY));
+  return Math.hypot(Math.max(x, width - x), Math.max(y, height - y));
+}
+
+/** Stable progress values shared by the ring, odometer, and capsule wash. */
+export function triageProgress(completedCount: number, totalCount: number) {
+  'worklet';
+  const total = Math.max(0, totalCount);
+  const completed = Math.max(0, Math.min(total, completedCount));
+  return total ? completed / total : 0;
+}

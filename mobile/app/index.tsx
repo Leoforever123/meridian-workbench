@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useFocusEffect } from 'expo-router';
 import {
   View,
@@ -75,6 +75,7 @@ import {
   type Selection,
 } from '../src/components/Stream';
 import { Pair, Search, Group, Management } from '../src/components/Manage';
+import { CompletionButton, TriageProgressCard } from '../src/components/interactions';
 const tabs: [Glyph, Glyph][] = [
   ['newspaper-variant-outline', 'newspaper-variant'],
   ['layers-outline', 'layers'],
@@ -106,12 +107,14 @@ function TabButton({
   active,
   rail,
   onPress,
+  onPressIn,
 }: {
   index: number;
   label: string;
   active: boolean;
   rail: boolean;
   onPress: () => void;
+  onPressIn?: (event: { nativeEvent: { pageX: number; pageY: number } }) => void;
 }) {
   const { c, reduce } = useUI();
 
@@ -123,6 +126,7 @@ function TabButton({
       accessibilityRole="tab"
       accessibilityLabel={label}
       accessibilityState={{ selected: active }}
+      onPressIn={onPressIn}
       onPress={onPress}
       style={{
         flex: rail ? undefined : 1,
@@ -164,6 +168,8 @@ export default function Home() {
   const [tab, go] = useState(0),
     [selection, select] = useState<string[]>(),
     [sub, enter] = useState('');
+  const pressOriginRef = useRef<{ x: number; y: number } | undefined>(undefined);
+  const { triggerReveal } = useUI();
   const selected = React.useMemo(() => {
     const ids = selection?.filter((id) => store.get(id));
     return ids?.length ? ids : undefined;
@@ -214,6 +220,9 @@ export default function Home() {
   );
   const slide = useDirectionalSlide(tab);
   const switchTab = (next: number) => {
+    if (next !== tab && pressOriginRef.current && !reduce)
+      triggerReveal(pressOriginRef.current.x, pressOriginRef.current.y, c.secondaryContainer);
+    pressOriginRef.current = undefined;
     void hapticTick(reduce);
     go(next);
   };
@@ -280,7 +289,7 @@ export default function Home() {
                   <T size={38} bold>
                     Meridian
                   </T>
-                  <Badge>v0.5.0</Badge>
+                  <Badge>v0.6.0</Badge>
                 </Row>
                 <T color={c.sub} size={14}>
                   {tr(
@@ -356,6 +365,9 @@ export default function Home() {
       active={tab === n}
       label={label}
       onPress={() => switchTab(n)}
+      onPressIn={(event) => {
+        pressOriginRef.current = { x: event.nativeEvent.pageX, y: event.nativeEvent.pageY };
+      }}
     />
   ));
   const nav = (
@@ -727,14 +739,30 @@ async function discover(tune: Tune, items: Item[], hubs: Hub[], tr: Tr) {
 }
 const axisIcons: Glyph[] = ['layers-triple-outline', 'clock-fast', 'compass-outline'];
 function Tuner({ initial, items, hubs }: { initial: Tune; items: Item[]; hubs: Hub[] }) {
-  const { c, run, pref, close, tr, sheetId, scale } = useUI();
+  const { c, pref, close, run, tr, sheetId, scale, reduce } = useUI();
   const [draft, set] = useState(initial);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(() => () => {
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+  }, []);
   const patch = (v: Partial<Tune>) => set({ ...draft, ...v });
   const selectedHub = hubs.find((h) => h.id === draft.hub);
   const axes = [tr('深度', 'Depth'), tr('时效', 'Recency'), tr('破圈', 'Novelty')];
   async function apply() {
-    pref('discovery', await discover(draft, items, hubs, tr));
-    close(sheetId);
+    let ok = false;
+    await run(async () => {
+      pref('discovery', await discover(draft, items, hubs, tr));
+      ok = true;
+    });
+    if (!ok) return false;
+    if (reduce) close(sheetId);
+    else {
+      if (closeTimer.current) clearTimeout(closeTimer.current);
+      closeTimer.current = setTimeout(() => {
+        closeTimer.current = null;
+        close(sheetId);
+      }, 620);
+    }
   }
   return (
     <Panel title={tr('调整探索算法', 'Tune Discover')}>
@@ -839,11 +867,14 @@ function Tuner({ initial, items, hubs }: { initial: Tune; items: Item[]; hubs: H
           onValueChange={(ai) => patch({ ai })}
         />
       </Row>
-      <Btn
-        icon={RefreshCw}
-        label={tr('应用并刷新', 'Apply & refresh')}
+      <CompletionButton
         solid
-        action={() => run(apply)}
+        fullWidth
+        icon={<RefreshCw size={18} color={c.onPrimary} />}
+        label={tr('应用并刷新', 'Apply & refresh')}
+        action={apply}
+        resetAfter={false}
+        style={{ alignSelf: 'stretch' }}
       />
     </Panel>
   );
@@ -939,7 +970,7 @@ function Discover({
                   key={i}
                   style={{
                     gap: 4,
-                    paddingHorizontal: 8,
+                    paddingHorizontal: 5,
                     paddingVertical: 5,
                     borderRadius: 999,
                     borderWidth: 1,
@@ -1114,10 +1145,22 @@ function Shelf({
   selected,
   select,
 }: Selection & { name: ShelfKey; items: Item[]; briefs: Brief[] }) {
-  const { tr } = useUI();
+  const { tr, change, bump } = useUI();
   const insets = useSafeAreaInsets();
   const tray = useCardTray(32);
   const toggle = useItemSelection(selected, select);
+  const shelfMap = shelves(items);
+  const shelfItems = name === 'notes' ? [] : shelfMap[name as 'starred' | 'desktop' | 'pdf'];
+  const progressCompleted = shelfItems.filter((item) => (name === 'desktop' ? item.desktopQueueState === 'completed' : item.isRead)).length;
+  const completeShelf = async () => {
+    for (const item of shelfItems) {
+      const latest = store.get(item.id);
+      if (!latest) continue;
+      if (name === 'desktop') change(latest, 'desktopQueueState', 'completed');
+      else if (!latest.isRead) change(latest, 'isRead', true);
+    }
+    bump();
+  };
   React.useEffect(tray.closeTrays, [selected]);
   if (name === 'notes')
     return (
@@ -1136,10 +1179,19 @@ function Shelf({
   return (
     <>
       <SelectionHeader selected={selected} select={select} />
+      {name === 'desktop' && shelfItems.length > 0 && (
+        <TriageProgressCard
+          completedCount={progressCompleted}
+          totalCount={shelfItems.length}
+          label={tr('稍后再看', 'Read Later')}
+          actionLabel={tr('全部已看', 'Mark all done')}
+          onComplete={completeShelf}
+        />
+      )}
       <FlatList
         showsVerticalScrollIndicator={false}
         onScrollBeginDrag={tray.closeTrays}
-        data={shelves(items)[name]}
+        data={shelfItems}
         keyExtractor={(i) => i.id}
         contentContainerStyle={{ paddingBottom: insets.bottom + (selected ? 104 : 0) }}
         renderItem={({ item }) => (

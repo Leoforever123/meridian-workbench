@@ -61,6 +61,7 @@ import {
   styles,
 } from './ui';
 import { Assistant, Appearance } from './Assistant';
+import { InertialWheelPicker } from './interactions';
 const escape = (v: string) =>
   v
     .replaceAll('&', '&amp;')
@@ -224,7 +225,7 @@ function Prose({
         html: `<!doctype html><html lang="${language}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'nonce-${token}'"><style>
    ${bundled.math}
    *{box-sizing:border-box}html{-webkit-text-size-adjust:100%;background:${c.canvas};color:${c.ink}}body{font:${17 * scale * fontScale}px/1.68 ${serif ? 'Newsreader,Georgia,serif' : 'system-ui,sans-serif'};margin:0 auto;max-width:72ch;padding:58px 18px ${bottomPadding}px;overflow-wrap:anywhere}
-   h1{font-size:1.56em;line-height:1.25;letter-spacing:-.02em}h2{font-size:1.2em}button{min-height:48px;min-width:48px;font:.82em system-ui;color:${c.accent};background:${c.surfaceContainerHigh};border:0;border-radius:999px;padding:0 10px;align-self:flex-start}section{display:flow-root}section>p{margin:.58em 0}aside{padding:1px .8em;border-radius:18px;background:${c.surfaceContainer}}a{color:${c.accent}}pre,table,.katex-display{display:block;overflow:auto;max-width:100%}pre,td,th{background:${c.inset};padding:10px}table{white-space:nowrap;font-variant-numeric:tabular-nums}pre{font-size:.86em}
+   h1{font-size:1.56em;line-height:1.25;letter-spacing:-.02em}h2{font-size:1.2em}button{min-height:48px;min-width:48px;font:.82em system-ui;color:${c.accent};background:${c.surfaceContainerHigh};border:0;border-radius:999px;padding:0 10px;align-self:flex-start}section{display:flow-root}section>p{margin:.58em 0}aside{padding:1px .8em;border-radius:18px;background:${c.surfaceContainer}}a{color:${c.accent}}pre,table,.katex-display{display:block;overflow:auto;max-width:100%}pre,td,th{background:${c.inset};padding:10px}table{white-space:nowrap;font-variant-numeric:tabular-nums;border-radius:14px;overflow:hidden}pre{font-size:.86em}
    img{display:block;max-width:100%;height:auto;border-radius:10px;margin:12px auto}
    button[data-image]{margin:4px 8px 4px 0;max-width:100%}button[data-image]+a,img+a{display:inline-flex;align-items:center;min-height:48px}
    header{font:.76em/1.5 system-ui;color:${c.meta}}header div{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}header span{padding:4px 7px;background:${c.soft};border-radius:999px;color:${c.onPrimaryContainer}}
@@ -402,15 +403,24 @@ export function TranslationMenu({
 function Jump({ page, total, go }: { page: number; total: number; go: (n: number) => void }) {
   const { tr } = useUI();
   const [n, set] = useState(String(page));
+  const pages = useMemo(() => Array.from({ length: total }, (_, index) => index + 1), [total]);
   return (
     <Panel title={tr('跳转到第 1–' + total + ' 页', 'Go to page 1–' + total)}>
       <Field
+        leading="file-document-outline"
         keyboardType="number-pad"
         placeholder={tr('物理页码', 'Page number')}
         value={n}
         onChangeText={set}
       />
+      <InertialWheelPicker
+        options={pages}
+        value={page}
+        format={(value) => tr('第 ' + value + ' 页', 'Page ' + value)}
+        onChange={(value) => set(String(value))}
+      />
       <Btn
+        solid
         label={tr('跳转', 'Go')}
         disabled={!Number.isInteger(+n) || +n < 1 || +n > total}
         action={() => go(+n)}

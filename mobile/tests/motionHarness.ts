@@ -232,10 +232,12 @@ export function mount(file: string, name: string, options: Props = {}) {
     },
     'react-native-reanimated': {
       default: { View: 'Animated.View', createAnimatedComponent: identity },
+      Easing: { bezier: () => identity },
       ReduceMotion: { Always: 'always', System: 'system' },
       useSharedValue: (value: unknown) => slot(() => ({ value })),
       useReducedMotion: () => false,
       useAnimatedStyle: identity,
+      useAnimatedProps: identity,
       useEvent: identity,
       withSpring: identity,
       withTiming: identity,
@@ -295,7 +297,7 @@ export function mount(file: string, name: string, options: Props = {}) {
     },
     intake: { sharedText: noop },
     'expo-sharing': { getSharedPayloads: () => [] },
-    haptics: { hapticTick: noop, hapticLight: noop, hapticMedium: noop },
+    haptics: { hapticTick: noop, hapticLight: noop, hapticMedium: noop, hapticSuccess: noop },
     icons: {
       FontIcon: 'FontIcon',
       GlyphIcon: 'GlyphIcon',

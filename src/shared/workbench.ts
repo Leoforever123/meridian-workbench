@@ -45,9 +45,10 @@ export type StreamScope = StreamQuery['scope'];
 export interface StreamPage {
   sourceGroups?: string[];
   sourceLabels?: Record<string, string>;
-  groups: Array<{ key: string; total: number; unread: number; items: FeedItem[] }>;
+  groups: Array<{ key: string; total: number; unread: number; completed?: number; items: FeedItem[] }>;
   total: number;
   unread: number;
+  completed?: number;
   nextCursor: string | null;
 }
 

@@ -65,7 +65,7 @@ export function seed(store: Store) {
       '把业务记录和待发操作写进同一事务。',
       {
         contentMd:
-          '## What survives a crash?\n\nA local transaction commits the saved article and its outgoing operation together. If either insert fails, neither record survives.\n\n| Phase | Action |\n| --- | --- |\n| Local | Commit |\n| Remote | Acknowledge |\n\n$$P(\\\\text{retry}) = 1 - p$$\n\n```sql\nBEGIN;\nINSERT INTO outbox VALUES (42);\nCOMMIT;\n```\n\nThe receiver stores the result by operation ID. A repeated request returns that receipt.',
+          '## What survives a crash?\n\nA local transaction commits the saved article and its outgoing operation together. If either insert fails, neither record survives.\n\n| Phase | Action |\n| --- | --- |\n| Local | Commit |\n| Remote | Acknowledge |\n\n$$P(\\text{retry}) = 1 - p$$\n\n```sql\nBEGIN;\nINSERT INTO outbox VALUES (42);\nCOMMIT;\n```\n\nThe receiver stores the result by operation ID. A repeated request returns that receipt.',
       },
     ],
     [
@@ -162,7 +162,7 @@ export function seed(store: Store) {
         sourceTitle: s.title,
         sourceId: s.id,
         platform: s.platform,
-        publishedAt: new Date(Date.now() - i * 1000).toISOString(),
+        publishedAt: new Date(Date.now() - i * 7 * 60_000).toISOString(),
         revision: 1,
         sample: true,
         ...extra,

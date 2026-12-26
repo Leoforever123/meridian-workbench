@@ -4,6 +4,7 @@ import { store } from '../runtime';
 import { themes } from '../theme/tokens';
 import { GlyphIcon, type Glyph } from './icons';
 import { T, Row, Medallion, useUI, ScalePressable, styles } from './ui';
+import React from 'react';
 
 export function Choice({
   title,
@@ -73,9 +74,10 @@ export function Choice({
     </View>
   );
 }
-export function Typography() {
-  const { c, theme, scale, tr, pref } = useUI();
+export function Typography({ hideTextScaleChoice = false }: { hideTextScaleChoice?: boolean } = {}) {
+  const { c, theme, scale, tr, pref, triggerReveal } = useUI();
   const scales = [0.9, 1, 1.15, 1.3, 1.5];
+  const pressOriginRef = React.useRef<{ x: number; y: number } | undefined>(undefined);
   const serif = store.pref('serif', true);
   const labels = [tr('曜黑', 'Dark'), tr('暖纸', 'Paper'), tr('抹茶', 'Matcha')];
   return (
@@ -91,7 +93,16 @@ export function Typography() {
               accessibilityState={{ checked: active }}
               accessibilityLabel={labels[i]}
               style={{ flex: 1, gap: 6 }}
-              onPress={() => pref('theme', key)}
+              onPressIn={(event) => {
+                pressOriginRef.current = { x: event.nativeEvent.pageX, y: event.nativeEvent.pageY };
+              }}
+              onPress={() => {
+                const origin = pressOriginRef.current;
+                pressOriginRef.current = undefined;
+                if (theme !== key && origin)
+                  triggerReveal(origin.x, origin.y, c.canvas);
+                pref('theme', key);
+              }}
             >
               <View
                 style={{
@@ -153,14 +164,14 @@ export function Typography() {
           );
         })}
       </Row>
-      <Choice
+      {!hideTextScaleChoice && <Choice
         title={tr('字体大小', 'Text scale')}
         compact
         icon="format-size"
         options={scales.map((n) => Math.round(n * 100) + '%')}
         current={scales.indexOf(scale)}
         select={(i) => pref('scale', scales[i])}
-      />
+      />}
       <Row style={{ gap: 12, minHeight: 64, paddingHorizontal: 6 }}>
         <Medallion icon="format-font" />
         <View style={styles.fill}>

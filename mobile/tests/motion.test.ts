@@ -28,6 +28,11 @@ import {
   SPRING_SNAPPY,
   SPRING_SHEET,
   SPRING_POP,
+  resolveSnapTimelineIndex,
+  resolveTimelineDashOffset,
+  resolveWheelSnapIndex,
+  circularRevealRadius,
+  triageProgress,
 } from '../src/motion';
 
 test('spring presets and symmetric, bounded edge resistance', () => {
@@ -169,6 +174,23 @@ test('pull distance and reader messages are bounded and document scoped', () => 
     assert.equal(event('progress', y), undefined);
   assert.deepEqual(event('next'), { kind: 'next' });
   for (const kind of ['progress', 'next']) assert.equal(event(kind, 0, 'old'), undefined);
+});
+
+test('v0.6 interaction physics stays deterministic at bounds and reduced-motion inputs', () => {
+  assert.equal(resolveSnapTimelineIndex(-10, 72, 4), 0);
+  assert.equal(resolveSnapTimelineIndex(108, 72, 4), 2);
+  assert.equal(resolveSnapTimelineIndex(999, 72, 4), 3);
+  assert.equal(resolveTimelineDashOffset(220, 0), 220);
+  assert.equal(resolveTimelineDashOffset(220, 0.5), 110);
+  assert.equal(resolveTimelineDashOffset(220, 2), 0);
+  assert.equal(resolveWheelSnapIndex(0, 0, 44, 8), 0);
+  assert.equal(resolveWheelSnapIndex(44, 600, 44, 8), 3);
+  assert.equal(resolveWheelSnapIndex(44 * 7, 900, 44, 8), 7);
+  assert.equal(triageProgress(2, 4), 0.5);
+  assert.equal(triageProgress(20, 4), 1);
+  assert.equal(triageProgress(-2, 4), 0);
+  assert.equal(circularRevealRadius(100, 200, 0, 0), Math.hypot(100, 200));
+  assert.equal(circularRevealRadius(100, 200, 50, 100), Math.hypot(50, 100));
 });
 
 function item(id: string, medium: Item['medium'] = 'article'): Item {

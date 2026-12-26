@@ -55,6 +55,7 @@ import {
 import { session, store, generate, translate } from '../runtime';
 import { T, Btn, Row, Field, styles, useUI, Panel, ScalePressable } from './ui';
 import { Assistant } from './Assistant';
+import { InertialWheelPicker } from './interactions';
 const AnimatedPager = Animated.createAnimatedComponent(PagerView);
 
 function usePager() {
@@ -175,9 +176,9 @@ function Transcript({
   const active =
     time === undefined
       ? -1
-      : item.transcript?.findLastIndex(
+      : (item.transcript?.findLastIndex(
           ({ startSec }) => startSec !== null && Number.isFinite(startSec) && time >= startSec,
-        );
+        ) ?? -1);
   return (
     <>
       {item.transcriptKind === 'untimed_guide' && (
@@ -186,42 +187,86 @@ function Transcript({
         </T>
       )}
       {item.transcript?.length && item.transcriptKind !== 'none' ? (
-        item.transcript.map((t, i) => (
-          <Row key={i} style={{ paddingVertical: 8, gap: 6 }}>
-            {item.transcriptKind === 'timed' &&
-              t.startSec !== null &&
-              Number.isFinite(t.startSec) && (
-                <ScalePressable
-                  accessibilityLabel={clock(t.startSec)}
-                  accessibilityState={{ selected: active === i }}
-                  accessibilityRole={seek ? 'button' : 'text'}
-                  onPress={seek ? () => seek(t.startSec!) : undefined}
-                  style={{ minHeight: 48, justifyContent: 'center' }}
-                >
+        <View style={{ gap: 0 }}>
+          {item.transcript.map((t, i) => (
+            <View
+              key={i}
+              style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10, paddingVertical: 10 }}
+            >
+              <View
+                style={{ width: 24, alignSelf: 'stretch', alignItems: 'center' }}
+                pointerEvents="none"
+              >
+                {i > 0 && (
                   <View
                     style={{
-                      minHeight: 32,
-                      borderRadius: 999,
-                      paddingHorizontal: 12,
-                      justifyContent: 'center',
-                      backgroundColor: active === i ? c.secondaryContainer : c.surfaceContainerHigh,
-                      borderWidth: 1,
-                      borderColor: active === i ? c.primary : 'transparent',
+                      position: 'absolute',
+                      top: -10,
+                      height: 26,
+                      width: active === i ? 3 : 2,
+                      borderRadius: 2,
+                      backgroundColor: active >= i ? c.primary : c.outlineVariant,
                     }}
+                  />
+                )}
+                {i < item.transcript!.length - 1 && (
+                  <View
+                    style={{
+                      position: 'absolute',
+                      top: 20,
+                      bottom: -10,
+                      width: active === i ? 3 : 2,
+                      borderRadius: 2,
+                      backgroundColor: active > i ? c.primary : c.outlineVariant,
+                    }}
+                  />
+                )}
+                <View
+                  style={{
+                    marginTop: 11,
+                    width: active === i ? 10 : 8,
+                    height: active === i ? 10 : 8,
+                    borderRadius: 999,
+                    backgroundColor: active === i ? c.primary : c.outlineVariant,
+                  }}
+                />
+              </View>
+              {item.transcriptKind === 'timed' &&
+                t.startSec !== null &&
+                Number.isFinite(t.startSec) && (
+                  <ScalePressable
+                    accessibilityLabel={clock(t.startSec)}
+                    accessibilityState={{ selected: active === i }}
+                    accessibilityRole={seek ? 'button' : 'text'}
+                    onPress={seek ? () => seek(t.startSec!) : undefined}
+                    style={{ alignSelf: 'flex-start', minHeight: 34, justifyContent: 'center' }}
+                    hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
                   >
-                    <T
-                      size={13}
-                      bold={active === i}
-                      color={active === i ? c.onSecondaryContainer : c.sub}
+                    <View
+                      style={{
+                        minHeight: 32,
+                        borderRadius: 999,
+                        paddingHorizontal: 12,
+                        justifyContent: 'center',
+                        backgroundColor: active === i ? c.secondaryContainer : c.surfaceContainerHigh,
+                        borderWidth: 1,
+                        borderColor: active === i ? c.primary : 'transparent',
+                      }}
                     >
-                      {clock(t.startSec)}
-                    </T>
-                  </View>
-                </ScalePressable>
-              )}
-            <T flex>{t.text}</T>
-          </Row>
-        ))
+                      <T
+                        size={13}
+                        bold={active === i}
+                        color={active === i ? c.onSecondaryContainer : c.sub}
+                      >
+                        {clock(t.startSec)}
+                      </T>
+                    </View>
+                  </ScalePressable>
+                )}
+              <T flex style={{ paddingTop: 4 }}>{t.text}</T>
+            </View>
+          ))}
+        </View>
       ) : (
         <T>{exampleText(item, content(item), tr)}</T>
       )}
@@ -442,18 +487,24 @@ export function Podcast({ item }: { item: Item }) {
 }
 function Speed() {
   const { audio, close, tr } = useUI();
+  const status = useAudioPlayerStatus(audio);
+  const options = [0.75, 0.9, 1, 1.15, 1.25, 1.5, 1.75, 2];
+  const current = options.reduce((best, value) =>
+    Math.abs(value - (status.playbackRate || 1)) < Math.abs(best - (status.playbackRate || 1)) ? value : best,
+  options[2]);
   return (
     <Panel title={tr('播放速度', 'Playback speed')}>
-      {[0.75, 1, 1.25, 1.5, 1.75, 2].map((n) => (
-        <Btn
-          key={n}
-          label={n + '×'}
-          action={() => {
-            audio.setPlaybackRate(n);
-            close();
-          }}
-        />
-      ))}
+      <InertialWheelPicker
+        options={options}
+        value={current}
+        format={(n) => n.toFixed(2).replace(/0$/, '') + '×'}
+        onChange={(n) => audio.setPlaybackRate(n)}
+      />
+      <Btn
+        solid
+        label={tr('完成', 'Done')}
+        action={close}
+      />
     </Panel>
   );
 }

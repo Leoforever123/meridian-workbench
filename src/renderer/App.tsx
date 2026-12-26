@@ -475,6 +475,15 @@ export const App: React.FC = () => {
 
   const [items, setItems] = React.useState<FeedItemDetail[]>([]);
   const [selectedItemId, setSelectedItemId] = React.useState<string | null>(null);
+  const readerScrollRef = React.useRef<HTMLDivElement | null>(null);
+  const [readerProgress, setReaderProgress] = React.useState(0);
+  const [showReaderTop, setShowReaderTop] = React.useState(false);
+  const handleReaderScroll = React.useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    const range = Math.max(1, element.scrollHeight - element.clientHeight);
+    setReaderProgress(Math.min(1, Math.max(0, element.scrollTop / range)));
+    setShowReaderTop(element.scrollTop > 720);
+  }, []);
   const [sources, setSources] = React.useState<SourceRecord[]>([]);
   const [ambiguousPodcasts, setAmbiguousPodcasts] = React.useState<AmbiguousPodcastCandidate[]>([]);
   function dismissCandidate(id: string) {
@@ -1330,6 +1339,8 @@ export const App: React.FC = () => {
   React.useLayoutEffect(() => {
     const el = document.querySelector('.reader-scroll');
     if (el) el.scrollTop = 0;
+    setReaderProgress(0);
+    setShowReaderTop(false);
   }, [selectedItem?.id, activePartition]);
   const runBootstrap = React.useCallback(
     async (forceSync = false) => {
@@ -3425,6 +3436,24 @@ export const App: React.FC = () => {
   const auth = stageSession.mode === 'embed' ? stageSession.authProvider : null;
   const highlightScope =
     scope.kind === 'today' || scope.kind === 'venue' || scope.kind === 'hub' ? scope : null;
+  const [triageCounts, setTriageCounts] = React.useState<{ total: number; unread: number; completed: number }>({ total: 0, unread: 0, completed: 0 });
+  const triageMutationSignature = React.useMemo(
+    () => items.map((item) => `${item.id}:${item.isRead ? 1 : 0}:${item.desktopQueueState ?? 'none'}`).join('|'),
+    [items]
+  );
+  React.useEffect(() => {
+    if (activePartition !== 'all' || (view !== 'today' && view !== 'desktop-queue') || !api.queryStream) {
+      setTriageCounts({ total: 0, unread: 0, completed: 0 });
+      return;
+    }
+    let cancelled = false;
+    void api.queryStream({ scope: { kind: view }, groupBy: 'timeline', limit: 1, locale }).then((result) => {
+      if (!cancelled) setTriageCounts({ total: result.total, unread: result.unread, completed: result.completed ?? 0 });
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [activePartition, view, locale, api, unreadCounts, queueCount, triageMutationSignature]);
+  const triageTotal = triageCounts.total;
+  const triageComplete = view === 'desktop-queue' ? triageCounts.completed : triageTotal - triageCounts.unread;
   const edge = (side: 'left' | 'right') => {
     if (!isHtmlFullscreen) return null;
     const open = fullscreenPeek === side;
@@ -3552,6 +3581,15 @@ export const App: React.FC = () => {
             <header className="stream-head">
               <div className="row">
                 <h1>{heading}</h1>
+                {triageTotal > 0 && (
+                  <div role="status" className="triage-progress-pill" data-testid="triage-progress" aria-label={`${view === 'desktop-queue' ? (locale === 'zh-CN' ? '已看' : 'Done') : (locale === 'zh-CN' ? '已读' : 'Read')} ${triageComplete}/${triageTotal}`}>
+                    <svg viewBox="0 0 44 44" aria-hidden="true">
+                      <circle cx="22" cy="22" r="17" pathLength="100" className="triage-progress-track" />
+                      <circle cx="22" cy="22" r="17" pathLength="100" className="triage-progress-arc" style={{ strokeDashoffset: String(100 - (triageComplete / triageTotal) * 100) }} />
+                    </svg>
+                    <span>{view === 'desktop-queue' ? (locale === 'zh-CN' ? '已看' : 'Done') : (locale === 'zh-CN' ? '已读' : 'Read')} {triageComplete}/{triageTotal}</span>
+                  </div>
+                )}
                 {hub && (
                   <button
                     title={t.edit}
@@ -4148,7 +4186,25 @@ export const App: React.FC = () => {
                 )}
               </div>
             ) : selectedItem ? (
-              <div className="reader-scroll" key={selectedItem.id}>
+              <div className="reader-scroll" key={selectedItem.id} ref={readerScrollRef} onScroll={handleReaderScroll}>
+                <div
+                  className="reader-progress-hairline"
+                  aria-hidden="true"
+                  style={{ transform: `scaleX(${readerProgress})` }}
+                />
+                {showReaderTop && (
+                  <button
+                    className="reader-top-pill"
+                    type="button"
+                    data-testid="reader-top"
+                    onClick={() => {
+                      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+                      readerScrollRef.current?.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
+                    }}
+                  >
+                    ↑ {locale === 'zh-CN' ? '回到顶部' : 'Top'}
+                  </button>
+                )}
                 <article className="reading">
                   <div className="byline">
                     {byline(selectedItem, t)} · {timestamp(selectedItem.publishedAt, locale)}

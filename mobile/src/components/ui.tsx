@@ -36,6 +36,7 @@ import {
   Linking,
   AccessibilityInfo,
   type TextInputProps,
+  type TextStyle,
   type ViewStyle,
   type PressableProps,
   useWindowDimensions,
@@ -73,6 +74,7 @@ import { receiveShare, sharedText } from '../intake';
 import { Check, ChevronRight, X, ArrowLeft, AudioLines, Play, Pause, type IconType } from './icons';
 import { useAudioPlayer, useAudioPlayerStatus, setAudioModeAsync } from 'expo-audio';
 import { themes } from '../theme/tokens';
+import { CircularRevealOverlay } from './interactions';
 import { store, session, connect, sync, bridge } from '../runtime';
 import { activeRouteKey, CitationStack, type Scope, type Item, type Theme, resume } from '../model';
 type Toast = { text: string; undo?: () => void };
@@ -138,6 +140,7 @@ function useSheets() {
   };
 }
 function useController(Pair: PairScreen) {
+  const windowSize = useWindowDimensions();
   const sheets = useSheets();
   const { show, close } = sheets;
   const [revision, bump] = React.useReducer((x) => x + 1, 0);
@@ -147,6 +150,7 @@ function useController(Pair: PairScreen) {
   const [episode, choose] = useState<Item>();
   const [miniStackHeight, setMiniStackHeight] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [reveal, setReveal] = useState<{ x: number; y: number; color: string; nonce: number }>();
   const [reduce, setReduce] = useState(useReducedMotion());
   const audio = useAudioPlayer(null, { updateInterval: 500 });
   const pendingAudio = useRef<{ remove: () => void } | null>(null);
@@ -165,6 +169,11 @@ function useController(Pair: PairScreen) {
     if (k === 'leftSwipeAction') desktopSwipe.value = v === 'desktop';
     bump();
   };
+  const triggerReveal = React.useCallback((originX: number, originY: number, outgoingColor: string) => {
+    const x = Math.max(0, Math.min(windowSize.width, originX));
+    const y = Math.max(0, Math.min(windowSize.height, originY));
+    setReveal({ x, y, color: outgoingColor, nonce: Date.now() });
+  }, [windowSize.width, windowSize.height]);
   const run = async (task: () => Promise<unknown>, label = tr('执行中…', 'Working…')) => {
     working(label);
     try {
@@ -416,6 +425,9 @@ function useController(Pair: PairScreen) {
     pause,
     play,
     reduce,
+    reveal,
+    triggerReveal,
+    clearReveal: () => setReveal(undefined),
   };
 }
 const Context = React.createContext<ReturnType<typeof useController>>(null!);
@@ -471,6 +483,8 @@ function Notice({ floating = false }: { floating?: boolean }) {
           bottom: aboveMini ? Math.max(bottom, miniStackHeight + 12) : bottom,
           left: 12,
           right: 12,
+          zIndex: 1101,
+          elevation: 1101,
         }
       }
     >
@@ -482,24 +496,30 @@ function Notice({ floating = false }: { floating?: boolean }) {
             styles.pad,
             {
               minHeight: 48,
-              backgroundColor: c.primaryContainer,
+              backgroundColor: c.inverseSurface,
+              opacity: 1,
               borderRadius: 999,
               paddingVertical: 4,
+              elevation: 6,
+              shadowColor: '#000',
+              shadowOpacity: 0.22,
+              shadowRadius: 8,
+              shadowOffset: { width: 0, height: 3 },
             },
             drag,
           ]}
         >
-          <T flex color={c.onPrimaryContainer}>
+          <T flex color={c.inverseOnSurface}>
             {busy || notice?.text}
           </T>
           {!!notice?.undo && !busy && (
-            <Btn
-              label={tr('撤销', 'Undo')}
-              action={() => {
-                notice.undo?.();
-                dismiss();
-              }}
-            />
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => { notice.undo?.(); dismiss(); }}
+              style={{ minHeight: 44, justifyContent: 'center', paddingHorizontal: 10 }}
+            >
+              <T bold color={c.inversePrimary}>{tr('撤销', 'Undo')}</T>
+            </Pressable>
           )}
         </Animated.View>
       </GestureDetector>
@@ -536,7 +556,6 @@ function SheetHeader() {
         )}
         <Btn iconOnly icon={X} label={tr('关闭', 'Close')} action={() => close()} />
       </Row>
-      <Notice />
     </View>
   );
 }
@@ -608,6 +627,7 @@ function SheetSurface() {
     maxHeight: Math.max(0, bottom - position.value - 48),
   }));
   const automatic = mode === 'auto';
+  const wheelSheet = React.isValidElement(sheet) && ['Speed', 'Jump', 'Appearance'].includes(String((sheet.type as { name?: string }).name));
   const overlap = automatic && Platform.OS === 'android' ? height - bottom : 0;
   const points = React.useMemo(() => ['58%', '92%'], []);
   React.useLayoutEffect(() => {
@@ -644,7 +664,7 @@ function SheetSurface() {
       overrideReduceMotion={reduce ? ReduceMotion.Always : ReduceMotion.System}
       handleComponent={SheetHeader}
       backdropComponent={SheetBackdrop}
-      enableContentPanningGesture={automatic}
+      enableContentPanningGesture={automatic && !wheelSheet}
       onAnimate={(_, to) => markClosing(sheetId, to === -1)}
       onChange={(i) => {
         if (!automatic && i >= 0) expand(i === 1);
@@ -705,8 +725,19 @@ export function Provider({ children, Pair }: { children: React.ReactNode; Pair: 
               >
                 <SheetSurface key={ui.sheetId} />
               </View>
-            ) : (
-              <Notice floating />
+            ) : null}
+            <Notice floating />
+            {ui.reveal && (
+              <View pointerEvents="none" style={[StyleSheet.absoluteFill, { zIndex: 9999, elevation: 2000 }]}>
+                <CircularRevealOverlay
+                  key={ui.reveal.nonce}
+                  visible
+                  origin={{ x: ui.reveal.x, y: ui.reveal.y }}
+                  color={ui.reveal.color}
+                  haloColor={ui.c.primary}
+                  onFinished={ui.clearReveal}
+                />
+              </View>
             )}
           </BottomSheetModalProvider>
         </ThemeProvider>
@@ -738,6 +769,7 @@ export function T({
   serif,
   shrink,
   center,
+  style,
 }: {
   children: React.ReactNode;
   size?: number;
@@ -749,27 +781,31 @@ export function T({
   serif?: boolean;
   shrink?: boolean;
   center?: boolean;
+  style?: TextStyle;
 }) {
   const { c, scale } = useUI();
   return (
     <Text
       selectable={false}
       numberOfLines={lines}
-      style={{
-        fontSize: size * scale,
-        lineHeight: Math.round(size * scale * 1.46),
-        color: color ?? c.ink,
-        fontWeight: bold ? '600' : '400',
-        flex: flex ? 1 : undefined,
-        flexShrink: shrink ? 1 : undefined,
-        textAlign: center ? 'center' : undefined,
-        fontVariant: ['tabular-nums'],
-        fontFamily: mono
-          ? Platform.select({ ios: 'Menlo', android: 'monospace' })
-          : serif
-            ? Platform.select({ ios: 'Georgia', android: 'serif' })
-            : undefined,
-      }}
+      style={[
+        {
+          fontSize: size * scale,
+          lineHeight: Math.round(size * scale * 1.46),
+          color: color ?? c.ink,
+          fontWeight: bold ? '600' : '400',
+          flex: flex ? 1 : undefined,
+          flexShrink: shrink ? 1 : undefined,
+          textAlign: center ? 'center' : undefined,
+          fontVariant: ['tabular-nums'],
+          fontFamily: mono
+            ? Platform.select({ ios: 'Menlo', android: 'monospace' })
+            : serif
+              ? Platform.select({ ios: 'Georgia', android: 'serif' })
+              : undefined,
+        },
+        style,
+      ]}
     >
       {children}
     </Text>
@@ -1190,13 +1226,14 @@ export function SourceAvatar({
 }) {
   const { c } = useUI();
   const [icon, id] = mediumIcon(item);
+  const github = item.platform === 'github' || item.url?.startsWith('https://github.com/');
   return (
     <Medallion
       size={32}
       ring={selecting && !checked ? c.outline : undefined}
       icon={checked ? 'check' : icon}
-      bg={checked ? c.primary : c.media[id]?.bg}
-      fg={checked ? c.onPrimary : c.media[id]?.fg}
+      bg={checked ? c.primary : github ? '#D4EAE3' : c.media[id]?.bg}
+      fg={checked ? c.onPrimary : github ? '#2E5D52' : c.media[id]?.fg}
     />
   );
 }

@@ -1,6 +1,6 @@
 import { parseStrictPublicHttpsUrl } from '../../src/shared/url-policy';
 import { hubTitle } from '../src/library';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Linking, Platform, Share } from 'react-native';
 import Animated, {
   useAnimatedStyle,
@@ -31,17 +31,39 @@ import {
 import { Reader } from '../src/components/Reader';
 import { Video, Podcast } from '../src/components/Media';
 import { Appearance } from '../src/components/Assistant';
+import { CompletionButton } from '../src/components/interactions';
 function Menu({ item }: { item: Item }) {
-  const { show, close, change, bump, toast, tr } = useUI();
-  const source = store.all<Source>('sources').find((s) => s.id === item.sourceId);
-  const queued = item.desktopQueueState === 'queued';
+  const { show, close, change, bump, toast, tr, reduce, revision } = useUI();
+  const current = store.get(item.id) ?? item;
+  const source = store.all<Source>('sources').find((s) => s.id === current.sourceId);
+  const queued = current.desktopQueueState === 'queued';
+  const [finishingDone, setFinishingDone] = useState(false);
+  const finishTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (finishTimer.current) clearTimeout(finishTimer.current);
+  }, []);
+  const finish = () => {
+    if (reduce) {
+      change(current, 'desktopQueueState', 'completed');
+      close();
+      return;
+    }
+    setFinishingDone(true);
+    if (finishTimer.current) clearTimeout(finishTimer.current);
+    finishTimer.current = setTimeout(() => {
+      finishTimer.current = null;
+      setFinishingDone(false);
+      close();
+    }, 620);
+    change(current, 'desktopQueueState', 'completed');
+  };
   return (
     <Panel title={tr('条目操作', 'Item actions')}>
-      {!!parseStrictPublicHttpsUrl(item.url) && (
+      {!!parseStrictPublicHttpsUrl(current.url) && (
         <Line
           icon="open-in-new"
           label={tr('打开原网页', 'Open original page')}
-          action={() => Linking.openURL(item.url)}
+          action={() => Linking.openURL(current.url)}
         />
       )}
       <Line
@@ -49,33 +71,31 @@ function Menu({ item }: { item: Item }) {
         label={
           queued
             ? tr('移出稍后再看', 'Remove from Read Later')
-            : item.desktopQueueState === 'completed'
+            : current.desktopQueueState === 'completed'
               ? tr('重新加入', 'Re-add')
               : tr('稍后再看', 'Read Later')
         }
         action={() => {
           close();
-          change(item, 'desktopQueueState', queued ? 'none' : 'queued');
+          change(current, 'desktopQueueState', queued ? 'none' : 'queued');
         }}
       />
-      {item.desktopQueueState === 'completed' && (
+      {current.desktopQueueState === 'completed' && (
         <Line
           icon="clock-remove-outline"
           label={tr('移出稍后再看', 'Remove from Read Later')}
           action={() => {
             close();
-            change(item, 'desktopQueueState', 'none');
+            change(current, 'desktopQueueState', 'none');
           }}
         />
       )}
-      {queued && (
-        <Line
-          icon="check-all"
+      {(queued || finishingDone) && (
+        <CompletionButton
           label={tr('标记已看', 'Mark Done')}
-          action={() => {
-            close();
-            change(item, 'desktopQueueState', 'completed');
-          }}
+          action={finish}
+          completed={!queued || finishingDone}
+          resetAfter={false}
         />
       )}
       <Line
@@ -165,8 +185,11 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
   const item = React.useMemo(() => store.get(id), [id, revision]);
   const [hidden, hide] = useState(false);
   const [pdfPage, turn] = useState(0);
+  const [finishingDoneId, setFinishingDoneId] = useState<string | null>(null);
+  const finishDoneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const backGestureEnabled = pdfPage === 0;
   const reading = item?.medium !== 'audio' && item?.medium !== 'video';
+  const paper = item ? ['paper', 'document'].includes(item.medium) : false;
   const concealed = reading && !pdfPage && hidden;
   const header = useAnimatedStyle(() => ({
     opacity: reduce ? Number(!concealed) : withTiming(concealed ? 0 : 1, { duration: 150 }),
@@ -214,6 +237,9 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
         </Panel>,
       );
   }, [id]);
+  useEffect(() => () => {
+    if (finishDoneTimer.current) clearTimeout(finishDoneTimer.current);
+  }, []);
   const back = () => (router.canGoBack() ? router.back() : router.replace('/'));
   if (!item)
     return (
@@ -242,7 +268,7 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
               {item.sourceTitle || item.platform || 'Meridian'}
             </T>
             {episode?.id !== id && <AudioPill compact />}
-            {reading && !pdfPage && (
+            {paper && !pdfPage && (
               <Btn
                 compact
                 iconOnly
@@ -269,6 +295,29 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
                 change(latest, 'isStarred', !latest.isStarred);
               }}
             />
+            {(item.desktopQueueState === 'queued' || finishingDoneId === item.id) && (
+              <CompletionButton
+                label={tr('标记已看', 'Mark Done')}
+                action={() => {
+                  if (reduce) {
+                    if (finishDoneTimer.current) clearTimeout(finishDoneTimer.current);
+                    finishDoneTimer.current = null;
+                    setFinishingDoneId(null);
+                    change(store.get(item.id) ?? item, 'desktopQueueState', 'completed');
+                    return;
+                  }
+                  setFinishingDoneId(item.id);
+                  if (finishDoneTimer.current) clearTimeout(finishDoneTimer.current);
+                  finishDoneTimer.current = setTimeout(() => {
+                    finishDoneTimer.current = null;
+                    setFinishingDoneId((current) => (current === item.id ? null : current));
+                  }, 620);
+                  change(store.get(item.id) ?? item, 'desktopQueueState', 'completed');
+                }}
+                completed={item.desktopQueueState !== 'queued'}
+                resetAfter={false}
+              />
+            )}
             <Btn
               compact
               iconOnly

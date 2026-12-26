@@ -29,6 +29,7 @@ import {
   CARD_READ_THRESHOLD,
   rubberBand,
   resolveCardSwipe,
+  resolveSnapTimelineIndex,
 } from '../motion';
 import { hapticLight, hapticMedium, hapticTick } from '../haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -68,6 +69,19 @@ import {
 } from './ui';
 import { Search } from './Manage';
 import { Assistant } from './Assistant';
+import {
+  CompletionButton,
+  SnapTimelineList,
+  StackedHighlightsDeck,
+  TriageProgressCard,
+} from './interactions';
+
+const TimelineIcon = ({ color, size }: { color: string; size: number }) => (
+  <GlyphIcon name="timeline-clock-outline" color={color} size={size} />
+);
+const AgendaIcon = ({ color, size }: { color: string; size: number }) => (
+  <GlyphIcon name="view-agenda-outline" color={color} size={size} />
+);
 export function Badge({ children, signal = false }: { children: string; signal?: boolean }) {
   const { c } = useUI();
   return (
@@ -594,99 +608,27 @@ export function Highlights({
   scope: string;
   refresh: () => void;
 }) {
-  const { c, show, pref, open, tr, reduce } = useUI();
+  const { show, open, tr } = useUI();
   const list = items.slice(0, 4);
-  const expanded = store.pref('highlights:' + scope, false);
-  const angle = expanded ? '0deg' : '-90deg';
-  const chevron = useAnimatedStyle(() => ({
-    transform: [{ rotate: reduce ? angle : withSpring(angle, SPRING_SNAPPY) }],
-  }));
   if (!list.length) return null;
   return (
-    <Animated.View
-      layout={reduce ? undefined : LinearTransition.duration(180)}
-      style={{
-        marginHorizontal: 14,
-        marginVertical: 6,
-        borderRadius: 24,
-        backgroundColor: c.secondaryContainer,
-        padding: 16,
-        overflow: 'hidden',
-      }}
-    >
-      <Row style={{ flexWrap: 'wrap' }}>
-        <ScalePressable
-          accessibilityState={{ expanded }}
-          onPress={() => pref('highlights:' + scope, !expanded)}
-          style={[styles.row, { minHeight: 48, gap: 5 }]}
-        >
-          <Sparkles size={21} color={c.onSecondaryContainer} />
-          <T bold color={c.onSecondaryContainer}>
-            {tr('核心看点', 'Highlights')}
-          </T>
-          <Animated.View style={chevron}>
-            <ChevronDown size={16} color={c.meta} />
-          </Animated.View>
-        </ScalePressable>
-        <View style={styles.fill} />
-        <Btn
-          solid
-          compact
-          icon={Ask}
-          label={tr('追问', 'Ask')}
-          action={() =>
-            show(
-              <Assistant
-                initial={{
-                  ids: list.map((i) => i.id),
-                  label: selectedLabel(list.length, tr),
-                  kind: scope === '论文' ? 'venue' : undefined,
-                }}
-              />,
-              'half',
-            )
-          }
-        />
-        <Btn label={tr('刷新', 'Refresh')} iconOnly icon={RefreshCw} action={refresh} />
-      </Row>
-      {list.slice(0, expanded ? 4 : 2).map((i, n) => (
-        <Pressable
-          key={i.id}
-          accessibilityRole="button"
-          style={({ pressed }) => [
-            styles.row,
-            { opacity: pressed ? 0.68 : 1, minHeight: 48, paddingHorizontal: 0 },
-          ]}
-          onPress={() => open(i.id)}
-        >
-          <View
-            style={{
-              marginRight: 8,
-              width: 5,
-              height: 5,
-              borderRadius: 3,
-              backgroundColor: c.onSecondaryContainer,
+    <StackedHighlightsDeck
+      list={list}
+      onOpen={(item) => open(item.id)}
+      onRefresh={refresh}
+      onAsk={() =>
+        show(
+          <Assistant
+            initial={{
+              ids: list.map((i) => i.id),
+              label: selectedLabel(list.length, tr),
+              kind: scope === '论文' ? 'venue' : undefined,
             }}
-          />
-          <T color={c.onSecondaryContainer} size={14} flex lines={expanded ? 3 : 2}>
-            {exampleText(i, i.summaryText || i.title, tr)}
-          </T>
-          <View
-            style={{
-              backgroundColor: c.primary,
-              borderRadius: 999,
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-              marginLeft: 8,
-            }}
-          >
-            <T size={13} color={c.onPrimary}>
-              [{n + 1}]
-            </T>
-          </View>
-        </Pressable>
-      ))}
-    </Animated.View>
+          />,
+          'half',
+        )
+      }
+    />
   );
 }
 const viewChips: [string, Glyph][] = [
@@ -716,7 +658,7 @@ function ChipRail({
       horizontal
       showsHorizontalScrollIndicator={false}
       style={{ flexGrow: 0 }}
-      contentContainerStyle={{ paddingHorizontal: 14, gap: 6, alignItems: 'center', minHeight: 48 }}
+      contentContainerStyle={{ paddingHorizontal: 12, gap: 6, alignItems: 'center', minHeight: 48 }}
     >
       {items.map(([key, icon]) => {
         const checked = key === active;
@@ -801,7 +743,7 @@ export function Stream({
   header?: React.ReactNode;
 }) {
   const insets = useSafeAreaInsets();
-  const { c, show, run, pref, tr, language, reduce, notice, busy, episode } = useUI();
+  const { c, show, open, run, pref, tr, language, reduce, notice, busy, episode, change, bump } = useUI();
   const [listY, setListY] = useState<number>();
   const [scrollingDown, setScrollingDown] = useState(false);
   const previousY = useRef(0);
@@ -811,6 +753,8 @@ export function Stream({
   const [dismiss, hide] = useState(false);
   const [refreshing, wait] = useState(false);
   const [filters, setFilters] = useState(false);
+  const [timelineMode, setTimelineMode] = useState(false);
+  const [timelineIndex, setTimelineIndex] = useState(0);
   const [known, accept] = useState(() => new Set(items.map((i) => i.id)));
   const ref = useRef<FlatList<Item>>(null);
   const scope = hub?.id ?? view;
@@ -848,6 +792,18 @@ export function Stream({
   );
   const fresh = filtered.filter((i) => !known.has(i.id));
   const visible = filtered.filter((i) => known.has(i.id));
+  const progressTotal = rows.length;
+  const progressCompleted = rows.filter((i) => i.isRead || i.desktopQueueState === 'completed').length;
+  const markAllComplete = async () => {
+    for (const item of rows) {
+      const latest = store.get(item.id);
+      if (!latest) continue;
+      if (view === 'desktop' || latest.desktopQueueState === 'queued')
+        change(latest, 'desktopQueueState', 'completed');
+      else if (!latest.isRead) change(latest, 'isRead', true);
+    }
+    bump();
+  };
   const refresh = async () => {
     wait(true);
     hide(false);
@@ -935,6 +891,13 @@ export function Stream({
                     } else setFilters(!filters);
                   }}
                 />
+                <Btn
+                  iconOnly
+                  icon={timelineMode ? AgendaIcon : TimelineIcon}
+                  label={tr('切换时间轴视图', 'Toggle timeline view')}
+                  active={timelineMode}
+                  action={() => setTimelineMode((value) => !value)}
+                />
                 <SettingsButton />
               </Row>
             </Surface>
@@ -1009,7 +972,47 @@ export function Stream({
         onLayout={(e) => setListY(e.nativeEvent.layout.y)}
         style={[styles.fill, slide]}
       >
-        <FlatList
+        {timelineMode && (
+          <SnapTimelineList
+            data={visible}
+            stride={84}
+            segmentHeight={84}
+            getKey={(item) => item.id}
+            onSnap={setTimelineIndex}
+            renderItem={({ item, index }) => {
+              const date = new Date(item.publishedAt);
+              const stamp = date.toDateString() === new Date().toDateString()
+                ? date.toLocaleTimeString(language === 'zh-CN' ? 'zh-CN' : 'en-US', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    hour12: false,
+                  })
+                : `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+              return (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`${stamp} ${item.title}`}
+                  onPress={() => open(item.id)}
+                  style={({ pressed }) => ({
+                    height: 74,
+                    marginHorizontal: 10,
+                    marginVertical: 5,
+                    paddingHorizontal: 14,
+                    borderRadius: 18,
+                    justifyContent: 'center',
+                    backgroundColor: index === timelineIndex ? c.secondaryContainer : c.surfaceContainer,
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <T mono size={11} color={c.primary}>{stamp}</T>
+                  <T lines={1} color={c.onSurface} bold>{item.title}</T>
+                  <T lines={1} size={11} color={c.onSurfaceVariant}>{item.sourceTitle || item.platform || ''}</T>
+                </Pressable>
+              );
+            }}
+          />
+        )}
+        {!timelineMode && <FlatList
           showsVerticalScrollIndicator={false}
           onScrollBeginDrag={tray.closeTrays}
           ref={ref}
@@ -1023,8 +1026,18 @@ export function Stream({
           }}
           contentContainerStyle={{
             paddingBottom: (episode ? 156 : 104) + (selected || hub ? insets.bottom : 0),
+            paddingLeft: timelineMode ? 14 : 0,
           }}
           data={visible}
+          snapToInterval={timelineMode ? 74 : undefined}
+          snapToAlignment={timelineMode ? 'start' : undefined}
+          decelerationRate={timelineMode ? 'fast' : 'normal'}
+          onMomentumScrollEnd={(event) => {
+            if (!timelineMode) return;
+            const next = resolveSnapTimelineIndex(event.nativeEvent.contentOffset.y, 74, visible.length);
+            setTimelineIndex(next);
+            void hapticTick(reduce);
+          }}
           keyExtractor={(i) => i.id}
           renderItem={({ item, index }) => (
             <>
@@ -1068,6 +1081,16 @@ export function Stream({
             <>
               {header}
 
+              {!selected && view === '今天' && progressTotal > 0 && (
+                <TriageProgressCard
+                  completedCount={progressCompleted}
+                  totalCount={progressTotal}
+                  label={tr('今天', 'Today')}
+                  actionLabel={tr('全部已读', 'Mark all read')}
+                  onComplete={markAllComplete}
+                />
+              )}
+
               {!dismiss && failed.length > 0 && (
                 <Row>
                   <Btn
@@ -1099,7 +1122,7 @@ export function Stream({
               <Btn label={tr('立即同步公开源', 'Sync public feeds now')} action={refresh} />
             </Panel>
           }
-        />
+        />}
       </Animated.View>
       {!hub && !selected && !episode && !notice && !busy && !scrollingDown && (
         <FAB

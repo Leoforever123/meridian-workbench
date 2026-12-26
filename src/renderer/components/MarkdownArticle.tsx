@@ -1,6 +1,7 @@
 import { useStrings } from '../i18n/index.js';
 import type { Citation } from '../../shared/workbench.js';
 import React from 'react';
+import { createPortal } from 'react-dom';
 import type { Element as HtmlNode, ElementContent } from 'hast';
 import { Play } from 'lucide-react';
 import { normalizeLinkedImages } from '../../shared/linked-images.js';
@@ -143,6 +144,45 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
   onPlayInlineVideo,
 }) => {
   const t = useStrings();
+  const [lightbox, setLightbox] = React.useState<{ src: string; alt: string; href?: string } | null>(null);
+  const lightboxTrigger = React.useRef<HTMLElement | null>(null);
+  const lightboxClose = React.useRef<HTMLButtonElement | null>(null);
+  const closeLightbox = React.useCallback(() => {
+    setLightbox(null);
+    window.setTimeout(() => lightboxTrigger.current?.focus(), 0);
+  }, []);
+  React.useEffect(() => {
+    if (!lightbox) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        (event as KeyboardEvent & { stopImmediatePropagation?: () => void }).stopImmediatePropagation?.();
+        closeLightbox();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const dialog = document.querySelector<HTMLElement>('.image-lightbox');
+      if (!dialog) return;
+      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>('button, [href], [tabindex]:not([tabindex="-1"])')).filter((el) => !el.hasAttribute('disabled'));
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    const timer = window.setTimeout(() => lightboxClose.current?.focus(), 0);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [lightbox, closeLightbox]);
   const effectiveMaxPage =
     onJumpToPdfPage && Number.isInteger(verifiedPdfPageCount) && verifiedPdfPageCount > 0
       ? verifiedPdfPageCount
@@ -232,8 +272,12 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
   );
 
   return (
-    <div className={className ? `markdown-prose ${className}` : 'markdown-prose'}>
-      <MediaContext.Provider value={{ allowRemoteImages, onPlayInlineVideo }}>
+    <>
+      <div className={className ? `markdown-prose ${className}` : 'markdown-prose'}>
+      <MediaContext.Provider value={{ allowRemoteImages, onPlayInlineVideo, onOpenLightbox: (image, trigger) => {
+        lightboxTrigger.current = trigger;
+        setLightbox(image);
+      } }}>
         <Markdown
           skipHtml={true}
           remarkPlugins={remarkPlugins}
@@ -244,23 +288,45 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
           {normalizeLinkedImages(markdown)}
         </Markdown>
       </MediaContext.Provider>
-    </div>
+      </div>
+      {lightbox && createPortal(
+        <div className="image-lightbox-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) closeLightbox();
+        }}>
+          <div className="image-lightbox" role="dialog" aria-modal="true" aria-label={lightbox.alt || t.image}>
+            <div className="image-lightbox-toolbar">
+              <span title={lightbox.alt}>{lightbox.alt || t.image}</span>
+              <div className="row">
+                {lightbox.href && (
+                  <button type="button" onClick={() => open(lightbox.href!)}>↗ {t.open}</button>
+                )}
+                <button ref={lightboxClose} type="button" aria-label={t.close} onClick={closeLightbox}>×</button>
+              </div>
+            </div>
+            <img src={`meridian-img://remote/?url=${encodeURIComponent(lightbox.src)}`} alt={lightbox.alt} />
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
   );
 };
 
 const MediaContext = React.createContext<
-  Pick<MarkdownArticleProps, 'allowRemoteImages' | 'onPlayInlineVideo'>
+  Pick<MarkdownArticleProps, 'allowRemoteImages' | 'onPlayInlineVideo'> & {
+    onOpenLightbox?: (image: { src: string; alt: string; href?: string }, trigger: HTMLElement) => void;
+  }
 >({});
 const open = (url: string) => void getMeridianApi().openExternalSafe(url);
 
 function ArticleImage({ src, alt, href }: { src?: string; alt?: string; href?: string }) {
-  const { allowRemoteImages } = React.useContext(MediaContext);
+  const { allowRemoteImages, onOpenLightbox } = React.useContext(MediaContext);
   const url = src && safeMarkdownUrlTransform(src);
   if (!url) return null;
-  return <RemoteImage key={url + allowRemoteImages} src={url} alt={alt ?? ''} href={href} />;
+  return <RemoteImage key={url + allowRemoteImages} src={url} alt={alt ?? ''} href={href} onOpenLightbox={onOpenLightbox} />;
 }
 
-function RemoteImage({ src, alt, href }: { src: string; alt: string; href?: string }) {
+function RemoteImage({ src, alt, href, onOpenLightbox }: { src: string; alt: string; href?: string; onOpenLightbox?: (image: { src: string; alt: string; href?: string }, trigger: HTMLElement) => void }) {
   const { allowRemoteImages } = React.useContext(MediaContext);
   const t = useStrings();
   const [revealed, reveal] = React.useState(false);
@@ -291,6 +357,21 @@ function RemoteImage({ src, alt, href }: { src: string; alt: string; href?: stri
       decoding="async"
       referrerPolicy="no-referrer"
       onError={() => fail(true)}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onOpenLightbox?.({ src, alt, href }, event.currentTarget);
+      }}
+      tabIndex={0}
+      role="button"
+      aria-label={alt || t.image}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          event.stopPropagation();
+          onOpenLightbox?.({ src, alt, href }, event.currentTarget);
+        }
+      }}
     />
   );
   return href ? <ArticleLink href={href}>{image}</ArticleLink> : image;

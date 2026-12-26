@@ -6,6 +6,7 @@ import { ChevronDown, Ask, Sparkles } from './icons';
 import { exampleText, selectedLabel, tagLabel } from '../i18n';
 import { store, generate, evidence, type Result } from '../runtime';
 import { Btn, Field, T, Row, useUI, styles, Panel } from './ui';
+import { InertialWheelPicker } from './interactions';
 
 type Turn = Result & {
   suppliedPageNumbers?: number[];
@@ -255,10 +256,18 @@ export function Assistant({
   );
 }
 export function Appearance() {
-  const { tr } = useUI();
+  const { tr, pref } = useUI();
+  const options = [0.9, 1, 1.15, 1.3, 1.5];
+  const current = store.pref('scale', 1);
   return (
     <Panel title={tr('阅读外观', 'Reading appearance')}>
-      <Typography />
+      <InertialWheelPicker
+        options={options}
+        value={options.includes(current) ? current : 1}
+        format={(value) => Math.round(value * 100) + '%'}
+        onChange={(value) => pref('scale', value)}
+      />
+      <Typography hideTextScaleChoice />
     </Panel>
   );
 }

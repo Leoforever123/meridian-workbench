@@ -81,7 +81,7 @@ export function queryStream(
   const { group, groupBy, from, params } = streamPlan(ledger, query, now);
   const counts = ledger.db
     .prepare(
-      `SELECT ${group} AS key,COUNT(*) AS total,SUM(1-i.is_read) AS unread
+      `SELECT ${group} AS key,COUNT(*) AS total,SUM(1-i.is_read) AS unread,SUM(i.desktop_queue_state='completed') AS completed
     ${from} GROUP BY 1`
     )
     .all(...params);
@@ -107,7 +107,7 @@ export function queryStream(
     const key = String(row.group_key);
     if (!groups.has(key)) {
       const count = counts.find((c) => c.key === key)!;
-      groups.set(key, { key, total: Number(count.total), unread: Number(count.unread), items: [] });
+      groups.set(key, { key, total: Number(count.total), unread: Number(count.unread), completed: Number(count.completed ?? 0), items: [] });
     }
     const item = ledger.mapItemRow(row);
     hydrateCover(
@@ -135,6 +135,7 @@ export function queryStream(
     groups: [...groups.values()],
     total: counts.reduce((s, c) => s + Number(c.total), 0),
     unread: counts.reduce((s, c) => s + Number(c.unread), 0),
+    completed: counts.reduce((s, c) => s + Number(c.completed ?? 0), 0),
     nextCursor:
       rows.length > limit
         ? Buffer.from(JSON.stringify([last.published_at, last.id])).toString('base64url')

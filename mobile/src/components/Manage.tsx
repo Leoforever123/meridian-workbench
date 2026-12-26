@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import * as Clipboard from 'expo-clipboard';
 import { exampleText, errorText, itemCount, localized, type Tr } from '../i18n';
 import { Platform, ScrollView, View } from 'react-native';
@@ -17,6 +17,7 @@ import { beginPairing } from '../sync/client';
 import { loadSource, feedCandidate, importRows, imports, publicUrl } from '../sync/feeds';
 import { type Source, type Item, link } from '../model';
 import { Btn, Field, T, Line, Row, Panel, useUI, Medallion } from './ui';
+import { CompletionButton } from './interactions';
 
 export function Pair({ initialCode = '' }: { initialCode?: string }) {
   const { c, run, close, pref, tr, busy, sheetId } = useUI();
@@ -236,9 +237,13 @@ function ApiSettings() {
   );
 }
 export function Search({ manage = false }: { manage?: boolean }) {
-  const { run, open, toast, bump, tr } = useUI();
+  const { run, open, toast, bump, tr, c, reduce } = useUI();
   const [q, set] = useState(''),
     [preview, choose] = useState<{ s: Source; items: Item[] }>();
+  const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (openTimer.current) clearTimeout(openTimer.current);
+  }, []);
   let url = '';
   try {
     url = link(q);
@@ -275,9 +280,8 @@ export function Search({ manage = false }: { manage?: boolean }) {
         }}
       />
       {!!url && (
-        <Btn
-          solid
-          icon={Plus}
+        <CompletionButton
+          icon={<Plus size={18} color={c.onPrimaryContainer} />}
           label={tr('收录这条', 'Save item')}
           action={() =>
             run(async () => {
@@ -286,9 +290,18 @@ export function Search({ manage = false }: { manage?: boolean }) {
               toast(item.desktopQueueState === 'queued'
                 ? tr('已加入稍后再看', 'Saved to Read Later')
                 : tr('已收录到资料库', 'Saved to Library'));
-              open(item.id);
+              if (reduce) open(item.id);
+              else {
+                if (openTimer.current) clearTimeout(openTimer.current);
+                openTimer.current = setTimeout(() => {
+                  openTimer.current = null;
+                  open(item.id);
+                }, 620);
+              }
             })
           }
+          resetAfter={false}
+          style={{ alignSelf: 'stretch' }}
         />
       )}
       {/^https?:/.test(candidate) && (
