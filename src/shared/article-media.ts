@@ -38,3 +38,17 @@ export function stageVideo(url?: string | null): InlineVideo | null {
   const video = url && articleVideo(url);
   return video && (video.platform === 'youtube' || video.platform === 'bilibili') ? video : null;
 }
+
+// Compare destinations so a new image in an already illustrated post counts.
+function mediaLinks(markdown: string) {
+  const urls = new Set<string>();
+  for (const match of markdown.matchAll(/(!\[[^\]\n]*\]|\])\((https?:\/\/[^\s)]+)/g)) {
+    if (match[1].startsWith('!') || articleVideo(match[2])) urls.add(match[2]);
+  }
+  return urls;
+}
+
+export function addsArticleMedia(incoming: string, saved: string): boolean {
+  const previous = mediaLinks(saved);
+  return [...mediaLinks(incoming)].some((url) => !previous.has(url));
+}

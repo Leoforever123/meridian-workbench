@@ -1554,19 +1554,13 @@ body.is-resizing * {
 .inline-video-actions button {
   min-height: 36px;
 }
-.markdown-prose .image-pill,
-.reading .fetch-linked {
+.markdown-prose .image-pill {
   background: var(--bg-inset);
   color: var(--accent-signal-text);
   border: 1px solid var(--border-subtle);
   white-space: normal;
   overflow-wrap: anywhere;
   font-family: var(--font-sans);
-}
-.markdown-prose .image-pill {
   margin-block: 6px;
   border-radius: 18px;
-}
-.reading .fetch-linked {
-  margin-bottom: 18px;
 }

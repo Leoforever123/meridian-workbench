@@ -90,6 +90,7 @@ function add(id: string, sourceId: string, extra: Partial<UpsertItemInput> = {})
   });
 }
 function network(responses: string[], statusCode = 200): SafeFetchOptions {
+  const queue = [...responses];
   return {
     lookupImpl: (async () => [
       { address: '93.184.216.34', family: 4 },
@@ -97,9 +98,14 @@ function network(responses: string[], statusCode = 200): SafeFetchOptions {
     requestImpl: ((_: unknown, cb: (r: http.IncomingMessage) => void) => {
       const req = new EventEmitter() as http.ClientRequest;
       req.end = (() => {
+        const body = queue.shift();
+        if (body === undefined) {
+          queueMicrotask(() => req.emit('error', new Error('No queued HTTP response')));
+          return req;
+        }
         queueMicrotask(() =>
           cb(
-            Object.assign(Readable.from([Buffer.from(responses.shift() ?? '')]), {
+            Object.assign(Readable.from([Buffer.from(body)]), {
               statusCode,
               headers: {},
             }) as http.IncomingMessage
@@ -129,7 +135,7 @@ describe('Ledger upgrades and membership', () => {
       },
     ]);
     try {
-      const result = await ensureSeedSourcesAndSync(db);
+      const result = await ensureSeedSourcesAndSync(db, { fetchOpts: network([]) });
       expect(result.errors).toEqual([]);
       expect(result.syncedSources).toBe(result.seededSources);
       const media = (hubId: string) =>
@@ -141,7 +147,7 @@ describe('Ledger upgrades and membership', () => {
       expect(media('research')).toEqual(new Set(['article', 'paper', 'video']));
       expect(media('frontier')).toEqual(new Set(['article', 'video']));
       saveHub(db, { sourceIds: [] }, 'frontier');
-      await ensureSeedSourcesAndSync(db, { forceSync: true });
+      await ensureSeedSourcesAndSync(db, { forceSync: true, fetchOpts: network([]) });
       expect(media('frontier').size).toBe(0);
     } finally {
       fetch.mockRestore();

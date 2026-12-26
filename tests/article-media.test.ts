@@ -5,7 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MeridianDatabase, type UpsertItemInput } from '../src/core/database.js';
 import { initializeDatabaseSchema } from '../src/core/schema.js';
 import { parseNewsletterFeedXml } from '../src/core/pipelines/connectors.js';
-import { fetchItemFullWebpage } from '../src/core/pipelines/full-webpage.js';
+import {
+  fetchItemFullWebpage,
+  needsAutomaticWebpageHydration,
+} from '../src/core/pipelines/full-webpage.js';
+import { syncSingleSource } from '../src/core/pipelines/seeds.js';
 import {
   extractFullWebpageToMarkdown,
   extractPrimaryEmbeddedMediaUrl,
@@ -14,7 +18,7 @@ import {
 import { parseUniversalFeed } from '../src/core/pipelines/universal-feed.js';
 import type { SafeFetchOptions } from '../src/core/ssrf-fetcher.js';
 import { IpcSchemas } from '../src/electron/security-policy.js';
-import { companionArticle } from '../src/renderer/companion-link.js';
+import { companionArticle } from '../src/shared/companion-link.js';
 import { normalizeLinkedImages } from '../src/shared/linked-images.js';
 
 const watch = 'https://www.youtube.com/watch?v=28nDezBQD38';
@@ -22,7 +26,7 @@ const post = 'https://simon.example.org/blog/day-25';
 const tutorial = 'https://datasette.io/videos/day-25-building-datasette-plugins';
 const embed = '<lite-youtube videoid="28nDezBQD38" title="Building plugins"></lite-youtube>';
 const note = '**[Day 25](' + tutorial + ')**\n\nMy note.';
-const frames = Array.from({ length: 15 }, (_, i) => 'frame-' + i + '.jpg');
+const frames = Array.from({ length: 36 }, (_, i) => 'frame-' + i + '.jpg');
 const webpage = `<html><body><nav>Skip this</nav><main><h1>Guide</h1>${embed}
   ${frames.map((f) => '<figure><img data-src="/shots/' + f + '"></figure>').join('')}
   <p>Final step</p></main><aside>Other articles</aside></body></html>`;
@@ -194,7 +198,9 @@ function transport(
   contentType = 'text/html; charset=utf-8',
   redirect?: string,
   address = '93.184.216.34',
-  html = webpage
+  html:
+    | string
+    | ((options: http.RequestOptions) => { body: string; status?: number; type?: string }) = webpage
 ) {
   const request = vi.fn(
     (options: http.RequestOptions, cb: (response: http.IncomingMessage) => void) => {
@@ -203,9 +209,10 @@ function transport(
       const req = new EventEmitter() as http.ClientRequest;
       req.destroy = vi.fn().mockReturnValue(req);
       req.end = (() => {
-        const res = Readable.from([Buffer.from(html)]) as http.IncomingMessage;
-        res.statusCode = redirect ? 302 : 200;
-        res.headers = { 'content-type': contentType, location: redirect };
+        const reply = typeof html === 'string' ? { body: html } : html(options);
+        const res = Readable.from([Buffer.from(reply.body)]) as http.IncomingMessage;
+        res.statusCode = reply.status ?? (redirect ? 302 : 200);
+        res.headers = { 'content-type': reply.type ?? contentType, location: redirect };
         cb(res);
       }) as http.ClientRequest['end'];
       return req;
@@ -217,9 +224,263 @@ function transport(
   };
 }
 
+function blogSource(db: MeridianDatabase) {
+  return db.upsertSource({
+    kind: 'newsletter',
+    platform: 'rss',
+    title: 'Blog',
+    canonicalHandle: 'rss:https://simonwillison.net/feed',
+    siteUrl: 'https://simonwillison.net',
+    feedUrl: 'https://simonwillison.net/feed',
+  }).record;
+}
+
 describe('full webpage retrieval', () => {
   let db: MeridianDatabase;
-  afterEach(() => db.close());
+  afterEach(() => {
+    if (db.db.isOpen) db.close();
+  });
+
+  it('ignores delayed webpage responses and new requests after SQLite closes', async () => {
+    db = new MeridianDatabase('', ':memory:');
+    const item = db.upsertItem(input);
+    const net = transport();
+    const save = vi.spyOn(db, 'saveItemFullWebpage');
+    const pending = fetchItemFullWebpage(db, item.id, undefined, net);
+    db.close();
+    await expect(pending).resolves.toBeNull();
+    expect(save).not.toHaveBeenCalled();
+    await expect(fetchItemFullWebpage(db, item.id, undefined, net)).resolves.toBeNull();
+    expect(db.saveItemFullWebpage(item.id, 'late', null, item.revision)).toBeNull();
+  });
+
+  it('selects only short or abstract articles and newsletters without a saved page or PDF', () => {
+    db = new MeridianDatabase('', ':memory:');
+    const item = db.upsertItem({ ...input, fulltextStatus: 'markdown_full' });
+    const long = { ...item, contentMd: 'x'.repeat(2200) };
+    expect(needsAutomaticWebpageHydration(long)).toBe(false);
+    expect(needsAutomaticWebpageHydration({ ...long, fulltextStatus: 'abstract_only' })).toBe(true);
+    expect(needsAutomaticWebpageHydration({ ...item, contentMd: ' ' + 'x'.repeat(2199) })).toBe(
+      true
+    );
+    expect(needsAutomaticWebpageHydration({ ...item, medium: undefined })).toBe(true);
+    expect(needsAutomaticWebpageHydration({ ...item, partition: 'discovery' })).toBe(true);
+    expect(needsAutomaticWebpageHydration({ ...item, medium: 'audio', partition: 'podcast' })).toBe(
+      false
+    );
+    expect(needsAutomaticWebpageHydration({ ...item, webpageExtracted: true })).toBe(false);
+    expect(needsAutomaticWebpageHydration({ ...item, fulltextStatus: 'pdf_extracted' })).toBe(
+      false
+    );
+    expect(needsAutomaticWebpageHydration({ ...item, pagesCount: 1 })).toBe(false);
+  });
+
+  it('shares automatic requests and falls back once to the original post when the companion is blocked', async () => {
+    db = new MeridianDatabase('', ':memory:');
+    const item = db.upsertItem(input);
+    const requests: string[] = [];
+    const net = transport('text/html', undefined, undefined, ({ path }) => {
+      requests.push(path!);
+      return path === new URL(tutorial).pathname
+        ? { body: 'Forbidden', status: 403 }
+        : { body: '<article><p>Original author</p>' + embed + '</article>' };
+    });
+    const fetch = () => fetchItemFullWebpage(db, item.id, undefined, net);
+    const [opened, synced] = await Promise.all([fetch(), fetch()]);
+    expect(opened).toEqual(synced);
+    expect(requests).toEqual([new URL(tutorial).pathname, new URL(post).pathname]);
+    expect(opened).toMatchObject({ webpageExtracted: true, mediaUrl: watch });
+    expect(opened?.contentMd).toContain('Original author');
+    expect(opened?.contentMd).not.toContain('---');
+  });
+
+  it('recovers missing source-only embeds for a legacy note without duplicating its prose', async () => {
+    db = new MeridianDatabase('', ':memory:');
+    const item = db.upsertItem(input);
+    const net = transport('text/html', undefined, undefined, ({ path }) => ({
+      body:
+        path === new URL(tutorial).pathname
+          ? '<article>Longer linked tutorial</article>'
+          : '<article><p>My note.</p>' + embed + '<p><img src="/original.jpg"></p></article>',
+    }));
+    const saved = await fetchItemFullWebpage(db, item.id, undefined, net);
+    expect(saved).toMatchObject({ mediaUrl: watch, webpageExtracted: true });
+    expect(saved?.contentMd).toContain('![](https://simon.example.org/original.jpg)');
+    expect(saved?.contentMd).toContain(watch);
+    expect(saved?.contentMd.split('My note.')).toHaveLength(2);
+    expect(saved?.contentMd).toContain('\n\n---\n\nLonger linked tutorial');
+  });
+
+  it('keeps the RSS bytes, revision and digest for stubs and requires 70% length for new media', async () => {
+    db = new MeridianDatabase('', ':memory:');
+    const contentMd = '  ' + 'x'.repeat(400) + '\n';
+    for (const length of [100, 279, 280]) {
+      const item = db.upsertItem({ ...input, contentMd, canonicalExternalId: String(length) });
+      const saved = db.saveItemDigest(item.id, 'original digest', 'local_extractive')!;
+      const image = '![](https://simon.example.org/pic.jpg)';
+      const prose = 'y'.repeat(length);
+      const net = transport(
+        'text/html',
+        undefined,
+        undefined,
+        '<article>' + prose + '<img src="/pic.jpg"></article>'
+      );
+      const updated = await fetchItemFullWebpage(db, item.id, undefined, net);
+      expect(updated?.webpageExtracted).toBe(true);
+      if (length === 280) {
+        expect(updated?.contentMd).toBe(prose + image);
+        expect(updated?.aiDigestMd).toBeNull();
+      } else {
+        expect(updated).toMatchObject({
+          contentMd,
+          revision: saved.revision,
+          aiDigestMd: 'original digest',
+        });
+      }
+    }
+  });
+
+  it('excludes image and link destinations from both webpage upgrade comparisons', async () => {
+    db = new MeridianDatabase('', ':memory:');
+    const contentMd = 'x'.repeat(479);
+    const url = 'https://cdn.example.org/'.padEnd(246, 'a') + '.jpg';
+    const stub = 'Subscribe to continue'.padEnd(100, '.');
+    for (const [id, html] of [
+      ['image', stub + '<img src="' + url + '">'],
+      ['link', stub + '<a href="' + url.padEnd(500, 'a') + '">Sign in</a>'],
+    ]) {
+      const item = db.upsertItem({ ...input, canonicalExternalId: id, contentMd });
+      const saved = db.saveItemDigest(item.id, 'RSS digest', 'local_extractive')!;
+      const net = transport('text/html', undefined, undefined, '<article>' + html + '</article>');
+      expect(await fetchItemFullWebpage(db, item.id, undefined, net)).toMatchObject({
+        webpageExtracted: true, contentMd, revision: saved.revision, aiDigestMd: 'RSS digest',
+      });
+    }
+  });
+
+  it('counts visible link labels on both sides of the media threshold', async () => {
+    db = new MeridianDatabase('', ':memory:');
+    const contentMd = '[' + 'x'.repeat(400) + '](' + post.padEnd(700, 'a') + ')';
+    const item = db.upsertItem({ ...input, contentMd });
+    const label = 'y'.repeat(280);
+    const html = '<article><a href="/details">' + label + '</a><img src="/photo.jpg"></article>';
+    const net = transport('text/html', undefined, undefined, html);
+    const updated = await fetchItemFullWebpage(db, item.id, undefined, net);
+    expect(updated?.contentMd).toContain(label);
+    expect(updated?.contentMd).toContain('/photo.jpg');
+  });
+
+  it('hydrates an Atom linkblog after commit with all 36 screenshots and just one copy of the player', async () => {
+    db = new MeridianDatabase('', ':memory:');
+    const source = blogSource(db);
+    const feed = `<feed><entry><title>Datasette Advent Day 25</title><link href="${post}"/>
+      <content type="html"><![CDATA[<p><a href="${tutorial}">Day 25</a></p>
+      <p>My note.</p><lite-youtube videoid="28nDezBQD38" title="Watch"></lite-youtube>]]></content>
+      </entry></feed>`;
+    const calls: Array<{ path: string; timeout?: number; inTransaction: boolean; stored: number }> =
+      [];
+    const net = transport('text/html', undefined, undefined, ({ path, timeout }) => {
+      calls.push({
+        path: path!,
+        timeout,
+        inTransaction: db.db.isTransaction,
+        stored: db.countVisibleLedgerItems(),
+      });
+      if (path === '/feed') return { body: feed, type: 'application/atom+xml' };
+      return { body: webpage };
+    });
+    expect(await syncSingleSource(db, source, net)).toMatchObject({ count: 1, error: null });
+    expect(calls).toMatchObject([
+      { path: '/feed', inTransaction: false, stored: 0 },
+      { path: new URL(tutorial).pathname, inTransaction: false, stored: 1 },
+    ]);
+    expect(calls[1].timeout).toBeLessThanOrEqual(8000);
+    const card = db.listItems()[0];
+    expect(card).toMatchObject({ webpageExtracted: true, mediaUrl: watch, contentMd: '' });
+    const body = db.getItemById(card.id)!.contentMd;
+    expect(body).toContain('My note.');
+    expect(body).toContain('\n\n---\n\n# Guide');
+    expect(body.split(watch)).toHaveLength(2);
+    for (const frame of frames) expect(body).toContain('https://datasette.io/shots/' + frame);
+    await syncSingleSource(db, source, net);
+    expect(calls.map((c) => c.path)).toEqual(['/feed', new URL(tutorial).pathname, '/feed']);
+    expect(db.getItemById(card.id)?.contentMd).toBe(body);
+  });
+
+  it('expands RSS summaries without downgrading prose or failing sync on a blocked page', async () => {
+    db = new MeridianDatabase('', ':memory:');
+    const source = blogSource(db);
+    const prose = 'Good RSS prose. '.repeat(55).trim();
+    const feed =
+      '<rss><channel>' +
+      ['short', 'stub', 'blocked']
+        .map(
+          (name) =>
+            `<item><title>${name}</title><link>https://simonwillison.net/${name}</link>
+       <description>${name === 'stub' ? prose : 'Excerpt'}</description></item>`
+        )
+        .join('') +
+      '</channel></rss>';
+    const calls: string[] = [];
+    const net = transport('text/html', undefined, undefined, ({ path }) => {
+      calls.push(path!);
+      if (path === '/feed') return { body: feed, type: 'application/rss+xml' };
+      if (path === '/blocked') return { status: 403, body: 'Forbidden' };
+      if (path === '/stub') return { body: '<article>Subscribe now</article>' };
+      return { body: '<article>Full article with details</article>' };
+    });
+    const sync = () => syncSingleSource(db, source, net);
+    expect(await sync()).toMatchObject({ count: 3, error: null });
+    expect(db.listSources()[0].lastError).toBeNull();
+    const items = Object.fromEntries(db.listItems().map((c) => [c.title, db.getItemById(c.id)]));
+    expect(items.short).toMatchObject({
+      contentMd: 'Full article with details',
+      webpageExtracted: true,
+    });
+    expect(items.stub).toMatchObject({ contentMd: prose, webpageExtracted: true });
+    expect(items.blocked).toMatchObject({ contentMd: 'Excerpt', webpageExtracted: false });
+    calls.length = 0;
+    expect(await sync()).toMatchObject({ count: 3, error: null });
+    expect(calls).toEqual(['/feed', '/blocked']);
+  });
+
+  it('limits each sync to the latest eight eligible articles, three at a time, without forwarding feed headers', async () => {
+    db = new MeridianDatabase('', ':memory:');
+    const source = blogSource(db);
+    const feed =
+      '<rss><channel>' +
+      Array.from({ length: 11 }, (_, index) => {
+        const date = new Date(Date.UTC(2026, 11, index + 1)).toUTCString();
+        return `<item><title>Day ${index}</title><link>https://simonwillison.net/${index}</link>
+        <pubDate>${date}</pubDate><description>${index === 10 ? 'a'.repeat(2300) : 'Excerpt'}</description></item>`;
+      }).join('') +
+      '</channel></rss>';
+    const pages: string[] = [];
+    const headers: unknown[] = [];
+    const net = transport('text/html', undefined, undefined, (options) => {
+      if (options.path === '/feed') return { body: feed, type: 'application/rss+xml' };
+      pages.push(options.path!);
+      headers.push(options.headers);
+      return { body: '<article>Complete article</article>' };
+    });
+    let active = 0,
+      peak = 0;
+    const lookupImpl = (async () => {
+      peak = Math.max(++active, peak);
+      await Promise.resolve();
+      active--;
+      return [{ address: '93.184.216.34', family: 4 }];
+    }) as unknown as SafeFetchOptions['lookupImpl'];
+    const sync = () =>
+      syncSingleSource(db, source, { ...net, lookupImpl, headers: { Authorization: 'feed-only' } });
+    expect(await sync()).toMatchObject({ count: 11, error: null });
+    expect(pages).toEqual(['/9', '/8', '/7', '/6', '/5', '/4', '/3', '/2']);
+    expect(peak).toBe(3);
+    for (const h of headers) expect(h).not.toHaveProperty('Authorization');
+    pages.length = 0;
+    await sync();
+    expect(pages).toEqual(['/1', '/0']);
+  });
 
   it('refuses PDF articles before DNS and at commit, even for inconsistent older rows', async () => {
     db = new MeridianDatabase('', ':memory:');
@@ -258,10 +519,12 @@ describe('full webpage retrieval', () => {
       'ALTER TABLE items DROP COLUMN webpage_extracted; DELETE FROM schema_migrations WHERE version=30'
     );
     initializeDatabaseSchema(db.db, true);
+    expect(db.getItemById(item.id)?.webpageExtracted).toBe(false);
     const body = 'x'.repeat(199);
     const net = transport('text/html', undefined, undefined, '<article>' + body + '</article>');
-    const fetched = await fetchItemFullWebpage(db, item.id, undefined, net);
+    const fetched = await fetchItemFullWebpage(db, item.id, post, net);
     expect(fetched?.contentMd).toBe(body);
+    expect(fetched?.webpageExtracted).toBe(true);
     for (const contentMd of [
       '![](https://cdn.example.org/new.png)'.padEnd(51, 'y'),
       'z'.repeat(500),
@@ -326,7 +589,7 @@ describe('full webpage retrieval', () => {
     expect(db.getItemById(item.id)?.contentMd).toBe(note);
   });
 
-  it('merges commentary once, preserves all 15 frames and protects full articles during sync', async () => {
+  it('merges commentary once, preserves all 36 frames and protects full articles during sync', async () => {
     db = new MeridianDatabase('', ':memory:');
     const item = db.upsertItem(input);
     const result = await fetchItemFullWebpage(db, item.id, tutorial, transport());
@@ -349,8 +612,11 @@ describe('full webpage retrieval', () => {
       contentMd: result?.contentMd,
       mediaUrl: watch,
     });
-    const own = await fetchItemFullWebpage(db, item.id, undefined, transport());
-    expect(own?.contentMd).toBe(extractFullWebpageToMarkdown(webpage, post).markdown);
+    const cached = transport();
+    expect((await fetchItemFullWebpage(db, item.id, undefined, cached))?.contentMd).toBe(
+      result?.contentMd
+    );
+    expect(cached.requestImpl).not.toHaveBeenCalled();
   });
 
   it('allows shorter media upgrades, including a different image on an illustrated item', () => {

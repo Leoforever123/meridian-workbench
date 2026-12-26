@@ -1,4 +1,4 @@
-import { articleVideo } from '../shared/article-media.js';
+import { addsArticleMedia } from '../shared/article-media.js';
 import { canonicalUrl, mediaPartIdentity, orderSample } from '../shared/mobile.js';
 import { mediumPartition, isPrerollDuration } from '../shared/reading.js';
 import { bilibiliIdentity, establishedBilibiliAid } from './bilibili-identity.js';
@@ -250,19 +250,9 @@ export const CARD_COLUMNS = `i.id, i.medium, i.revision, i.platform, i.canonical
   mp.updated_at AS playback_updated_at,
   i.desktop_queue_state, i.desktop_queued_at, i.desktop_completed_at,
   i.venue, i.title, i.author, i.url, i.media_url, i.pdf_url, i.local_pdf_path, i.thumbnail_url,
-  i.published_at, i.duration_sec, i.summary_text, i.fulltext_status, i.pages_count, i.transcript_kind,
+  i.published_at, i.duration_sec, i.summary_text, i.fulltext_status, i.webpage_extracted, i.pages_count, i.transcript_kind,
   i.tags_json, i.metrics_json, i.discovery_json, i.ai_digest_md, i.ai_provenance, i.ai_model_id,
   i.ai_grounding_json, i.is_read, i.is_starred, i.created_at, s.id AS source_id, s.title AS source_title`;
-
-// Run only for a slightly shorter incoming entry. Comparing destinations,
-// rather than counts, also catches a newly added image in an illustrated post.
-function mediaLinks(markdown: string) {
-  const urls = new Set<string>();
-  for (const match of markdown.matchAll(/(!\[[^\]\n]*\]|\])\((https?:\/\/[^\s)]+)/g)) {
-    if (match[1].startsWith('!') || articleVideo(match[2])) urls.add(match[2]);
-  }
-  return urls;
-}
 
 export class MeridianDatabase {
   readonly db: DatabaseSync;
@@ -270,6 +260,15 @@ export class MeridianDatabase {
   readonly dataDir: string;
   private lastAutoPruneAtMs = 0;
   private coverTranslations = new AbortController();
+  private shuttingDown = false;
+
+  beginShutdown(): void {
+    this.shuttingDown = true;
+  }
+
+  get isShuttingDown(): boolean {
+    return this.shuttingDown || !this.db.isOpen;
+  }
 
   get translationSignal() {
     return this.coverTranslations.signal;
@@ -291,10 +290,9 @@ export class MeridianDatabase {
 
     verifyRuntimeAndSqliteCapabilities(this.dbPath);
     this.db = new DatabaseSync(this.dbPath);
-    this.db.function('adds_article_media', { deterministic: true }, (incoming, saved) => {
-      const previous = mediaLinks(String(saved));
-      return Number([...mediaLinks(String(incoming))].some((url) => !previous.has(url)));
-    });
+    this.db.function('adds_article_media', { deterministic: true }, (incoming, saved) =>
+      Number(addsArticleMedia(String(incoming), String(saved)))
+    );
     initializeDatabaseSchema(this.db, isMemory);
     seedPlugins(this);
     this.pruneOldCopilotThreads(COPILOT_RETENTION_DAYS);
@@ -872,6 +870,7 @@ export class MeridianDatabase {
   }
 
   saveItemFullWebpage(itemId: string, markdown: string, mediaUrl: string | null, revision?: number) {
+    if (this.isShuttingDown) return null;
     // Do not replace a newer extraction or feed revision while a request is pending.
     const result = this.db.prepare(`UPDATE items SET content_md = $body, fulltext_status = 'markdown_full',
       webpage_extracted = 1, media_url = COALESCE($media, media_url),
@@ -1527,6 +1526,7 @@ export class MeridianDatabase {
       summaryText: String(row.summary_text ?? ''),
       contentMd: String(row.content_md ?? ''),
       fulltextStatus: (row.fulltext_status as FulltextStatus) ?? 'abstract_only',
+      webpageExtracted: Boolean(row.webpage_extracted),
       pagesCount: Number(row.pages_count),
       medium: row.medium as Medium,
       revision: Number(row.revision),

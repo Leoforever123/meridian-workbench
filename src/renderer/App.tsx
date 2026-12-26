@@ -2,7 +2,6 @@ import {
   ArrowLeft,
   CalendarDays,
   Clock,
-  LoaderCircle,
   BookOpen,
   ChevronDown,
   Compass,
@@ -118,7 +117,7 @@ import {
 import { PodcastAudioBar } from './components/PodcastAudioBar.js';
 import { MediaTabs, PlaybackProgress } from './components/MediaTabs.js';
 import { shouldSuppressWorkbenchSingleKeyShortcut } from './design-tokens.js';
-import { companionArticle } from './companion-link.js';
+import { needsAutomaticWebpageHydration } from '../shared/companion-link.js';
 import { stageVideo, type InlineVideo } from '../shared/article-media.js';
 import { parseStrictPublicHttpsUrl } from '../shared/url-policy.js';
 import { formatClockSeconds, getMeridianApi } from './meridian-api.js';
@@ -564,7 +563,7 @@ export const App: React.FC = () => {
     activeSyncOpsCountRef.current = Math.max(0, activeSyncOpsCountRef.current - 1);
     setIsSyncing(activeSyncOpsCountRef.current > 0);
   }, []);
-  const [fetchingPages, setFetchingPages] = React.useState<Set<string>>(new Set());
+  const [pageAttempts, setPageAttempts] = React.useState<Map<string, 'pending' | 'settled'>>(new Map());
   // Close the gap between an action and React committing its disabled controls.
   const pageOrDigestInFlight = React.useRef(new Set<string>());
   const [summarizingItemIds, setSummarizingItemIds] = React.useState<Record<string, boolean>>({});
@@ -925,9 +924,10 @@ export const App: React.FC = () => {
     () => linked ?? items.find((it) => it.id === selectedItemId) ?? items[0] ?? null,
     [items, selectedItemId, linked]
   );
+  const detailPending = selectedItem?.revision !== undefined && !selectedItem.detailLoaded;
   // Hydrate only the open card. A list refresh or new selection cancels a stale detail response.
   React.useEffect(() => {
-    if (!selectedItem || selectedItem.revision === undefined || selectedItem.detailLoaded) return;
+    if (!selectedItem || !detailPending) return;
     let cancelled = false;
     void api
       .getItem(selectedItem.id)
@@ -942,6 +942,7 @@ export const App: React.FC = () => {
                   translatedTitle: detail.translatedTitle ?? card.translatedTitle,
                   translatedTakeaway: detail.translatedTakeaway ?? card.translatedTakeaway,
                   contentMd: detail.contentMd,
+                  webpageExtracted: detail.webpageExtracted,
                   transcript: detail.transcript,
                   fullTranslation: detail.fullTranslation,
                   detailLoaded: true,
@@ -954,7 +955,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [api, selectedItem]);
+  }, [api, selectedItem, detailPending]);
   const selectedItemIdLiveRef = React.useRef<string | null>(null);
   selectedItemIdLiveRef.current = selectedItem?.id ?? null;
 
@@ -1786,29 +1787,40 @@ export const App: React.FC = () => {
     if (view === 'desktop-queue') await reloadItems();
   }
 
-  async function fetchPage(item: FeedItem, targetUrl?: string) {
-    if (!canActOnItem(item.id) || pageOrDigestInFlight.current.has(item.id)) return;
-    pageOrDigestInFlight.current.add(item.id);
-    const originalStage = stageSessionRef.current;
-    setFetchingPages((before) => new Set(before).add(item.id));
-    try {
-      const updated = await api.fetchItemFullWebpage(item.id, targetUrl);
-      if (!updated) throw new Error('Article unavailable');
-      updateItem(updated);
-      if (selectedItemIdLiveRef.current === item.id && originalStage.mode === 'embed' &&
-          originalStage === stageSessionRef.current)
-        handleCloseEmbeddedStage();
-    } catch {
-      showToast(text.current.fetchPageFailed);
-    } finally {
-      pageOrDigestInFlight.current.delete(item.id);
-      setFetchingPages((before) => {
-        const next = new Set(before);
-        next.delete(item.id);
-        return next;
-      });
+  const isSelectedItemSummarizing = Boolean(selectedItem && summarizingItemIds[selectedItem.id]);
+  const pageAttempt = selectedItem && pageAttempts.get(selectedItem.id);
+  const fetchingPage = pageAttempt === 'pending';
+  // Block the first render too, before the effect can mark the request in flight.
+  const needsPageAttempt = !!selectedItem && !detailPending && !pageAttempt &&
+    needsAutomaticWebpageHydration(selectedItem);
+  const digestDisabled = itemActionsDisabled || isSelectedItemSummarizing ||
+    detailPending || needsPageAttempt || fetchingPage;
+  React.useEffect(() => {
+    if (
+      !selectedItem ||
+      itemActionsDisabled ||
+      isSelectedItemSummarizing ||
+      !needsPageAttempt ||
+      !canActOnItem(selectedItem.id) ||
+      pageOrDigestInFlight.current.has(selectedItem.id)
+    ) return;
+
+    const { id } = selectedItem;
+    pageOrDigestInFlight.current.add(id);
+    setPageAttempts((before) => new Map(before).set(id, 'pending'));
+    async function fetchPage() {
+      try {
+        const updated = await api.fetchItemFullWebpage(id);
+        if (updated) updateItem(updated);
+      } catch {
+        // Keep the cached text readable, even when a publisher blocks the request.
+      } finally {
+        pageOrDigestInFlight.current.delete(id);
+        setPageAttempts((before) => new Map(before).set(id, 'settled'));
+      }
     }
-  }
+    void fetchPage();
+  }, [api, selectedItem, itemActionsDisabled, canActOnItem, isSelectedItemSummarizing, needsPageAttempt, updateItem]);
 
   const handleToggleStar = React.useCallback(
     async (item: FeedItem) => {
@@ -1824,7 +1836,7 @@ export const App: React.FC = () => {
   const handleRunItemDigest = React.useCallback(
     async (item: FeedItem): Promise<boolean> => {
       const targetId = item.id;
-      if (!canActOnItem(targetId) || pageOrDigestInFlight.current.has(targetId)) return false;
+      if (digestDisabled || !canActOnItem(targetId) || pageOrDigestInFlight.current.has(targetId)) return false;
       pageOrDigestInFlight.current.add(targetId);
       activeSummarizingIdRef.current = targetId;
       setSummarizingItemIds((prev) => ({ ...prev, [targetId]: true }));
@@ -1871,7 +1883,7 @@ export const App: React.FC = () => {
         });
       }
     },
-    [api, canActOnItem, selectedItem?.id, showToast, updateItem]
+    [api, canActOnItem, digestDisabled, selectedItem?.id, showToast, updateItem]
   );
 
   const handleFetchAndExtractPdf = React.useCallback(
@@ -2894,7 +2906,7 @@ export const App: React.FC = () => {
 
       if (e.key === 'a') {
         e.preventDefault();
-        if (selectedItem && !fetchingPages.has(selectedItem.id)) {
+        if (selectedItem && !digestDisabled) {
           void handleRunItemDigest(selectedItem);
         }
         return;
@@ -2920,7 +2932,7 @@ export const App: React.FC = () => {
     api,
     acceptStageSnapshot,
     closeOverlayById,
-    fetchingPages,
+    digestDisabled,
     handleRunItemDigest,
     handleSaveWorkbenchSettings,
     locale,
@@ -3004,15 +3016,9 @@ export const App: React.FC = () => {
   }, [hasKnownPageCoverage, selectedItem]);
 
   const isArticle = selectedItem?.medium === 'article' || selectedItem?.partition === 'newsletter';
-  const canFetchPage = isArticle && selectedItem.fulltextStatus !== 'pdf_extracted' && !selectedItem.pagesCount;
-  const fetchingPage = !!selectedItem && fetchingPages.has(selectedItem.id);
-  const linkedArticle = React.useMemo(() => canFetchPage && selectedItem
-    ? companionArticle(selectedItem.contentMd || '', selectedItem.url) : null,
-    [canFetchPage, selectedItem?.contentMd, selectedItem?.url]);
   const playInline = selectedItem && isArticle
     ? (video: InlineVideo) => void handleOpenEmbeddedStage(selectedItem, undefined, video)
     : undefined;
-  const isSelectedItemSummarizing = Boolean(selectedItem && summarizingItemIds[selectedItem.id]);
   const isSelectedItemFetchingPdf = Boolean(selectedItem && fetchingPdfItemIds[selectedItem.id]);
   const selectedItemDigestProgress = selectedItem
     ? (digestProgressByItem[selectedItem.id] ?? null)
@@ -4033,21 +4039,10 @@ export const App: React.FC = () => {
                         {t.playAudio}
                       </button>
                     )}
-                    {canFetchPage && (
-                      <button
-                        data-testid="fetch-page"
-                        disabled={itemActionsDisabled || fetchingPage || isSelectedItemSummarizing}
-                        aria-busy={fetchingPage}
-                        onClick={() => void fetchPage(selectedItem)}
-                      >
-                        {fetchingPage ? <LoaderCircle className="translation-spinner" /> : <FileText />}
-                        {t.fetchPage}
-                      </button>
-                    )}
                     <button
                       onClick={() => void handleRunItemDigest(selectedItem)}
                       data-testid="digest"
-                      disabled={itemActionsDisabled || isSelectedItemSummarizing || fetchingPage}
+                      disabled={digestDisabled}
                     >
                       <Sparkles />
                       {t.digest}
@@ -4171,6 +4166,9 @@ export const App: React.FC = () => {
                     {selectedItem.pagesCount > 0 &&
                       ' · ' + selectedItem.pagesCount + ' ' + t.pages}{' '}
                     · {new Date(selectedItem.publishedAt).toLocaleString(locale)}
+                    {fetchingPage && (
+                      <span role="status" data-testid="auto-fetching-page"> · {t.autoFetchingPage}</span>
+                    )}
                   </div>
                   <div className="takeaway">
                     {coverTakeaway(selectedItem)}
@@ -4178,18 +4176,6 @@ export const App: React.FC = () => {
                       {t.local} · {byline(selectedItem, t)}
                     </small>
                   </div>
-                  {linkedArticle && (
-                    <button
-                      className="fetch-linked"
-                      data-testid="fetch-linked"
-                      disabled={itemActionsDisabled || fetchingPage || isSelectedItemSummarizing}
-                      aria-busy={fetchingPage}
-                      onClick={() => void fetchPage(selectedItem, linkedArticle.href)}
-                    >
-                      {fetchingPage ? <LoaderCircle className="translation-spinner" /> : <FileText />}
-                      {t.fetchLinkedPage} ({linkedArticle.hostname})
-                    </button>
-                  )}
                   {isPaper(selectedItem) &&
                     (!hasPdf(selectedItem) || selectedItem.fulltextStatus !== 'pdf_extracted') && (
                       <div className="row actions">
@@ -4197,7 +4183,7 @@ export const App: React.FC = () => {
                           <button
                             className="primary"
                             data-testid="extract"
-                            disabled={isSelectedItemFetchingPdf || isSelectedItemSummarizing}
+                            disabled={isSelectedItemFetchingPdf || digestDisabled}
                             onClick={() => void handleFetchPdfAndRunDigest(selectedItem)}
                           >
                             {t.extract}
@@ -4228,7 +4214,7 @@ export const App: React.FC = () => {
                         </strong>
                         {selectedItem.aiGrounding?.locale !== locale && (
                           <button
-                            disabled={itemActionsDisabled || isSelectedItemSummarizing || fetchingPage}
+                            disabled={digestDisabled}
                             onClick={() => void handleRunItemDigest(selectedItem)}
                           >
                             {t.regenerate}

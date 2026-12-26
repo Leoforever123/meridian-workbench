@@ -157,10 +157,11 @@ async function syncSourcesBatched(
 
 const runUserTask = userTaskExecutor(aiHarness);
 const activeAi = new Map<AbortController, Promise<unknown>>();
-let shuttingDown = false;
+// Drain the entire request. A source sync still reads the ledger after its pages finish.
+const activeRequests = new Set<Promise<unknown>>();
 
 async function trackAi<T>(work: (signal: AbortSignal) => Promise<T>, upstream?: AbortSignal) {
-  if (shuttingDown) throw new Error('Ledger worker is shutting down');
+  if (db.isShuttingDown) throw new Error('Ledger worker is shutting down');
   const controller = new AbortController();
   const signal = upstream ? AbortSignal.any([controller.signal, upstream]) : controller.signal;
   const completion = work(signal);
@@ -179,7 +180,7 @@ const execute: typeof runUserTask = (request) =>
   trackAi((signal) => runUserTask({ ...request, signal }), request.signal);
 
 async function shutdown() {
-  shuttingDown = true;
+  db.beginShutdown();
   clearInterval(maintenanceInterval);
   await bridge.stop();
   aiHarness.abortStatusChecks();
@@ -188,7 +189,7 @@ async function shutdown() {
   let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([
-      Promise.allSettled(activeAi.values()),
+      Promise.allSettled([...activeAi.values(), ...activeRequests]),
       new Promise<void>((resolve) => { timer = setTimeout(resolve, 3000); }),
     ]);
   } finally {
@@ -216,7 +217,7 @@ async function dispatch(
   method: string,
   params: Record<string, unknown> = {}
 ): Promise<unknown> {
-  if (shuttingDown) throw new Error('Ledger worker is shutting down');
+  if (db.isShuttingDown) throw new Error('Ledger worker is shutting down');
   if (Object.hasOwn(actions, method)) {
     return actions[method as keyof typeof actions].run(db, params, upgradeFor(requestId));
   }
@@ -264,6 +265,7 @@ async function dispatch(
       }
       const { record } = db.upsertSource({ ...input, subscribed: true, enabled: true });
       const syncRes = await syncSingleSource(db, record);
+      if (db.isShuttingDown) return null;
       return { source: record, syncRes, unreadCounts: db.getUnreadCounts() };
     }
 
@@ -274,6 +276,7 @@ async function dispatch(
 
     case 'syncAllSources': {
       const report = await ensureSeedSourcesAndSync(db, { forceSync: true });
+      if (db.isShuttingDown) return null;
       return { report, unreadCounts: db.getUnreadCounts() };
     }
 
@@ -284,6 +287,7 @@ async function dispatch(
       const wanted = new Set(ids);
       const matching = db.listSources(false).filter((s) => wanted.has(s.id));
       const batchRes = await syncSourcesBatched(matching);
+      if (db.isShuttingDown) return null;
       return {
         ...batchRes,
         unreadCounts: db.getUnreadCounts(),
@@ -319,6 +323,7 @@ async function dispatch(
       let failures: SyncFailure[] = [];
       if (params.skipInitialSync !== true) {
         const batchRes = await syncSourcesBatched(upsertedRecords);
+        if (db.isShuttingDown) return null;
         syncedOk = batchRes.syncedOk;
         syncFailed = batchRes.syncFailed;
         syncErrors = batchRes.syncErrors;
@@ -445,6 +450,7 @@ async function dispatch(
 
       if (params.skipInitialSync !== true) {
         const batchRes = await syncSourcesBatched(toSync);
+        if (db.isShuttingDown) return null;
         failed += batchRes.syncErrors.length;
         failedSourceIds.push(...batchRes.failedSourceIds);
         succeededSourceIds.push(...batchRes.succeededSourceIds);
@@ -541,6 +547,7 @@ async function dispatch(
     }
 
     case 'fetchItemFullWebpage':
+      if (resolveActiveVisualGateOutDir(process.env.MERIDIAN_VISUAL_GATE_OUT_DIR)) return null;
       return fetchItemFullWebpage(db, String(params.itemId), params.targetUrl as string | undefined);
 
     case 'fetchAndExtractPaperPdf': {
@@ -1084,8 +1091,10 @@ async function dispatch(
 }
 
 parentPort?.on('message', async (req: WorkerRequest) => {
+  const request = dispatch(req.id, req.method, req.params);
+  if (req.method !== 'shutdown') activeRequests.add(request);
   try {
-    const result = await dispatch(req.id, req.method, req.params);
+    const result = await request;
     parentPort?.postMessage({ id: req.id, ok: true, result });
   } catch (err) {
     parentPort?.postMessage({
@@ -1093,5 +1102,7 @@ parentPort?.on('message', async (req: WorkerRequest) => {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     });
+  } finally {
+    activeRequests.delete(request);
   }
 });

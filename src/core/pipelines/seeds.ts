@@ -6,6 +6,7 @@ import type { MeridianDatabase, UpsertItemInput, UpsertSourceInput } from '../da
 import type { SafeFetchOptions } from '../ssrf-fetcher.js';
 import { fetchPreview, fetchSource } from './registry.js';
 import { runDiscoveryRefresh } from './discovery.js';
+import { hydrateSourceArticles } from './full-webpage.js';
 
 type SeedSource = UpsertSourceInput & { starterHubs?: ('research' | 'frontier')[] };
 
@@ -181,11 +182,15 @@ export async function syncSingleSource(
   fetchOpts: SafeFetchOptions = {}
 ): Promise<{ sourceId: string; count: number; error: string | null }> {
   try {
+    if (db.isShuttingDown) throw new Error('Ledger worker is shutting down');
     const items = await fetchSource(source, fetchOpts);
-    return db.transaction(() => saveRefresh(db, source, items));
+    if (db.isShuttingDown) throw new Error('Ledger worker is shutting down');
+    const report = db.transaction(() => saveRefresh(db, source, items));
+    await hydrateSourceArticles(db, source.id, fetchOpts);
+    return report;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    db.markSourceSynced(source.id, msg);
+    if (!db.isShuttingDown) db.markSourceSynced(source.id, msg);
     return { sourceId: source.id, count: 0, error: msg };
   }
 }
@@ -251,7 +256,7 @@ export async function ensureSeedSourcesAndSync(
     }
 
     try {
-      const discItems = await runDiscoveryRefresh(db, options.fetchOpts);
+      const discItems = db.isShuttingDown ? [] : await runDiscoveryRefresh(db, options.fetchOpts);
       upsertedItems += discItems.length;
     } catch (err) {
       const cause = err instanceof Error ? err.message : String(err);
@@ -260,7 +265,7 @@ export async function ensureSeedSourcesAndSync(
     }
   }
 
-  const totalItems = db.countVisibleLedgerItems();
+  const totalItems = db.db.isOpen ? db.countVisibleLedgerItems() : 0;
   return { seededSources, syncedSources, totalItems, upsertedItems, errors, failures, succeededSourceIds };
 }
 

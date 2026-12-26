@@ -670,21 +670,29 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     expect(external).toHaveBeenCalledOnce();
   });
 
-  it('plays an inline article in the stage, returns to prose, and fetches a companion in place', async () => {
+  it('automatically loads the selected companion and plays its inline video without fetch controls', async () => {
     const { document, win } = setupLinkedomGlobals(1280);
     const { api, itemsByPartition } = createMockWorkbenchApi();
     const linked = 'https://datasette.io/videos/day-25-building-datasette-plugins';
     const video = 'https://www.youtube.com/watch?v=28nDezBQD38';
+    const note = '**[Datasette Advent Day 25](' + linked + ')**\n\nMy commentary.';
     const item = makeSampleFeedItem({
-      partition: 'newsletter', medium: 'article', platform: 'rss', url: 'https://simon.example.org/post',
-      mediaUrl: video, contentMd: '**[Day 25](' + linked + ')**\n\n[Watch](https://www.bilibili.com/video/av1234)',
+      id: 'day25', canonicalExternalId: 'day25', isRead: true,
+      partition: 'newsletter', medium: 'article', platform: 'rss', url: 'https://simonwillison.net/post',
+      mediaUrl: null, contentMd: note, detailLoaded: true, revision: 1,
     });
-    itemsByPartition.all = [item];
+    itemsByPartition.all = [makeSampleFeedItem({}), { ...item, detailLoaded: false, contentMd: '' }];
+    vi.spyOn(api, 'getItem').mockResolvedValue(item);
     const load = vi.spyOn(api, 'loadEmbeddedStage');
     const wait = pauseRequest();
     const fetch = vi.spyOn(api, 'fetchItemFullWebpage').mockImplementation(async () => {
       await wait.pending;
-      return { ...item, contentMd: 'Updated content\n\n![Frame](https://datasette.io/frame-1.jpg)' };
+      const frames = Array.from({ length: 36 }, (_, i) =>
+        '![Frame ' + i + '](https://datasette.io/frame-' + i + '.jpg)');
+      return {
+        ...item, mediaUrl: video, revision: 2, webpageExtracted: true,
+        contentMd: [note, '---', '# Full tutorial', '[Watch](' + video + ')', ...frames, 'Final step'].join('\n\n'),
+      };
     });
     win.meridian = api;
     const { App } = await import('../src/renderer/App.js');
@@ -692,28 +700,181 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     await act(async () => mountedRoot!.render(<App />));
     const el = (selector: string) => document.querySelector<HTMLElement>(selector)!;
     const click = (selector: string) => act(async () => el(selector).click());
+    expect(fetch).not.toHaveBeenCalled();
+    await click('[data-external-id=day25]');
+    expect(fetch).toHaveBeenCalledWith(item.id);
+    expect(el('.reading').textContent).toContain('My commentary.');
+    expect(el('.provenance [role=status]').textContent).toContain('正在自动补全全文');
+    expect(el('[data-testid=fetch-linked], [data-testid=fetch-page]')).toBeNull();
+    await act(async () => wait.resume());
+    expect(el('[data-testid=auto-fetching-page], [data-testid=fetch-linked], [data-testid=fetch-page]')).toBeNull();
+    expect(el('.reading').textContent).toContain('Full tutorial');
+    expect(el('.reading').textContent).toContain('Final step');
+    expect(document.querySelectorAll('.reading img[alt^="Frame "]')).toHaveLength(36);
+    expect(new URL(el('.reading img[alt="Frame 35"]').getAttribute('src')!).searchParams.get('url'))
+      .toBe('https://datasette.io/frame-35.jpg');
     expect(el('[data-testid=embed]').textContent).toContain('播放视频');
     await click('[data-testid=embed]');
     expect(load).toHaveBeenCalledWith('media', video, expect.objectContaining({platform:'youtube', itemId:item.id}));
     await click('[data-testid=read]');
-    expect(el('.reading').textContent).toContain('Day 25');
     await click('.inline-video-actions .primary');
-    expect(load).toHaveBeenLastCalledWith('media', 'https://www.bilibili.com/video/av1234',
-      expect.objectContaining({ platform: 'bilibili', title: 'Watch', itemId: item.id }));
+    expect(load).toHaveBeenLastCalledWith('media', video,
+      expect.objectContaining({ platform: 'youtube', title: 'Watch', itemId: item.id }));
     await click('[data-testid=read]');
-    expect(el('[data-testid=fetch-linked]').textContent).toContain('datasette.io');
-    await click('[data-testid=fetch-linked]');
-    expect(fetch).toHaveBeenCalledWith(item.id, linked);
-    expect(el('[data-testid=fetch-page]').getAttribute('aria-busy')).toBe('true');
-    await act(async () => wait.resume());
-    expect(new URL(el('.reading img').getAttribute('src')!).searchParams.get('url'))
-      .toBe('https://datasette.io/frame-1.jpg');
-    expect(document.querySelector('[data-testid=fetch-linked]')).toBeNull();
-    await click('[data-testid=fetch-page]');
-    expect(fetch).toHaveBeenLastCalledWith(item.id, undefined);
+    expect(el('.reading').textContent).toContain('Datasette Advent Day 25');
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it('blocks same-tick, shortcut and regenerate digests until the fetched page is committed', async () => {
+  it('keeps RSS silently on failure and skips completed or long cached articles on open', async () => {
+    const { document, win } = setupLinkedomGlobals();
+    const { api, itemsByPartition } = createMockWorkbenchApi();
+    const item = makeSampleFeedItem({
+      isRead: true, partition: 'newsletter', medium: 'article', platform: 'rss', mediaUrl: null,
+      url: 'https://simonwillison.net/post', contentMd: 'Original RSS text', revision: 1,
+    });
+    const long = { ...item, id: 'long', canonicalExternalId: 'long', contentMd: 'x'.repeat(2200),
+      fulltextStatus: 'markdown_full' as const };
+    itemsByPartition.all = [
+      { ...long, detailLoaded: false, contentMd: '' },
+      { ...item, id: 'saved', canonicalExternalId: 'saved', webpageExtracted: true, detailLoaded: true },
+      { ...item, canonicalExternalId: 'blocked', detailLoaded: true },
+    ];
+    vi.spyOn(api, 'getItem').mockResolvedValue(long);
+    const fetch = vi.spyOn(api, 'fetchItemFullWebpage').mockRejectedValue(new Error('HTTP 403'));
+    win.meridian = api;
+    const { App } = await import('../src/renderer/App.js');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<App />));
+    const select = (id: string) => act(async () =>
+      document.querySelector<HTMLElement>('[data-external-id=' + id + ']')!.click()
+    );
+    await select('saved');
+    expect(fetch).not.toHaveBeenCalled();
+    await select('blocked');
+    expect(fetch).toHaveBeenCalledWith(item.id);
+    expect(document.querySelector('.reading')?.textContent).toContain('Original RSS text');
+    expect(document.querySelector('.toast-banner, [data-testid=auto-fetching-page]')).toBeNull();
+    await select('saved');
+    await select('blocked');
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('drains reader and feed hydrations and ignores responses past the worker shutdown deadline', async () => {
+    const dataDir = makeTempDir('meridian-webpage-shutdown-');
+    cleanupDirs.push(dataDir);
+    const seed = new MeridianDatabase(dataDir);
+    const { record: source } = seed.upsertSource({
+      kind: 'newsletter', platform: 'rss', title: 'Blog', canonicalHandle: 'rss:https://example.org/feed',
+      siteUrl: 'https://example.org', feedUrl: 'https://example.org/feed',
+    });
+    const item = seed.upsertItem({
+      medium: 'article', partition: 'newsletter', platform: 'rss', sourceId: null,
+      canonicalExternalId: 'delayed', title: 'Delayed', url: 'https://example.org/delayed',
+      publishedAt: '2026-12-25T00:00:00Z', contentMd: 'Original',
+    });
+    seed.close();
+    const readerPage = pauseRequest();
+    const feedPage = pauseRequest();
+    const fetch = vi.spyOn(network, 'safeFetchText').mockImplementation(async (finalUrl) => {
+      if (finalUrl === source.feedUrl) {
+        const text = '<rss><channel><item><title>Feed</title><link>https://example.org/post</link>' +
+          '<description>Excerpt</description></item></channel></rss>';
+        return { status: 200, finalUrl, text, contentType: 'application/rss+xml' };
+      }
+      await (finalUrl === item.url ? readerPage : feedPage).pending;
+      return { status: 200, finalUrl, text: '<article>Updated article</article>', contentType: 'text/html' };
+    });
+    const postMessage = vi.fn();
+    let receive!: (req: { id: number; method: string; params?: Record<string, unknown> }) => Promise<void>;
+    vi.doMock('node:worker_threads', () => ({
+      workerData: { dataDir },
+      parentPort: { postMessage, on: (_event: string, handler: typeof receive) => { receive = handler; } },
+    }));
+    try {
+      await import('../src/core/ledger-worker.js');
+      const request = receive({ id: 1, method: 'fetchItemFullWebpage', params: { itemId: item.id } });
+      const sync = receive({ id: 2, method: 'syncSources', params: { sourceIds: [source.id] } });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(fetch).toHaveBeenCalledTimes(3);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const shutdown = receive({ id: 3, method: 'shutdown' });
+      readerPage.resume();
+      await request;
+      expect(postMessage).toHaveBeenCalledWith({ id: 1, ok: true, result: null });
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(postMessage).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      await shutdown;
+      expect(postMessage).toHaveBeenCalledWith({ id: 3, ok: true, result: { closed: true } });
+      feedPage.resume();
+      await sync;
+      expect(postMessage).toHaveBeenCalledWith({ id: 2, ok: true, result: null });
+      const reopened = new MeridianDatabase(dataDir);
+      try {
+        expect(reopened.getItemById(item.id)).toMatchObject({ contentMd: 'Original', webpageExtracted: false });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      readerPage.resume();
+      feedPage.resume();
+      vi.useRealTimers();
+      fetch.mockRestore();
+      vi.doUnmock('node:worker_threads');
+    }
+  });
+
+  it('blocks digest from card selection through delayed detail and releases it after a failed page attempt', async () => {
+    const { document, win } = setupLinkedomGlobals();
+    const { api, itemsByPartition } = createMockWorkbenchApi();
+    const item = makeSampleFeedItem({
+      id: 'excerpt', canonicalExternalId: 'excerpt', isRead: true, revision: 1,
+      partition: 'newsletter', medium: 'article', platform: 'rss', mediaUrl: null,
+      contentMd: 'Short RSS text', detailLoaded: true, aiDigestMd: 'Cached digest',
+    });
+    itemsByPartition.all = [makeSampleFeedItem({}), { ...item, detailLoaded: false, contentMd: '' }];
+    const detail = pauseRequest();
+    const page = pauseRequest();
+    const button = () => document.querySelector<HTMLButtonElement>('[data-testid=digest]')!;
+    const regenerate = () => document.querySelector<HTMLButtonElement>('.digest-callout header button')!;
+    let disabledBeforeFetch = false;
+    const getItem = vi.spyOn(api, 'getItem').mockImplementation(async () => {
+      await detail.pending;
+      return item;
+    });
+    const fetch = vi.spyOn(api, 'fetchItemFullWebpage').mockImplementation(async () => {
+      disabledBeforeFetch = button().disabled && regenerate().disabled;
+      await page.pending;
+      throw new Error('HTTP 403');
+    });
+    const digest = vi.spyOn(api, 'summarizeItem').mockResolvedValue({ item });
+    win.meridian = api;
+    const { App } = await import('../src/renderer/App.js');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<App />));
+    await act(async () => document.querySelector<HTMLElement>('[data-external-id=excerpt]')!.click());
+    const pressA = () => act(async () => { dispatchDomKeyDown(win, { key: 'a' }); });
+    expect(getItem).toHaveBeenCalledWith(item.id);
+    expect(fetch).not.toHaveBeenCalled();
+    await pressA();
+    expect(digest).not.toHaveBeenCalled();
+    expect(button().disabled).toBe(true);
+    expect(regenerate().disabled).toBe(true);
+    await act(async () => detail.resume());
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(item.id);
+    expect(disabledBeforeFetch).toBe(true);
+    await pressA();
+    expect(digest).not.toHaveBeenCalled();
+    expect(button().disabled).toBe(true);
+    await act(async () => page.resume());
+    expect(button().disabled).toBe(false);
+    expect(regenerate().disabled).toBe(false);
+    await pressA();
+    expect(digest).toHaveBeenCalledExactlyOnceWith(item.id);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('blocks same-tick, button, shortcut and regenerate digests until automatic hydration commits', async () => {
     const { document, win } = setupLinkedomGlobals(1280);
     const { api, itemsByPartition } = createMockWorkbenchApi();
     const item = makeSampleFeedItem({
@@ -723,8 +884,10 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     itemsByPartition.all = [item];
     const wait = pauseRequest();
     vi.spyOn(api, 'fetchItemFullWebpage').mockImplementation(async () => {
+      // Dispatch before React commits the disabled button and the updated key listener.
+      dispatchDomKeyDown(win, { key: 'a' });
       await wait.pending;
-      return { ...item, contentMd: 'Fresh content', revision: 2, aiDigestMd: null };
+      return { ...item, contentMd: 'Fresh content', revision: 2, aiDigestMd: null, webpageExtracted: true };
     });
     const digest = vi.spyOn(api, 'summarizeItem').mockResolvedValue({
       item: { ...item, aiDigestMd: 'Stale result' },
@@ -736,7 +899,8 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
     const button = (s: string) => document.querySelector<HTMLButtonElement>(s)!;
     const key = () => dispatchDomKeyDown(win, { key: 'a' });
     await act(async () => {
-      button('[data-testid=fetch-page]').click();
+      button('[data-testid=digest]').click();
+      button('.digest-callout header button').click();
       key();
     });
     expect(button('[data-testid=digest]').disabled).toBe(true);

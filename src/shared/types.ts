@@ -173,6 +173,7 @@ export interface FeedItem {
   summaryText: string;
   contentMd: string;
   fulltextStatus: FulltextStatus;
+  webpageExtracted?: boolean;
   pagesCount: number;
   transcriptKind: TranscriptKind;
   transcript: TranscriptSegment[];
