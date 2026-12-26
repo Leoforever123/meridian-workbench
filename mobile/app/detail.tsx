@@ -45,17 +45,33 @@ function Menu({ item }: { item: Item }) {
         />
       )}
       <Line
-        icon="laptop"
-        label={queued ? tr('移出队列', 'Remove from queue') : tr('留待桌面', 'For Desktop')}
+        icon="clock-outline"
+        label={
+          queued
+            ? tr('移出稍后再看', 'Remove from Read Later')
+            : item.desktopQueueState === 'completed'
+              ? tr('重新加入', 'Re-add')
+              : tr('稍后再看', 'Read Later')
+        }
         action={() => {
           close();
           change(item, 'desktopQueueState', queued ? 'none' : 'queued');
         }}
       />
+      {item.desktopQueueState === 'completed' && (
+        <Line
+          icon="clock-remove-outline"
+          label={tr('移出稍后再看', 'Remove from Read Later')}
+          action={() => {
+            close();
+            change(item, 'desktopQueueState', 'none');
+          }}
+        />
+      )}
       {queued && (
         <Line
           icon="check-all"
-          label={tr('标记完成', 'Mark complete')}
+          label={tr('标记已看', 'Mark Done')}
           action={() => {
             close();
             change(item, 'desktopQueueState', 'completed');

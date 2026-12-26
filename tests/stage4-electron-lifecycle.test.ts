@@ -132,7 +132,7 @@ function getOrCreateMockSession(partition: string) {
   }
   return {
     protocol: {
-      handle: () => {},
+      handle: vi.fn(),
     },
     setPermissionCheckHandler(fn: (...args: unknown[]) => boolean) {
       st!.permissionCheck = fn;
@@ -1313,6 +1313,26 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
     return { manager, win, changed, shortcut };
   }
 
+  it('keeps separate warm tabs and resume positions for two videos in one article', async () => {
+    const lookup = vi.fn(() => null);
+    const { manager } = await pool({ getMediaProgress: lookup });
+    try {
+      const options = { itemId: 'article', inlineVideo: true };
+      const a = await manager.safeLoadMediaURL(video('28nDezBQD38'), options);
+      manager.closeEmbeddedStage();
+      const b = await manager.safeLoadMediaURL(video('ABCDEFGHIJK'), options);
+      expect(b.tabs).toHaveLength(2);
+      expect(a.activeTabId).not.toBe(b.activeTabId);
+      const again = await manager.safeLoadMediaURL(video('28nDezBQD38'), options);
+      expect(again.activeTabId).toBe(a.activeTabId);
+      expect(lookup.mock.calls).toEqual([
+        ['article', 'youtube:28nDezBQD38'], ['article', 'youtube:ABCDEFGHIJK'],
+      ]);
+    } finally {
+      await manager.destroy();
+    }
+  });
+
   it('paints on navigation start even when loadURL never settles, without a post-commit timeout', async () => {
     const { manager, changed } = await pool();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
@@ -1870,6 +1890,7 @@ describe('Stage 4 — MediaViewsManager Lifecycle, Stage Ownership, Cancel-on-Cl
 
     const win = createdWindows[0]!;
     expect(win.webContents.mainFrame.url).toBe(mainMod.allowedDistIndexFileUrl);
+    expect(win.webContents.session.protocol.handle).toHaveBeenCalledWith('meridian-img', expect.any(Function));
 
     // 3. Outbound `sendToMainWindow` origin check (`P0-01`)
     mainMod.sendToMainWindow('meridian:event:globalShortcut', 'open-command-palette');

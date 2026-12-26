@@ -283,7 +283,9 @@ export function Search({ manage = false }: { manage?: boolean }) {
             run(async () => {
               const item = store.capture(url);
               bump();
-              toast(tr('已收录到资料库', 'Saved to Library'));
+              toast(item.desktopQueueState === 'queued'
+                ? tr('已加入稍后再看', 'Saved to Read Later')
+                : tr('已收录到资料库', 'Saved to Library'));
               open(item.id);
             })
           }
@@ -386,7 +388,7 @@ function Diagnostics({ sources }: { sources: Source[] }) {
     setStarred: tr('星标', 'Star'),
     setRead: tr('阅读状态', 'Read status'),
     captureUrl: tr('收录', 'Capture'),
-    setDesktopQueue: tr('桌面队列', 'Desktop queue'),
+    setDesktopQueue: tr('稍后再看', 'Read Later'),
     subscribeSource: tr('订阅', 'Subscribe'),
     hubMembership: tr('兴趣点来源', 'Hub sources'),
     playbackCheckpoint: tr('播放进度', 'Playback position'),
@@ -530,7 +532,7 @@ export function Settings() {
         <Choice
           title={tr('左滑长拉快捷动作', 'Full left swipe')}
           icon="gesture-swipe-left"
-          options={[tr('星标收藏', 'Star'), tr('留待桌面', 'For desktop')]}
+          options={[tr('星标收藏', 'Star'), tr('稍后再看', 'Read Later')]}
           current={Number(store.pref<string>('leftSwipeAction', 'star') === 'desktop')}
           select={(i) => pref('leftSwipeAction', i ? 'desktop' : 'star')}
         />

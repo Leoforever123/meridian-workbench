@@ -36,7 +36,7 @@ import { exampleText, itemCount, selectedLabel, shortDate, localized, viewLabel 
 import {
   Check,
   ChevronDown,
-  Laptop,
+  Clock,
   Ask,
   Sparkles,
   X,
@@ -172,8 +172,10 @@ export function Card({
           [item.isStarred ? tr('取消星标', 'Unstar') : tr('星标', 'Star'), star],
           [
             item.desktopQueueState === 'queued'
-              ? tr('移出队列', 'Remove from queue')
-              : tr('留待桌面', 'For Desktop'),
+              ? tr('移出稍后再看', 'Remove from Read Later')
+              : item.desktopQueueState === 'completed'
+                ? tr('重新加入', 'Re-add')
+                : tr('稍后再看', 'Read Later'),
             queue,
           ],
         ].map(([label, fn], n) => (
@@ -184,7 +186,7 @@ export function Card({
                 [
                   item.isRead ? 'email-mark-as-unread' : 'check',
                   item.isStarred ? 'star-off' : 'star',
-                  'laptop',
+                  'clock-outline',
                 ] as const
               )[n]
             }
@@ -195,10 +197,20 @@ export function Card({
             }}
           />
         ))}
+        {item.desktopQueueState === 'completed' && (
+          <Line
+            icon="clock-remove-outline"
+            label={tr('移出稍后再看', 'Remove from Read Later')}
+            action={() => {
+              close();
+              change(item, 'desktopQueueState', 'none');
+            }}
+          />
+        )}
         {item.desktopQueueState === 'queued' && (
           <Line
             icon="check-all"
-            label={tr('标记完成', 'Mark complete')}
+            label={tr('标记已看', 'Mark Done')}
             action={() => {
               close();
               change(item, 'desktopQueueState', 'completed');
@@ -315,8 +327,8 @@ export function Card({
       action: star,
     },
     {
-      icon: Laptop,
-      label: queued ? tr('移出', 'Remove') : tr('桌面', 'Desktop'),
+      icon: Clock,
+      label: queued ? tr('移出', 'Remove') : tr('稍后', 'Later'),
       color: c.signal,
       backgroundColor: c.panel,
       action: queue,
@@ -332,9 +344,9 @@ export function Card({
   const status = item.localOnly
     ? tr('仅本机', 'Local only')
     : queued
-      ? tr('留待桌面', 'Desktop')
+      ? tr('稍后再看', 'Read Later')
       : item.desktopQueueState === 'completed'
-        ? tr('已完成', 'Done')
+        ? tr('已看', 'Done')
         : '';
   const thumbnail = useSafeThumbnail(item.thumbnailUrl);
   const duration = progress?.durationSec || item.durationSec || 0;
@@ -423,11 +435,11 @@ export function Card({
             icon="star-off"
             label={tr('取消', 'Unstar')}
           />
-          <SwipePreview action={action} match="queue" icon="laptop" label={tr('桌面', 'Desktop')} />
+          <SwipePreview action={action} match="queue" icon="clock-outline" label={tr('稍后', 'Later')} />
           <SwipePreview
             action={action}
             match="remove"
-            icon="laptop-off"
+            icon="clock-remove-outline"
             label={tr('移出', 'Remove')}
           />
         </Animated.View>
@@ -525,7 +537,7 @@ export function Card({
                   {!!status && <Badge signal>{status}</Badge>}
                   {!item.localOnly && queued && item.delivered && (
                     <T size={12} color={c.meta}>
-                      {tr('桌面已收到', 'Delivered')}
+                      {tr('已同步', 'Synced')}
                     </T>
                   )}
                   {!!why && (
@@ -1157,7 +1169,7 @@ export function Research({ ids, done }: { ids: string[]; done: () => void }) {
           action={() => ask(true)}
         />
         <DockButton icon={Check} label={tr('已读', 'Read')} action={() => batch(false)} />
-        <DockButton icon={Laptop} label={tr('桌面', 'Desktop')} action={() => batch(true)} />
+        <DockButton icon={Clock} label={tr('稍后', 'Later')} action={() => batch(true)} />
       </Surface>
     </View>
   );
@@ -1212,10 +1224,10 @@ function ResearchMenu({ ids, done }: ResearchProps) {
   }
   return (
     <Panel title={selectedLabel(live.length, tr)}>
-      {[tr('标为已读', 'Mark read'), tr('留待桌面', 'For Desktop')].map((s, k) => (
+      {[tr('标为已读', 'Mark read'), tr('稍后再看', 'Read Later')].map((s, k) => (
         <Line
           key={s}
-          icon={k ? 'laptop' : 'check'}
+          icon={k ? 'clock-outline' : 'check'}
           label={s}
           action={() => {
             for (const { id } of live) {

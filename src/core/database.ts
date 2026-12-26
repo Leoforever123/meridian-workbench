@@ -1,3 +1,4 @@
+import { articleVideo } from '../shared/article-media.js';
 import { canonicalUrl, mediaPartIdentity, orderSample } from '../shared/mobile.js';
 import { mediumPartition, isPrerollDuration } from '../shared/reading.js';
 import { bilibiliIdentity, establishedBilibiliAid } from './bilibili-identity.js';
@@ -61,6 +62,7 @@ export const DEFAULT_WORKBENCH_SETTINGS: ResolvedSettings = {
   notesDirectory: null,
   sidebarCollapsed: false,
   assistantOpen: false,
+  allowRemoteImages: true,
   autoTranslateCover: true,
   sidebarWidth: null,
   streamWidth: null,
@@ -252,6 +254,16 @@ export const CARD_COLUMNS = `i.id, i.medium, i.revision, i.platform, i.canonical
   i.tags_json, i.metrics_json, i.discovery_json, i.ai_digest_md, i.ai_provenance, i.ai_model_id,
   i.ai_grounding_json, i.is_read, i.is_starred, i.created_at, s.id AS source_id, s.title AS source_title`;
 
+// Run only for a slightly shorter incoming entry. Comparing destinations,
+// rather than counts, also catches a newly added image in an illustrated post.
+function mediaLinks(markdown: string) {
+  const urls = new Set<string>();
+  for (const match of markdown.matchAll(/(!\[[^\]\n]*\]|\])\((https?:\/\/[^\s)]+)/g)) {
+    if (match[1].startsWith('!') || articleVideo(match[2])) urls.add(match[2]);
+  }
+  return urls;
+}
+
 export class MeridianDatabase {
   readonly db: DatabaseSync;
   readonly dbPath: string;
@@ -279,6 +291,10 @@ export class MeridianDatabase {
 
     verifyRuntimeAndSqliteCapabilities(this.dbPath);
     this.db = new DatabaseSync(this.dbPath);
+    this.db.function('adds_article_media', { deterministic: true }, (incoming, saved) => {
+      const previous = mediaLinks(String(saved));
+      return Number([...mediaLinks(String(incoming))].some((url) => !previous.has(url)));
+    });
     initializeDatabaseSchema(this.db, isMemory);
     seedPlugins(this);
     this.pruneOldCopilotThreads(COPILOT_RETENTION_DAYS);
@@ -564,7 +580,15 @@ export class MeridianDatabase {
           published_at = CASE WHEN ? THEN excluded.published_at ELSE items.published_at END,
           duration_sec = COALESCE(excluded.duration_sec, items.duration_sec),
           summary_text = CASE WHEN length(excluded.summary_text) > 0 THEN excluded.summary_text ELSE items.summary_text END,
-          content_md = CASE WHEN length(excluded.content_md) >= length(items.content_md) THEN excluded.content_md ELSE items.content_md END,
+          content_md = CASE
+            WHEN items.webpage_extracted = 1 THEN items.content_md
+            WHEN items.fulltext_status = 'pdf_extracted' AND excluded.pages_json = '[]' THEN items.content_md
+            WHEN length(excluded.content_md) >= length(items.content_md) THEN excluded.content_md
+            WHEN length(items.content_md) > length(excluded.content_md) + 250 THEN items.content_md
+            WHEN excluded.medium = 'article' AND adds_article_media(excluded.content_md, items.content_md)
+              THEN excluded.content_md
+            ELSE items.content_md
+          END,
           fulltext_status = CASE
             WHEN items.fulltext_status = 'pdf_extracted' AND items.pages_json != '[]' THEN 'pdf_extracted'
             WHEN excluded.fulltext_status = 'pdf_extracted' THEN 'pdf_extracted'
@@ -847,6 +871,19 @@ export class MeridianDatabase {
     };
   }
 
+  saveItemFullWebpage(itemId: string, markdown: string, mediaUrl: string | null, revision?: number) {
+    // Do not replace a newer extraction or feed revision while a request is pending.
+    const result = this.db.prepare(`UPDATE items SET content_md = $body, fulltext_status = 'markdown_full',
+      webpage_extracted = 1, media_url = COALESCE($media, media_url),
+      ai_digest_md = CASE WHEN content_md = $body THEN ai_digest_md END,
+      ai_provenance = CASE WHEN content_md = $body THEN ai_provenance ELSE 'none' END,
+      ai_model_id = CASE WHEN content_md = $body THEN ai_model_id END,
+      ai_grounding_json = CASE WHEN content_md = $body THEN ai_grounding_json END
+      WHERE id = $id AND revision = $revision AND fulltext_status != 'pdf_extracted' AND pages_json = '[]'`)
+      .run({ $body: markdown, $media: mediaUrl, $id: itemId, $revision: revision ?? 1 });
+    return result.changes ? this.getItemById(itemId) : null;
+  }
+
   getItemById(itemId: string, projection: 'full' | 'card' = 'full'): FeedItemDetail | null {
     const row = this.db
       .prepare(
@@ -1120,7 +1157,8 @@ export class MeridianDatabase {
     digestMd: string,
     provenance: AiProvenance,
     modelId?: string | null,
-    grounding?: ItemDigestGrounding | null
+    grounding?: ItemDigestGrounding | null,
+    expectedRevision?: number
   ): FeedItem | null {
     const current = this.getItemById(itemId);
     const local = provenance === 'local_extractive' || provenance === 'local-extractive';
@@ -1163,20 +1201,21 @@ export class MeridianDatabase {
               generatedAt: new Date().toISOString(),
             }
           : null;
-    this.db
+    const result = this.db
       .prepare(
         `UPDATE items
          SET ai_digest_md = ?, ai_provenance = ?, ai_model_id = ?, ai_grounding_json = ?
-         WHERE id = ?`
+         WHERE id = ? AND revision = ?`
       )
       .run(
         digestMd,
         provenance,
         resolvedModelId,
         resolvedGrounding ? JSON.stringify(resolvedGrounding) : null,
-        itemId
+        itemId,
+        expectedRevision ?? current?.revision ?? 1
       );
-    return this.getItemById(itemId);
+    return result.changes ? this.getItemById(itemId) : null;
   }
 
   saveItemTranscript(
@@ -1200,6 +1239,7 @@ export class MeridianDatabase {
           `UPDATE items
            SET local_pdf_path = ?,
                pages_json = '[]',
+               webpage_extracted = 0,
                content_md = summary_text,
                fulltext_status = 'abstract_only',
                ai_digest_md = NULL,
@@ -1219,7 +1259,7 @@ export class MeridianDatabase {
     this.db
       .prepare(
         `UPDATE items
-         SET local_pdf_path = ?, pages_json = ?, content_md = ?, fulltext_status = 'pdf_extracted'
+         SET local_pdf_path = ?, pages_json = ?, content_md = ?, fulltext_status = 'pdf_extracted', webpage_extracted = 0
          WHERE id = ?`
       )
       .run(localPdfPath, JSON.stringify(pages), combinedMd, itemId);

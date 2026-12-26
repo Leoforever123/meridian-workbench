@@ -204,6 +204,7 @@ export const AssistantPane: React.FC<CopilotPaneProps> = ({
                     </button>
                   )}
                   <MarkdownArticle
+                    allowRemoteImages={settings.allowRemoteImages !== false}
                     markdown={m.content}
                     citations={m.citations}
                     onCite={onCite}

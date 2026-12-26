@@ -210,6 +210,7 @@ export const WorkbenchSettingsSchema = z.object({
   notesDirectory: z.string().min(1).max(4096).nullable().default(null),
   sidebarCollapsed: z.boolean().default(false),
   assistantOpen: z.boolean().default(false),
+  allowRemoteImages: z.boolean().default(true),
   autoTranslateCover: z.boolean().default(true),
   sidebarWidth: z.number().int().min(176).max(340).nullable().default(null),
   streamWidth: z.number().int().min(260).max(620).nullable().default(null),

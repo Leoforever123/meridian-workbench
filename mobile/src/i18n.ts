@@ -85,8 +85,8 @@ const messages: Record<string, string> = {
   请选择翻译引擎: 'Choose a translation engine',
   译本不完整: 'Incomplete translation',
   内容已变更或没有可翻译的正文: 'Content changed or no translatable text found',
-  '多个条目使用此链接，请在资料库选择要留待桌面的条目':
-    'Several items use this link. Choose one in Library to send to desktop.',
+  '多个条目使用此链接，请在资料库选择要加入稍后再看的条目':
+    'Several items use this link. Choose one in Library to save to Read Later.',
   本地提取: 'Local extraction',
   本机生成: 'Generated locally',
   本机缓存: 'Local cache',

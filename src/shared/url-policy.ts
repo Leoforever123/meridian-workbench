@@ -110,7 +110,7 @@ export function parseStrictPublicHttpsUrl(rawUrl: string, maxLength = 4096): URL
     return null;
   }
   const host = parsed.hostname.toLowerCase();
-  if (!host.includes('.')) {
+  if (!host.includes('.') || host === 'home.arpa' || host.endsWith('.home.arpa')) {
     return null;
   }
   const labels = host.split('.');
@@ -122,4 +122,17 @@ export function parseStrictPublicHttpsUrl(rawUrl: string, maxLength = 4096): URL
     return null;
   }
   return parsed;
+}
+
+/** Check absolute authorities before URL normalization can hide :443 or empty userinfo. */
+export function resolveStrictPublicHttpsUrl(raw: string, base?: string): URL | null {
+  if (hasForbiddenUrlChars(raw) || raw.includes('\\')) return null;
+  if (raw.startsWith('//')) return parseStrictPublicHttpsUrl('https:' + raw);
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return parseStrictPublicHttpsUrl(raw);
+  if (!base) return null;
+  try {
+    return parseStrictPublicHttpsUrl(new URL(raw, base).href);
+  } catch {
+    return null;
+  }
 }

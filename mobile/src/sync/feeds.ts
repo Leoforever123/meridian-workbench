@@ -1,4 +1,5 @@
-import { hasForbiddenUrlChars, parseStrictPublicHttpsUrl } from '../../../src/shared/url-policy';
+import { parseStrictPublicHttpsUrl } from '../../../src/shared/url-policy';
+import { assertPublicUrl as publicUrl } from '../net/publicUrl';
 import { request } from './request';
 import { XMLParser } from 'fast-xml-parser';
 import { canonicalUrl, extract, fingerprint, type Source, type Item } from '../model';
@@ -21,16 +22,35 @@ const clean = (s: any) =>
     .replace(/&quot;/g, '"')
     .replace(/\s+/g, ' ')
     .trim();
-export function publicUrl(raw: string) {
-  const url = parseStrictPublicHttpsUrl(raw);
-  if (!url) throw Error('公开源仅支持 HTTPS 域名');
-  return url.href;
-}
-function resolvePublic(raw: string, base: string) {
-  // Check absolute authorities before URL normalization can erase ports or userinfo.
-  if (hasForbiddenUrlChars(raw) || raw.includes('\\')) throw Error('公开源仅支持 HTTPS 域名');
-  if (raw.startsWith('//')) return publicUrl('https:' + raw);
-  return publicUrl(/^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : new URL(raw, base).href);
+export { publicUrl };
+// Standalone mobile feeds have no DOM. Keep image positions when stripping
+// HTML, without ever passing publisher markup to the reader WebView.
+function articleText(value: unknown, base: string) {
+  const raw = String((value as { '#text'?: string })?.['#text'] ?? value ?? '');
+  const parts = raw.split(/(<img\b[^<>]*>)/i);
+  return parts
+    .map((part, i) => {
+      if (i % 2 === 0) return clean(part);
+      const attrs = new Map<string, string>();
+      for (const m of part.matchAll(/\s([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g))
+        attrs.set(m[1].toLowerCase(), m[2] ?? m[3] ?? m[4]);
+      if (['width', 'height'].some((k) => /^[012](px)?$/.test(attrs.get(k) ?? ''))) return '';
+      for (const key of ['data-src', 'data-original', 'data-lazy-src', 'src']) {
+        const src = attrs.get(key)?.replace(/&amp;/g, '&');
+        if (!src || /(?:pixel|beacon|1x1|spacer\.gif)/i.test(src)) continue;
+        try {
+          const url = publicUrl(src, base).replaceAll('(', '%28').replaceAll(')', '%29');
+          const alt = (attrs.get('alt') ?? '').replace(/[\[\]\\\r\n]/g, '');
+          return '![' + alt + '](' + url + ')';
+        } catch {
+          // A lazy-loaded image may still have a usable fallback.
+        }
+      }
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 120000);
 }
 const redirectStatuses = [301, 302, 303, 307, 308];
 
@@ -58,7 +78,7 @@ export async function resolveSafeMediaUrl(rawUrl: string): Promise<string> {
     const { status, location } = head.status === 405 ? await mediaHeaders(url, 'GET') : head;
     if (status >= 200 && status < 300) return url;
     if (!redirectStatuses.includes(status) || !location) throw Error('媒体不可用 ' + status);
-    url = resolvePublic(location, url);
+    url = publicUrl(location, url);
   }
   throw Error('媒体重定向次数过多');
 }
@@ -70,7 +90,7 @@ export async function publicGet(raw: string, signal?: AbortSignal) {
     if (!redirectStatuses.includes(response.status)) return response;
     const location = response.headers.get('location');
     if (!location) throw Error('源不可用 ' + response.status);
-    url = resolvePublic(location, url);
+    url = publicUrl(location, url);
   }
   throw Error('源不可用');
 }
@@ -108,7 +128,7 @@ export function parseFeed(text: string, source: Source): Item[] {
       const href = links.find((l) => l?.['@rel'] === 'alternate') ?? links[0];
       const raw = row.url || href?.['@href'] || href || row.id;
       const link = String(raw?.['#text'] ?? raw ?? '').replace(/&amp;/g, '&');
-      const url = canonicalUrl(base ? resolvePublic(link, base) : publicUrl(link));
+      const url = canonicalUrl(base ? publicUrl(link, base) : publicUrl(link));
       const enclosure =
         row.enclosure?.['@url'] ??
         row.attachments?.[0]?.url ??
@@ -127,14 +147,14 @@ export function parseFeed(text: string, source: Source): Item[] {
       const durationSec = /^\d{1,6}(:[0-5]?\d){0,2}$/.test(duration)
         ? duration.split(':').reduce((seconds, n) => seconds * 60 + Number(n), 0)
         : undefined;
-      const body = clean(
+      const rawBody =
+        row.content_html ||
+        row['content:encoded'] ||
+        row.content ||
         row.content_text ||
-          row.content_html ||
-          row['content:encoded'] ||
-          row.content ||
-          row.description ||
-          row.summary,
-      ).slice(0, 120000);
+        row.description ||
+        row.summary;
+      const body = articleText(rawBody, url);
       const time = Date.parse(row.date_published || row.pubDate || row.published || row.updated);
       const arxiv = /^https:\/\/(?:www\.)?arxiv\.org\/abs\//i.test(url);
       const pdf = arxiv ? url.replace('/abs/', '/pdf/') : /\.pdf$/.test(url) ? url : row.pdfUrl;
@@ -157,7 +177,7 @@ export function parseFeed(text: string, source: Source): Item[] {
           revision: 1,
           contentMd: body,
           medium,
-          summaryText: extract(body, 1),
+          summaryText: extract(clean(rawBody).slice(0, 120000), 1),
           publishedAt: new Date(Number.isFinite(time) ? time : Date.now()).toISOString(),
           author: clean(array<any>(row.author)[0]?.name || row['dc:creator']),
           mediaUrl: audio,
@@ -189,7 +209,7 @@ export async function loadSource(s: Source) {
       .match(/<link[^>]+(?:rss|atom)\+xml[^>]*>/i)?.[0]
       .match(/href=["']([^"']+)/i)?.[1];
     if (!id && !rss) throw Error('没有发现 RSS');
-    s.feedUrl = id ? feedCandidate(id) : resolvePublic(rss!, s.feedUrl!);
+    s.feedUrl = id ? feedCandidate(id) : publicUrl(rss!, s.feedUrl!);
     data = await read(s.feedUrl);
   }
   return parseFeed(data, s);

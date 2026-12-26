@@ -175,6 +175,20 @@ export function Typography() {
           onValueChange={(v) => pref('serif', v)}
         />
       </Row>
+      <Row style={{ gap: 12, minHeight: 64, paddingHorizontal: 6 }}>
+        <Medallion icon="image-outline" />
+        <View style={styles.fill}>
+          <T bold>{tr('自动加载外部图片', 'Auto-load external images')}</T>
+          <T color={c.meta} size={13}>
+            {tr('关闭后，正文插图显示为链接', 'When off, article images appear as links.')}
+          </T>
+        </View>
+        <Switch
+          accessibilityLabel={tr('自动加载外部图片', 'Auto-load external images')}
+          value={store.pref('allowRemoteImages', true)}
+          onValueChange={(v) => pref('allowRemoteImages', v)}
+        />
+      </Row>
     </>
   );
 }

@@ -5,7 +5,7 @@ import { useStrings } from '../i18n/index.js';
 import { getMeridianApi } from '../meridian-api.js';
 import { provenanceLabel } from '../ai.js';
 import { Segments } from './Segments.js';
-import { MarkdownArticle } from './MarkdownArticle.js';
+import { MarkdownArticle, type MarkdownArticleProps } from './MarkdownArticle.js';
 
 type Mode = 'original' | 'bilingual' | 'translated';
 
@@ -122,7 +122,8 @@ export function TranslationControls({
 export function TranslatedArticle({
   translation,
   mode,
-}: {
+  ...media
+}: Pick<MarkdownArticleProps, 'onPlayInlineVideo' | 'allowRemoteImages'> & {
   translation: ItemFullTranslation;
   mode: Mode;
 }) {
@@ -133,7 +134,7 @@ export function TranslatedArticle({
         className="translated-body"
         data-testid="translated-body"
       >
-        <MarkdownArticle markdown={translation.translatedMd} />
+        <MarkdownArticle {...media} markdown={translation.translatedMd} />
       </div>
     );
   // Resolve reference-style links even when their definitions are in a separate block.
@@ -146,10 +147,10 @@ export function TranslatedArticle({
     <div className="bilingual-body" data-testid="bilingual-body">
       {translation.blocks.map((block) => (
         <section className="translation-pair" key={block.index}>
-          <MarkdownArticle markdown={withLinks(block.source)} />
+          <MarkdownArticle {...media} markdown={withLinks(block.source)} />
           {block.translatable && block.translated && (
             <div className="translation-line" lang={translation.targetLocale}>
-              <MarkdownArticle markdown={withLinks(block.translated)} />
+              <MarkdownArticle {...media} markdown={withLinks(block.translated)} />
             </div>
           )}
         </section>

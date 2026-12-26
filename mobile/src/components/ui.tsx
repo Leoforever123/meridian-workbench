@@ -219,10 +219,10 @@ function useController(Pair: PairScreen) {
         ? v === 'queued'
           ? i.localOnly
             ? tr('仅保存在本机', 'Saved on this device only')
-            : tr('已留待桌面，连接后送达', 'Queued for desktop when connected')
+            : tr('已加入稍后再看', 'Saved to Read Later')
           : v === 'completed'
-            ? tr('已完成', 'Completed')
-            : tr('已移出队列', 'Removed from queue')
+            ? tr('已标记为已看', 'Marked done')
+            : tr('已移出稍后再看', 'Removed from Read Later')
         : k === 'isRead'
           ? v
             ? tr('已读', 'Marked as read')
@@ -301,7 +301,9 @@ function useController(Pair: PairScreen) {
       if (item === undefined) return;
       toast(
         item
-          ? tr('已收录到资料库 · ', 'Saved to Library · ') + item.title
+          ? (item.desktopQueueState === 'queued'
+              ? tr('已加入稍后再看 · ', 'Saved to Read Later · ')
+              : tr('已收录到资料库 · ', 'Saved to Library · ')) + item.title
           : tr('文本已保存到简报与笔记', 'Text saved to Briefings & Notes'),
       );
       bump();

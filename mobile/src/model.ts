@@ -199,7 +199,7 @@ export function nextReaderItem(current: Item, items: Item[], sources: Source[]) 
   return index < 0 ? undefined : ordered[index + 1];
 }
 
-export function readerEvent(data: string, token: string, count: number) {
+export function readerEvent(data: string, token: string, count: number, imageCount = 0) {
   const msg = JSON.parse(data);
   if (msg.token !== token) return;
   const { kind, n, y } = msg;
@@ -207,6 +207,7 @@ export function readerEvent(data: string, token: string, count: number) {
     return { kind };
   if (kind === 'progress' && Number.isFinite(y) && y >= 0 && y <= 1) return { kind, y };
   if (!Number.isSafeInteger(n) || n < 0) return;
+  if (kind === 'image') return n < imageCount ? { kind, n } : undefined;
   if (kind === 'page') return n > 0 ? { kind, n } : undefined;
   if (n >= count) return;
   if (kind === 'anchor' && Number.isFinite(y) && y >= 0 && y <= 1) return { kind, n, y };

@@ -251,7 +251,7 @@ test('rapid card swipes and queue presses toggle the latest stored value before 
   }
   card.flush();
   const open = card.render({ item: initial, tray: { ...tray, openTrayId: initial.id } });
-  const queue = all(open, 'ScalePressable').find((b) => b.accessibilityLabel === 'Desktop');
+  const queue = all(open, 'ScalePressable').find((b) => b.accessibilityLabel === 'Later');
   assert.ok(queue);
   queue.onPress();
   queue.onPress();
@@ -1218,7 +1218,7 @@ test('local-only wins over queued and delivered status', () => {
     tray: {},
   });
   assert.equal(get(tree, 'Badge').children, 'Local only');
-  assert.ok(!all(tree, 'T').some((t) => t.children === 'Delivered'));
+  assert.ok(!all(tree, 'T').some((t) => t.children === 'Synced'));
 });
 
 test('dock measurement reaches prose at large scale and the progress track starts empty', () => {
@@ -1349,3 +1349,114 @@ test('the PDF jump control is between previous and next and paper reflow has dir
     ['Previous page', 'Go to page', 'Next page'],
   );
 });
+
+for (const auto of [false, true]) {
+  test(`Reader ${auto ? 'automatically loads' : 'reveals only the tapped'} validated inline images and retains the figure link`, async (t) => {
+    const { safeThumbnail } = await import('../src/thumbnail');
+    const calls: string[] = [];
+    const chart = 'https://cdn.example.org/chart-' + auto + '.jpg';
+    const outer = 'https://news.example.org/page';
+    const opened: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+      assert.equal(options.credentials, 'omit');
+      assert.equal(options.redirect, 'manual');
+      calls.push(url);
+      if (url === chart) return Response.redirect('https://cdn.example.org/final.jpg');
+      if (url.endsWith('/bad.jpg')) return Response.redirect('https://router.home.arpa/pixel');
+      return new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'image/png' } });
+    });
+    const web = get(
+      mount('src/components/Reader', 'Prose', {
+        preferences: { allowRemoteImages: auto },
+        safeThumbnail,
+        openURL: (url: string) => opened.push(url),
+      }).render({
+        item: {
+          ...item('1'),
+          contentMd: [
+            '![Other](https://cdn.example.org/bad.jpg)',
+            '[\n\n![Chart](' + chart + ')\n\n](' + outer + ')',
+            '![private](https://127.0.0.1/photo)',
+            '![private](https://router.home.arpa/photo)',
+            '![insecure](http://cdn.example.org/track)',
+            '<img src="https://cdn.example.org/raw">',
+          ].join('\n\n'),
+        },
+        mode: '原文',
+        progress: { value: 0 },
+        anchor: { current: { index: -1, offsetRatio: 0 } },
+      }),
+      'WebView',
+    );
+    const html: string = web.source.html;
+    assert.match(html, /default-src 'none'; img-src data:;.*script-src 'nonce-doc'/);
+    assert.doesNotMatch(html, /<img |src="https:|home\.arpa|127\.0\.0\.1|chart-\w+\.jpg/);
+    assert.ok(html.includes('</button><a href="' + outer + '">Open link</a>'));
+    const buttons = [...html.matchAll(/data-image="(\d+)" data-alt="([^"]+)"/g)].map((m) => ({
+      dataset: { image: m[1], alt: m[2] },
+      disabled: false,
+      isConnected: true,
+      textContent: '',
+      closest: (s: string) => (s === 'button[data-image]' ? buttons[Number(m[1])] : null),
+      replaceWith(image: { src: string; alt: string }) {
+        this.isConnected = false;
+        displayed.push([image.alt, image.src]);
+      },
+    }));
+    assert.equal(buttons.length, 2);
+    const displayed: string[][] = [];
+    const events: Record<string, (e: unknown) => void> = {};
+    const window = {
+      ReactNativeWebView: {
+        postMessage: (data: string) => web.onMessage({ nativeEvent: { data } }),
+      },
+    };
+    const context = {
+      window,
+      addEventListener() {},
+      document: {
+        querySelectorAll: (s: string) => (s === 'button[data-image]' ? buttons : []),
+        documentElement: { scrollHeight: 1000 },
+        body: { dataset: { retry: 'Retry image', loading: 'Loading' } },
+        fonts: { ready: Promise.resolve() },
+        getElementById: () => null,
+        addEventListener: (s: string, fn: (e: unknown) => void) => (events[s] = fn),
+        createElement: (tag: string) => {
+          assert.equal(tag, 'img');
+          const image = { onload: () => {} };
+          queueMicrotask(() => image.onload());
+          return image;
+        },
+      },
+      scrollY: 0,
+      innerHeight: 500,
+    };
+    web.ref.current = { injectJavaScript: (script: string) => runInNewContext(script, { window }) };
+    runInNewContext(html.match(/<script nonce="doc">([\s\S]*?)<\/script>/)![1], context);
+    const click = (index: number) => events.click({ target: buttons[index] });
+    if (!auto) {
+      for (const [token, n] of [['old', 1], ['doc', -1], ['doc', 2], ['doc', '1']])
+        window.ReactNativeWebView.postMessage(JSON.stringify({ token, kind: 'image', n }));
+      assert.deepEqual(calls, []);
+      click(1);
+      click(1);
+      assert.equal(buttons[1].disabled, true);
+      assert.deepEqual(opened, []);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(displayed, [['Chart', 'data:image/png;base64,AQID']]);
+    assert.deepEqual(calls, [
+      ...(auto ? ['https://cdn.example.org/bad.jpg'] : []),
+      chart,
+      'https://cdn.example.org/final.jpg',
+    ]);
+    if (!auto) {
+      click(0);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(buttons[0].disabled, false);
+    assert.match(buttons[0].textContent, /Retry image/);
+    assert.equal(web.onShouldStartLoadWithRequest({ url: outer }), false);
+    assert.deepEqual(opened, [outer]);
+  });
+}

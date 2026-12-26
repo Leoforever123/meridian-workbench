@@ -43,7 +43,7 @@ export function shelves(items: Item[]) {
 }
 export const shelfLabels = (tr: Tr) => ({
   starred: tr('已星标', 'Starred'),
-  desktop: tr('留待桌面', 'For Desktop'),
+  desktop: tr('稍后再看', 'Read Later'),
   pdf: tr('离线 PDF', 'Offline PDFs'),
   notes: tr('简报与笔记', 'Briefings & Notes'),
 });

@@ -11,6 +11,9 @@ const unsafe = [
   'https://10.0.0.4/audio.mp3',
   'https://[::1]/audio.mp3',
   'https://host.lan/audio.mp3',
+  'https://home.arpa/audio.mp3',
+  'https://device.Home.ArPa/audio.mp3',
+  'https://phone.home%2Earpa/audio.mp3',
   'https://example.com:443/audio.mp3',
   'file:///tmp/audio.mp3',
 ];
@@ -170,4 +173,21 @@ test('thumbnails reject excessive hops, wrong types and oversized bodies even wi
   for (const path of ['loop', 'html', 'large', 'chunked'])
     assert.equal(await safeThumbnail('https://news.example/' + path), undefined);
   assert.equal(count, 9);
+});
+
+test('standalone feeds preserve public article images in order without tiny or private pixels', () => {
+  const [post] = parseFeed(
+    JSON.stringify({
+      items: [
+        {
+          url: 'https://news.example/story',
+          content_html:
+            '<p>First</p><img data-src="/diagram.jpg" alt="Diagram"><p>Last</p>' +
+            '<img src="https://127.0.0.1/a"><img width="1" src="/x">',
+        },
+      ],
+    }),
+    source,
+  );
+  assert.equal(post.contentMd, 'First\n\n![Diagram](https://news.example/diagram.jpg)\n\nLast');
 });

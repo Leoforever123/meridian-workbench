@@ -220,7 +220,7 @@ export class Store {
     // unambiguous. Incoming desktop rows never bind to each other by URL.
     const matches = this.db.getAllSync<{ id: string }>('SELECT id FROM items WHERE url=? LIMIT 2', url);
     if (matches.length > 1 && !this.by('url', url))
-      throw Error('多个条目使用此链接，请在资料库选择要留待桌面的条目');
+      throw Error('多个条目使用此链接，请在资料库选择要加入稍后再看的条目');
     let item = this.by('url', url) ?? (matches.length === 1 ? this.get(matches[0].id) : undefined);
     const arxiv = url.startsWith('https://arxiv.org/abs/');
     const pdfUrl = arxiv ? url.replace('/abs/', '/pdf/') : /\.pdf(?:\?|$)/i.test(url) ? url : undefined;

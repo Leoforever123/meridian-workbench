@@ -29,6 +29,7 @@ export interface CssSlotRectPayload {
 }
 
 export interface EmbeddedLoadOptions {
+  inlineVideo?: boolean;
   durationSec?: number;
   itemId?: string;
   title?: string;
@@ -166,6 +167,7 @@ export interface MeridianBridgeApi extends Partial<LedgerApi>, Partial<NativeApi
     item: FeedItem | null;
     fallbackReason?: string;
   }>;
+  fetchItemFullWebpage(itemId: string, targetUrl?: string): Promise<FeedItem | null>;
   fetchAndExtractPaperPdf(itemId: string): Promise<{
     item: FeedItem | null;
     sha256: string;

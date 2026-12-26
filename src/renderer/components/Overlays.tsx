@@ -734,6 +734,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onChange={(e) => void onSaveSettings({ autoTranslateCover: e.target.checked })}
             />
           </SettingRow>
+          <SettingRow title={t.remoteImages} hint={t.remoteImagesHint}>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={t.remoteImages}
+              data-testid="auto-load-images"
+              checked={settings.allowRemoteImages !== false}
+              onChange={(e) => void onSaveSettings({ allowRemoteImages: e.target.checked })}
+            />
+          </SettingRow>
           <SettingRow title={t.folder} hint={settings.notesDirectory}>
             <button className="btn" data-testid="notes-folder" onClick={onChooseFolder}>
               {t.pickFolder}

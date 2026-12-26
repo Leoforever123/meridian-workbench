@@ -759,7 +759,7 @@ export async function runVisualGateSuite(ctx: VisualGateContext): Promise<void> 
   `);
   screenshots.push(await capturePng(win, outDir, '03-dark-1440-podcast-audiobar.png'));
 
-  // Newsletters partition (GFM table + code + KaTeX math + click-to-load remote image shield)
+  // Newsletters partition (GFM table + code + KaTeX math + lazy-loaded remote images)
   await clickNavKey('newsletter');
   await click('[data-external-id="vg-fixture:nl:visual-gate-monograph"]');
   await sleep(260);

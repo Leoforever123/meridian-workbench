@@ -58,12 +58,14 @@ import {
   importSelectedSessionSubscriptions,
 } from './session-sync.js';
 import { runVisualGateSuite } from './visual-gate-driver.js';
+import { serveMeridianImageRequest } from './image-protocol.js';
 
 const videoSession = playbackUUID();
 let videoSequence = 0;
 
-// Register `meridian-pdf://` before `app.whenReady()` so Chromium's built-in PDFium viewer can stream it cleanly
+// Chromium needs the schemes before app readiness. Install handlers only in their owning sessions.
 protocol.registerSchemesAsPrivileged([
+  { scheme: 'meridian-img', privileges: { standard: true, secure: true } },
   {
     scheme: 'meridian-pdf',
     privileges: {
@@ -537,6 +539,12 @@ function registerAllIpcHandlers(isVisualGate: boolean): void {
   );
 
   registerVerifiedIpcHandler(
+    'meridian:items:fetchFullWebpage',
+    IpcSchemas.fetchItemFullWebpage,
+    async ({ itemId, targetUrl }) => requireLedger().call('fetchItemFullWebpage', { itemId, targetUrl })
+  );
+
+  registerVerifiedIpcHandler(
     'meridian:papers:fetchPdf',
     IpcSchemas.itemById,
     async ({ itemId }) => {
@@ -714,7 +722,9 @@ async function createWorkbenchWindow(
     },
   });
 
-  win.webContents.session.setPermissionCheckHandler(() => false);
+  const winSession = win.webContents.session;
+  winSession.protocol.handle('meridian-img', (request) => serveMeridianImageRequest(request));
+  winSession.setPermissionCheckHandler(() => false);
   win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => {
     callback(false);
   });
@@ -791,7 +801,7 @@ async function createWorkbenchWindow(
     },
     {
       isOffscreenGate: isVisualGate,
-      getMediaProgress: (itemId) => ledgerClient?.call<MediaProgress | null>('getMediaProgress', { itemId }) ?? null,
+      getMediaProgress: (itemId, partId) => ledgerClient?.call<MediaProgress | null>('getMediaProgress', { itemId, partId }) ?? null,
       saveMediaProgress: (progress) => ledgerClient?.call<void>('saveMediaProgress', {
         ...progress,sessionId:videoSession,sequence:++videoSequence,recordedAt:new Date().toISOString()
       }),

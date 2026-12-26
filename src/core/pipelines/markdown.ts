@@ -2,6 +2,9 @@ import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
+import { normalizeLinkedImages } from '../../shared/linked-images.js';
+import { stageVideo, youtubePoster } from '../../shared/article-media.js';
+import { parseStrictPublicHttpsUrl, resolveStrictPublicHttpsUrl } from '../../shared/url-policy.js';
 
 const EMAIL_NOISE_PATTERNS = [
   /unsubscribe from this list/i,
@@ -147,92 +150,194 @@ function removeStylesheetHiddenOrTinyImages(document: DomStyleQueryRoot): void {
   }
 }
 
-export function purifyHtmlToMarkdown(
-  rawHtml: string,
-  baseUrl?: string
-): { markdown: string; plainSummary: string } {
-  if (!rawHtml || !rawHtml.trim()) {
-    return { markdown: '', plainSummary: '' };
+type HtmlDocument = ReturnType<typeof parseHTML>['document'];
+type HtmlElement = Pick<
+  HtmlDocument['documentElement'],
+  'localName' | 'getAttribute' | 'querySelectorAll' | 'closest'
+>;
+
+function webUrl(raw: string | null, base?: string): string | null {
+  return raw ? resolveStrictPublicHttpsUrl(raw, base)?.href ?? null : null;
+}
+
+function videoEmbed(el: HtmlElement, base?: string) {
+  const tag = el.localName;
+  const id = el.getAttribute('videoid')?.trim();
+  const youtube = (key: string) => ({
+    url: 'https://www.youtube.com/watch?v=' + key,
+    poster: youtubePoster(key),
+    label: 'YouTube Video',
+  });
+  const vimeo = (key: string) => ({ url: 'https://vimeo.com/' + key, label: 'Vimeo Video' });
+  if (tag.startsWith('lite-')) {
+    if (!id || !/^[\w-]{6,20}$/.test(id)) return null;
+    return tag === 'lite-youtube' ? youtube(id) : vimeo(id);
   }
-
-  const wrapped = rawHtml.includes('<html')
-    ? rawHtml
-    : `<!doctype html><html><head><base href="${
-        baseUrl ?? 'https://example.org/'
-      }" /></head><body><article>${rawHtml}</article></body></html>`;
-
-  const { document } = parseHTML(wrapped);
-
-  // Evaluate stylesheet rules for 1x1 / hidden tracking images BEFORE stripping <style> tags
-  removeStylesheetHiddenOrTinyImages(document as unknown as DomStyleQueryRoot);
-
-  for (const selector of [
-    'script',
-    'style',
-    'noscript',
-    'iframe',
-    'form',
-    'object',
-    'embed',
-    'input',
-    'button',
-  ]) {
-    for (const node of document.querySelectorAll(selector)) {
-      node.remove();
+  const sources = tag === 'video' ? [el, ...el.querySelectorAll('source')] : [el];
+  for (const source of sources) {
+    for (const attr of ['src', 'data-src']) {
+      const url = webUrl(source.getAttribute(attr), base);
+      if (!url) continue;
+      if (tag === 'video')
+        return { url, label: 'Video', poster: webUrl(el.getAttribute('poster'), base) };
+      const { hostname, pathname, searchParams } = new URL(url);
+      const host = hostname.replace(/^www\./, '');
+      const embed = /^\/embed\/([\w-]+)\/?$/.exec(pathname)?.[1];
+      if (embed && /^(youtube|youtube-nocookie)\.com$/.test(host) && /^[\w-]{6,20}$/.test(embed))
+        return youtube(embed);
+      if (embed && host === 'loom.com')
+        return { url: 'https://www.loom.com/share/' + embed, label: 'Loom Video' };
+      const key = /^\/video\/(\d+)\/?$/.exec(pathname)?.[1];
+      if (key && hostname === 'player.vimeo.com') return vimeo(key);
+      if (hostname === 'player.bilibili.com' && pathname === '/player.html') {
+        const bv = searchParams.get('bvid') ?? '';
+        const aid = searchParams.get('aid') ?? '';
+        const code = /^BV\w+$/.test(bv) ? bv : /^\d+$/.test(aid) ? 'av' + aid : null;
+        if (code) return { url: 'https://www.bilibili.com/video/' + code, label: 'Bilibili Video' };
+      }
     }
   }
+  return null;
+}
 
+const embeds = 'lite-youtube, lite-vimeo, iframe, video';
+function parseArticle(raw: string) {
+  // XML feeds may self-close custom tags. In HTML they otherwise swallow
+  // every following sibling as fallback text.
+  raw = raw.replace(/<(lite-youtube|lite-vimeo|iframe|video)\b([^<>]*?)\/>/gi, '<$1$2></$1>');
+  // Linkedom doesn't insert an implicit body around a bare <html><main>.
+  if (/<html[\s>]/i.test(raw) && /<body[\s>]/i.test(raw)) return parseHTML(raw).document;
+  return parseHTML(`<html><body>${raw}</body></html>`).document;
+}
+
+export function extractPrimaryEmbeddedMediaUrl(rawHtml: string, baseUrl?: string): string | null {
+  if (!/<(?:lite-youtube|iframe|video)\b/i.test(rawHtml)) return null;
+  return purifyHtmlToMarkdown(rawHtml, baseUrl).mediaUrl;
+}
+
+function normalizeVideos(document: HtmlDocument, base?: string) {
+  const playable = new Set<string>();
+  for (const el of document.querySelectorAll(embeds)) {
+    const video = videoEmbed(el, base);
+    if (!video || !parseStrictPublicHttpsUrl(video.url)) {
+      el.remove();
+      continue;
+    }
+    if (stageVideo(video.url)) playable.add(video.url);
+    const title = (
+      el.getAttribute('title')?.trim() ||
+      el.getAttribute('playlabel')?.trim() ||
+      el.textContent?.trim() ||
+      video.label
+    ).replace(/\s+/g, ' ');
+    const block = document.createElement('div');
+    block.className = 'meridian-video-embed';
+    const link = document.createElement('a');
+    link.setAttribute('href', video.url);
+    if ('poster' in video && video.poster && parseStrictPublicHttpsUrl(video.poster)) {
+      const image = document.createElement('img');
+      image.setAttribute('src', video.poster);
+      image.setAttribute('alt', '▶ ' + title);
+      link.append(image);
+    } else link.textContent = '▶ ' + title;
+    block.append(link);
+    el.replaceWith(block);
+  }
+  return playable;
+}
+
+function imageSource(img: HtmlElement, base?: string) {
+  function valid(raw: string | null) {
+    if (!raw || raw.trim().startsWith('#')) return null;
+    const url = webUrl(raw, base);
+    if (url && /^https?:\/\/(?:via\.)?(?:placehold\.(?:co|it)|placeholder\.com)\//i.test(url))
+      return null;
+    return url &&
+      !/(?:^|\/)(?:placeholder|blank|empty|transparent|spacer|pixel|1x1)(?:[._?-]|$)/i.test(url)
+      ? url
+      : null;
+  }
+  for (const key of [
+    'src',
+    'data-src',
+    'data-original',
+    'data-lazy-src',
+    'data-actualsrc',
+    'data-url',
+  ]) {
+    const url = valid(img.getAttribute(key));
+    if (url) return url;
+  }
+  // Commas can be part of CDN paths. A width/density descriptor ends each URL.
+  const sets = [img.getAttribute('srcset'), img.getAttribute('data-srcset')];
+  for (const source of img.closest('picture')?.querySelectorAll('source') ?? []) {
+    sets.push(source.getAttribute('srcset'), source.getAttribute('data-srcset'));
+  }
+  let best: string | null = null;
+  let score = 0;
+  for (const set of sets) {
+    if (!set) continue;
+    for (const m of set
+      .trim()
+      .matchAll(/(?:^|,\s*)(\S+?)(?:\s+([\d.]+)[wx]\s*(?=,|$)|(?=,\s|$|,(?:https?:|\/)))/g)) {
+      const url = valid(m[1]);
+      const resolution = Number(m[2] ?? 1);
+      if (url && resolution > score) {
+        best = url;
+        score = resolution;
+      }
+    }
+  }
+  return best;
+}
+
+function sanitize(document: HtmlDocument, baseUrl?: string) {
+  removeStylesheetHiddenOrTinyImages(document as unknown as DomStyleQueryRoot);
+  const playable = normalizeVideos(document, baseUrl);
+  for (const node of document.querySelectorAll(
+    'script,style,noscript,iframe,form,object,embed,input,button,svg,template,base'
+  ))
+    node.remove();
+
+  for (const picture of document.querySelectorAll('picture')) {
+    if (!picture.querySelector('img')) picture.append(document.createElement('img'));
+  }
   for (const img of document.querySelectorAll('img')) {
-    const wAttr = img.getAttribute('width');
-    const hAttr = img.getAttribute('height');
-    const style = img.getAttribute('style') ?? '';
-    const src = img.getAttribute('src') ?? '';
+    const src = imageSource(img, baseUrl);
     if (
-      isTinyPixelDimensionAttribute(wAttr) ||
-      isTinyPixelDimensionAttribute(hAttr) ||
-      isCssHiddenOrTinyImage(style) ||
-      /open\.substack\.com\/pub\/.*\/open|pixel|track|beacon|1x1|spacer\.gif/i.test(src) ||
-      (!src.startsWith('http') && !baseUrl)
+      !src ||
+      isTinyPixelDimensionAttribute(img.getAttribute('width')) ||
+      isTinyPixelDimensionAttribute(img.getAttribute('height')) ||
+      isCssHiddenOrTinyImage(img.getAttribute('style') ?? '') ||
+      /open\.substack\.com\/pub\/.*\/open|pixel|track|beacon|1x1|spacer\.gif/i.test(src)
     ) {
+      const parent = img.parentElement;
+      if (parent?.parentElement?.classList.contains('meridian-video-embed'))
+        parent.textContent = img.getAttribute('alt');
       img.remove();
       continue;
     }
-    if (baseUrl) {
-      try {
-        const resolved = new URL(src, baseUrl);
-        if (resolved.protocol !== 'https:' && resolved.protocol !== 'http:') {
-          img.remove();
-          continue;
-        }
-        img.setAttribute('src', resolved.toString());
-      } catch {
-        img.remove();
-      }
-    }
+    img.setAttribute('src', src);
+    img.removeAttribute('srcset');
   }
 
   for (const link of document.querySelectorAll('a')) {
-    const href = link.getAttribute('href') ?? '';
-    if (/^(javascript|data|vbscript|file):/i.test(href.trim())) {
-      link.removeAttribute('href');
-    } else if (href && baseUrl) {
-      try {
-        link.setAttribute('href', new URL(href, baseUrl).toString());
-      } catch {
-        // leave text intact
-      }
+    const href = webUrl(link.getAttribute('href'), baseUrl);
+    if (href) link.setAttribute('href', href);
+    else link.removeAttribute('href');
+    if (!link.querySelector('img')) continue;
+    for (const caption of link.querySelectorAll('figcaption')) link.after(caption);
+    for (const wrapper of link.querySelectorAll('figure, div, picture, p')) {
+      wrapper.replaceWith(...wrapper.childNodes);
     }
   }
 
-  // Unwrap layout-only single-column tables common in HTML email newsletters
+  // Unwrap layout-only single-column tables common in HTML email newsletters.
   for (const table of document.querySelectorAll('table')) {
-    const thCount = table.querySelectorAll('th').length;
-    const rows = table.querySelectorAll('tr');
-    const maxCols = Math.max(
-      0,
-      ...[...rows].map((tr) => tr.querySelectorAll('td, th').length)
-    );
-    if (thCount === 0 && maxCols <= 1) {
+    if (
+      !table.querySelector('th') &&
+      [...table.querySelectorAll('tr')].every((tr) => tr.querySelectorAll('td').length <= 1)
+    ) {
       const replacement = document.createElement('div');
       replacement.innerHTML = [...table.querySelectorAll('td')]
         .map((td) => td.innerHTML)
@@ -240,32 +345,81 @@ export function purifyHtmlToMarkdown(
       table.replaceWith(replacement);
     }
   }
+  return playable;
+}
 
-  let candidateHtml = document.body?.innerHTML ?? rawHtml;
+function mainContent(document: HtmlDocument, baseUrl?: string) {
+  for (const node of document.querySelectorAll('nav, aside, footer, [role="navigation"], .sidebar'))
+    node.remove();
+  const body = document.body;
+  const main = body.querySelector('main, [role="main"]');
+  const article = (main ?? body).querySelector('article');
+  const container = article ?? main ?? body.querySelector('.post-content, .entry-content');
+  // Prefer explicit publisher boundaries. Readability is intentionally lossy:
+  // even charThreshold=0 can remove screenshots and short video-only blocks.
+  if (container && (container.textContent?.trim() || container.querySelector('img'))) {
+    if (
+      main &&
+      article &&
+      [...main.querySelectorAll('img, .meridian-video-embed')].some((el) => !article.contains(el))
+    )
+      return main;
+    return container;
+  }
   try {
-    const { document: readerDoc } = parseHTML(document.toString());
-    const article = new Readability(readerDoc as unknown as Document, {
-      charThreshold: 120,
-    }).parse();
-    if (article?.content && article.content.trim().length > 80) {
-      candidateHtml = article.content;
+    const copy = parseHTML(document.toString()).document;
+    const article = new Readability(copy as unknown as Document, { charThreshold: 120 }).parse();
+    if (article?.content) {
+      // Readability can synthesize images from arbitrary lazy attributes on figures.
+      // Its output must pass the same checks as the original publisher markup.
+      const extracted = parseArticle(article.content);
+      sanitize(extracted, baseUrl);
+      const result = extracted.body;
+      const urls = new Set(
+        [...result.querySelectorAll('img, a')].map(
+          (el) => el.getAttribute('src') || el.getAttribute('href')
+        )
+      );
+      if (
+        [...body.querySelectorAll('img, .meridian-video-embed a')].every((el) =>
+          urls.has(el.getAttribute('src') || el.getAttribute('href'))
+        )
+      )
+        return result;
     }
   } catch {
-    // Fallback to pre-sanitized DOM body
+    // Use the sanitized page when the publisher markup cannot be scored.
   }
+  return body;
+}
 
-  const td = createTurndown();
-  let md = td.turndown(candidateHtml);
-
-  const cleanedLines = md
+function convertHtml(rawHtml: string, baseUrl: string | undefined, fullPage: boolean) {
+  const document = parseArticle(rawHtml);
+  const playable = sanitize(document, baseUrl);
+  // RSS/Atom entries already have a content boundary. Keep every paragraph,
+  // including media that Readability would classify as page furniture.
+  const root = fullPage ? mainContent(document, baseUrl) : document.body;
+  const html = root.innerHTML;
+  const markdown = normalizeLinkedImages(createTurndown().turndown(html))
     .split('\n')
-    .filter((line) => !EMAIL_NOISE_PATTERNS.some((rx) => rx.test(line)));
-
-  md = cleanedLines
+    .filter((line) => !EMAIL_NOISE_PATTERNS.some((rx) => rx.test(line)))
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+  const plainSummary = stripHtmlToPlainText(html).slice(0, 420);
+  // Readability can remove class names while retaining the actual link.
+  const mediaUrl = playable.size
+    ? ([...root.querySelectorAll('a[href]')]
+        .map((a) => a.getAttribute('href')!)
+        .find((href) => playable.has(href)) ?? null)
+    : null;
+  return { markdown, plainSummary, mediaUrl };
+}
 
-  const plainSummary = stripHtmlToPlainText(candidateHtml).slice(0, 420);
-  return { markdown: md, plainSummary };
+export function purifyHtmlToMarkdown(rawHtml: string, baseUrl?: string) {
+  return convertHtml(rawHtml, baseUrl, /<html[\s>]/i.test(rawHtml));
+}
+
+export function extractFullWebpageToMarkdown(rawHtml: string, pageUrl: string) {
+  return convertHtml(rawHtml, pageUrl, true);
 }

@@ -1535,6 +1535,7 @@ const phaseOneMigrations: Array<[number, (db: DatabaseSync) => void]> = [
     CREATE INDEX IF NOT EXISTS bridge_nonce_expiry ON bridge_nonces(expires);
     UPDATE mobile_paired_devices SET revoked=1;
   `)],
+  [30, db => ensureColumnExists(db, 'items', 'webpage_extracted', 'INTEGER NOT NULL DEFAULT 0')],
 ];
 
 function mobileMigration(db: DatabaseSync) {

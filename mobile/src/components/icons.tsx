@@ -31,6 +31,7 @@ export const ChevronDown = symbol('chevron-down');
 export const ChevronRight = symbol('chevron-right');
 export const ArrowUpRight = symbol('open-in-new');
 export const Check = symbol('check');
+export const Clock = symbol('clock-outline');
 export const Laptop = symbol('laptop');
 export const Ask = symbol('message-text-outline');
 export const Translate = symbol('translate');

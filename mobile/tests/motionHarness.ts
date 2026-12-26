@@ -13,6 +13,7 @@ import * as library from '../src/library';
 import * as discovery from '../src/discovery';
 import { themes } from '../src/theme/tokens';
 import * as marked from 'marked';
+import * as linkedImages from '../../src/shared/linked-images';
 import * as urls from '../../src/shared/url-policy';
 
 type Props = Record<string, any>;
@@ -150,7 +151,7 @@ export function mount(file: string, name: string, options: Props = {}) {
     'expo-system-ui': { setBackgroundColorAsync: noop },
     feeds: { resolveSafeMediaUrl: options.resolveSafeMediaUrl },
     'react-native-pdf': { default: 'Pdf' },
-    thumbnail: { useSafeThumbnail: options.useSafeThumbnail ?? noop },
+    thumbnail: { useSafeThumbnail: options.useSafeThumbnail ?? noop, safeThumbnail: options.safeThumbnail },
     'jsx-runtime': { jsx: element, jsxs: element },
     'react-native': {
       AccessibilityInfo: {
@@ -159,6 +160,7 @@ export function mount(file: string, name: string, options: Props = {}) {
         addEventListener: () => ({ remove: noop }),
       },
       Linking: {
+        openURL: options.openURL ?? noop,
         addEventListener: () => ({ remove: noop }),
         getInitialURL: () => Promise.resolve(null),
       },
@@ -310,6 +312,7 @@ export function mount(file: string, name: string, options: Props = {}) {
     model,
     motion,
     'url-policy': urls,
+    'linked-images': linkedImages,
   };
   // Exercise the provider's tree without starting audio, storage or sync services.
   const setup = name === 'Provider' ? '\nuseController = require("ui").useUI;' : '';

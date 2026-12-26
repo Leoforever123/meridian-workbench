@@ -11,7 +11,9 @@ import Animated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import { hapticMedium } from '../haptics';
+import { normalizeLinkedImages } from '../../../src/shared/linked-images';
 import { readerScript } from '../readerDocument';
+import { safeThumbnail } from '../thumbnail';
 import Pdf from 'react-native-pdf';
 import * as Clipboard from 'expo-clipboard';
 import { marked, Renderer } from 'marked';
@@ -65,12 +67,26 @@ const escape = (v: string) =>
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;');
-function render(raw: string, tr: Tr) {
+function render(raw: string, tr: Tr, images: string[]) {
   const renderer = new Renderer();
   renderer.html = ({ text }) => escape(text);
-  renderer.image = ({ text, href }) =>
-    '<a href="' + escape(href) + '">' + escape(text || tr('查看图片', 'View image')) + '</a>';
-  renderer.link = ({ text, href }) => '<a href="' + escape(href) + '">' + escape(text) + '</a>';
+  const link = (href: string, label: string) =>
+    parseStrictPublicHttpsUrl(href) ? '<a href="' + escape(href) + '">' + label + '</a>' : label;
+  const image = (href: string, text: string) => {
+    const url = parseStrictPublicHttpsUrl(href);
+    if (!url) return escape(text);
+    const index = images.push(url.href) - 1;
+    const label = escape(text || url.hostname);
+    return `<button type="button" data-image="${index}" data-alt="${label}" aria-live="polite">${tr('加载图片', 'Load image')} · ${label}</button>`;
+  };
+  renderer.image = ({ text, href }) => image(href, text);
+  renderer.link = ({ text, href, tokens }) => {
+    if (!tokens.some((t) => t.type === 'image')) return link(href, escape(text));
+    // The outer link stays reachable while the image is hidden, loading or unavailable.
+    const figures = tokens.map((t) => (t.type === 'image' ? image(t.href, t.text) : '')).join('');
+    const caption = tokens.map((t) => (t.type === 'image' ? '' : t.raw)).join('').trim();
+    return figures + link(href, escape(caption || tr('打开链接', 'Open link')));
+  };
   if (/^```|^~~~/.test(raw)) return marked.parse(raw, { renderer, gfm: true, async: false });
   const formulas: string[] = [];
   const md = raw.replace(/(\$\$?)([^$]+?)\1/g, (_, d, tex) => {
@@ -137,7 +153,8 @@ function Prose({
     () => nextReaderItem(item, store.all<Item>('items'), store.all<Source>('sources')),
     [item.id, revision],
   );
-  const text = content(item);
+  const allowRemoteImages = store.pref('allowRemoteImages', true);
+  const text = normalizeLinkedImages(content(item));
   const data = useMemo(
     () => translatedItem?.blocks ?? blocks(text),
     [text, language, JSON.stringify(translatedItem?.blocks)],
@@ -173,8 +190,9 @@ function Prose({
   const metadata = paper
     ? `<header>${escape(details)}<div>${tags.map((s) => '<span>' + escape(s) + '</span>').join('')}</div></header>`
     : '';
-  const { source, token } = useMemo(() => {
+  const { source, token, images } = useMemo(() => {
     const token = uid();
+    const images: string[] = [];
     const markup = data
       .map((v, n) => {
         const translated = v.translated && !/^(```|~~~|\$\$|\|)/.test(v.source);
@@ -182,9 +200,9 @@ function Prose({
           '<section data-n="' +
           n +
           '">' +
-          (mode !== '译文' || !translated ? render(v.source, tr) : '') +
+          (mode !== '译文' || !translated ? render(v.source, tr, images) : '') +
           (mode !== '原文' && translated
-            ? '<aside>' + render(v.translated!, tr) + '</aside>'
+            ? '<aside>' + render(v.translated!, tr, images) + '</aside>'
             : '') +
           (item.id === 'demo0' &&
           item.pdfSha256 === bundled.hash &&
@@ -200,20 +218,23 @@ function Prose({
       .join('');
     return {
       token,
+      images,
       source: {
         baseUrl: 'about:blank',
-        html: `<!doctype html><html lang="${language}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; font-src data:; style-src 'unsafe-inline'; script-src 'nonce-${token}'"><style>
+        html: `<!doctype html><html lang="${language}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'nonce-${token}'"><style>
    ${bundled.math}
    *{box-sizing:border-box}html{-webkit-text-size-adjust:100%;background:${c.canvas};color:${c.ink}}body{font:${17 * scale * fontScale}px/1.68 ${serif ? 'Newsreader,Georgia,serif' : 'system-ui,sans-serif'};margin:0 auto;max-width:72ch;padding:58px 18px ${bottomPadding}px;overflow-wrap:anywhere}
    h1{font-size:1.56em;line-height:1.25;letter-spacing:-.02em}h2{font-size:1.2em}button{min-height:48px;min-width:48px;font:.82em system-ui;color:${c.accent};background:${c.surfaceContainerHigh};border:0;border-radius:999px;padding:0 10px;align-self:flex-start}section{display:flow-root}section>p{margin:.58em 0}aside{padding:1px .8em;border-radius:18px;background:${c.surfaceContainer}}a{color:${c.accent}}pre,table,.katex-display{display:block;overflow:auto;max-width:100%}pre,td,th{background:${c.inset};padding:10px}table{white-space:nowrap;font-variant-numeric:tabular-nums}pre{font-size:.86em}
+   img{display:block;max-width:100%;height:auto;border-radius:10px;margin:12px auto}
+   button[data-image]{margin:4px 8px 4px 0;max-width:100%}button[data-image]+a,img+a{display:inline-flex;align-items:center;min-height:48px}
    header{font:.76em/1.5 system-ui;color:${c.meta}}header div{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}header span{padding:4px 7px;background:${c.soft};border-radius:999px;color:${c.onPrimaryContainer}}
    button[data-page]{display:inline-flex;align-items:center;gap:6px;padding:0 12px;min-height:34px;vertical-align:middle}
    #next-article{display:grid;width:100%;text-align:left;padding:16px;margin:32px 0 10px;gap:7px;color:${c.ink};font:inherit;border-radius:20px;overflow-wrap:anywhere}
    #next-article small{font:.8em/1.5 system-ui;color:${c.accent}}#next-article small:last-child{color:${c.meta}}#next-article strong{line-height:1.38}
    </style></head>
-   <body>${metadata}<h1>${escape(exampleText(item, item.title, tr))}</h1>${markup}${footer}
+   <body data-loading="${tr('图片加载中…', 'Loading image…')}" data-retry="${tr('重试加载', 'Retry image')}">${metadata}<h1>${escape(exampleText(item, item.title, tr))}</h1>${markup}${footer}
    <script nonce="${token}">
-   ${readerScript(token, anchor.current, reduce)}
+   ${readerScript(token, anchor.current, reduce, allowRemoteImages)}
    </script></body></html>`,
       },
     };
@@ -223,8 +244,10 @@ function Prose({
     scale,
     fontScale,
     serif,
+    allowRemoteImages,
     mode,
     language,
+    item.id,
     item.title,
     item.pdfSha256,
     metadata,
@@ -267,9 +290,17 @@ function Prose({
       onCustomMenuSelection={(e) => action(current.current, e.nativeEvent.key)}
       onMessage={(e) => {
         try {
-          const message = readerEvent(e.nativeEvent.data, token, data.length);
+          const message = readerEvent(e.nativeEvent.data, token, data.length, images.length);
           if (!message) return;
           const { kind, n, y } = message;
+          if (kind === 'image') {
+            void safeThumbnail(images[n]).then((uri) => {
+              web.current?.injectJavaScript(
+                `window.setReaderImage?.('${token}',${n},${JSON.stringify(uri ?? null)}); true;`,
+              );
+            });
+            return;
+          }
           if (kind === 'progress') progress.value = y;
           if (kind === 'next' && nextItem && focused && !navigating.current) {
             navigating.current = true;

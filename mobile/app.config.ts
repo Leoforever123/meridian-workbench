@@ -4,17 +4,17 @@ const group = 'group.' + bundle;
 const config: ExpoConfig = {
   name: 'Meridian',
   slug: 'meridian-mobile',
-  version: '0.5.0',
+  version: '0.5.1',
   scheme: 'meridian',
   userInterfaceStyle: 'automatic',
   orientation: 'default',
   android: {
-    versionCode: 3,
+    versionCode: 4,
     package: bundle,
     predictiveBackGestureEnabled: true,
   },
   ios: {
-    buildNumber: '3',
+    buildNumber: '4',
     bundleIdentifier: bundle,
     supportsTablet: true,
     entitlements: { 'com.apple.security.application-groups': [group] },

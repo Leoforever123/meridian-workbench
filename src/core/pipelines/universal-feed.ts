@@ -121,7 +121,7 @@ export function parseUniversalFeed(
     const enclosure = resolveLink(e.enclosure, base);
     const url = resolveLink(e.link, base) ?? enclosure ?? source.siteUrl;
     const medium = detectMedium(e.mime ?? '', enclosure ?? '', url);
-    const { markdown, plainSummary } = purifyHtmlToMarkdown(e.html ?? '', url);
+    const { markdown, plainSummary, mediaUrl } = purifyHtmlToMarkdown(e.html ?? '', url);
     const headline = stripHtmlToPlainText(e.title).trim() || plainSummary.slice(0, 100);
     if (!headline) return;
     const audio = medium === 'audio';
@@ -143,7 +143,7 @@ export function parseUniversalFeed(
       author: e.author || title,
       summaryText: plainSummary,
       contentMd: markdown,
-      mediaUrl: audio || medium === 'video' ? (enclosure ?? url) : null,
+      mediaUrl: audio || medium === 'video' ? (enclosure ?? url) : medium === 'article' ? mediaUrl : null,
       pdfUrl: medium === 'document' ? (enclosure ?? url) : null,
       durationSec: e.duration,
       tags: e.tags,

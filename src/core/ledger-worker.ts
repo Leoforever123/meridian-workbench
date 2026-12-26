@@ -38,6 +38,7 @@ import {
   resolveYouTubeHandleToSource,
 } from './pipelines/connectors.js';
 import { runDiscoveryRefresh } from './pipelines/discovery.js';
+import { fetchItemFullWebpage } from './pipelines/full-webpage.js';
 import { downloadAndExtractPaperPdf } from './pipelines/pdf-grounding.js';
 import {
   confirmSpotifyCandidate,
@@ -487,7 +488,7 @@ async function dispatch(
       return db.saveMediaProgress(params as unknown as import('../shared/types.js').MediaProgressInput);
 
     case 'getMediaProgress':
-      return db.getMediaProgress(params.itemId as string);
+      return db.getMediaProgress(params.itemId as string, params.partId as string | undefined);
 
     case 'getItem': {
       const item = db.getItemById(String(params.itemId));
@@ -534,9 +535,13 @@ async function dispatch(
         samplingMode: effectiveStatus === 'pdf_extracted' ? result.samplingMode : 'none',
         localPdfPath: effectiveStatus === 'pdf_extracted' ? item.localPdfPath : null,
         generatedAt: new Date().toISOString(),
-      });
+      }, item.revision);
+      if (!updated) throw new Error('Article changed during digest generation');
       return { item: updated, fallbackReason: result.fallbackReason };
     }
+
+    case 'fetchItemFullWebpage':
+      return fetchItemFullWebpage(db, String(params.itemId), params.targetUrl as string | undefined);
 
     case 'fetchAndExtractPaperPdf': {
       if (isMemoryLedger || db.dbPath === ':memory:' || db.dataDir === ':memory:') {
@@ -957,7 +962,7 @@ async function dispatch(
         });
         db.saveItemDigest(
           nlItem.id,
-          '- **推荐偏好**：深度、时效与新颖度的权重合计为 100%。\n- **图片隐私**：点击后才会加载外部图片。',
+          '- **推荐偏好**：深度、时效与新颖度的权重合计为 100%。\n- **图片隐私**：外部图片默认按需懒加载，可在通用设置中关闭自动加载。',
           'dsh_live',
           'deepseek-flash'
         );

@@ -26,12 +26,14 @@ export type Plugins = Result<'listPlugins'>;
 export type Themes = Result<'listThemes'>;
 export function HighlightsCard({
   query,
+  allowRemoteImages,
   revision,
   coverRevision,
   cite,
   share,
 }: {
   query: HighlightQuery;
+  allowRemoteImages?: boolean;
   revision: number;
   coverRevision: number;
   cite: (id: string) => void;
@@ -141,7 +143,7 @@ export function HighlightsCard({
                   {bullets.slice(0, 3).map((match, i) => (
                     <li key={i}>
                       <span>{match![1].replaceAll('**', '')}</span>
-                      <MarkdownArticle
+                      <MarkdownArticle allowRemoteImages={allowRemoteImages}
                         markdown={match![2]}
                         citations={data.citations}
                         onCite={cite}
@@ -150,7 +152,7 @@ export function HighlightsCard({
                   ))}
                 </ul>
               ) : (
-                <MarkdownArticle
+                <MarkdownArticle allowRemoteImages={allowRemoteImages}
                   markdown={data.markdown}
                   citations={data.citations}
                   onCite={cite}

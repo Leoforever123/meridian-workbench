@@ -1,3 +1,4 @@
+import { parseStrictPublicHttpsUrl, resolveStrictPublicHttpsUrl } from '../shared/url-policy.js';
 import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
@@ -389,6 +390,7 @@ export async function validateAndResolvePublicTarget(
 export type HttpRequestImpl = typeof https.request;
 
 export interface SafeFetchOptions {
+  publicHttpsOnly?: boolean;
   method?: 'GET' | 'POST';
   body?: Buffer | string;
   timeoutMs?: number;
@@ -429,22 +431,46 @@ function decompressBounded(buf: Buffer, encoding: string | undefined, maxBytes: 
   return buf;
 }
 
+function remainingMs(deadline: number) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error('Request timed out');
+  return remaining;
+}
+
+async function resolveBeforeDeadline(url: string, options: SafeFetchOptions, deadline: number) {
+  // dns.lookup cannot be cancelled. A late answer must never initiate a connection.
+  const remaining = remainingMs(deadline);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      validateAndResolvePublicTarget(url, options.lookupImpl),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('DNS lookup timed out')), remaining);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function safeFetchBytes(
   initialUrl: string,
   options: SafeFetchOptions = {}
 ): Promise<SafeFetchResponse> {
   const method = options.method ?? 'GET';
-  const timeoutMs = options.timeoutMs ?? 12_000;
+  const deadline = Date.now() + (options.timeoutMs ?? 12_000);
   const maxBytes = options.maxBytes ?? 5 * 1024 * 1024;
   const maxRedirects = method === 'GET' ? (options.maxRedirects ?? 3) : 0;
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const target = await validateAndResolvePublicTarget(currentUrl, options.lookupImpl);
+    if (options.publicHttpsOnly && !parseStrictPublicHttpsUrl(currentUrl))
+      throw new SsrfBlockedError('Public HTTPS URL required for every redirect');
+    const target = await resolveBeforeDeadline(currentUrl, options, deadline);
     const response = await performPinnedRequest(target, {
       method,
       body: options.body,
-      timeoutMs,
+      deadline,
       maxBytes,
       requestImpl: options.requestImpl,
       headers: {
@@ -455,6 +481,7 @@ export async function safeFetchBytes(
       },
     });
 
+    remainingMs(deadline);
     if (
       [301, 302, 303, 307, 308].includes(response.status) &&
       typeof response.headers.location === 'string'
@@ -462,7 +489,14 @@ export async function safeFetchBytes(
       if (hop === maxRedirects) {
         throw new Error(`Exceeded maximum redirects (${maxRedirects}) fetching ${initialUrl}`);
       }
-      currentUrl = new URL(response.headers.location, target.url).toString();
+      const location = response.headers.location;
+      if (options.publicHttpsOnly) {
+        const next = resolveStrictPublicHttpsUrl(location, target.url.href);
+        if (!next) throw new SsrfBlockedError('Public HTTPS URL required for every redirect');
+        currentUrl = next.href;
+      } else {
+        currentUrl = new URL(location, target.url).href;
+      }
       continue;
     }
 
@@ -477,13 +511,14 @@ function performPinnedRequest(
   opts: {
     method: 'GET' | 'POST';
     body?: Buffer | string;
-    timeoutMs: number;
+    deadline: number;
     maxBytes: number;
     headers: Record<string, string>;
     requestImpl?: HttpRequestImpl;
   }
 ): Promise<SafeFetchResponse> {
-  return new Promise((resolve, reject) => {
+  let timer: NodeJS.Timeout | undefined;
+  return new Promise<SafeFetchResponse>((resolve, reject) => {
     const isHttps = target.url.protocol === 'https:';
     const requestFn = opts.requestImpl ?? (isHttps ? https.request : http.request);
     const bodyBuf =
@@ -512,7 +547,7 @@ function performPinnedRequest(
       family: target.pinnedFamily,
       path: `${target.url.pathname}${target.url.search}`,
       method: opts.method,
-      timeout: opts.timeoutMs,
+      timeout: remainingMs(opts.deadline),
       lookup: pinnedLookup,
       headers: {
         ...opts.headers,
@@ -528,7 +563,14 @@ function performPinnedRequest(
         : {}),
     };
 
+    let response: http.IncomingMessage | undefined;
+    function abort(error: Error) {
+      reject(error);
+      response?.destroy();
+      req.destroy(error);
+    }
     const req = requestFn(reqOpts, (res) => {
+      response = res;
       const status = res.statusCode ?? 0;
       const isRedirect = [301, 302, 303, 307, 308].includes(status);
       if (isRedirect) {
@@ -546,8 +588,7 @@ function performPinnedRequest(
 
       const declaredLength = Number(res.headers['content-length'] ?? 0);
       if (Number.isFinite(declaredLength) && declaredLength > opts.maxBytes) {
-        res.destroy();
-        req.destroy(
+        abort(
           new Error(`Response Content-Length ${declaredLength} exceeds cap ${opts.maxBytes}`)
         );
         return;
@@ -559,8 +600,7 @@ function performPinnedRequest(
       res.on('data', (chunk: Buffer) => {
         received += chunk.length;
         if (received > opts.maxBytes) {
-          res.destroy();
-          req.destroy(
+          abort(
             new Error(`Response stream exceeded byte cap (${opts.maxBytes} bytes)`)
           );
           return;
@@ -592,15 +632,18 @@ function performPinnedRequest(
       res.on('error', reject);
     });
 
-    req.on('timeout', () => {
-      req.destroy(new Error(`Request timed out after ${opts.timeoutMs}ms: ${target.url.origin}`));
-    });
+    // Socket timeouts alone reset on each chunk. Bound the entire response as well.
+    const expire = () => abort(new Error(`Request timed out: ${target.url.origin}`));
+    req.on('timeout', expire);
     req.on('error', reject);
+    const remaining = opts.deadline - Date.now();
+    if (remaining <= 0) return expire();
+    timer = setTimeout(expire, remaining);
     if (bodyBuf !== null && bodyBuf.length > 0) {
       req.write(bodyBuf);
     }
     req.end();
-  });
+  }).finally(() => clearTimeout(timer));
 }
 
 export async function safeFetchText(

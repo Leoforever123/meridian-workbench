@@ -1053,7 +1053,7 @@ function Library({
             const count = key === 'notes' ? briefs.length + notes(store).length : data[key].length;
             const icons = {
               starred: 'star',
-              desktop: 'laptop',
+              desktop: 'clock-outline',
               pdf: 'file-download-outline',
               notes: 'notebook-edit-outline',
             } as const;

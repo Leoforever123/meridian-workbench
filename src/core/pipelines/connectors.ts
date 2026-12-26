@@ -411,6 +411,21 @@ export async function parsePodcastRssXml(
 
 // ── 3. Newsletter & Engineering Blog RSS/Atom → Purified Markdown ───────────
 
+function newsletterEnclosure(files: Record<string, unknown>[], base: string) {
+  for (const file of files) {
+    const url = readXmlText(file?.['@_url'] ?? file?.['@_href']);
+    if (!url || (!/^(audio|video)\//i.test(readXmlText(file['@_type'])) &&
+      !/\.(mp3|m4a|ogg|opus|wav|mp4|webm|mov)(?:[?#]|$)/i.test(url))) continue;
+    try {
+      const parsed = new URL(url, base);
+      if (/^https?:$/.test(parsed.protocol) && !parsed.username && !parsed.password) return parsed.href;
+    } catch {
+      // Ignore malformed enclosures and retain any playable HTML embed.
+    }
+  }
+  return null;
+}
+
 export function parseNewsletterFeedXml(
   xml: string,
   source: Pick<SourceRecord, 'id' | 'title' | 'platform' | 'siteUrl'> & {
@@ -435,13 +450,15 @@ export function parseNewsletterFeedXml(
       const guid = readXmlText(item.guid) || link;
       const rawHtml =
         readXmlText(item['content:encoded']) || readXmlText(item.description);
-      const { markdown, plainSummary } = purifyHtmlToMarkdown(rawHtml, link);
+      const { markdown, plainSummary, mediaUrl } = purifyHtmlToMarkdown(rawHtml, link);
 
       out.push({
         sourceId: source.id,
         platform: source.platform,
         canonicalExternalId: `rss:${feedScope}::${guid}`,
         partition: 'newsletter',
+        medium: 'article',
+        mediaUrl: newsletterEnclosure(asArray(item.enclosure as Record<string, unknown>[]), link) ?? mediaUrl,
         title,
         author: readXmlText(item['dc:creator']) || readXmlText(item.author) || pubTitle,
         url: link,
@@ -476,13 +493,16 @@ export function parseNewsletterFeedXml(
     }
     const id = readXmlText(entry.id) || href;
     const rawHtml = readXmlText(entry.content) || readXmlText(entry.summary);
-    const { markdown, plainSummary } = purifyHtmlToMarkdown(rawHtml, href);
+    const { markdown, plainSummary, mediaUrl } = purifyHtmlToMarkdown(rawHtml, href);
 
     out.push({
       sourceId: source.id,
       platform: source.platform,
       canonicalExternalId: `atom:${feedScope}::${id}`,
       partition: 'newsletter',
+      medium: 'article',
+      mediaUrl: newsletterEnclosure(links.filter((l): l is Record<string, unknown> =>
+        typeof l !== 'string' && l['@_rel'] === 'enclosure'), href) ?? mediaUrl,
       title,
       author:
         readXmlText((entry.author as Record<string, unknown> | undefined)?.name) ||

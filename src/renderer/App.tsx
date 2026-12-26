@@ -1,6 +1,8 @@
 import {
   ArrowLeft,
   CalendarDays,
+  Clock,
+  LoaderCircle,
   BookOpen,
   ChevronDown,
   Compass,
@@ -116,12 +118,15 @@ import {
 import { PodcastAudioBar } from './components/PodcastAudioBar.js';
 import { MediaTabs, PlaybackProgress } from './components/MediaTabs.js';
 import { shouldSuppressWorkbenchSingleKeyShortcut } from './design-tokens.js';
+import { companionArticle } from './companion-link.js';
+import { stageVideo, type InlineVideo } from '../shared/article-media.js';
 import { parseStrictPublicHttpsUrl } from '../shared/url-policy.js';
 import { formatClockSeconds, getMeridianApi } from './meridian-api.js';
 
 const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   theme: 'dark',
   autoTranslateCover: true,
+  allowRemoteImages: true,
   sidebarWidth: null,
   streamWidth: null,
   assistantWidth: null,
@@ -264,15 +269,17 @@ function ownsItem(stage: StageSession, snap: StageStateSnapshotPayload, id: stri
   return !snap.activeTabId && snap.activeTarget !== 'media';
 }
 
-function playableVideo(item: FeedItem) {
-  return item.partition === 'video' && ['youtube', 'bilibili'].includes(item.platform);
+function playableVideo(item: FeedItem): InlineVideo | null {
+  if (item.partition === 'video' && (item.platform === 'youtube' || item.platform === 'bilibili'))
+    return { url: item.url, platform: item.platform };
+  return stageVideo(item.mediaUrl);
 }
 
 function needsVideoLoad(item: FeedItem, stage: StageSession, currentUrl: string | null) {
   return (
     stage.mode !== 'embed' ||
     stage.ownerItemId !== item.id ||
-    videoIdentity(currentUrl || stage.url) !== videoIdentity(item.url)
+    videoIdentity(currentUrl || stage.url) !== videoIdentity(playableVideo(item)?.url ?? item.url)
   );
 }
 
@@ -557,6 +564,9 @@ export const App: React.FC = () => {
     activeSyncOpsCountRef.current = Math.max(0, activeSyncOpsCountRef.current - 1);
     setIsSyncing(activeSyncOpsCountRef.current > 0);
   }, []);
+  const [fetchingPages, setFetchingPages] = React.useState<Set<string>>(new Set());
+  // Close the gap between an action and React committing its disabled controls.
+  const pageOrDigestInFlight = React.useRef(new Set<string>());
   const [summarizingItemIds, setSummarizingItemIds] = React.useState<Record<string, boolean>>({});
   const [fetchingPdfItemIds, setFetchingPdfItemIds] = React.useState<Record<string, boolean>>({});
   const [discoveryEmpty, setDiscoveryEmpty] = React.useState(false);
@@ -1658,7 +1668,7 @@ export const App: React.FC = () => {
     (item: FeedItem) => {
       // The same work can have different attribution in a hub and in getItem().
       const merge = (prev: FeedItem) =>
-        prev.id === item.id
+        prev.id === item.id && (item.revision ?? 1) >= (prev.revision ?? 1)
           ? {
               ...prev,
               ...item,
@@ -1776,6 +1786,30 @@ export const App: React.FC = () => {
     if (view === 'desktop-queue') await reloadItems();
   }
 
+  async function fetchPage(item: FeedItem, targetUrl?: string) {
+    if (!canActOnItem(item.id) || pageOrDigestInFlight.current.has(item.id)) return;
+    pageOrDigestInFlight.current.add(item.id);
+    const originalStage = stageSessionRef.current;
+    setFetchingPages((before) => new Set(before).add(item.id));
+    try {
+      const updated = await api.fetchItemFullWebpage(item.id, targetUrl);
+      if (!updated) throw new Error('Article unavailable');
+      updateItem(updated);
+      if (selectedItemIdLiveRef.current === item.id && originalStage.mode === 'embed' &&
+          originalStage === stageSessionRef.current)
+        handleCloseEmbeddedStage();
+    } catch {
+      showToast(text.current.fetchPageFailed);
+    } finally {
+      pageOrDigestInFlight.current.delete(item.id);
+      setFetchingPages((before) => {
+        const next = new Set(before);
+        next.delete(item.id);
+        return next;
+      });
+    }
+  }
+
   const handleToggleStar = React.useCallback(
     async (item: FeedItem) => {
       if (!canActOnItem(item.id)) return;
@@ -1790,7 +1824,8 @@ export const App: React.FC = () => {
   const handleRunItemDigest = React.useCallback(
     async (item: FeedItem): Promise<boolean> => {
       const targetId = item.id;
-      if (!canActOnItem(targetId) || summarizingItemIds[targetId]) return false;
+      if (!canActOnItem(targetId) || pageOrDigestInFlight.current.has(targetId)) return false;
+      pageOrDigestInFlight.current.add(targetId);
       activeSummarizingIdRef.current = targetId;
       setSummarizingItemIds((prev) => ({ ...prev, [targetId]: true }));
       if (selectedItem?.id === targetId) {
@@ -1820,6 +1855,7 @@ export const App: React.FC = () => {
         showToast(text.current.summaryError);
         return false;
       } finally {
+        pageOrDigestInFlight.current.delete(targetId);
         if (activeSummarizingIdRef.current === targetId) {
           activeSummarizingIdRef.current = null;
         }
@@ -1835,7 +1871,7 @@ export const App: React.FC = () => {
         });
       }
     },
-    [api, canActOnItem, selectedItem?.id, showToast, summarizingItemIds, updateItem]
+    [api, canActOnItem, selectedItem?.id, showToast, updateItem]
   );
 
   const handleFetchAndExtractPdf = React.useCallback(
@@ -1887,12 +1923,12 @@ export const App: React.FC = () => {
   );
 
   const handleOpenEmbeddedStage = React.useCallback(
-    async (item: FeedItem, pdfPage?: number) => {
+    async (item: FeedItem, pdfPage?: number, overrideMedia?: InlineVideo) => {
       let mediaSession: StageSession | undefined;
       const navSeq = ++stageNavSeqRef.current;
       const expectedPartition = activePartitionRef.current;
       try {
-        if (isPaper(item)) {
+        if (isPaper(item) && !overrideMedia) {
           if (!hasPdf(item)) {
             await api.openExternalSafe(item.url);
             return;
@@ -1942,8 +1978,9 @@ export const App: React.FC = () => {
           return;
         }
 
-        if (item.partition === 'video') {
-          if (!['bilibili', 'youtube'].includes(item.platform)) {
+        const video = overrideMedia ?? playableVideo(item);
+        if (video || item.partition === 'video') {
+          if (!video) {
             const media = item.mediaUrl && parseStrictPublicHttpsUrl(item.mediaUrl);
             await api.openExternalSafe(media ? media.href : item.url);
             return;
@@ -1957,15 +1994,16 @@ export const App: React.FC = () => {
           mediaSession = {
             mode: 'embed',
             target: 'media',
-            url: item.url,
+            url: video.url,
             ownerItemId: item.id,
             ownerPartition: expectedPartition,
             authProvider: null,
             authSessionId: null,
           };
           setStageSession(mediaSession);
-          const snap = await api.loadEmbeddedStage('media', item.url, {
-            itemId: item.id, title: coverTitle(item), platform: item.platform,
+          const snap = await api.loadEmbeddedStage('media', video.url, {
+            itemId: item.id, title: video.title || coverTitle(item), platform: video.platform,
+            ...(item.partition !== 'video' ? { inlineVideo: true } : {}),
             durationSec: item.durationSec && item.durationSec > 0 ? item.durationSec : undefined,
           });
           if (navSeq !== stageNavSeqRef.current) {
@@ -2001,7 +2039,7 @@ export const App: React.FC = () => {
         stage.target === 'media' &&
         !stage.authProvider &&
         stage.ownerPartition === activePartitionRef.current &&
-        playableVideo(item)
+        item.partition === 'video' && playableVideo(item)
       ) {
         if (needsVideoLoad(item, stage, stageSnapshotRef.current.currentUrl))
           void handleOpenEmbeddedStage(item);
@@ -2065,7 +2103,7 @@ export const App: React.FC = () => {
       return;
     }
     if (!selectedItem) return;
-    if (selectedItem.partition === 'video' || isPaper(selectedItem)) {
+    if (selectedItem.partition === 'video' || playableVideo(selectedItem) || isPaper(selectedItem)) {
       void handleOpenEmbeddedStage(selectedItem);
     } else {
       void api.openExternalSafe(selectedItem.url);
@@ -2856,7 +2894,7 @@ export const App: React.FC = () => {
 
       if (e.key === 'a') {
         e.preventDefault();
-        if (selectedItem) {
+        if (selectedItem && !fetchingPages.has(selectedItem.id)) {
           void handleRunItemDigest(selectedItem);
         }
         return;
@@ -2882,6 +2920,7 @@ export const App: React.FC = () => {
     api,
     acceptStageSnapshot,
     closeOverlayById,
+    fetchingPages,
     handleRunItemDigest,
     handleSaveWorkbenchSettings,
     locale,
@@ -2964,6 +3003,15 @@ export const App: React.FC = () => {
     return selectedItem.aiGrounding.suppliedPageNumbers;
   }, [hasKnownPageCoverage, selectedItem]);
 
+  const isArticle = selectedItem?.medium === 'article' || selectedItem?.partition === 'newsletter';
+  const canFetchPage = isArticle && selectedItem.fulltextStatus !== 'pdf_extracted' && !selectedItem.pagesCount;
+  const fetchingPage = !!selectedItem && fetchingPages.has(selectedItem.id);
+  const linkedArticle = React.useMemo(() => canFetchPage && selectedItem
+    ? companionArticle(selectedItem.contentMd || '', selectedItem.url) : null,
+    [canFetchPage, selectedItem?.contentMd, selectedItem?.url]);
+  const playInline = selectedItem && isArticle
+    ? (video: InlineVideo) => void handleOpenEmbeddedStage(selectedItem, undefined, video)
+    : undefined;
   const isSelectedItemSummarizing = Boolean(selectedItem && summarizingItemIds[selectedItem.id]);
   const isSelectedItemFetchingPdf = Boolean(selectedItem && fetchingPdfItemIds[selectedItem.id]);
   const selectedItemDigestProgress = selectedItem
@@ -2994,7 +3042,7 @@ export const App: React.FC = () => {
         .replace(/[.。!?！？]+$/, '')
         .trim();
     const body = item.contentMd || item.summaryText;
-    return body && normalize(body) !== normalize(item.takeaway || item.summaryText);
+    return body && (body.includes('](') || normalize(body) !== normalize(item.takeaway || item.summaryText));
   }
   function fail() {
     showToast(text.current.failed);
@@ -3280,7 +3328,7 @@ export const App: React.FC = () => {
     <nav className="left-rail" aria-label={t.streams}>
       <div className="rail-body">
         {(['today', 'all', 'starred', 'desktop-queue'] as const).map((id) => {
-          const Icon = id === 'today' ? CalendarDays : id === 'all' || id === 'desktop-queue' ? Layers : Star;
+          const Icon = id === 'today' ? CalendarDays : id === 'all' ? Layers : id === 'desktop-queue' ? Clock : Star;
           return (
             <button
               key={id}
@@ -3652,6 +3700,7 @@ export const App: React.FC = () => {
                 !!items.length &&
                 typeof api.getHighlights === 'function' && (
                   <HighlightsCard
+                    allowRemoteImages={settings.allowRemoteImages !== false}
                     key={queryKey + presentation}
                     query={{
                       scope: highlightScope,
@@ -3914,8 +3963,8 @@ export const App: React.FC = () => {
               ) : (
                 selectedItem && (
                   <>
-                    {(selectedItem.partition === 'video' ||
-                      (isPaper(selectedItem) && hasPdf(selectedItem))) && (
+                    {(selectedItem.partition === 'video' || playableVideo(selectedItem) ||
+                      stageSession.mode === 'embed' || (isPaper(selectedItem) && hasPdf(selectedItem))) && (
                       <div
                         role="tablist"
                         className="stage-mode-tabs tabs"
@@ -3952,7 +4001,7 @@ export const App: React.FC = () => {
                           onClick={() => {
                             if (
                               stageSession.mode !== 'embed' ||
-                              (playableVideo(selectedItem) &&
+                              (selectedItem.partition === 'video' && playableVideo(selectedItem) &&
                                 needsVideoLoad(
                                   selectedItem,
                                   stageSession,
@@ -3965,7 +4014,7 @@ export const App: React.FC = () => {
                           <Play />
                           {isPaper(selectedItem)
                             ? t.pdf
-                            : ['youtube', 'bilibili'].includes(selectedItem.platform)
+                            : playableVideo(selectedItem) || stageSession.mode === 'embed'
                               ? t.play
                               : t.externalMedia}
                         </button>
@@ -3984,15 +4033,26 @@ export const App: React.FC = () => {
                         {t.playAudio}
                       </button>
                     )}
+                    {canFetchPage && (
+                      <button
+                        data-testid="fetch-page"
+                        disabled={itemActionsDisabled || fetchingPage || isSelectedItemSummarizing}
+                        aria-busy={fetchingPage}
+                        onClick={() => void fetchPage(selectedItem)}
+                      >
+                        {fetchingPage ? <LoaderCircle className="translation-spinner" /> : <FileText />}
+                        {t.fetchPage}
+                      </button>
+                    )}
                     <button
                       onClick={() => void handleRunItemDigest(selectedItem)}
                       data-testid="digest"
-                      disabled={itemActionsDisabled || isSelectedItemSummarizing}
+                      disabled={itemActionsDisabled || isSelectedItemSummarizing || fetchingPage}
                     >
                       <Sparkles />
                       {t.digest}
                     </button>
-                    <TranslationControls {...readerTranslation} disabled={itemActionsDisabled} />
+                    <TranslationControls {...readerTranslation} disabled={itemActionsDisabled || fetchingPage} />
                     <button
                       className="push"
                       title={t.starToggle}
@@ -4015,19 +4075,13 @@ export const App: React.FC = () => {
                             ).catch(fail)
                           }
                         >
-                          {selectedItem.desktopQueueState === 'completed'
-                            ? locale === 'zh-CN'
-                              ? '撤销完成'
-                              : 'Reopen'
-                            : locale === 'zh-CN'
-                              ? '标记完成'
-                              : 'Complete'}
+                          {selectedItem.desktopQueueState === 'completed' ? t.reAdd : t.markDone}
                         </button>
                         <button
                           disabled={itemActionsDisabled}
                           onClick={() => void changeQueue(selectedItem, 'none').catch(fail)}
                         >
-                          {locale === 'zh-CN' ? '移出队列' : 'Remove'}
+                          {selectedItem.desktopQueueState === 'completed' ? t.removeDone : t.removeLater}
                         </button>
                       </>
                     ) : (
@@ -4035,6 +4089,7 @@ export const App: React.FC = () => {
                         disabled={itemActionsDisabled}
                         onClick={() => void changeQueue(selectedItem, 'queued').catch(fail)}
                       >
+                        <Clock />
                         {t['desktop-queue']}
                       </button>
                     )}
@@ -4123,6 +4178,18 @@ export const App: React.FC = () => {
                       {t.local} · {byline(selectedItem, t)}
                     </small>
                   </div>
+                  {linkedArticle && (
+                    <button
+                      className="fetch-linked"
+                      data-testid="fetch-linked"
+                      disabled={itemActionsDisabled || fetchingPage || isSelectedItemSummarizing}
+                      aria-busy={fetchingPage}
+                      onClick={() => void fetchPage(selectedItem, linkedArticle.href)}
+                    >
+                      {fetchingPage ? <LoaderCircle className="translation-spinner" /> : <FileText />}
+                      {t.fetchLinkedPage} ({linkedArticle.hostname})
+                    </button>
+                  )}
                   {isPaper(selectedItem) &&
                     (!hasPdf(selectedItem) || selectedItem.fulltextStatus !== 'pdf_extracted') && (
                       <div className="row actions">
@@ -4161,7 +4228,7 @@ export const App: React.FC = () => {
                         </strong>
                         {selectedItem.aiGrounding?.locale !== locale && (
                           <button
-                            disabled={itemActionsDisabled || isSelectedItemSummarizing}
+                            disabled={itemActionsDisabled || isSelectedItemSummarizing || fetchingPage}
                             onClick={() => void handleRunItemDigest(selectedItem)}
                           >
                             {t.regenerate}
@@ -4193,6 +4260,7 @@ export const App: React.FC = () => {
                       )}
                       {!isDigestCollapsed && (
                         <MarkdownArticle
+                          allowRemoteImages={settings.allowRemoteImages !== false}
                           markdown={selectedItem.aiDigestMd}
                           verifiedPdfPageCount={
                             hasKnownPageCoverage ? selectedItem.pagesCount : 0
@@ -4204,9 +4272,16 @@ export const App: React.FC = () => {
                     </section>
                   )}
                   {translated ? (
-                    <TranslatedArticle translation={translated} mode={readerTranslation.mode} />
+                    <TranslatedArticle
+                      translation={translated}
+                      mode={readerTranslation.mode}
+                      allowRemoteImages={settings.allowRemoteImages !== false}
+                      onPlayInlineVideo={playInline}
+                    />
                   ) : hasDistinctBody(selectedItem) && (
                     <MarkdownArticle
+                      allowRemoteImages={settings.allowRemoteImages !== false}
+                      onPlayInlineVideo={playInline}
                       markdown={selectedItem.contentMd || selectedItem.summaryText}
                     />
                   )}
@@ -4464,6 +4539,7 @@ export const App: React.FC = () => {
                   </button>
                 </div>
                 <MarkdownArticle
+                  allowRemoteImages={settings.allowRemoteImages !== false}
                   markdown={analysis.result.markdown}
                   citations={analysis.result.citations}
                   onCite={cite}

@@ -3,11 +3,47 @@ import type { Anchor } from './model';
 
 // Only the generated document nonce and numeric view state enter the script.
 // Article metadata and translated strings stay in escaped HTML.
-export function readerScript(token: string, anchor: Anchor, reduce: boolean) {
+export function readerScript(token: string, anchor: Anchor, reduce: boolean, autoImages = false) {
   return `
     const send = (kind, n, y) => window.ReactNativeWebView.postMessage(JSON.stringify({kind,n,y,token:'${token}'}));
     const sections = [...document.querySelectorAll('section')];
     const root = document.documentElement;
+    const images = document.querySelectorAll('button[data-image]');
+    let observer;
+    function requestImage(button) {
+      if (button.disabled) return;
+      observer?.unobserve(button);
+      button.disabled = true;
+      button.textContent = document.body.dataset.loading;
+      send('image', +button.dataset.image);
+    }
+    window.setReaderImage = (token, n, uri) => {
+      if (token !== '${token}') return;
+      const button = images[n];
+      if (!button?.disabled || !button.isConnected) return;
+      const retry = () => {
+        button.disabled = false;
+        button.textContent = document.body.dataset.retry + ' · ' + button.dataset.alt;
+      };
+      if (!uri) return retry();
+      const image = document.createElement('img');
+      image.alt = button.dataset.alt;
+      image.decoding = 'async';
+      image.onerror = retry;
+      image.onload = () => {
+        button.replaceWith(image);
+        reportProgress();
+      };
+      image.src = uri;
+    };
+    if (${autoImages} && images.length) {
+      if ('IntersectionObserver' in window) {
+        observer = new IntersectionObserver(entries => {
+          for (const entry of entries) if (entry.isIntersecting) requestImage(entry.target);
+        }, {rootMargin: '300px'});
+        images.forEach(button => observer.observe(button));
+      } else images.forEach(requestImage);
+    }
     let previous = 0, ready = false, headerInset = 58;
     // RN owns visibility. This inset only maps viewport coordinates to paragraphs.
     window.setReaderInset = inset => {
@@ -61,6 +97,8 @@ export function readerScript(token: string, anchor: Anchor, reduce: boolean) {
       send('next');
     }
     document.addEventListener('click',e=>{
+      const image = e.target.closest('button[data-image]');
+      if (image) { requestImage(image); return; }
       if(e.target.closest('#next-article')) { next(); return; }
       const page = e.target.closest('[data-page]');
       if(page) { send('page',+page.dataset.page); return; }

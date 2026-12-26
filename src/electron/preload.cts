@@ -271,6 +271,10 @@ const meridianApi = Object.freeze<WorkbenchApi>({
     return ipcRenderer.invoke('meridian:items:summarize', { itemId });
   },
 
+  fetchItemFullWebpage(itemId: string, targetUrl?: string): Promise<FeedItem | null> {
+    return ipcRenderer.invoke('meridian:items:fetchFullWebpage', { itemId, targetUrl });
+  },
+
   fetchAndExtractPaperPdf(itemId: string): Promise<{
     item: FeedItem | null;
     sha256: string;

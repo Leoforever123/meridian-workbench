@@ -1,6 +1,10 @@
 import { useStrings } from '../i18n/index.js';
 import type { Citation } from '../../shared/workbench.js';
 import React from 'react';
+import type { Element as HtmlNode, ElementContent } from 'hast';
+import { Play } from 'lucide-react';
+import { normalizeLinkedImages } from '../../shared/linked-images.js';
+import { articleVideo, type ArticleVideo, type InlineVideo } from '../../shared/article-media.js';
 import Markdown, { type Components } from 'react-markdown';
 import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
@@ -123,7 +127,7 @@ export interface MarkdownArticleProps {
   /** Optional exact set of 1-based page numbers supplied to the generation model (`P0-03`) */
   allowedPdfPages?: readonly number[];
   onJumpToPdfPage?: (page: number) => void;
-  /** Privacy-first default: third-party remote images require explicit click-to-load unless opted in (`P2-04`) */
+  onPlayInlineVideo?: (video: InlineVideo) => void;
   allowRemoteImages?: boolean;
 }
 
@@ -135,15 +139,10 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
   verifiedPdfPageCount = 0,
   allowedPdfPages,
   onJumpToPdfPage,
-  allowRemoteImages = false,
+  allowRemoteImages = true,
+  onPlayInlineVideo,
 }) => {
   const t = useStrings();
-  const [revealedImages, setRevealedImages] = React.useState<Record<string, boolean>>({});
-
-  React.useEffect(() => {
-    setRevealedImages({});
-  }, [markdown]);
-
   const effectiveMaxPage =
     onJumpToPdfPage && Number.isInteger(verifiedPdfPageCount) && verifiedPdfPageCount > 0
       ? verifiedPdfPageCount
@@ -218,60 +217,9 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
             </button>
           );
         },
-        a({ href, children }: { href?: string; children?: React.ReactNode }) {
-          const targetHref = href ?? '';
-          if (!targetHref.startsWith('https://')) {
-            return <span>{children}</span>;
-          }
-
-          return (
-            <a
-              href={targetHref}
-              rel="noopener noreferrer"
-              onClick={(ev) => {
-                ev.preventDefault();
-                void getMeridianApi().openExternalSafe(targetHref);
-              }}
-            >
-              {children}
-            </a>
-          );
-        },
-        img({ src, alt }: { src?: string; alt?: string }) {
-          if (!src || !src.startsWith('https://')) {
-            return null;
-          }
-          if (!allowRemoteImages && !revealedImages[src]) {
-            let host = t.image;
-            try {
-              host = new URL(src).hostname;
-            } catch {
-              // ignore
-            }
-            return (
-              <button
-                type="button"
-                className="btn btn-compact"
-                style={{
-                  margin: '6px 0',
-                  maxWidth: '100%',
-                  height: 'auto',
-                  minHeight: '28px',
-                  padding: '5px 10px',
-                  whiteSpace: 'normal',
-                  textAlign: 'left',
-                  wordBreak: 'break-word',
-                }}
-                onClick={() => setRevealedImages((prev) => ({ ...prev, [src]: true }))}
-                title={t.remote}
-              >
-                {t.image} ({alt ? `${alt.slice(0, 28)} · ` : ''}
-                {host})
-              </button>
-            );
-          }
-          return <img src={src} alt={alt ?? ''} loading="lazy" referrerPolicy="no-referrer" />;
-        },
+        a: ArticleLink,
+        p: ArticleParagraph,
+        img: ArticleImage,
         table({ children }: { children?: React.ReactNode }) {
           return (
             <div className="markdown-table-wrap">
@@ -280,29 +228,189 @@ export const MarkdownArticle: React.FC<MarkdownArticleProps> = ({
           );
         },
       }) as unknown as Components,
-    [
-      t,
-      citations,
-      onCite,
-      allowedPagesSet,
-      allowRemoteImages,
-      effectiveMaxPage,
-      onJumpToPdfPage,
-      revealedImages,
-    ]
+    [t, citations, onCite, allowedPagesSet, effectiveMaxPage, onJumpToPdfPage]
   );
 
   return (
     <div className={className ? `markdown-prose ${className}` : 'markdown-prose'}>
-      <Markdown
-        skipHtml={true}
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={[rehypeKatex]}
-        urlTransform={safeMarkdownUrlTransform}
-        components={components}
-      >
-        {markdown}
-      </Markdown>
+      <MediaContext.Provider value={{ allowRemoteImages, onPlayInlineVideo }}>
+        <Markdown
+          skipHtml={true}
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={[rehypeKatex]}
+          urlTransform={safeMarkdownUrlTransform}
+          components={components}
+        >
+          {normalizeLinkedImages(markdown)}
+        </Markdown>
+      </MediaContext.Provider>
     </div>
   );
 };
+
+const MediaContext = React.createContext<
+  Pick<MarkdownArticleProps, 'allowRemoteImages' | 'onPlayInlineVideo'>
+>({});
+const open = (url: string) => void getMeridianApi().openExternalSafe(url);
+
+function ArticleImage({ src, alt, href }: { src?: string; alt?: string; href?: string }) {
+  const { allowRemoteImages } = React.useContext(MediaContext);
+  const url = src && safeMarkdownUrlTransform(src);
+  if (!url) return null;
+  return <RemoteImage key={url + allowRemoteImages} src={url} alt={alt ?? ''} href={href} />;
+}
+
+function RemoteImage({ src, alt, href }: { src: string; alt: string; href?: string }) {
+  const { allowRemoteImages } = React.useContext(MediaContext);
+  const t = useStrings();
+  const [revealed, reveal] = React.useState(false);
+  const [failed, fail] = React.useState(false);
+  if (failed || (allowRemoteImages === false && !revealed)) {
+    return (
+      <button
+        className="image-pill"
+        type="button"
+        title={failed ? src : t.remote}
+        onClick={(event) => {
+          event.stopPropagation();
+          event.preventDefault();
+          if (failed) open(src);
+          else reveal(true);
+        }}
+      >
+        {failed ? '↗ ' + t.openImage : t.image} ({alt ? alt.slice(0, 28) + ' · ' : ''}
+        {new URL(src).hostname})
+      </button>
+    );
+  }
+  const image = (
+    <img
+      src={`meridian-img://remote/?url=${encodeURIComponent(src)}`}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onError={() => fail(true)}
+    />
+  );
+  return href ? <ArticleLink href={href}>{image}</ArticleLink> : image;
+}
+
+function ArticleLink({
+  node,
+  href,
+  children,
+}: {
+  node?: HtmlNode;
+  href?: string;
+  children?: React.ReactNode;
+}) {
+  if (!href?.startsWith('https://')) return <span>{children}</span>;
+  const image = node?.children.length === 1 ? node.children[0] : undefined;
+  if (image?.type === 'element' && image.tagName === 'img') {
+    return (
+      <ArticleImage
+        href={href}
+        src={String(image.properties.src || '')}
+        alt={String(image.properties.alt || '')}
+      />
+    );
+  }
+  return (
+    <a
+      href={href}
+      rel="noopener noreferrer"
+      onClick={(event) => {
+        event.preventDefault();
+        open(href);
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
+function linkLabel(node: ElementContent): string {
+  if (node.type === 'text') return node.value;
+  if (node.type !== 'element') return '';
+  return node.tagName === 'img'
+    ? String(node.properties.alt ?? '')
+    : node.children.map(linkLabel).join('');
+}
+
+// Inspect the sanitized HAST paragraph so ordinary links (including transcript
+// timestamps) remain part of the prose, and a card never nests inside a link.
+function ArticleParagraph({ node, children }: { node?: HtmlNode; children: React.ReactNode }) {
+  let child = node?.children.length === 1 ? node.children[0] : undefined;
+  while (
+    child?.type === 'element' &&
+    ['strong', 'em'].includes(child.tagName) &&
+    child.children.length === 1
+  )
+    child = child.children[0];
+  if (child?.type === 'element' && child.tagName === 'a') {
+    const video = articleVideo(String(child.properties.href ?? ''));
+    if (video) {
+      const image = child.children.find((el) => el.type === 'element' && el.tagName === 'img');
+      const poster =
+        image?.type === 'element' && safeMarkdownUrlTransform(String(image.properties.src ?? ''));
+      const label = linkLabel(child).replace(/^▶\s*/, '').trim();
+      return <VideoCard video={video} poster={poster || video.poster} label={label} />;
+    }
+  }
+  return <p>{children}</p>;
+}
+
+function VideoCard({
+  video,
+  poster,
+  label,
+}: {
+  video: ArticleVideo;
+  poster?: string;
+  label: string;
+}) {
+  const t = useStrings();
+  const { onPlayInlineVideo } = React.useContext(MediaContext);
+  const { url, platform } = video;
+  const brand = {
+    youtube: 'YouTube',
+    bilibili: 'Bilibili',
+    vimeo: 'Vimeo',
+    loom: 'Loom',
+    video: t.video,
+  }[platform];
+  const title = label && label !== url ? label : brand + ' · ' + t.video;
+  const play =
+    onPlayInlineVideo && (platform === 'youtube' || platform === 'bilibili')
+      ? () => onPlayInlineVideo({ url, platform, title })
+      : null;
+  return (
+    <figure className="inline-video-card">
+      <div className="inline-video-preview">
+        {poster && <ArticleImage src={poster} alt={title} />}
+        <button
+          type="button"
+          aria-label={(play ? t.playInline : t.openOutside) + ' · ' + title}
+          onClick={play ?? (() => open(url))}
+        >
+          <Play fill="currentColor" aria-hidden="true" />
+        </button>
+      </div>
+      <figcaption>
+        <small>{brand}</small>
+        <strong>{title}</strong>
+        <div className="inline-video-actions">
+          {play && (
+            <button type="button" className="primary" onClick={play}>
+              {t.playInline}
+            </button>
+          )}
+          <button type="button" onClick={() => open(url)}>
+            {t.openOutside}
+          </button>
+        </div>
+      </figcaption>
+    </figure>
+  );
+}

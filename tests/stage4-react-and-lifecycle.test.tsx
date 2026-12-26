@@ -270,6 +270,7 @@ function createMockWorkbenchApi() {
     summarizeItem: async (id) => ({
       item: itemsByPartition.all.find((x) => x.id === id) ?? null,
     }),
+    fetchItemFullWebpage: async () => null,
     fetchAndExtractPaperPdf: async () => ({
       item: null,
       sha256: 'a'.repeat(64),
@@ -614,6 +615,169 @@ describe('Stage 4 — Production React Workbench Lifecycle, Provenance & Worker 
       add,
     };
   }
+
+  it('renders article video cards, repairs stored figures and honors image privacy and errors', async () => {
+    const { win, document } = setupLinkedomGlobals();
+    const { api } = createMockWorkbenchApi();
+    win.meridian = api;
+    const external = vi.spyOn(api, 'openExternalSafe');
+    const { MarkdownArticle } = await import('../src/renderer/components/MarkdownArticle.js');
+    const play = vi.fn();
+    const markdown = [
+      '[\n\n![Chart](https://images.example.org/c.jpg)\n\n](https://example.org/chart)',
+      '[Day 25](https://youtu.be/28nDezBQD38)',
+      '[![Demo](https://images.example.org/demo.jpg)](https://www.bilibili.com/video/BV123456)',
+      '[Movie](https://vimeo.com/1234567)',
+      '[File](https://videos.example.org/example.webm)',
+      'See [this video](https://youtu.be/28nDezBQD38) for details.',
+      '![Bad](https://127.0.0.1/private)',
+      '![Bad](https://host.home.arpa/private)',
+    ].join('\n\n');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    const render = async (allowRemoteImages?: boolean) => act(async () => {
+      mountedRoot!.render(<MarkdownArticle markdown={markdown} onPlayInlineVideo={play}
+        allowRemoteImages={allowRemoteImages} />);
+    });
+    await render();
+    expect(document.querySelectorAll('.inline-video-card')).toHaveLength(4);
+    expect(document.querySelectorAll('.inline-video-actions .primary')).toHaveLength(2);
+    expect(document.querySelectorAll('img')).toHaveLength(3);
+    const imageSources = () => Array.from(document.querySelectorAll('img'), (image) => {
+      const url = new URL(image.getAttribute('src')!);
+      expect(url.protocol).toBe('meridian-img:');
+      expect(url.host).toBe('remote');
+      return url.searchParams.get('url');
+    });
+    expect(imageSources()).toEqual([
+      'https://images.example.org/c.jpg',
+      'https://i.ytimg.com/vi/28nDezBQD38/hqdefault.jpg',
+      'https://images.example.org/demo.jpg',
+    ]);
+    const figure = document.querySelector('a[href="https://example.org/chart"] img')!;
+    expect(figure.getAttribute('loading')).toBe('lazy');
+    expect(figure.getAttribute('decoding')).toBe('async');
+    expect(figure.getAttribute('referrerPolicy') ?? figure.getAttribute('referrerpolicy')).toBe('no-referrer');
+    await act(async () => document.querySelector<HTMLButtonElement>('.inline-video-actions .primary')!.click());
+    expect(play).toHaveBeenCalledWith({url:'https://youtu.be/28nDezBQD38', platform:'youtube', title:'Day 25'});
+    await act(async () => { figure.dispatchEvent(new Event('error')); });
+    expect(document.querySelectorAll('img')).toHaveLength(2);
+    await act(async () => document.querySelector<HTMLButtonElement>('.image-pill')!.click());
+    expect(external).toHaveBeenCalledWith('https://images.example.org/c.jpg');
+    await render(false);
+    expect(document.querySelector('img')).toBeNull();
+    await act(async () => document.querySelector<HTMLButtonElement>('.image-pill')!.click());
+    expect(imageSources()).toEqual(['https://images.example.org/c.jpg']);
+    expect(external).toHaveBeenCalledOnce();
+  });
+
+  it('plays an inline article in the stage, returns to prose, and fetches a companion in place', async () => {
+    const { document, win } = setupLinkedomGlobals(1280);
+    const { api, itemsByPartition } = createMockWorkbenchApi();
+    const linked = 'https://datasette.io/videos/day-25-building-datasette-plugins';
+    const video = 'https://www.youtube.com/watch?v=28nDezBQD38';
+    const item = makeSampleFeedItem({
+      partition: 'newsletter', medium: 'article', platform: 'rss', url: 'https://simon.example.org/post',
+      mediaUrl: video, contentMd: '**[Day 25](' + linked + ')**\n\n[Watch](https://www.bilibili.com/video/av1234)',
+    });
+    itemsByPartition.all = [item];
+    const load = vi.spyOn(api, 'loadEmbeddedStage');
+    const wait = pauseRequest();
+    const fetch = vi.spyOn(api, 'fetchItemFullWebpage').mockImplementation(async () => {
+      await wait.pending;
+      return { ...item, contentMd: 'Updated content\n\n![Frame](https://datasette.io/frame-1.jpg)' };
+    });
+    win.meridian = api;
+    const { App } = await import('../src/renderer/App.js');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<App />));
+    const el = (selector: string) => document.querySelector<HTMLElement>(selector)!;
+    const click = (selector: string) => act(async () => el(selector).click());
+    expect(el('[data-testid=embed]').textContent).toContain('播放视频');
+    await click('[data-testid=embed]');
+    expect(load).toHaveBeenCalledWith('media', video, expect.objectContaining({platform:'youtube', itemId:item.id}));
+    await click('[data-testid=read]');
+    expect(el('.reading').textContent).toContain('Day 25');
+    await click('.inline-video-actions .primary');
+    expect(load).toHaveBeenLastCalledWith('media', 'https://www.bilibili.com/video/av1234',
+      expect.objectContaining({ platform: 'bilibili', title: 'Watch', itemId: item.id }));
+    await click('[data-testid=read]');
+    expect(el('[data-testid=fetch-linked]').textContent).toContain('datasette.io');
+    await click('[data-testid=fetch-linked]');
+    expect(fetch).toHaveBeenCalledWith(item.id, linked);
+    expect(el('[data-testid=fetch-page]').getAttribute('aria-busy')).toBe('true');
+    await act(async () => wait.resume());
+    expect(new URL(el('.reading img').getAttribute('src')!).searchParams.get('url'))
+      .toBe('https://datasette.io/frame-1.jpg');
+    expect(document.querySelector('[data-testid=fetch-linked]')).toBeNull();
+    await click('[data-testid=fetch-page]');
+    expect(fetch).toHaveBeenLastCalledWith(item.id, undefined);
+  });
+
+  it('blocks same-tick, shortcut and regenerate digests until the fetched page is committed', async () => {
+    const { document, win } = setupLinkedomGlobals(1280);
+    const { api, itemsByPartition } = createMockWorkbenchApi();
+    const item = makeSampleFeedItem({
+      partition: 'newsletter', medium: 'article', platform: 'rss', revision: 1,
+      mediaUrl: null, contentMd: 'Old excerpt', aiDigestMd: 'Old digest',
+    });
+    itemsByPartition.all = [item];
+    const wait = pauseRequest();
+    vi.spyOn(api, 'fetchItemFullWebpage').mockImplementation(async () => {
+      await wait.pending;
+      return { ...item, contentMd: 'Fresh content', revision: 2, aiDigestMd: null };
+    });
+    const digest = vi.spyOn(api, 'summarizeItem').mockResolvedValue({
+      item: { ...item, aiDigestMd: 'Stale result' },
+    });
+    win.meridian = api;
+    const { App } = await import('../src/renderer/App.js');
+    mountedRoot = createRoot(document.getElementById('root')!);
+    await act(async () => mountedRoot!.render(<App />));
+    const button = (s: string) => document.querySelector<HTMLButtonElement>(s)!;
+    const key = () => dispatchDomKeyDown(win, { key: 'a' });
+    await act(async () => {
+      button('[data-testid=fetch-page]').click();
+      key();
+    });
+    expect(button('[data-testid=digest]').disabled).toBe(true);
+    expect(button('.digest-callout header button').disabled).toBe(true);
+    await act(async () => { key(); });
+    expect(digest).not.toHaveBeenCalled();
+    await act(async () => wait.resume());
+    await act(async () => { key(); });
+    expect(digest).toHaveBeenCalledOnce();
+    expect(document.querySelector('.reading')?.textContent).toContain('Fresh content');
+    expect(document.querySelector('.digest-callout')).toBeNull();
+  });
+
+  it('uses distinct Read Later controls for queued and completed items and saves image preferences', async () => {
+    const { db, el, id, click, key, change } = await phaseTwo();
+    try {
+      const button = (label: string) => Array.from(el('.stage-toolbar').querySelectorAll('button'))
+        .find((b) => b.textContent?.trim() === label)!;
+      expect(id('nav-desktop-queue').textContent).toBe('稍后再看');
+      expect(id('nav-desktop-queue').querySelector('.lucide-clock')).toBeTruthy();
+      expect(id('nav-all').querySelector('.lucide-layers')).toBeTruthy();
+      expect(button('稍后再看').querySelector('.lucide-clock')).toBeTruthy();
+      await click(button('稍后再看'));
+      expect(button('移出稍后')).toBeTruthy();
+      await click(button('标记已看'));
+      expect(button('重新加入')).toBeTruthy();
+      await click(button('移出'));
+      await click('language');
+      expect(id('nav-desktop-queue').textContent).toBe('Read Later');
+      await click(button('Read Later'));
+      await click(button('Mark Done'));
+      await click(button('Re-add'));
+      await click(button('Remove'));
+      await click(el('#rail-open-settings-btn'));
+      await change(id('auto-load-images'), false);
+      await key('Escape');
+      expect(db.getWorkbenchSettings().allowRemoteImages).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
 
   it('keeps Translate beside Summarize and swaps aligned, translated and original Markdown', async () => {
     const { db, api, id, click, document, el } = await phaseTwo();

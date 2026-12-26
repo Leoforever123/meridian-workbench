@@ -6,7 +6,7 @@ Meridian is a local-first desktop workbench for managing your attention across f
 
 [Android and iOS setup](mobile/README.md) · [Mobile design](docs/MOBILE_DESIGN.md)
 
-Open **Settings → Mobile pairing** to enable the bridge on a trusted network. Confirm the six digits on both devices. The **For Desktop / 留待桌面** queue accepts single links and articles even if their publisher has no subscription. Complete, reopen or remove an item from the reader toolbar. The bridge is off by default.
+Open **Settings → Mobile pairing** to enable the bridge on a trusted network. Confirm the six digits on both devices. The **Read Later / 稍后再看** queue accepts single links and articles even if their publisher has no subscription. Complete, reopen or remove an item from the reader toolbar. The bridge is off by default.
 
 ## Find your way around
 
@@ -57,7 +57,7 @@ Copy Markdown, save a `.md` file or archive it to the notes folder set in Settin
 ## Reading and playback
 
 - Bilibili and YouTube use the embedded player. In fullscreen, use the left edge to show the stream and the right edge to show the Assistant. Press `Esc` to return to the embedded view. Direct video enclosures open externally over public HTTPS. Audio enclosures use the persistent player. Timed transcripts support seeking.
-- Articles render Markdown, tables, code and math. External images load on demand.
+- Articles render Markdown, tables, code and math. External HTTPS images lazy-load by default. Turn off **Auto-load external images** in settings for manual loading.
 - Select **Translate / 翻译** beside **Summarize / 生成摘要** to translate the available text into the interface language (Simplified Chinese or English). This includes articles, abstracts, extracted papers, video notes, podcast descriptions and transcripts. Switch between **Original / 原文**, **Bilingual / 双语对照** and **Translated / 译文**. Code and display math appear once. Hover over the refresh icon to see the engine and click it to regenerate.
 - The **Instant Warm Media Tab Pool** keeps up to five video tabs ready to resume. Switching pauses the hidden player. Returning to a warm tab reuses its view. Meridian records playback position in SQLite and shows a progress bar on the card and in the reader.
 - Linked papers support PDF text extraction with Poppler, page-grounded summaries and a separate cookie-free PDF viewer. Papers without a PDF link open the conference page.

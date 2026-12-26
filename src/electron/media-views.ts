@@ -495,7 +495,7 @@ export const PDF_EPHEMERAL_PARTITION = 'meridian-pdf-ephemeral';
 interface MediaViewsOptions {
   isOffscreenGate?: boolean;
   maxTabs?: number;
-  getMediaProgress?: (itemId: string) => Promise<MediaProgress | null> | MediaProgress | null;
+  getMediaProgress?: (itemId: string, partId?: string) => Promise<MediaProgress | null> | MediaProgress | null;
   saveMediaProgress?: (progress: MediaProgressInput) => void | Promise<void>;
 }
 
@@ -510,6 +510,7 @@ interface PooledMediaTab {
   commitTimer?: NodeJS.Timeout;
   progressTimer?: NodeJS.Timeout;
   progressReady?: Promise<void>;
+  progressPart?: string;
   baseUpdatedAt?: string;
   savedPositionSec: number | null;
   expectedDuration: number;
@@ -1181,6 +1182,7 @@ export class MediaViewsManager {
         resumedFromSec: null,
       },
       lastUsed: 0,
+      progressPart: options.inlineVideo ? videoIdentity(url) : undefined,
       pendingUrl: url,
       committedUrl: null,
       restorePdf: false,
@@ -1219,7 +1221,7 @@ export class MediaViewsManager {
 
   private async readProgress(tab: PooledMediaTab, itemId: string) {
     try {
-      const saved = await this.options.getMediaProgress?.(itemId);
+      const saved = await this.options.getMediaProgress?.(itemId, tab.progressPart);
       if (
         !saved ||
         !this.isCurrent(tab) ||
@@ -1283,6 +1285,7 @@ export class MediaViewsManager {
         const progress = itemId
           ? {
               itemId,
+              ...(tab.progressPart ? { partId: tab.progressPart } : {}),
               ...(tab.baseUpdatedAt ? { baseUpdatedAt: tab.baseUpdatedAt } : {}),
               positionSec: sample.positionSec,
               durationSec: sample.durationSec,
@@ -1385,13 +1388,16 @@ export class MediaViewsManager {
     }
     const tabs = [...this.tabs.values()];
     const warm =
-      (options.itemId && tabs.find(({ summary }) => summary.itemId === options.itemId)) ||
+      (options.itemId && tabs.find(({ summary }) =>
+        summary.itemId === options.itemId && videoIdentity(summary.url) === videoIdentity(normalized)
+      )) ||
       tabs.find(({ summary }) =>
         summary.url === normalized && (!options.itemId || !summary.itemId)
       );
     if (warm) {
       if (options.itemId && !warm.summary.itemId) {
         warm.summary.itemId = options.itemId;
+        warm.progressPart = options.inlineVideo ? videoIdentity(normalized) : undefined;
         warm.expectedDuration = options.durationSec ?? 0;
         this.loadProgress(warm, options.itemId);
         if (warm.committedUrl) void this.tryResume(warm);

@@ -587,7 +587,7 @@ export function normalizeMediaStageUrl(rawUrl: string): string {
       parsed.port === ''
     ) {
       const videoId = parsed.pathname.replace(/^\/+/, '').split('/')[0] ?? '';
-      if (/^[A-Za-z0-9_-]{8,16}$/.test(videoId)) {
+      if (/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) {
         return `https://www.youtube.com/watch?v=${videoId}`;
       }
     }
@@ -692,6 +692,10 @@ export const IpcSchemas = {
     itemId: z.string().trim().min(1).max(256),
     targetLocale: LocaleSchema.optional(), force: z.boolean().optional(),
   }).strict(),
+  fetchItemFullWebpage: z.object({
+    itemId: z.string().trim().min(1).max(256),
+    targetUrl: z.string().max(4096).refine((value) => !!parseStrictPublicHttpsUrl(value)).optional(),
+  }).strict(),
   itemById: z.object({ itemId: z.string().min(1).max(256) }).strict(),
   markItemRead: z
     .object({
@@ -730,6 +734,7 @@ export const IpcSchemas = {
       title: z.string().max(4096).optional(),
       platform: z.string().trim().min(1).max(64).optional(),
       durationSec: z.number().finite().positive().optional(),
+      inlineVideo: z.boolean().optional(),
       allowGoogleAuth: z.boolean().optional(),
       expectedEpoch: z.number().int().nonnegative().safe().optional(),
     })

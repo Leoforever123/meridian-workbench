@@ -481,7 +481,7 @@ test('cold and warm shares preserve UTF-8 captions, URL queries and exact note i
 });
 
 test('starter upgrades keep edits, shelf counts match the contents, empty notes do not count', async () => {
-  const { upgradeStarterHubs, hubTitle, shelves, notes } = await import('../src/library');
+  const { upgradeStarterHubs, hubTitle, shelves, notes, shelfLabels } = await import('../src/library');
   const { translator } = await import('../src/i18n');
   const s = local();
   s.save('seeded', true);
@@ -501,6 +501,8 @@ test('starter upgrades keep edits, shelf counts match the contents, empty notes 
   upgradeStarterHubs(s);
   assert.ok(names().includes('Custom hub'));
   const i = s.capture('https://example.org/1');
+  assert.equal(shelfLabels((zh) => zh).desktop, '稍后再看');
+  assert.equal(shelfLabels((_, en) => en).desktop, 'Read Later');
   const groups = shelves([
     i,
     { ...i, id: '2', isStarred: true, pdfUri: 'file:///tmp/paper.pdf', desktopQueueState: 'completed' },
