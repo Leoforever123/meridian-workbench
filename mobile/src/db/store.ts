@@ -14,6 +14,7 @@ import {
   type Hub,
   type Brief,
 } from '../model';
+import { repairCachedItemHtml } from '../html';
 type Value = string | number | null;
 export interface SQL {
   execSync(sql: string): void;
@@ -80,6 +81,29 @@ export class Store {
           WHERE id='demo0' AND remote IS NULL AND json_extract(data,'$.sample')=1;
           PRAGMA user_version=2;`);
       });
+    if (db.getFirstSync<{ user_version: number }>('PRAGMA user_version')!.user_version < 3)
+      db.withTransactionSync(() => {
+        const rows = db.getAllSync<{ id: string; data: string }>(
+          "SELECT id,data FROM items WHERE COALESCE(json_extract(data,'$.sample'),0)<>1",
+        );
+        for (const row of rows) {
+          const current = JSON.parse(row.data) as Item;
+          const repaired = repairCachedItemHtml(current);
+          if (!repaired.changed) continue;
+          const value = repaired.item.digestTag
+            ? { ...repaired.item, digestTag: cached(repaired.item.digestTag) }
+            : repaired.item;
+          db.runSync('UPDATE items SET data=? WHERE id=?', JSON.stringify(value), row.id);
+          db.runSync('DELETE FROM items_fts WHERE rowid=(SELECT rowid FROM items WHERE id=?)', row.id);
+          db.runSync(
+            'INSERT INTO items_fts(rowid,id,title,body) SELECT rowid,id,?,? FROM items WHERE id=?',
+            value.title,
+            (value.sourceTitle || '') + ' ' + content(value),
+            row.id,
+          );
+        }
+        db.execSync('PRAGMA user_version=3;');
+      });
   }
   pref<T>(key: string, fallback: T): T {
     const row = this.db.getFirstSync<{ data: string }>('SELECT data FROM preferences WHERE id=?', key);
@@ -107,20 +131,21 @@ export class Store {
     return this.by('id', id) ?? this.by('remote', id);
   }
   putItem(v: Item) {
+    const value = v.sample ? v : repairCachedItemHtml(v).item;
     const url = canonicalUrl(v.url);
     this.db.runSync(
       'INSERT INTO items VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,url=excluded.url,remote=excluded.remote',
       v.id,
       url,
-      JSON.stringify(v.digestTag ? { ...v, digestTag: cached(v.digestTag) } : v),
-      v.remoteId ?? null,
+      JSON.stringify(value.digestTag ? { ...value, digestTag: cached(value.digestTag) } : value),
+      value.remoteId ?? null,
     );
-    this.db.runSync('DELETE FROM items_fts WHERE rowid=(SELECT rowid FROM items WHERE id=?)', v.id);
+    this.db.runSync('DELETE FROM items_fts WHERE rowid=(SELECT rowid FROM items WHERE id=?)', value.id);
     this.db.runSync(
       'INSERT INTO items_fts(rowid,id,title,body) SELECT rowid,id,?,? FROM items WHERE id=?',
-      v.title,
-      (v.sourceTitle || '') + ' ' + content(v),
-      v.id,
+      value.title,
+      (value.sourceTitle || '') + ' ' + content(value),
+      value.id,
     );
   }
   search(q: string) {

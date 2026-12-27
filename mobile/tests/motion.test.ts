@@ -11,7 +11,7 @@ import config from '../app.config';
 import withMeridian from '../plugins/withMeridian';
 import { nextArticleLabels, translator } from '../src/i18n';
 import { readerScript } from '../src/readerDocument';
-import { type Item, nextReaderItem, readerEvent } from '../src/model';
+import { type Item, nextReaderItem, prevReaderItem, readerEvent } from '../src/model';
 import {
   rubberBand,
   resolveCardSwipe,
@@ -32,6 +32,7 @@ import {
   resolveTimelineDashOffset,
   resolveWheelSnapIndex,
   circularRevealRadius,
+  circularRevealViewportGeometry,
   triageProgress,
 } from '../src/motion';
 
@@ -191,6 +192,32 @@ test('v0.6 interaction physics stays deterministic at bounds and reduced-motion 
   assert.equal(triageProgress(-2, 4), 0);
   assert.equal(circularRevealRadius(100, 200, 0, 0), Math.hypot(100, 200));
   assert.equal(circularRevealRadius(100, 200, 50, 100), Math.hypot(50, 100));
+});
+
+test('finger-origin reveal geometry keeps screen coordinates stationary at arbitrary scales', () => {
+  for (const [w, h, ox, oy] of [[375, 812, 34, 710], [430, 932, 214, 466], [800, 1280, 760, 110]] as const) {
+    for (const p of [0, 0.17, 0.5, 0.91, 1]) {
+      const geometry = circularRevealViewportGeometry(w, h, ox, oy, p);
+      assert.equal(geometry.radius, geometry.rMax * geometry.scale);
+      for (const point of [[0, 0], [ox, oy], [w, h], [w * 0.37, h * 0.62]]) {
+        const mapped = geometry.map(point[0], point[1]);
+        assert.ok(Math.abs(mapped.x - point[0]) < 1e-9);
+        assert.ok(Math.abs(mapped.y - point[1]) < 1e-9);
+      }
+    }
+  }
+});
+
+test('reader dock navigates in both directions over the same ordered queue', () => {
+  const sources = [{ id: 's', title: 'Source', muteFromAll: false } as any];
+  const items = [item('a'), item('b'), item('c')].map((entry, index) => ({
+    ...entry,
+    sourceId: 's',
+    publishedAt: `2026-12-0${3 - index}`,
+  }));
+  assert.equal(nextReaderItem(items[1], items, sources)?.id, 'c');
+  assert.equal(prevReaderItem(items[1], items, sources)?.id, 'a');
+  assert.equal(prevReaderItem(items[0], items, sources), undefined);
 });
 
 function item(id: string, medium: Item['medium'] = 'article'): Item {
@@ -394,7 +421,7 @@ test('bottom tabs and segments deliver 0 → 1 → 0 within and across scrubs be
     track.flush();
     assert.deepEqual(emitted, [1, 0]);
   }
-  assert.equal(get(home.render(), 'ScrubTrack').activeIndex, 0);
+  assert.equal(get(home.render(), 'ScrubTrack').activeIndex, 1);
   assert.deepEqual(keys, ['second', 'first', 'second', 'first']);
 });
 
@@ -449,9 +476,7 @@ test('icon buttons provide 48dp targets and filled stars without hiding action l
       item: { ...item('1'), isStarred: starred },
       styles: { header },
     }).render({ id: '1' });
-    const star = all(detail, 'Btn').find((b) => b.label === (starred ? 'Unstar' : 'Star'))!;
-    assert.equal(star.icon, starred ? 'Star' : 'StarOutline');
-    assert.ok(star.iconStyle);
+    assert.equal(all(detail, 'Btn').some((b) => b.label === (starred ? 'Unstar' : 'Star')), false);
     for (const button of [...all(back, 'Btn'), ...all(detail, 'Btn')]) {
       const icon = get(mount('src/components/ui', 'Btn').render(button), 'IconButton');
       assert.equal(icon.accessibilityLabel, button.label);
@@ -521,20 +546,13 @@ test('settings gear opens its own route and swipe choice persists', () => {
   assert.equal(preferences.leftSwipeAction, 'desktop');
   assert.equal(choice().current, 1);
 });
-test('one stream chip rail exposes all media, plus six venues for papers', () => {
+test('bottom thumb deck exposes all media and settings without a top action rail', () => {
   const stream = mount('src/components/Stream', 'Stream', { reduce: true });
   const render = () => stream.render({ items: [], sources: [] });
   const home = render();
-  get(home, 'SettingsButton');
-  get(home, 'Searchbar');
-  get(home, 'FAB');
-  const rail = get(home, 'ChipRail');
-  assert.deepEqual(
-    Array.from(rail.items, (it: any) => it[0]),
-    ['今天', '全部', '图文', '视频', '音频', '论文'],
-  );
-  rail.select('论文');
-  assert.equal(all(render(), 'ChipRail')[1].items.length, 6);
+  get(home, 'BottomThumbDeck');
+  assert.equal(all(home, 'ChipRail').length, 0);
+  assert.equal(all(home, 'FAB').length, 0);
 });
 test('avatar and long press select, public HTTPS thumbnails only', () => {
   let verified: string | undefined;
@@ -1214,23 +1232,23 @@ test('Stream gives overlays priority and positions new items relative to the mea
   const rows: Item[] = [];
   const render = () => feed.render({ items: rows, sources: [] });
   const list = () => get(render(), 'FlatList');
-  assert.equal(list().contentContainerStyle.paddingBottom, 104);
+  assert.equal(list().contentContainerStyle.paddingBottom, 168);
   assert.equal(list().showsVerticalScrollIndicator, false);
   const layout = all(render(), 'Animated.View').find((v) => v.onLayout)!;
   layout.onLayout({ nativeEvent: { layout: { y: 217 } } });
-  get(render(), 'ChipRail').select('全部');
+  assert.equal(all(render(), 'BottomThumbDeck').length, 1);
   rows.push(item('1'));
-  assert.equal(all(render(), 'Animated.View').find((v) => v.style.top)?.style.top, 225);
+  assert.equal(all(render(), 'Animated.View').find((v) => v.style.top)?.style.top, undefined);
   for (const field of ['episode', 'notice', 'busy']) {
     Object.assign(feed.ui, { [field]: 'visible' });
     assert.equal(all(render(), 'FAB').length, 0);
-    if (field === 'episode') assert.equal(list().contentContainerStyle.paddingBottom, 156);
+    if (field === 'episode') assert.equal(list().contentContainerStyle.paddingBottom, 168);
     Object.assign(feed.ui, { [field]: null });
   }
   list().onScroll({ nativeEvent: { contentOffset: { y: 55 } } });
   assert.equal(all(render(), 'FAB').length, 0);
   list().onScroll({ nativeEvent: { contentOffset: { y: 2 } } });
-  get(render(), 'FAB');
+  assert.equal(all(render(), 'FAB').length, 0);
 });
 
 test('local-only wins over queued and delivered status', () => {
@@ -1362,14 +1380,11 @@ test('tuner keeps all weight controls when switching between presets, custom tex
 test('the PDF jump control is between previous and next and paper reflow has direct appearance access', () => {
   const sample = { ...item('1', 'paper'), pdfUri: 'file:///paper.pdf' };
   const detail = mount('app/detail', 'ItemDetail', { item: sample });
-  assert.ok(all(detail.render({ id: '1' }), 'Btn').some((b) => b.label === 'Reading appearance'));
+  assert.equal(all(detail.render({ id: '1' }), 'Btn').some((b) => b.label === 'Reading appearance'), false);
   const pdf = mount('src/components/Reader', 'Reader', { styles: { header: { minHeight: 58 } } });
   const tree = pdf.render({ item: sample, page: 1, initial: -1 });
-  const dock = get(tree, 'Row');
-  assert.deepEqual(
-    Array.from(dock.children.slice(0, 3), (b: any) => b.props.label || b.props.accessibilityLabel),
-    ['Previous page', 'Go to page', 'Next page'],
-  );
+  assert.ok(all(tree, 'SegmentedBar').length >= 1);
+  assert.ok(all(tree, 'DockButton').some((b) => b.label === 'Ask page'));
 });
 
 for (const auto of [false, true]) {

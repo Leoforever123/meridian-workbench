@@ -40,7 +40,7 @@ export function readerScript(token: string, anchor: Anchor, reduce: boolean, aut
       if ('IntersectionObserver' in window) {
         observer = new IntersectionObserver(entries => {
           for (const entry of entries) if (entry.isIntersecting) requestImage(entry.target);
-        }, {rootMargin: '300px'});
+        }, {rootMargin: '480px'});
         images.forEach(button => observer.observe(button));
       } else images.forEach(requestImage);
     }

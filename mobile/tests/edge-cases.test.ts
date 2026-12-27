@@ -65,7 +65,7 @@ test('Reader saves a late digest without replacing or reopening the sheet', asyn
       .action();
     if (action === 'replace')
       all(tree, 'DockButton')
-        .find((b) => b.label === 'Style')!
+        .find((b) => b.label === 'More')!
         .action();
     if (action === 'close') owner.finishClose(owner.sheetId);
     if (action === 'closing') {
@@ -90,7 +90,7 @@ test('Reader saves a late digest without replacing or reopening the sheet', asyn
     } else {
       assert.equal(state().sheetId, before.sheetId, action);
       assert.equal(state().sheet, before.sheet, action);
-      if (action === 'replace') assert.equal(state().sheet.type, 'Appearance');
+      if (action === 'replace') assert.equal(state().sheet.type, 'Panel');
     }
   }
 });

@@ -13,6 +13,20 @@ const EMAIL_NOISE_PATTERNS = [
   /update subscription preferences/i,
 ];
 
+const PLAIN_TEXT_HTML_TAGS = new Set([
+  'html', 'head', 'body', 'div', 'span', 'p', 'a', 'img', 'picture', 'source', 'figure',
+  'figcaption', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col', 'pre',
+  'code', 'kbd', 'samp', 'var', 'blockquote', 'q', 'cite', 'strong', 'b', 'em', 'i', 'u', 's',
+  'del', 'ins', 'mark', 'small', 'sub', 'sup', 'br', 'hr', 'wbr', 'abbr', 'time', 'address',
+  'article', 'section', 'nav', 'aside', 'header', 'footer', 'main', 'hgroup', 'details',
+  'summary', 'dialog', 'form', 'input', 'button', 'select', 'option', 'optgroup', 'textarea',
+  'label', 'fieldset', 'legend', 'script', 'style', 'noscript', 'template', 'iframe', 'video',
+  'audio', 'track', 'canvas', 'svg', 'path', 'g', 'circle', 'rect', 'line', 'polyline',
+  'polygon', 'object', 'embed', 'param', 'link', 'meta', 'title', 'base', 'area', 'map', 'ruby',
+  'rt', 'rp', 'bdi', 'bdo', 'data', 'meter', 'progress', 'output', 'font', 'center', 'nobr',
+]);
+
 function createTurndown(): TurndownService {
   const td = new TurndownService({
     headingStyle: 'atx',
@@ -40,7 +54,12 @@ function createTurndown(): TurndownService {
 
 export function stripHtmlToPlainText(rawHtml: string): string {
   if (!rawHtml) return '';
-  const { document } = parseHTML(`<!doctype html><html><body>${rawHtml}</body></html>`);
+  const safeHtml = rawHtml.replace(/<\/?([a-zA-Z][\w:-]*)>/g, (full, name: string) =>
+    PLAIN_TEXT_HTML_TAGS.has(name.toLowerCase())
+      ? full
+      : `&lt;${full.slice(1, -1)}&gt;`
+  );
+  const { document } = parseHTML(`<!doctype html><html><body>${safeHtml}</body></html>`);
   for (const selector of ['script', 'style', 'noscript', 'iframe', 'svg']) {
     for (const el of document.querySelectorAll(selector)) {
       el.remove();
@@ -343,6 +362,43 @@ function sanitize(document: HtmlDocument, baseUrl?: string) {
         .map((td) => td.innerHTML)
         .join('\n');
       table.replaceWith(replacement);
+      continue;
+    }
+
+    // Blog and Cloudflare tables often use paragraphs and divs for cell layout.
+    // Flatten those wrappers before Turndown sees the cells so GFM receives text.
+    for (const cell of table.querySelectorAll('td, th')) {
+      const blocks = [...cell.querySelectorAll('p, div')].reverse();
+      for (const block of blocks) {
+        const parent = block.parentElement;
+        if (!parent) continue;
+        const previous = block.previousElementSibling;
+        if (previous && /^(?:P|DIV)$/i.test(previous.tagName))
+          parent.insertBefore(document.createElement('br'), block);
+        while (block.firstChild) parent.insertBefore(block.firstChild, block);
+        block.remove();
+      }
+    }
+
+    // Headerless data tables are still tables. Promote their first row so the
+    // GFM plugin emits a pipe table instead of preserving raw HTML.
+    if (!table.querySelector('th')) {
+      const firstRow = table.querySelector('tr');
+      if (firstRow) {
+        let thead = table.querySelector('thead');
+        if (!thead) {
+          thead = document.createElement('thead');
+          table.insertBefore(thead, table.firstChild);
+        }
+        firstRow.remove();
+        thead.insertBefore(firstRow, thead.firstChild);
+        for (const cell of [...firstRow.querySelectorAll('td')]) {
+          const header = document.createElement('th');
+          for (const attr of [...cell.attributes]) header.setAttribute(attr.name, attr.value);
+          header.append(...cell.childNodes);
+          cell.replaceWith(header);
+        }
+      }
     }
   }
   return playable;

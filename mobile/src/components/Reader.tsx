@@ -8,9 +8,13 @@ import Animated, {
   useSharedValue,
   useAnimatedStyle,
   withTiming,
+  withSequence,
+  withSpring,
   type SharedValue,
 } from 'react-native-reanimated';
-import { hapticMedium } from '../haptics';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { scheduleOnRN } from 'react-native-worklets';
+import { hapticMedium, hapticTick } from '../haptics';
 import { normalizeLinkedImages } from '../../../src/shared/linked-images';
 import { readerScript } from '../readerDocument';
 import { safeThumbnail } from '../thumbnail';
@@ -22,6 +26,7 @@ import { bundled } from '../theme/bundled';
 import {
   readerEvent,
   nextReaderItem,
+  prevReaderItem,
   type Source,
   cached,
   type Scope,
@@ -39,12 +44,15 @@ import { nextArticleLabels, exampleText, errorText, modeLabel, tagLabel, type Tr
 import {
   ChevronLeft,
   ChevronRight,
+  ArrowLeft,
+  Star,
   Translate,
   Ask,
   Sparkles,
   PdfIcon,
   FontIcon,
   Book,
+  MoreHorizontal,
 } from './icons';
 import { uid, store, cachePdf, generate, translate, blocks } from '../runtime';
 import {
@@ -61,15 +69,18 @@ import {
   styles,
 } from './ui';
 import { Assistant, Appearance } from './Assistant';
-import { InertialWheelPicker } from './interactions';
+import { CompletionButton, InertialWheelPicker } from './interactions';
+import { tokenizeReaderMath } from '../readerMath';
 const escape = (v: string) =>
   v
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;');
-function render(raw: string, tr: Tr, images: string[]) {
+export function render(raw: string, tr: Tr, images: string[]) {
   const renderer = new Renderer();
+  const renderTable = renderer.table.bind(renderer);
+  renderer.table = (token) => `<div class="table-wrap">${renderTable(token)}</div>`;
   renderer.html = ({ text }) => escape(text);
   const link = (href: string, label: string) =>
     parseStrictPublicHttpsUrl(href) ? '<a href="' + escape(href) + '">' + label + '</a>' : label;
@@ -88,23 +99,19 @@ function render(raw: string, tr: Tr, images: string[]) {
     const caption = tokens.map((t) => (t.type === 'image' ? '' : t.raw)).join('').trim();
     return figures + link(href, escape(caption || tr('打开链接', 'Open link')));
   };
-  if (/^```|^~~~/.test(raw)) return marked.parse(raw, { renderer, gfm: true, async: false });
-  const formulas: string[] = [];
-  const md = raw.replace(/(\$\$?)([^$]+?)\1/g, (_, d, tex) => {
-    const i = formulas.push(
-      katex.renderToString(tex, {
-        throwOnError: false,
-        trust: false,
-        maxExpand: 500,
-        maxSize: 15,
-        displayMode: d === '$$',
-      }),
-    );
-    return 'MERIDIANFORMULA' + i + 'END';
-  });
-  return marked
-    .parse(md, { renderer, gfm: true, async: false })
-    .replace(/MERIDIANFORMULA(\d+)END/g, (_, n) => formulas[Number(n) - 1] || '');
+  const tokenized = tokenizeReaderMath(raw, (tex, displayMode) =>
+    katex.renderToString(tex, {
+      throwOnError: false,
+      trust: false,
+      maxExpand: 500,
+      maxSize: 15,
+      displayMode,
+    }),
+  );
+  return tokenized.restore(
+    marked.parse(tokenized.markdown, { renderer, gfm: true, async: false }),
+    escape,
+  );
 }
 function Prose({
   item,
@@ -163,7 +170,7 @@ function Prose({
   const labels = nextArticleLabels(tr);
   const footer = nextItem
     ? `<button id="next-article" type="button">
-    <small>${labels.title} · ${escape(nextItem.sourceTitle || nextItem.platform || 'Meridian')}</small>
+    <small>${escape(labels.title)} · ${escape(nextItem.sourceTitle || nextItem.platform || 'Meridian')}</small>
     <strong>${escape(exampleText(nextItem, nextItem.title, tr))}</strong>
     <small data-release="${escape(labels.release)}">${labels.hint}</small></button>`
     : '';
@@ -225,9 +232,9 @@ function Prose({
         html: `<!doctype html><html lang="${language}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'nonce-${token}'"><style>
    ${bundled.math}
    *{box-sizing:border-box}html{-webkit-text-size-adjust:100%;background:${c.canvas};color:${c.ink}}body{font:${17 * scale * fontScale}px/1.68 ${serif ? 'Newsreader,Georgia,serif' : 'system-ui,sans-serif'};margin:0 auto;max-width:72ch;padding:58px 18px ${bottomPadding}px;overflow-wrap:anywhere}
-   h1{font-size:1.56em;line-height:1.25;letter-spacing:-.02em}h2{font-size:1.2em}button{min-height:48px;min-width:48px;font:.82em system-ui;color:${c.accent};background:${c.surfaceContainerHigh};border:0;border-radius:999px;padding:0 10px;align-self:flex-start}section{display:flow-root}section>p{margin:.58em 0}aside{padding:1px .8em;border-radius:18px;background:${c.surfaceContainer}}a{color:${c.accent}}pre,table,.katex-display{display:block;overflow:auto;max-width:100%}pre,td,th{background:${c.inset};padding:10px}table{white-space:nowrap;font-variant-numeric:tabular-nums;border-radius:14px;overflow:hidden}pre{font-size:.86em}
+   h1{font-size:1.56em;line-height:1.25;letter-spacing:-.02em}h2{font-size:1.2em}button{min-height:48px;min-width:48px;font:.82em system-ui;color:${c.accent};background:${c.surfaceContainerHigh};border:0;border-radius:999px;padding:0 10px;align-self:flex-start}section{display:flow-root}section>p{margin:.58em 0}aside{padding:1px .8em;border-radius:18px;background:${c.surfaceContainer}}a{color:${c.accent}}pre,.katex-display{display:block;overflow:auto;max-width:100%}pre,td,th{background:${c.inset};padding:10px}.table-wrap{overflow-x:auto;max-width:100%;border-radius:14px;margin:12px 0}.table-wrap table{width:100%;border-collapse:collapse;table-layout:auto;white-space:normal;font-variant-numeric:tabular-nums}th,td{min-width:88px;vertical-align:top;border-bottom:1px solid ${c.outlineVariant};padding:10px 12px}th{font-weight:700;text-align:left;background:${c.surfaceContainerHigh}}pre{font-size:.86em}
    img{display:block;max-width:100%;height:auto;border-radius:10px;margin:12px auto}
-   button[data-image]{margin:4px 8px 4px 0;max-width:100%}button[data-image]+a,img+a{display:inline-flex;align-items:center;min-height:48px}
+   ${allowRemoteImages ? `button[data-image]{display:flex;width:100%;min-height:132px;align-items:center;justify-content:center;border-radius:14px;background:${c.surfaceContainerLow};color:${c.meta};margin:12px 0;padding:12px}` : ''}button[data-image]+a,img+a{display:inline-flex;align-items:center;min-height:48px}
    header{font:.76em/1.5 system-ui;color:${c.meta}}header div{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}header span{padding:4px 7px;background:${c.soft};border-radius:999px;color:${c.onPrimaryContainer}}
    button[data-page]{display:inline-flex;align-items:center;gap:6px;padding:0 12px;min-height:34px;vertical-align:middle}
    #next-article{display:grid;width:100%;text-align:left;padding:16px;margin:32px 0 10px;gap:7px;color:${c.ink};font:inherit;border-radius:20px;overflow-wrap:anywhere}
@@ -435,6 +442,8 @@ export function Reader({
   initial,
   page,
   turn,
+  onBack,
+  onOpenMenu,
 }: {
   page: number;
   turn: (page: number) => void;
@@ -442,8 +451,10 @@ export function Reader({
   hide: React.Dispatch<React.SetStateAction<boolean>>;
   hidden: boolean;
   initial: number;
+  onBack?: () => void;
+  onOpenMenu?: () => void;
 }) {
-  const { c, show, showIfCurrent, close, toast, run, language, bump, tr, sheet, sheetId, reduce } =
+  const { c, show, showIfCurrent, close, toast, run, language, bump, tr, sheet, sheetId, reduce, revision, change } =
     useUI();
   const insets = useSafeAreaInsets();
   const showSummary = React.isValidElement(sheet) && sheet.key === 'summary:' + item.id;
@@ -452,12 +463,23 @@ export function Reader({
   const translatedItem =
     store.translation(item, language) ??
     (item.id === 'demo0' ? store.translation(item, 'zh-CN') : undefined);
+  const readerItems = store.all<Item>('items');
+  const readerSources = store.all<Source>('sources');
+  const nextItem = useMemo(() => nextReaderItem(item, readerItems, readerSources), [item.id, revision]);
+  const prevItem = useMemo(() => prevReaderItem(item, readerItems, readerSources), [item.id, revision]);
   const [mode, setMode] = useState<Mode>(initial >= 0 && translatedItem ? '双语对照' : '原文');
   const anchor = useRef<Anchor>({ index: initial, offsetRatio: 0, mode });
   const stack = useRef(new CitationStack());
   const { width } = useWindowDimensions();
   const progress = useSharedValue(0);
+  const starPop = useSharedValue(1);
+  const starDock = useAnimatedStyle(() => ({ transform: [{ scale: starPop.value }] }));
   const [dockHeight, setDockHeight] = useState(0);
+  const [finishingDone, setFinishingDone] = useState(false);
+  const finishingDoneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (finishingDoneTimer.current) clearTimeout(finishingDoneTimer.current);
+  }, []);
   const bottomPadding = dockHeight + insets.bottom + 48;
   const maskHeight = hidden ? insets.bottom + 14 : bottomPadding;
   const fadeEnd = (hidden ? 14 : 44) / maskHeight;
@@ -630,11 +652,11 @@ export function Reader({
     );
   }
   const dock = {
-    marginHorizontal: 16,
+    marginHorizontal: 12,
     marginBottom: insets.bottom + 10,
     padding: 4,
     minHeight: 56,
-    borderRadius: 999,
+    borderRadius: 26,
     backgroundColor: c.surfaceContainerHigh,
     elevation: 4,
     shadowColor: c.onSurface,
@@ -650,22 +672,7 @@ export function Reader({
   }));
   if (page && item.pdfUri?.startsWith('file:///'))
     return (
-      <View style={{ flex: 1, paddingTop: styles.header.minHeight }}>
-        <SegmentedBar
-          items={columns.map((label, i) => ({
-            key: String(i),
-            label,
-            icon: (
-              [
-                'book-open-page-variant-outline',
-                'page-layout-sidebar-left',
-                'page-layout-sidebar-right',
-              ] as const
-            )[i],
-          }))}
-          activeKey={String(column)}
-          onSelect={(key) => view(Number(key))}
-        />
+      <View style={{ flex: 1, paddingVertical: 6, paddingTop: styles.header.minHeight + 6, backgroundColor: c.surfaceContainer }}>
         <View
           onLayout={(e) => size(e.nativeEvent.layout.width)}
           style={{ flex: 1, marginHorizontal: 8, borderRadius: 16, overflow: 'hidden' }}
@@ -696,7 +703,23 @@ export function Reader({
             />
           </View>
         </View>
+        <SegmentedBar
+          items={columns.map((label, i) => ({
+            key: String(i),
+            label,
+            icon: (
+              [
+                'book-open-page-variant-outline',
+                'page-layout-sidebar-left',
+                'page-layout-sidebar-right',
+              ] as const
+            )[i],
+          }))}
+          activeKey={String(column)}
+          onSelect={(key) => view(Number(key))}
+        />
         <Row style={{ ...dock, marginTop: 14 }}>
+          {onBack && <DockButton icon={ArrowLeft} label={tr('返回', 'Back')} action={onBack} />}
           <Btn
             iconOnly
             icon={ChevronLeft}
@@ -763,6 +786,46 @@ export function Reader({
         }
       />,
     );
+  const cycleTranslation = () => {
+    if (!translatedItem) return translation();
+    const order: Mode[] = ['原文', '双语对照', '译文'];
+    const next = order[(order.indexOf(mode) + 1) % order.length];
+    choose(next);
+    toast(modeLabel(next, tr));
+  };
+  const complete = () => {
+    const latest = store.get(item.id) ?? item;
+    setFinishingDone(true);
+    if (finishingDoneTimer.current) clearTimeout(finishingDoneTimer.current);
+    finishingDoneTimer.current = setTimeout(() => {
+      finishingDoneTimer.current = null;
+      setFinishingDone(false);
+    }, 620);
+    if (latest.desktopQueueState === 'queued') change(latest, 'desktopQueueState', 'completed');
+    else change(latest, 'isRead', true);
+  };
+  const stepReader = (delta: number) => {
+    const target = delta > 0 ? nextItem : prevItem;
+    if (!target) return;
+    void hapticTick(reduce);
+    toast(delta > 0 ? tr('下一篇', 'Next') : tr('上一篇', 'Previous'));
+    router.replace({ pathname: '/detail', params: { id: target.id } });
+  };
+  const dockSwipe = Gesture.Pan()
+    .activeOffsetX([-28, 28])
+    .failOffsetY([-18, 18])
+    .onEnd((event, success) => {
+      if (!success || Math.abs(event.translationX) < 28) return;
+      scheduleOnRN(stepReader, event.translationX < 0 ? 1 : -1);
+    });
+  const showMore = () =>
+    show(
+      <Panel title={tr('外观与更多', 'Style & More')}>
+        <Line icon="format-size" label={tr('阅读外观', 'Reading appearance')} action={() => show(<Appearance />)} />
+        {paper && <Line icon="file-download-outline" label={tr('打开 PDF', 'Open PDF')} action={() => void pdf()} />}
+        {onOpenMenu && <Line icon="dots-horizontal" label={tr('更多操作', 'More actions')} action={onOpenMenu} />}
+      </Panel>,
+    );
   return (
     <>
       {dockHeight > 0 && (
@@ -790,6 +853,7 @@ export function Reader({
         locations={[0, fadeEnd * 0.78, fadeEnd]}
         style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: maskHeight }}
       />
+      <GestureDetector gesture={dockSwipe}>
       <Animated.View
         onLayout={(e) => setDockHeight(e.nativeEvent.layout.height)}
         style={[
@@ -801,28 +865,61 @@ export function Reader({
         accessibilityElementsHidden={hidden}
         importantForAccessibility={hidden ? 'no-hide-descendants' : 'auto'}
       >
-        <View
-          pointerEvents="none"
-          style={{
-            marginHorizontal: 22,
-            marginTop: 6,
-            marginBottom: 2,
-            height: 3,
-            borderRadius: 999,
-            backgroundColor: c.surfaceContainerHighest,
-            overflow: 'hidden',
-          }}
-        >
-          <Animated.View
-            style={[{ height: 3, borderRadius: 999, backgroundColor: c.primary }, fill]}
+        <Row style={{ minHeight: 34, alignItems: 'center', gap: 8, paddingHorizontal: 10, marginTop: 4 }}>
+          <View
+            pointerEvents="none"
+            style={{
+              flex: 1,
+              height: 3,
+              borderRadius: 999,
+              backgroundColor: c.surfaceContainerHighest,
+              overflow: 'hidden',
+            }}
+          >
+            <Animated.View
+              style={[{ height: 3, borderRadius: 999, backgroundColor: c.primary }, fill]}
+            />
+          </View>
+          {(prevItem || nextItem) && (
+            <T shrink center size={11} color={c.meta}>
+              {tr('← 滑动切篇 →', 'Swipe dock for prev / next')}
+            </T>
+          )}
+          {(item.desktopQueueState === 'queued' || finishingDone) && (
+            <CompletionButton
+              label={tr('标记已看', 'Mark Done')}
+              action={complete}
+              completed={item.desktopQueueState === 'completed' || finishingDone}
+              resetAfter={false}
+              style={{ flexShrink: 1, minWidth: 0, alignSelf: 'center' }}
+            />
+          )}
+        </Row>
+        <Row style={{ width: '100%', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+          <DockButton
+            icon={ArrowLeft}
+            label={tr('返回', 'Back')}
+            action={onBack ?? (() => router.back())}
+            style={{ flex: 1, minWidth: 0 }}
           />
-        </View>
-        <Row>
+          <Animated.View style={[{ flex: 1, minWidth: 0 }, starDock]}>
+            <DockButton
+              icon={Star}
+              label={item.isStarred ? tr('取消星标', 'Unstar') : tr('星标', 'Star')}
+              active={!!item.isStarred}
+              action={() => {
+                starPop.value = reduce ? 1 : withSequence(withSpring(1.18), withSpring(1));
+                change(store.get(item.id) ?? item, 'isStarred', !item.isStarred);
+              }}
+              style={{ flex: 1, minWidth: 0 }}
+            />
+          </Animated.View>
           <DockButton
             icon={Sparkles}
             active={showSummary}
             label={tr('摘要', 'Summary')}
             action={summary}
+            style={{ flex: 1, minWidth: 0 }}
           />
           <DockButton
             icon={Translate}
@@ -834,17 +931,26 @@ export function Reader({
                 : tr('翻译', 'Translate')
             }
             active={!!translatedItem && mode !== '原文'}
-            action={translation}
+            action={cycleTranslation}
+            onLongPress={translation}
+            style={{ flex: 1, minWidth: 0 }}
           />
-          <DockButton icon={Ask} label={tr('助手', 'Ask')} action={() => ask()} />
           <DockButton
-            icon={paper ? PdfIcon : FontIcon}
+            icon={Ask}
+            label={tr('助手', 'Ask')}
+            action={() => ask()}
+            style={{ flex: 1, minWidth: 0 }}
+          />
+          <DockButton
+            icon={MoreHorizontal}
             disabled={loading}
-            label={paper ? (loading ? tr('获取中', 'Loading') : 'PDF') : tr('外观', 'Style')}
-            action={() => (paper ? pdf() : show(<Appearance />))}
+            label={tr('更多', 'More')}
+            action={showMore}
+            style={{ flex: 1, minWidth: 0 }}
           />
         </Row>
       </Animated.View>
+      </GestureDetector>
     </>
   );
 }

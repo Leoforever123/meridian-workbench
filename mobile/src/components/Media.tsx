@@ -36,6 +36,10 @@ import {
   Sparkles,
   GlyphIcon,
   type Glyph,
+  ArrowLeft,
+  Star,
+  StarOutline,
+  MoreHorizontal,
 } from './icons';
 import Slider from '@react-native-community/slider';
 import {
@@ -53,7 +57,7 @@ import {
   type Provenance,
 } from '../model';
 import { session, store, generate, translate } from '../runtime';
-import { T, Btn, Row, Field, styles, useUI, Panel, ScalePressable } from './ui';
+import { T, Btn, Row, Field, styles, useUI, Panel, ScalePressable, DockButton } from './ui';
 import { Assistant } from './Assistant';
 import { InertialWheelPicker } from './interactions';
 const AnimatedPager = Animated.createAnimatedComponent(PagerView);
@@ -273,9 +277,9 @@ function Transcript({
     </>
   );
 }
-export function Podcast({ item }: { item: Item }) {
+export function Podcast({ item, onBack, onOpenMenu }: { item: Item; onBack?: () => void; onOpenMenu?: () => void }) {
   const insets = useSafeAreaInsets();
-  const { c, episode, play, audio, show, run, language, tr, scale } = useUI();
+  const { c, episode, play, audio, show, run, language, tr, scale, change } = useUI();
   const { width, fontScale } = useWindowDimensions();
   const narrow = width < 354 || scale * fontScale > 1.1;
   const pager = usePager();
@@ -291,11 +295,6 @@ export function Podcast({ item }: { item: Item }) {
   const [liveTranslation, setTranslation] = useState<{ language: string; tag: Provenance }>();
   return (
     <>
-      <Tabs
-        icons={['closed-caption-outline', 'text-box-outline', 'creation']}
-        tabs={[tr('字幕', 'Transcript'), tr('说明', 'Notes'), tr('摘要', 'Summary')]}
-        pager={pager}
-      />
       <AnimatedPager {...pager.props}>
         {[0, 1, 2].map((page) => (
           <View key={page} collapsable={false}>
@@ -382,6 +381,11 @@ export function Podcast({ item }: { item: Item }) {
           </View>
         ))}
       </AnimatedPager>
+      <Tabs
+        icons={['closed-caption-outline', 'text-box-outline', 'creation']}
+        tabs={[tr('字幕', 'Transcript'), tr('说明', 'Notes'), tr('摘要', 'Summary')]}
+        pager={pager}
+      />
       <View
         style={{
           paddingHorizontal: 16,
@@ -405,7 +409,7 @@ export function Podcast({ item }: { item: Item }) {
           />
           <T size={12}>{clock(duration)}</T>
         </Row>
-        <Row style={{ gap: 4 }}>
+        <Row style={{ alignItems: 'center' }}>
           <View style={{ flex: 1, alignItems: 'flex-start' }}>
             <ScalePressable
               accessibilityLabel={
@@ -427,11 +431,12 @@ export function Podcast({ item }: { item: Item }) {
               </T>
             </ScalePressable>
           </View>
-          <Row style={{ gap: 8 }}>
+          <Row style={{ gap: 12, alignItems: 'center' }}>
             <Btn
               icon={Rewind}
               iconOnly
               active
+              tonal
               label={tr('后退 15 秒', 'Rewind 15 seconds')}
               action={() => seek(time - 15)}
             />
@@ -455,6 +460,7 @@ export function Podcast({ item }: { item: Item }) {
               icon={Forward}
               iconOnly
               active
+              tonal
               label={tr('快进 30 秒', 'Forward 30 seconds')}
               action={() => seek(time + 30)}
             />
@@ -480,6 +486,11 @@ export function Podcast({ item }: { item: Item }) {
               }
             />
           </View>
+        </Row>
+        <Row style={{ marginTop: 6, gap: 4 }}>
+          {onBack && <DockButton icon={ArrowLeft} label={tr('返回', 'Back')} action={onBack} />}
+          <DockButton icon={item.isStarred ? Star : StarOutline} label={tr('星标', 'Star')} active={!!item.isStarred} action={() => change(store.get(item.id) ?? item, 'isStarred', !(store.get(item.id) ?? item).isStarred)} />
+          {onOpenMenu && <DockButton icon={MoreHorizontal} label={tr('更多', 'More')} action={onOpenMenu} />}
         </Row>
       </View>
     </>
@@ -647,9 +658,9 @@ function Embed({
     />
   );
 }
-export function Video({ item, resolvedStart }: { item: Item; resolvedStart?: number }) {
+export function Video({ item, resolvedStart, onBack, onOpenMenu }: { item: Item; resolvedStart?: number; onBack?: () => void; onOpenMenu?: () => void }) {
   const insets = useSafeAreaInsets();
-  const { c, scale, pause, pref, tr, run, busy } = useUI();
+  const { c, scale, pause, pref, tr, run, busy, change } = useUI();
   const { width, fontScale, height: windowHeight } = useWindowDimensions();
   const pager = usePager();
   const { index, go } = pager;
@@ -919,13 +930,6 @@ export function Video({ item, resolvedStart }: { item: Item; resolvedStart?: num
           )}
         </View>
       )}
-      <View onLayout={(e) => setTabs(e.nativeEvent.layout.height)}>
-        <Tabs
-          icons={['creation', 'note-text-outline', 'message-text-outline']}
-          tabs={[tr('看点', 'Highlights'), tr('字幕笔记', 'Notes'), tr('问助手', 'Ask')]}
-          pager={pager}
-        />
-      </View>
       <View style={{ flex: 1, paddingBottom: insets.bottom, backgroundColor: c.surface }}>
         <AnimatedPager {...pager.props} scrollEnabled={!editing} keyboardDismissMode="on-drag">
           {[0, 1].map((page) => (
@@ -1045,6 +1049,18 @@ export function Video({ item, resolvedStart }: { item: Item; resolvedStart?: num
           </View>
         </AnimatedPager>
       </View>
+      <View onLayout={(e) => setTabs(e.nativeEvent.layout.height)}>
+        <Tabs
+          icons={['creation', 'note-text-outline', 'message-text-outline']}
+          tabs={[tr('看点', 'Highlights'), tr('字幕笔记', 'Notes'), tr('问助手', 'Ask')]}
+          pager={pager}
+        />
+      </View>
+      <Row style={{ paddingHorizontal: 12, paddingBottom: insets.bottom + 8, gap: 4, backgroundColor: c.surfaceContainer }}>
+        {onBack && <DockButton icon={ArrowLeft} label={tr('返回', 'Back')} action={onBack} />}
+        <DockButton icon={item.isStarred ? Star : StarOutline} label={tr('星标', 'Star')} active={!!item.isStarred} action={() => change(store.get(item.id) ?? item, 'isStarred', !(store.get(item.id) ?? item).isStarred)} />
+        {onOpenMenu && <DockButton icon={MoreHorizontal} label={tr('更多', 'More')} action={onOpenMenu} />}
+      </Row>
     </View>
   );
 }

@@ -8,6 +8,9 @@ const interactions = readFileSync(new URL('../src/components/interactions.tsx', 
 const ui = readFileSync(new URL('../src/components/ui.tsx', import.meta.url), 'utf8');
 const media = readFileSync(new URL('../src/components/Media.tsx', import.meta.url), 'utf8');
 const detail = readFileSync(new URL('../app/detail.tsx', import.meta.url), 'utf8');
+const settings = readFileSync(new URL('../app/settings.tsx', import.meta.url), 'utf8');
+const reader = readFileSync(new URL('../src/components/Reader.tsx', import.meta.url), 'utf8');
+const stream = readFileSync(new URL('../src/components/Stream.tsx', import.meta.url), 'utf8');
 const home = readFileSync(new URL('../app/index.tsx', import.meta.url), 'utf8');
 const manage = readFileSync(new URL('../src/components/Manage.tsx', import.meta.url), 'utf8');
 const preferences = readFileSync(new URL('../src/components/Preferences.tsx', import.meta.url), 'utf8');
@@ -35,17 +38,10 @@ test('completion actions hold their affordance through the finish animation', ()
   assert.match(interactions, /\}, 620\)/);
   assert.match(interactions, /if \(finishTimer\.current\) clearTimeout\(finishTimer\.current\)/);
 
-  assert.match(detail, /const \{[^}]*revision[^}]*\} = useUI\(\)/);
   assert.match(detail, /const current = store\.get\(item\.id\) \?\? item/);
-  assert.match(detail, /const \[finishingDoneId, setFinishingDoneId\] = useState<string \| null>\(null\)/);
-  assert.match(detail, /item\.desktopQueueState === 'queued' \|\| finishingDoneId === item\.id/);
-  assert.match(detail, /completed=\{item\.desktopQueueState !== 'queued'\}/);
-  assert.match(detail, /completed=\{!queued \|\| finishingDone\}/);
-  assert.match(detail, /change\(current, 'desktopQueueState', 'completed'\)/);
-  assert.match(detail, /setFinishingDoneId\(item\.id\)/);
-  assert.match(detail, /\}, 620\)/);
-  assert.match(detail, /if \(finishTimer\.current\) clearTimeout\(finishTimer\.current\)/);
-  assert.match(detail, /if \(finishDoneTimer\.current\) clearTimeout\(finishDoneTimer\.current\)/);
+  assert.match(detail, /CircularRevealViewport/);
+  assert.match(detail, /routeProgress/);
+  assert.match(detail, /duration: 220/);
 
   assert.match(manage, /const openTimer = useRef<ReturnType<typeof setTimeout> \| null>\(null\)/);
   assert.match(manage, /if \(reduce\) open\(item\.id\)/);
@@ -133,7 +129,51 @@ test('round 3 root overlay and transcript contracts stay in place', () => {
   assert.match(interactions, /strokeWidth=\{2\.2\}/);
   assert.match(preferences, /pressOriginRef\.current = \{ x: event\.nativeEvent\.pageX, y: event\.nativeEvent\.pageY \}/);
   assert.match(preferences, /triggerReveal\(origin\.x, origin\.y, c\.canvas\)/);
-  assert.match(home, /triggerReveal\(pressOriginRef\.current\.x, pressOriginRef\.current\.y, c\.secondaryContainer\)/);
+  assert.match(home, /CircularRevealViewport/);
+  assert.doesNotMatch(home, /triggerReveal\(pressOriginRef/);
+});
+
+test('thumb-first controls expose category, filter, and bilingual cycles', () => {
+  assert.match(readFileSync(new URL('../src/components/Stream.tsx', import.meta.url), 'utf8'), /BottomThumbDeck/);
+  assert.match(readFileSync(new URL('../src/components/Stream.tsx', import.meta.url), 'utf8'), /filter === '全部' \? '未读' : filter === '未读' \? '已星标' : '全部'/);
+  assert.match(readFileSync(new URL('../src/components/Reader.tsx', import.meta.url), 'utf8'), /const order: Mode\[\] = \['原文', '双语对照', '译文'\]/);
+  assert.match(readFileSync(new URL('../src/components/Reader.tsx', import.meta.url), 'utf8'), /onLongPress=\{translation\}/);
+});
+
+test('reader dock is fixed-width, gesture-owned, and uses the short More label', () => {
+  const dockStart = reader.indexOf('<GestureDetector gesture={dockSwipe}>');
+  const dockEnd = reader.indexOf('</GestureDetector>', dockStart);
+  const dock = reader.slice(dockStart, dockEnd);
+  assert.doesNotMatch(dock, /<ScrollView\b/);
+  assert.match(dock, /label=\{tr\('更多', 'More'\)\}/);
+  assert.match(dock, /style=\{\{ flex: 1, minWidth: 0 \}\}/);
+  assert.match(dock, /Swipe dock for prev \/ next/);
+  assert.match(reader, /table-wrap/);
+});
+
+test('edge back excludes the reader bottom dock and completion back paths have a fallback', () => {
+  assert.match(ui, /excludeBottom = 0/);
+  assert.doesNotMatch(ui, /\.onTouchesDown\([\s\S]*?stateManager\.activate\(\)/);
+  assert.match(ui, /bottom: -excludeBottom/);
+  assert.match(ui, /touch\.y >= containerHeight\.value - excludeBottom/);
+  assert.match(detail, /excludeBottom=\{132\}/);
+  assert.match(detail, /BackHandler\.addEventListener\('hardwareBackPress'/);
+  assert.match(settings, /BackHandler\.addEventListener\('hardwareBackPress'/);
+  assert.match(detail, /finished === false/);
+  assert.match(settings, /finished === false/);
+  assert.match(detail, /\}, 260\)/);
+  assert.match(settings, /\}, 260\)/);
+});
+
+test('stream category ownership leaves the list and rail unwrapped', () => {
+  const listStart = stream.indexOf('<Animated.View\n        onLayout');
+  const listEnd = stream.indexOf('</Animated.View>', listStart);
+  const listRegion = stream.slice(listStart, listEnd);
+  const listOnly = listRegion.slice(0, listRegion.indexOf('ListEmptyComponent'));
+  assert.doesNotMatch(listOnly, /GestureDetector gesture=\{createCategoryGesture\(\)\}/);
+  const railStart = stream.indexOf('contentContainerStyle={{ paddingHorizontal: 4, gap: 6 }');
+  assert.ok(railStart >= 0);
+  assert.match(stream.slice(railStart - 120, railStart + 800), /borderRadius: 999/);
 });
 
 test('seed formula renders as one clean KaTeX expression', () => {

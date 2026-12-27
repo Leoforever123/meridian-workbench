@@ -23,6 +23,7 @@ import Animated, {
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
+import type { SharedValue } from 'react-native-reanimated';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Svg, { Circle, G, Path, Rect } from 'react-native-svg';
 import { scheduleOnRN } from 'react-native-worklets';
@@ -44,6 +45,122 @@ const AnimatedPath = Animated.createAnimatedComponent(Path);
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
 const CHECK_LENGTH = 48;
+
+/**
+ * Keeps a mounted viewport in place while a circular aperture grows from the
+ * user's finger to the full screen. Every per-frame value is a transform or
+ * opacity on the UI thread, so the content never causes a Yoga relayout.
+ */
+export function CircularRevealViewport({
+  active,
+  origin,
+  progress,
+  rimColor,
+  width: widthProp,
+  height: heightProp,
+  children,
+}: {
+  active: boolean;
+  origin: { x: number; y: number };
+  progress: SharedValue<number>;
+  rimColor?: string;
+  width?: number;
+  height?: number;
+  children: React.ReactNode;
+}) {
+  const { c, reduce } = useUI();
+  const window = useWindowDimensions();
+  const width = widthProp ?? window.width;
+  const height = heightProp ?? window.height;
+  const outerStyle = useAnimatedStyle(() => {
+    const x0 = Math.max(0, Math.min(width, origin.x));
+    const y0 = Math.max(0, Math.min(height, origin.y));
+    const rMax = Math.max(1, Math.hypot(Math.max(x0, width - x0), Math.max(y0, height - y0)));
+    const minScale = Math.min(0.16, Math.max(0.025, 28 / rMax));
+    const clipped = active && !reduce && progress.value < 0.999;
+    const s = clipped ? minScale + (1 - minScale) * Math.max(0, Math.min(1, progress.value)) : 1;
+    return clipped
+      ? {
+          position: 'absolute' as const,
+          left: x0 - rMax,
+          top: y0 - rMax,
+          width: 2 * rMax,
+          height: 2 * rMax,
+          borderRadius: rMax,
+          overflow: 'hidden' as const,
+          transform: [{ scale: s }],
+        }
+      : {
+          position: 'relative' as const,
+          left: 0,
+          top: 0,
+          width: '100%' as const,
+          height: '100%' as const,
+          borderRadius: 0,
+          overflow: 'visible' as const,
+          transform: [{ scale: 1 }],
+        };
+  });
+  const innerStyle = useAnimatedStyle(() => {
+    const x0 = Math.max(0, Math.min(width, origin.x));
+    const y0 = Math.max(0, Math.min(height, origin.y));
+    const rMax = Math.max(1, Math.hypot(Math.max(x0, width - x0), Math.max(y0, height - y0)));
+    const minScale = Math.min(0.16, Math.max(0.025, 28 / rMax));
+    const clipped = active && !reduce && progress.value < 0.999;
+    const s = clipped ? minScale + (1 - minScale) * Math.max(0, Math.min(1, progress.value)) : 1;
+    return clipped
+      ? {
+          position: 'absolute' as const,
+          left: rMax - x0,
+          top: rMax - y0,
+          width,
+          height,
+          transform: [
+            { translateX: (width / 2 - x0) * (1 / s - 1) },
+            { translateY: (height / 2 - y0) * (1 / s - 1) },
+            { scale: 1 / s },
+          ],
+        }
+      : {
+          position: 'relative' as const,
+          left: 0,
+          top: 0,
+          width: '100%' as const,
+          height: '100%' as const,
+          transform: [{ translateX: 0 }, { translateY: 0 }, { scale: 1 }],
+        };
+  });
+  const rimStyle = useAnimatedStyle(() => {
+    const x0 = Math.max(0, Math.min(width, origin.x));
+    const y0 = Math.max(0, Math.min(height, origin.y));
+    const rMax = Math.max(1, Math.hypot(Math.max(x0, width - x0), Math.max(y0, height - y0)));
+    const minScale = Math.min(0.16, Math.max(0.025, 28 / rMax));
+    const clipped = active && !reduce && progress.value < 0.999;
+    const s = clipped ? minScale + (1 - minScale) * Math.max(0, Math.min(1, progress.value)) : 1;
+    return clipped
+      ? {
+          position: 'absolute' as const,
+          left: x0 - rMax,
+          top: y0 - rMax,
+          width: 2 * rMax,
+          height: 2 * rMax,
+          borderRadius: rMax,
+          borderWidth: 2,
+          borderColor: rimColor ?? c.primary,
+          opacity: interpolate(progress.value, [0, 0.75, 1], [0.85, 0.55, 0]),
+          transform: [{ scale: s }],
+        }
+      : { opacity: 0 };
+  });
+  return (
+    <View style={styles.fill}>
+      <Animated.View style={outerStyle}>
+        <Animated.View style={innerStyle}>{children}</Animated.View>
+      </Animated.View>
+      <Animated.View pointerEvents="none" style={rimStyle} />
+    </View>
+  );
+}
 
 export type CompletionButtonProps = {
   label: string;
@@ -387,23 +504,61 @@ export function StackedHighlightsDeck({
   onAsk?: () => void;
   onRefresh?: () => void;
 }) {
-  const { c, tr, reduce } = useUI();
+  const { c, tr, reduce, recordPressOrigin } = useUI();
   const [expanded, setExpanded] = useState(false);
+  const [activeCardIndex, setActiveCardIndex] = useState(0);
+  const leadOffset = useSharedValue(0);
+  const leadMotion = useAnimatedStyle(() => ({
+    transform: [{ translateX: leadOffset.value }],
+  }));
   const toggle = () => {
     setExpanded((value) => !value);
     void hapticTick(reduce);
   };
   if (!list.length) return null;
   const cards = list.slice(0, 4);
+  const lead = cards[activeCardIndex % cards.length] ?? cards[0];
+  const cycle = (delta: number) => {
+    if (expanded || cards.length < 2) return;
+    setActiveCardIndex((current) => (current + delta + cards.length) % cards.length);
+    void hapticTick(reduce);
+  };
+  const pan = Gesture.Pan()
+    .enabled(!expanded && cards.length > 1)
+    .activeOffsetX([-22, 22])
+    .failOffsetY([-16, 16])
+    .onUpdate((event) => {
+      leadOffset.value = reduce ? 0 : rubberBand(event.translationX, 220, 0.25);
+    })
+    .onEnd((event, success) => {
+      if (!success || Math.abs(event.translationX) < 22) return;
+      const delta = event.translationX < 0 ? 1 : -1;
+      if (reduce) {
+        scheduleOnRN(cycle, delta);
+        return;
+      }
+      leadOffset.value = withSpring(delta > 0 ? -28 : 28, SPRING_SNAPPY, (finished) => {
+        if (!finished) return;
+        scheduleOnRN(cycle, delta);
+        leadOffset.value = withSpring(0, SPRING_SNAPPY);
+      });
+    });
   return (
+    <GestureDetector gesture={pan}>
     <View style={[styles.deckWrap, { paddingBottom: expanded ? Math.max(0, cards.length * 8) : cards.length > 2 ? 14 : cards.length > 1 ? 7 : 0 }]}>
       <View style={[styles.deckBack, { backgroundColor: c.surfaceContainerHigh, transform: [{ translateY: 14 }, { scaleX: 0.92 }] }]} />
       {cards.length > 1 && <View style={[styles.deckBack, { backgroundColor: c.surfaceContainerHighest, transform: [{ translateY: 7 }, { scaleX: 0.96 }] }]} />}
       <View style={[styles.deckFront, { backgroundColor: c.secondaryContainer }]}>
         <View style={styles.deckTitleRow}>
-          <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={toggle} style={styles.deckHeaderMain}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded }}
+            onPressIn={(event) => recordPressOrigin(event.nativeEvent.pageX, event.nativeEvent.pageY)}
+            onPress={toggle}
+            style={styles.deckHeaderMain}
+          >
             <Text style={[styles.deckTitle, { color: c.onSecondaryContainer }]}>✦ {tr('核心看点', 'Highlights')}</Text>
-            <Text style={[styles.deckBadge, { color: c.onSecondaryContainer }]}>{list.length} · {expanded ? tr('收起', 'Collapse') : tr('展开', 'Expand')}</Text>
+            <Text style={[styles.deckBadge, { color: c.onSecondaryContainer }]}>{expanded ? tr('收起', 'Collapse') : `${activeCardIndex + 1}/${cards.length} · ${tr('横滑切换', 'Swipe')}`}</Text>
           </Pressable>
           <View style={styles.deckActions}>
             <Pressable accessibilityRole="button" accessibilityLabel={tr('追问', 'Ask')} onPress={onAsk} hitSlop={8}>
@@ -414,23 +569,34 @@ export function StackedHighlightsDeck({
             </Pressable>
           </View>
         </View>
-        <Pressable accessibilityRole="button" onPress={toggle}>
-          <Text style={[styles.deckLead, { color: c.onSecondaryContainer }]} numberOfLines={expanded ? 3 : 2}>
-            {exampleText(list[0], list[0].summaryText || list[0].title, tr)}
-          </Text>
+        <Pressable
+          accessibilityRole="button"
+          onPressIn={(event) => recordPressOrigin(event.nativeEvent.pageX, event.nativeEvent.pageY)}
+          onPress={toggle}
+        >
+          <Animated.View style={leadMotion}>
+            <Text style={[styles.deckLead, { color: c.onSecondaryContainer }]} numberOfLines={expanded ? 3 : 2}>
+              {exampleText(lead, lead.summaryText || lead.title, tr)}
+            </Text>
+          </Animated.View>
         </Pressable>
       </View>
       {expanded && cards.map((item, index) => <DeckCard key={item.id} item={item} index={index} expanded reduce={reduce} onOpen={onOpen} />)}
     </View>
+    </GestureDetector>
   );
 }
 
 function DeckCard({ item, index, expanded, reduce, onOpen }: { item: Item; index: number; expanded: boolean; reduce: boolean; onOpen?: (item: Item) => void }) {
-  const { c, tr } = useUI();
+  const { c, tr, recordPressOrigin } = useUI();
   const fanStyle = useDeckCardStyle(index, expanded, reduce);
   return (
     <Animated.View style={[styles.deckCard, { backgroundColor: c.surfaceContainerLow }, fanStyle]}>
-      <Pressable onPress={() => onOpen?.(item)} style={styles.deckCardPress}>
+      <Pressable
+        onPressIn={(event) => recordPressOrigin(event.nativeEvent.pageX, event.nativeEvent.pageY)}
+        onPress={() => onOpen?.(item)}
+        style={styles.deckCardPress}
+      >
         <Text style={[styles.deckIndex, { backgroundColor: c.primary, color: c.onPrimary }]}>[{index + 1}]</Text>
         <View style={styles.deckCardCopy}>
           <Text style={[styles.deckSource, { color: c.onSurfaceVariant }]} numberOfLines={1}>{item.sourceTitle || item.platform || tr('收录', 'Captured')}</Text>
@@ -682,6 +848,7 @@ export function CircularRevealOverlay({ visible, origin, color, haloColor, onFin
 }
 
 const styles = StyleSheet.create({
+  fill: { flex: 1 },
   completion: { minHeight: 48, minWidth: 48, borderRadius: 24, overflow: 'visible', alignSelf: 'flex-start' },
   completionPress: { minHeight: 48, height: 48, paddingHorizontal: 18, borderRadius: 24, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, overflow: 'visible' },
   completionSvg: { position: 'absolute', left: '50%', top: '50%', marginLeft: -48, marginTop: -48, overflow: 'visible' },

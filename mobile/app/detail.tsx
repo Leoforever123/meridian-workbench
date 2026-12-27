@@ -1,8 +1,9 @@
 import { parseStrictPublicHttpsUrl } from '../../src/shared/url-policy';
 import { hubTitle } from '../src/library';
 import React, { useState, useEffect, useRef } from 'react';
-import { Linking, Platform, Share } from 'react-native';
+import { BackHandler, Linking, Platform, Share } from 'react-native';
 import Animated, {
+  Easing,
   useAnimatedStyle,
   useSharedValue,
   withTiming,
@@ -11,7 +12,8 @@ import Animated, {
 } from 'react-native-reanimated';
 import { SPRING_POP } from '../src/motion';
 import { hapticLight } from '../src/haptics';
-import { router, Stack, useLocalSearchParams } from 'expo-router';
+import { scheduleOnRN } from 'react-native-worklets';
+import { router, Stack, useIsFocused, useLocalSearchParams } from 'expo-router';
 import { FontIcon, ArrowLeft, Star, StarOutline, MoreHorizontal } from '../src/components/icons';
 import { store, bridge, session } from '../src/runtime';
 import { content, type Item, type Source, type Hub, clock } from '../src/model';
@@ -31,8 +33,8 @@ import {
 import { Reader } from '../src/components/Reader';
 import { Video, Podcast } from '../src/components/Media';
 import { Appearance } from '../src/components/Assistant';
-import { CompletionButton } from '../src/components/interactions';
-function Menu({ item }: { item: Item }) {
+import { CircularRevealViewport, CompletionButton } from '../src/components/interactions';
+export function Menu({ item }: { item: Item }) {
   const { show, close, change, bump, toast, tr, reduce, revision } = useUI();
   const current = store.get(item.id) ?? item;
   const source = store.all<Source>('sources').find((s) => s.id === current.sourceId);
@@ -181,13 +183,17 @@ export default function Detail() {
   return <ItemDetail key={id} id={id} block={block} />;
 }
 function ItemDetail({ id, block }: { id: string; block?: string }) {
-  const { c, change, show, episode, bump, toast, close, revision, tr, reduce } = useUI();
+  const { c, change, show, episode, bump, toast, close, revision, tr, reduce, routeOrigin, sheet } = useUI();
   const item = React.useMemo(() => store.get(id), [id, revision]);
   const [hidden, hide] = useState(false);
   const [pdfPage, turn] = useState(0);
   const [finishingDoneId, setFinishingDoneId] = useState<string | null>(null);
   const finishDoneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const backGestureEnabled = pdfPage === 0;
+  const routeProgress = useSharedValue(reduce ? 1 : 0);
+  const backStarted = useRef(false);
+  const backFallback = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focused = useIsFocused();
   const reading = item?.medium !== 'audio' && item?.medium !== 'video';
   const paper = item ? ['paper', 'document'].includes(item.medium) : false;
   const concealed = reading && !pdfPage && hidden;
@@ -237,10 +243,45 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
         </Panel>,
       );
   }, [id]);
+  useEffect(() => {
+    routeProgress.value = reduce ? 1 : withTiming(1, { duration: 320, easing: Easing.bezier(0.22, 1, 0.36, 1) });
+  }, [reduce]);
   useEffect(() => () => {
     if (finishDoneTimer.current) clearTimeout(finishDoneTimer.current);
+    if (backFallback.current) clearTimeout(backFallback.current);
   }, []);
-  const back = () => (router.canGoBack() ? router.back() : router.replace('/'));
+  const navigateBack = () => {
+    if (backFallback.current) {
+      clearTimeout(backFallback.current);
+      backFallback.current = null;
+    }
+    backStarted.current = false;
+    router.canGoBack() ? router.back() : router.replace('/');
+  };
+  const back = () => {
+    if (backStarted.current) return;
+    backStarted.current = true;
+    if (reduce) {
+      navigateBack();
+      return;
+    }
+    if (backFallback.current) clearTimeout(backFallback.current);
+    backFallback.current = setTimeout(() => {
+      backFallback.current = null;
+      navigateBack();
+    }, 260);
+    routeProgress.value = withTiming(0, { duration: 220, easing: Easing.bezier(0.22, 1, 0.36, 1) }, (finished) => {
+      if (finished === false || finished) scheduleOnRN(navigateBack);
+    });
+  };
+  useEffect(() => {
+    if (!focused || !backGestureEnabled || !!sheet) return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      back();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [focused, backGestureEnabled, sheet, reduce]);
   if (!item)
     return (
       <Screen>
@@ -248,11 +289,12 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
       </Screen>
     );
   return (
+    <CircularRevealViewport active origin={routeOrigin ?? { x: 180, y: 640 }} progress={routeProgress} rimColor={c.primary}>
     <Screen>
       <Stack.Screen options={{ gestureEnabled: backGestureEnabled }} />
-      <EdgeBack edge={28} enabled={Platform.OS === 'android' && backGestureEnabled} back={back}>
+      <EdgeBack enabled={backGestureEnabled} excludeBottom={132} back={back}>
         <Animated.View
-          pointerEvents={concealed ? 'none' : 'auto'}
+          pointerEvents="none"
           accessibilityElementsHidden={concealed}
           importantForAccessibility={concealed ? 'no-hide-descendants' : 'auto'}
           style={[
@@ -262,69 +304,10 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
           ]}
         >
           <Row style={{ ...styles.header, gap: 4 }}>
-            <Btn compact label={tr('返回', 'Back')} iconOnly icon={ArrowLeft} action={back} />
             <SourceAvatar item={item} />
-            <T flex size={14} lines={1} bold>
+            <T flex size={13} lines={1} color={c.sub}>
               {item.sourceTitle || item.platform || 'Meridian'}
             </T>
-            {episode?.id !== id && <AudioPill compact />}
-            {paper && !pdfPage && (
-              <Btn
-                compact
-                iconOnly
-                label={tr('阅读外观', 'Reading appearance')}
-                icon={FontIcon}
-                action={() => show(<Appearance />)}
-              />
-            )}
-            <Btn
-              compact
-              iconOnly
-              icon={item.isStarred ? Star : StarOutline}
-              iconStyle={star}
-              label={item.isStarred ? tr('取消星标', 'Unstar') : tr('星标', 'Star')}
-              active={!!item.isStarred}
-              action={() => {
-                if (!reduce)
-                  scale.value = withSequence(
-                    withSpring(1.24, SPRING_POP),
-                    withSpring(1, SPRING_POP),
-                  );
-                void hapticLight(reduce);
-                const latest = store.get(item.id) ?? item;
-                change(latest, 'isStarred', !latest.isStarred);
-              }}
-            />
-            {(item.desktopQueueState === 'queued' || finishingDoneId === item.id) && (
-              <CompletionButton
-                label={tr('标记已看', 'Mark Done')}
-                action={() => {
-                  if (reduce) {
-                    if (finishDoneTimer.current) clearTimeout(finishDoneTimer.current);
-                    finishDoneTimer.current = null;
-                    setFinishingDoneId(null);
-                    change(store.get(item.id) ?? item, 'desktopQueueState', 'completed');
-                    return;
-                  }
-                  setFinishingDoneId(item.id);
-                  if (finishDoneTimer.current) clearTimeout(finishDoneTimer.current);
-                  finishDoneTimer.current = setTimeout(() => {
-                    finishDoneTimer.current = null;
-                    setFinishingDoneId((current) => (current === item.id ? null : current));
-                  }, 620);
-                  change(store.get(item.id) ?? item, 'desktopQueueState', 'completed');
-                }}
-                completed={item.desktopQueueState !== 'queued'}
-                resetAfter={false}
-              />
-            )}
-            <Btn
-              compact
-              iconOnly
-              icon={MoreHorizontal}
-              label={tr('更多', 'More')}
-              action={() => show(<Menu item={item} />)}
-            />
           </Row>
         </Animated.View>
         {item.medium === 'video' ? (
@@ -332,9 +315,11 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
             key={item.id + ':' + (resolution?.position ?? 'initial')}
             item={item}
             resolvedStart={resolution?.id === item.id ? resolution.position : undefined}
+            onBack={back}
+            onOpenMenu={() => show(<Menu item={item} />)}
           />
         ) : item.medium === 'audio' ? (
-          <Podcast item={item} />
+          <Podcast item={item} onBack={back} onOpenMenu={() => show(<Menu item={item} />)} />
         ) : (
           <Reader
             page={pdfPage}
@@ -343,9 +328,12 @@ function ItemDetail({ id, block }: { id: string; block?: string }) {
             hide={hide}
             hidden={concealed}
             initial={block ? Number(block) : -1}
+            onBack={back}
+            onOpenMenu={() => show(<Menu item={item} />)}
           />
         )}
       </EdgeBack>
     </Screen>
+    </CircularRevealViewport>
   );
 }

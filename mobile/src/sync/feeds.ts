@@ -4,6 +4,7 @@ import { request } from './request';
 import { XMLParser } from 'fast-xml-parser';
 import { canonicalUrl, extract, fingerprint, type Source, type Item } from '../model';
 import type { Store } from '../db/store';
+import { decodeHtmlEntities, htmlToMarkdown, htmlToPlainText } from '../html';
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -13,45 +14,7 @@ const parser = new XMLParser({
 });
 const array = <T>(value: T | T[] | undefined): T[] =>
   !value ? [] : Array.isArray(value) ? value : [value];
-const clean = (s: any) =>
-  String(s?.['#text'] ?? s ?? '')
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/\s+/g, ' ')
-    .trim();
 export { publicUrl };
-// Standalone mobile feeds have no DOM. Keep image positions when stripping
-// HTML, without ever passing publisher markup to the reader WebView.
-function articleText(value: unknown, base: string) {
-  const raw = String((value as { '#text'?: string })?.['#text'] ?? value ?? '');
-  const parts = raw.split(/(<img\b[^<>]*>)/i);
-  return parts
-    .map((part, i) => {
-      if (i % 2 === 0) return clean(part);
-      const attrs = new Map<string, string>();
-      for (const m of part.matchAll(/\s([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g))
-        attrs.set(m[1].toLowerCase(), m[2] ?? m[3] ?? m[4]);
-      if (['width', 'height'].some((k) => /^[012](px)?$/.test(attrs.get(k) ?? ''))) return '';
-      for (const key of ['data-src', 'data-original', 'data-lazy-src', 'src']) {
-        const src = attrs.get(key)?.replace(/&amp;/g, '&');
-        if (!src || /(?:pixel|beacon|1x1|spacer\.gif)/i.test(src)) continue;
-        try {
-          const url = publicUrl(src, base).replaceAll('(', '%28').replaceAll(')', '%29');
-          const alt = (attrs.get('alt') ?? '').replace(/[\[\]\\\r\n]/g, '');
-          return '![' + alt + '](' + url + ')';
-        } catch {
-          // A lazy-loaded image may still have a usable fallback.
-        }
-      }
-      return '';
-    })
-    .filter(Boolean)
-    .join('\n\n')
-    .slice(0, 120000);
-}
 const redirectStatuses = [301, 302, 303, 307, 308];
 
 async function mediaHeaders(url: string, method: 'HEAD' | 'GET') {
@@ -127,7 +90,7 @@ export function parseFeed(text: string, source: Source): Item[] {
       const links = array<any>(row.link);
       const href = links.find((l) => l?.['@rel'] === 'alternate') ?? links[0];
       const raw = row.url || href?.['@href'] || href || row.id;
-      const link = String(raw?.['#text'] ?? raw ?? '').replace(/&amp;/g, '&');
+      const link = decodeHtmlEntities(String(raw?.['#text'] ?? raw ?? ''));
       const url = canonicalUrl(base ? publicUrl(link, base) : publicUrl(link));
       const enclosure =
         row.enclosure?.['@url'] ??
@@ -154,7 +117,7 @@ export function parseFeed(text: string, source: Source): Item[] {
         row.content_text ||
         row.description ||
         row.summary;
-      const body = articleText(rawBody, url);
+      const body = htmlToMarkdown(rawBody, url).slice(0, 120000);
       const time = Date.parse(row.date_published || row.pubDate || row.published || row.updated);
       const arxiv = /^https:\/\/(?:www\.)?arxiv\.org\/abs\//i.test(url);
       const pdf = arxiv ? url.replace('/abs/', '/pdf/') : /\.pdf$/.test(url) ? url : row.pdfUrl;
@@ -166,7 +129,7 @@ export function parseFeed(text: string, source: Source): Item[] {
           : audio
             ? 'audio'
             : 'article';
-      const title = clean(row.title) || url;
+      const title = htmlToPlainText(row.title) || url;
       return [
         {
           id: 'feed-' + fingerprint(url),
@@ -177,9 +140,9 @@ export function parseFeed(text: string, source: Source): Item[] {
           revision: 1,
           contentMd: body,
           medium,
-          summaryText: extract(clean(rawBody).slice(0, 120000), 1),
+          summaryText: extract(htmlToPlainText(rawBody).slice(0, 120000), 1),
           publishedAt: new Date(Number.isFinite(time) ? time : Date.now()).toISOString(),
-          author: clean(array<any>(row.author)[0]?.name || row['dc:creator']),
+          author: htmlToPlainText(array<any>(row.author)[0]?.name || row['dc:creator']),
           mediaUrl: audio,
           thumbnailUrl,
           durationSec,

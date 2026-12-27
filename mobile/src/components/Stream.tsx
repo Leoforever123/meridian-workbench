@@ -1,15 +1,13 @@
 import {
   Badge as PaperBadge,
   Chip,
-  FAB,
   ProgressBar,
-  Searchbar,
   Surface,
 } from 'react-native-paper';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeThumbnail } from '../thumbnail';
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { View, Pressable, ScrollView, FlatList, StyleSheet, Alert } from 'react-native';
 import Animated, {
   useAnimatedStyle,
@@ -34,6 +32,7 @@ import {
 import { hapticLight, hapticMedium, hapticTick } from '../haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { exampleText, itemCount, selectedLabel, shortDate, localized, viewLabel } from '../i18n';
+import { hubTitle } from '../library';
 import {
   Check,
   ChevronDown,
@@ -48,6 +47,7 @@ import {
   MoreHorizontal,
   Star,
   RefreshCw,
+  ArrowLeft,
 } from './icons';
 import { type Item, type Source, type Hub, clock } from '../model';
 import { store, cachePdf } from '../runtime';
@@ -160,7 +160,7 @@ export function Card({
   toggle?: (id: string) => void;
   why?: string;
 }) {
-  const { c, tr, language, open, show, close, change, revision, reduce, desktopSwipe } = useUI();
+  const { c, tr, language, open, show, close, change, revision, reduce, desktopSwipe, recordPressOrigin } = useUI();
   const progress = React.useMemo(() => store.progress(item.id), [item, revision]);
   const read = () => {
     const latest = store.get(item.id);
@@ -474,6 +474,7 @@ export function Card({
                 gap: 8,
                 backgroundColor: pressed ? c.surfaceContainerHigh : undefined,
               })}
+              onPressIn={(event) => recordPressOrigin(event.nativeEvent.pageX, event.nativeEvent.pageY)}
               onLongPress={selectItem}
               onPress={() => {
                 if (isTrayOpen) return closeTray();
@@ -734,6 +735,7 @@ export function Stream({
   select,
   hub,
   header,
+  onBack,
 }: {
   items: Item[];
   sources: Source[];
@@ -741,9 +743,10 @@ export function Stream({
   select: (ids?: string[]) => void;
   hub?: Hub;
   header?: React.ReactNode;
+  onBack?: () => void;
 }) {
   const insets = useSafeAreaInsets();
-  const { c, show, open, run, pref, tr, language, reduce, notice, busy, episode, change, bump } = useUI();
+  const { c, show, open, run, pref, tr, language, reduce, notice, busy, episode, change, bump, recordPressOrigin } = useUI();
   const [listY, setListY] = useState<number>();
   const [scrollingDown, setScrollingDown] = useState(false);
   const previousY = useRef(0);
@@ -755,6 +758,7 @@ export function Stream({
   const [filters, setFilters] = useState(false);
   const [timelineMode, setTimelineMode] = useState(false);
   const [timelineIndex, setTimelineIndex] = useState(0);
+  const [categorySlide, setCategorySlide] = useState(0);
   const [known, accept] = useState(() => new Set(items.map((i) => i.id)));
   const ref = useRef<FlatList<Item>>(null);
   const scope = hub?.id ?? view;
@@ -794,6 +798,7 @@ export function Stream({
   const visible = filtered.filter((i) => known.has(i.id));
   const progressTotal = rows.length;
   const progressCompleted = rows.filter((i) => i.isRead || i.desktopQueueState === 'completed').length;
+  const unreadInView = rows.filter((i) => !i.isRead && i.desktopQueueState !== 'completed').length;
   const markAllComplete = async () => {
     for (const item of rows) {
       const latest = store.get(item.id);
@@ -827,110 +832,48 @@ export function Stream({
     ref.current?.scrollToOffset({ offset: 0, animated: false });
   };
 
+  const stepCategory = (delta: -1 | 1) => {
+    if (hub || selected) return;
+    const index = Math.max(0, viewChips.findIndex(([key]) => key === view));
+    const next = Math.max(0, Math.min(viewChips.length - 1, index + delta));
+    if (next === index) return;
+    setCategorySlide((current) => current + delta);
+    void hapticTick(reduce);
+    switchView(viewChips[next][0]);
+  };
+
   const tray = useCardTray(hub ? 32 : 24);
   React.useEffect(tray.closeTrays, [selected, view, venue, filter]);
   const papers = view === '论文';
-  const slide = useDirectionalSlide(
-    viewChips.findIndex(([key]) => view === key) * venues.length + venues.indexOf(venue),
-  );
+  const slide = useDirectionalSlide(categorySlide);
   const capture = () => show(<Search />, true);
   const prompt = tr('搜索内容或粘贴链接…', 'Search or paste link…');
+  const createCategoryGesture = () =>
+    Gesture.Pan()
+      .enabled(!hub && !selected)
+      .activeOffsetX([-26, 26])
+      .failOffsetY([-18, 18])
+      .onEnd((event, success) => {
+        if (!success || Math.abs(event.translationX) < 26) return;
+        scheduleOnRN(stepCategory, event.translationX < 0 ? 1 : -1);
+      });
   return (
     <>
       {selected ? (
         <SelectionHeader selected={selected} select={select} />
       ) : (
-        !hub && (
-          <>
-            <Surface
-              elevation={0}
-              style={{
-                marginHorizontal: 14,
-                marginTop: 6,
-                marginBottom: 4,
-                borderRadius: 999,
-                backgroundColor: c.surfaceContainerHigh,
-              }}
-            >
-              <Row>
-                <Pressable
-                  accessibilityRole="search"
-                  accessibilityLabel={prompt}
-                  onPress={capture}
-                  style={({ pressed }) => ({ flex: 1, opacity: pressed ? 0.65 : 1 })}
-                >
-                  <View
-                    pointerEvents="none"
-                    importantForAccessibility="no-hide-descendants"
-                    accessibilityElementsHidden
-                  >
-                    <Searchbar
-                      value=""
-                      editable={false}
-                      placeholder={prompt}
-                      icon="magnify"
-                      elevation={0}
-                      style={{
-                        height: 50,
-                        borderRadius: 999,
-                        backgroundColor: c.surfaceContainerHigh,
-                      }}
-                      inputStyle={{ minHeight: 50, fontSize: 14, paddingHorizontal: 0 }}
-                    />
-                  </View>
-                </Pressable>
-                <Btn
-                  iconOnly
-                  icon={Filter}
-                  label={tr('筛选', 'Filter') + ' · ' + viewLabel(filter, tr)}
-                  active={filters || filter !== '全部'}
-                  action={() => {
-                    if (filter !== '全部') {
-                      only('全部');
-                      setFilters(false);
-                    } else setFilters(!filters);
-                  }}
-                />
-                <Btn
-                  iconOnly
-                  icon={timelineMode ? AgendaIcon : TimelineIcon}
-                  label={tr('切换时间轴视图', 'Toggle timeline view')}
-                  active={timelineMode}
-                  action={() => setTimelineMode((value) => !value)}
-                />
-                <SettingsButton />
-              </Row>
-            </Surface>
-            {(filters || filter !== '全部') && (
-              <ChipRail
-                items={[
-                  ['全部', 'view-list-outline'],
-                  ['未读', 'email-mark-as-unread'],
-                  ['已星标', 'star'],
-                ]}
-                active={filter}
-                select={(v) => {
-                  only(v);
-                  setFilters(false);
-                  ref.current?.scrollToOffset({ offset: 0, animated: false });
-                }}
-              />
-            )}
-            <ChipRail items={viewChips} active={view} select={switchView} />
-            {papers && (
-              <Animated.View entering={reduce ? undefined : FadeInDown.duration(160)}>
-                <ChipRail
-                  items={venues.map((v) => [v === '全部' ? '全部论文' : v, 'school-outline'])}
-                  active={venue === '全部' ? '全部论文' : venue}
-                  select={(v) => {
-                    choose(v === '全部论文' ? '全部' : v);
-                    ref.current?.scrollToOffset({ offset: 0, animated: false });
-                  }}
-                />
-              </Animated.View>
-            )}
-          </>
-        )
+        <GestureDetector gesture={createCategoryGesture()}>
+          <View style={{ paddingHorizontal: 18, paddingTop: 14, paddingBottom: 4 }}>
+            <T serif bold size={28} color={c.ink}>
+              {hub ? hubTitle(hub, tr) : viewLabel(view, tr)}
+            </T>
+            <T size={13} color={c.sub}>
+              {tr(unreadInView + ' 篇未读', unreadInView + ' unread')}
+              {filter !== '全部' ? ' · ' + viewLabel(filter, tr) : ''}
+              {' · ' + tr('左右滑切分类 · 下拉同步', 'Swipe categories · Pull to sync')}
+            </T>
+          </View>
+        </GestureDetector>
       )}
       {!!fresh.length && listY !== undefined && (
         <Animated.View
@@ -992,6 +935,7 @@ export function Stream({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`${stamp} ${item.title}`}
+                  onPressIn={(event) => recordPressOrigin(event.nativeEvent.pageX, event.nativeEvent.pageY)}
                   onPress={() => open(item.id)}
                   style={({ pressed }) => ({
                     height: 74,
@@ -1025,7 +969,7 @@ export function Stream({
             }
           }}
           contentContainerStyle={{
-            paddingBottom: (episode ? 156 : 104) + (selected || hub ? insets.bottom : 0),
+            paddingBottom: 168 + insets.bottom,
             paddingLeft: timelineMode ? 14 : 0,
           }}
           data={visible}
@@ -1081,11 +1025,11 @@ export function Stream({
             <>
               {header}
 
-              {!selected && view === '今天' && progressTotal > 0 && (
+              {!selected && progressTotal > 0 && (
                 <TriageProgressCard
                   completedCount={progressCompleted}
                   totalCount={progressTotal}
-                  label={tr('今天', 'Today')}
+                  label={hub ? hubTitle(hub, tr) : viewLabel(view, tr)}
                   actionLabel={tr('全部已读', 'Mark all read')}
                   onComplete={markAllComplete}
                 />
@@ -1104,43 +1048,231 @@ export function Stream({
                   <Btn label={tr('关闭', 'Close')} action={() => hide(true)} />
                 </Row>
               )}
-              {!selected && <Highlights items={visible} scope={scope} refresh={refresh} />}
+              {!selected && (hub || view === '今天' || view === '全部') && (
+                <Highlights items={visible} scope={scope} refresh={refresh} />
+              )}
             </>
           }
           ListEmptyComponent={
-            <Panel
-              title={
-                rows.length
-                  ? tr('筛选范围已清空', 'No matches')
-                  : items.length
-                    ? tr('当前视图没有内容', 'Nothing in this view')
-                    : tr('本机尚未完成首次同步', 'First sync pending')
-              }
-            >
-              <T>{localized(store.pref('publicState', '尚未刷新'), tr)}</T>
-              <Btn label={tr('查看全部', 'View all')} action={() => switchView('全部')} />
-              <Btn label={tr('立即同步公开源', 'Sync public feeds now')} action={refresh} />
-            </Panel>
+            <GestureDetector gesture={createCategoryGesture()}>
+              <View>
+                <Panel
+                  title={
+                    rows.length
+                      ? tr('筛选范围已清空', 'No matches')
+                      : items.length
+                        ? tr('当前视图没有内容', 'Nothing in this view')
+                        : tr('本机尚未完成首次同步', 'First sync pending')
+                  }
+                >
+                  <T>{localized(store.pref('publicState', '尚未刷新'), tr)}</T>
+                  <Btn label={tr('查看全部', 'View all')} action={() => switchView('全部')} />
+                  <Btn label={tr('立即同步公开源', 'Sync public feeds now')} action={refresh} />
+                </Panel>
+              </View>
+            </GestureDetector>
           }
         />}
       </Animated.View>
-      {!hub && !selected && !episode && !notice && !busy && !scrollingDown && (
-        <FAB
-          icon="plus"
-          accessibilityLabel={tr('添加订阅或收录链接', 'Add subscription or save link')}
-          onPress={capture}
-          color={c.onPrimaryContainer}
-          style={{
-            position: 'absolute',
-            bottom: 28,
-            right: 16,
-            borderRadius: 18,
-            backgroundColor: c.primaryContainer,
+      {!selected && (
+        <BottomThumbDeck
+          hub={hub}
+          onBack={onBack}
+          papers={papers}
+          venues={venues}
+          venue={venue}
+          chooseVenue={(value) => {
+            choose(value);
+            ref.current?.scrollToOffset({ offset: 0, animated: false });
           }}
+          view={view}
+          filter={filter}
+          timelineMode={timelineMode}
+          onTimeline={() => setTimelineMode((value) => !value)}
+          onFilter={() => {
+            const next = filter === '全部' ? '未读' : filter === '未读' ? '已星标' : '全部';
+            only(next);
+            ref.current?.scrollToOffset({ offset: 0, animated: false });
+            void hapticTick(reduce);
+          }}
+          onCapture={capture}
+          onView={switchView}
+          viewChips={viewChips}
+          onStep={stepCategory}
         />
       )}
     </>
   );
+}
+
+function BottomThumbDeck({
+  hub,
+  onBack,
+  papers,
+  venues,
+  venue,
+  chooseVenue,
+  view,
+  filter,
+  timelineMode,
+  onTimeline,
+  onFilter,
+  onCapture,
+  onView,
+  viewChips,
+  onStep,
+}: {
+  hub?: Hub;
+  onBack?: () => void;
+  papers: boolean;
+  venues: string[];
+  venue: string;
+  chooseVenue: (value: string) => void;
+  view: string;
+  filter: string;
+  timelineMode: boolean;
+  onTimeline: () => void;
+  onFilter: () => void;
+  onCapture: () => void;
+  onView: (value: string) => void;
+  viewChips: [string, Glyph][];
+  onStep: (delta: -1 | 1) => void;
+}) {
+  const { c, tr, scale, reduce } = useUI();
+  const railRef = useRef<any>(null);
+  useEffect(() => {
+    const index = viewChips.findIndex(([key]) => key === view);
+    if (index >= 0) railRef.current?.scrollTo({ x: Math.max(0, index * 86 - 32), animated: !reduce });
+  }, [view, reduce, viewChips]);
+  const swipe = Gesture.Pan()
+    .enabled(!hub)
+    .activeOffsetX([-26, 26])
+    .failOffsetY([-18, 18])
+    .onEnd((event, success) => {
+      if (!success || Math.abs(event.translationX) < 26) return;
+      scheduleOnRN(onStep, event.translationX < 0 ? 1 : -1);
+    });
+  const filterIcon: Glyph = filter === '未读' ? 'email-mark-as-unread' : filter === '已星标' ? 'star' : 'view-list-outline';
+  const filterLabel = filter === '全部' ? tr('筛选', 'Filter') : filter === '未读' ? tr('未读', 'Unread') : tr('已星标', 'Starred');
+  return (
+    <View pointerEvents="box-none" style={{ position: 'absolute', left: 0, right: 0, bottom: 0 }}>
+      <LinearGradient
+        pointerEvents="none"
+        colors={[c.canvas + '00', c.canvas + 'D8', c.canvas]}
+        locations={[0, 0.58, 1]}
+        style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 196 }}
+      />
+      <View
+        style={{
+          marginHorizontal: 10,
+          marginBottom: 8,
+          borderRadius: 24,
+          backgroundColor: c.surfaceContainerHigh,
+          paddingVertical: 6,
+          paddingHorizontal: 8,
+          gap: 6,
+        }}
+      >
+        {hub && onBack ? (
+          <Btn compact tonal icon={ArrowLeft} label={tr('返回', 'Back')} action={onBack} />
+        ) : null}
+        {papers && !hub && (
+          <View style={{ borderRadius: 999, overflow: 'hidden' }}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 4, gap: 6 }}>
+              {venues.map((value) => {
+                const active = venue === value;
+                return (
+                  <Chip
+                    key={value}
+                    selected={active}
+                    showSelectedCheck={false}
+                    onPress={() => chooseVenue(value)}
+                    style={{ minHeight: 34, borderRadius: 999, backgroundColor: active ? c.secondaryContainer : c.surfaceContainer }}
+                    textStyle={{ color: active ? c.onSecondaryContainer : c.onSurfaceVariant, fontSize: 12 * scale, marginHorizontal: 8 }}
+                  >
+                    {value === '全部' ? tr('全部论文', 'All papers') : value}
+                  </Chip>
+                );
+              })}
+            </ScrollView>
+          </View>
+        )}
+        {!hub && (
+          <View style={{ borderRadius: 999, overflow: 'hidden' }}>
+            <ScrollView
+              ref={railRef}
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ paddingHorizontal: 4, gap: 6, minHeight: 40, alignItems: 'center' }}
+            >
+              {viewChips.map(([key, icon]) => {
+                const active = key === view;
+                const color = active ? c.onSecondaryContainer : c.onSurfaceVariant;
+                return (
+                  <ScalePressable
+                    key={key}
+                    hitSlop={6}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
+                    accessibilityLabel={viewLabel(key, tr)}
+                    onPress={() => onView(key)}
+                    style={{
+                      minHeight: 40,
+                      paddingHorizontal: 12,
+                      borderRadius: 999,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                      backgroundColor: active ? c.secondaryContainer : c.surfaceContainer,
+                    }}
+                  >
+                    <GlyphIcon name={icon} color={color} size={17} />
+                    <T size={13 * scale} color={color} bold={active}>
+                      {viewLabel(key, tr)}
+                    </T>
+                  </ScalePressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        )}
+        {!hub && (
+          <GestureDetector gesture={swipe}>
+            <Row style={{ gap: 6, minHeight: 44 }}>
+              <ScalePressable
+                accessibilityRole="search"
+                accessibilityLabel={promptForThumb(tr)}
+                onPress={onCapture}
+                style={{ flex: 1, minHeight: 44, paddingHorizontal: 12, borderRadius: 999, backgroundColor: c.surfaceContainerHighest, flexDirection: 'row', alignItems: 'center', gap: 6 }}
+              >
+                <GlyphIcon name="magnify" color={c.onSurfaceVariant} size={18} />
+                <T shrink size={13} color={c.onSurfaceVariant}>{promptForThumb(tr)}</T>
+              </ScalePressable>
+              <Btn
+                compact
+                tonal
+                active={filter !== '全部'}
+                icon={() => <GlyphIcon name={filterIcon} color={filter !== '全部' ? c.onSecondaryContainer : c.onSurface} size={18} />}
+                label={filterLabel}
+                action={onFilter}
+              />
+              <Btn
+                iconOnly
+                active={timelineMode}
+                icon={timelineMode ? AgendaIcon : TimelineIcon}
+                label={tr('切换时间轴视图', 'Toggle timeline view')}
+                action={onTimeline}
+              />
+              <SettingsButton />
+            </Row>
+          </GestureDetector>
+        )}
+      </View>
+    </View>
+  );
+}
+function promptForThumb(tr: ReturnType<typeof useUI>['tr']) {
+  return tr('搜索或收录…', 'Search or save…');
 }
 export function Research({ ids, done }: { ids: string[]; done: () => void }) {
   const { c, show, bump, tr } = useUI();

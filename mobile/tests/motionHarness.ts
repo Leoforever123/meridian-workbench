@@ -9,6 +9,7 @@ import * as i18n from '../src/i18n';
 import * as model from '../src/model';
 import * as motion from '../src/motion';
 import * as readerDocument from '../src/readerDocument';
+import * as readerMath from '../src/readerMath';
 import * as library from '../src/library';
 import * as discovery from '../src/discovery';
 import { themes } from '../src/theme/tokens';
@@ -215,6 +216,7 @@ export function mount(file: string, name: string, options: Props = {}) {
     'expo-image': { Image: 'Image' },
     tokens: { themes },
     readerDocument,
+    readerMath,
     marked,
     library,
     discovery,

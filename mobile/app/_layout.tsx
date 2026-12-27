@@ -11,10 +11,29 @@ function Navigation() {
         headerShown: false,
         gestureEnabled: true,
         fullScreenGestureEnabled: false,
-        animation: reduce ? 'none' : 'slide_from_right',
-        animationDuration: 230,
+        animation: 'none',
       }}
-    />
+    >
+      <Stack.Screen name="index" options={{ headerShown: false }} />
+      <Stack.Screen
+        name="detail"
+        options={{
+          headerShown: false,
+          presentation: 'transparentModal',
+          animation: 'none',
+          contentStyle: { backgroundColor: 'transparent' },
+        }}
+      />
+      <Stack.Screen
+        name="settings"
+        options={{
+          headerShown: false,
+          presentation: 'transparentModal',
+          animation: 'none',
+          contentStyle: { backgroundColor: 'transparent' },
+        }}
+      />
+    </Stack>
   );
 }
 export default function Layout() {

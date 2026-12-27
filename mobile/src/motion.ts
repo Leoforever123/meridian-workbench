@@ -116,6 +116,46 @@ export function circularRevealRadius(
   return Math.hypot(Math.max(x, width - x), Math.max(y, height - y));
 }
 
+/** Pure geometry shared by motion tests and the reveal viewport contract. */
+export function circularRevealViewportGeometry(
+  width: number,
+  height: number,
+  originX: number,
+  originY: number,
+  progress: number,
+) {
+  const x = Math.max(0, Math.min(width, originX));
+  const y = Math.max(0, Math.min(height, originY));
+  const rMax = Math.max(1, Math.hypot(Math.max(x, width - x), Math.max(y, height - y)));
+  const minScale = Math.min(0.16, Math.max(0.025, 28 / rMax));
+  const t = Math.max(0, Math.min(1, progress));
+  const scale = minScale + (1 - minScale) * t;
+  const translateX = (width / 2 - x) * (1 / scale - 1);
+  const translateY = (height / 2 - y) * (1 / scale - 1);
+  return {
+    x,
+    y,
+    rMax,
+    minScale,
+    scale,
+    radius: rMax * scale,
+    translateX,
+    translateY,
+    map(pointX: number, pointY: number) {
+      // Inner content is inverse-scaled around the viewport center, then
+      // shifted so the outer aperture's scale remains anchored at the press.
+      const innerX = width / 2 + (pointX - width / 2) / scale + translateX;
+      const innerY = height / 2 + (pointY - height / 2) / scale + translateY;
+      const outerX = rMax - x + innerX;
+      const outerY = rMax - y + innerY;
+      return {
+        x: x + scale * (outerX - rMax),
+        y: y + scale * (outerY - rMax),
+      };
+    },
+  };
+}
+
 /** Stable progress values shared by the ring, odometer, and capsule wash. */
 export function triageProgress(completedCount: number, totalCount: number) {
   'worklet';

@@ -53,6 +53,7 @@ import Animated, {
   FadeOutDown,
   useReducedMotion,
   Easing,
+  interpolate,
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 import {
@@ -151,6 +152,8 @@ function useController(Pair: PairScreen) {
   const [miniStackHeight, setMiniStackHeight] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [reveal, setReveal] = useState<{ x: number; y: number; color: string; nonce: number }>();
+  const lastPressOrigin = useRef<{ x: number; y: number } | undefined>(undefined);
+  const [routeOrigin, setRouteOrigin] = useState<{ x: number; y: number }>();
   const [reduce, setReduce] = useState(useReducedMotion());
   const audio = useAudioPlayer(null, { updateInterval: 500 });
   const pendingAudio = useRef<{ remove: () => void } | null>(null);
@@ -187,8 +190,16 @@ function useController(Pair: PairScreen) {
       working('');
     }
   };
-  const open = (id: string, block?: number) => {
+  const recordPressOrigin = React.useCallback((x: number, y: number) => {
+    const next = { x, y };
+    lastPressOrigin.current = next;
+    setRouteOrigin(next);
+  }, []);
+  const open = (id: string, block?: number, origin?: { x: number; y: number }) => {
     close();
+    const next = origin ?? lastPressOrigin.current ?? { x: windowSize.width / 2, y: windowSize.height * 0.65 };
+    lastPressOrigin.current = next;
+    setRouteOrigin(next);
     router.push({ pathname: '/detail', params: { id, ...(block === undefined ? {} : { block }) } });
   };
   const nav = useRootNavigationState();
@@ -415,6 +426,8 @@ function useController(Pair: PairScreen) {
     pref,
     run,
     open,
+    recordPressOrigin,
+    routeOrigin,
     cite,
     change,
     episode,
@@ -1010,13 +1023,15 @@ export function useDirectionalSlide(index: number) {
 
 export function EdgeBack({
   children,
-  edge,
+  edge = 88,
+  excludeBottom = 0,
   back,
   enabled = true,
   slideIn = false,
 }: {
   children: React.ReactNode;
-  edge: number;
+  edge?: number;
+  excludeBottom?: number;
   back: () => void;
   enabled?: boolean;
   slideIn?: boolean;
@@ -1024,6 +1039,7 @@ export function EdgeBack({
   const { width } = useWindowDimensions();
   const { c, reduce } = useUI();
   const x = useSharedValue(slideIn && !reduce ? width : 0);
+  const containerHeight = useSharedValue(0);
   React.useLayoutEffect(() => {
     x.value = reduce ? 0 : withSpring(0, SPRING_SHEET);
   }, [reduce, enabled]);
@@ -1034,7 +1050,17 @@ export function EdgeBack({
   const gesture = Gesture.Pan()
     .enabled(enabled)
     .maxPointers(1)
-    .hitSlop({ left: 0, width: edge })
+    .hitSlop(
+      excludeBottom > 0
+        ? { left: 0, width: edge, bottom: -excludeBottom }
+        : { left: 0, width: edge },
+    )
+    .onTouchesDown((event, stateManager) => {
+      if (excludeBottom <= 0) return;
+      const touch = event.allTouches[0];
+      if (!touch || (containerHeight.value > 0 && touch.y >= containerHeight.value - excludeBottom))
+        stateManager.fail();
+    })
     .activeOffsetX(10)
     .failOffsetY([-16, 16])
     .onUpdate((e) => {
@@ -1049,10 +1075,19 @@ export function EdgeBack({
           });
       } else x.value = reduce ? 0 : withSpring(0, SPRING_SHEET);
     });
-  const style = useAnimatedStyle(() => ({ transform: [{ translateX: x.value }] }));
+  const style = useAnimatedStyle(() => ({
+    borderRadius: interpolate(x.value, [0, width], [0, 24]),
+    overflow: 'hidden' as const,
+    transform: [{ translateX: x.value }, { scale: interpolate(x.value, [0, width], [1, 0.94]) }],
+  }));
   return (
     <GestureDetector gesture={gesture}>
-      <Animated.View style={[styles.fill, { backgroundColor: c.canvas }, style]}>
+      <Animated.View
+        onLayout={(event) => {
+          containerHeight.value = event.nativeEvent.layout.height;
+        }}
+        style={[styles.fill, { backgroundColor: c.canvas }, style]}
+      >
         {children}
       </Animated.View>
     </GestureDetector>
@@ -1073,6 +1108,7 @@ export function Btn({
   iconOnly,
   hero,
   trailing: Trailing,
+  onPressIn,
 }: {
   label: string;
   action: () => unknown;
@@ -1087,6 +1123,7 @@ export function Btn({
   iconOnly?: boolean;
   hero?: boolean;
   trailing?: IconType;
+  onPressIn?: PressableProps['onPressIn'];
 }) {
   const { c, scale } = useUI();
   const color = solid ? c.onPrimary : active ? c.onSecondaryContainer : c.onSurface;
@@ -1102,6 +1139,7 @@ export function Btn({
     accessibilityState: { disabled, selected: active },
     disabled,
     onPress: action,
+    onPressIn,
   };
   if (iconOnly && Icon)
     return (
@@ -1172,12 +1210,13 @@ export function Btn({
   );
 }
 export function SettingsButton() {
-  const { tr } = useUI();
+  const { tr, recordPressOrigin } = useUI();
   return (
     <Btn
       iconOnly
       label={tr('设置', 'Settings')}
       icon={SettingsIcon}
+      onPressIn={(event) => recordPressOrigin(event.nativeEvent.pageX, event.nativeEvent.pageY)}
       action={() => router.push('/settings')}
     />
   );
@@ -1243,12 +1282,16 @@ export function DockButton({
   action,
   disabled,
   active,
+  onLongPress,
+  style,
 }: {
   icon: IconType;
   label: string;
   action: () => unknown;
   disabled?: boolean;
   active?: boolean;
+  onLongPress?: () => void;
+  style?: ViewStyle;
 }) {
   const { c } = useUI();
   const color = active ? c.onSecondaryContainer : c.ink;
@@ -1259,6 +1302,7 @@ export function DockButton({
       accessibilityLabel={label}
       accessibilityState={{ disabled, selected: active }}
       onPress={action}
+      onLongPress={onLongPress}
       disabled={disabled}
       style={{
         flex: 1,
@@ -1266,6 +1310,7 @@ export function DockButton({
         minWidth: 48,
         backgroundColor: active ? c.secondaryContainer : undefined,
         opacity: disabled ? 0.5 : 1,
+        ...style,
       }}
     >
       <View
@@ -1277,7 +1322,7 @@ export function DockButton({
         }}
       >
         <Icon color={color} size={21} />
-        <T center size={12} color={color}>
+        <T center shrink size={12} color={color}>
           {label}
         </T>
       </View>
@@ -1301,9 +1346,10 @@ export function Line({
   icon?: Glyph;
   subtitle?: string;
 }) {
-  const { c } = useUI();
+  const { c, recordPressOrigin } = useUI();
   return (
     <TouchableRipple
+      onPressIn={(event) => recordPressOrigin(event.nativeEvent.pageX, event.nativeEvent.pageY)}
       onPress={action}
       disabled={disabled}
       accessibilityState={{ disabled, selected: active }}

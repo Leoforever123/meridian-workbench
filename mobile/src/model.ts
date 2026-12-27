@@ -199,6 +199,18 @@ export function nextReaderItem(current: Item, items: Item[], sources: Source[]) 
   return index < 0 ? undefined : ordered[index + 1];
 }
 
+export function prevReaderItem(current: Item, items: Item[], sources: Source[]) {
+  const muted = new Set(sources.filter((s) => s.muteFromAll).map((s) => s.id));
+  const excluded = (i: Item) => i.platform === 'discovery' || muted.has(i.sourceId ?? '');
+  const includeHidden = excluded(current);
+  const ordered = items
+    .filter((i) => ['article', 'paper', 'document'].includes(i.medium))
+    .filter((i) => includeHidden || !excluded(i))
+    .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt));
+  const index = ordered.findIndex((i) => i.id === current.id);
+  return index <= 0 ? undefined : ordered[index - 1];
+}
+
 export function readerEvent(data: string, token: string, count: number, imageCount = 0) {
   const msg = JSON.parse(data);
   if (msg.token !== token) return;
